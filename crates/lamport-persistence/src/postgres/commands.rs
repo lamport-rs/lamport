@@ -10,7 +10,10 @@ use sqlx::Row as _;
 use crate::cluster::NODE_TIMEOUT_SECONDS;
 use crate::engine::{Commands, as_millis, from_millis, from_seconds};
 use crate::postgres::Postgres;
-use crate::{AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, Result};
+use crate::{
+    AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, OpenCommand,
+    Result,
+};
 
 #[async_trait]
 impl Commands for Postgres {
@@ -204,6 +207,33 @@ impl Commands for Postgres {
                     context: row.try_get(0)?,
                     name: row.try_get(1)?,
                     commands: row.try_get(2)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn open_commands(&self, context: &str, limit: i64) -> Result<Vec<OpenCommand>> {
+        let rows = sqlx::query(
+            "SELECT a.id, a.name, n.name, extract(epoch FROM now() - a.accepted_at)::float8, \
+             extract(epoch FROM a.deadline_at - now())::float8 \
+             FROM accepted_commands a LEFT JOIN nodes n \
+             ON n.name = a.node AND n.seen_at > now() - make_interval(secs => $3) \
+             WHERE a.context_id = (SELECT id FROM contexts WHERE name = $1) \
+             ORDER BY a.accepted_at, a.id LIMIT $2",
+        )
+        .bind(context)
+        .bind(limit)
+        .bind(NODE_TIMEOUT_SECONDS)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(OpenCommand {
+                    id: row.try_get(0)?,
+                    name: row.try_get(1)?,
+                    node: row.try_get(2)?,
+                    age: from_seconds(row.try_get(3)?),
+                    remaining: from_seconds(row.try_get(4)?),
                 })
             })
             .collect()

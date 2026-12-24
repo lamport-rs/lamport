@@ -144,6 +144,21 @@ pub struct AcceptedCount {
     pub commands: i64,
 }
 
+/// An accepted command that has not ended, as those who look after the system see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCommand {
+    /// The identifier that names it.
+    pub id: String,
+    /// The name its handlers subscribe to.
+    pub name: String,
+    /// The living node that sees it through, or `None` while it waits to be claimed.
+    pub node: Option<String>,
+    /// The time since it was accepted.
+    pub age: Duration,
+    /// The time left until its deadline, zero once that has passed.
+    pub remaining: Duration,
+}
+
 /// A command that was accepted by a node that is gone, claimed by another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedCommand {
@@ -1350,6 +1365,16 @@ impl Store {
         self.engine.handlers_elsewhere(node).await
     }
 
+    /// Returns the handlers of `context` connected to any node, ordered by kind, name, and
+    /// client. Those of a node that stopped refreshing its registration are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn handlers(&self, context: &str) -> Result<Vec<HandlerElsewhere>> {
+        self.engine.handlers(context).await
+    }
+
     /// Returns the leadership of every context, ordered by name.
     ///
     /// # Errors
@@ -1517,6 +1542,16 @@ impl Store {
     /// Returns an error if the database fails.
     pub async fn accepted_command_counts(&self) -> Result<Vec<AcceptedCount>> {
         self.engine.accepted_command_counts().await
+    }
+
+    /// Returns at most `limit` of the accepted commands of `context` that have not ended,
+    /// oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn open_commands(&self, context: &str, limit: i64) -> Result<Vec<OpenCommand>> {
+        self.engine.open_commands(context, limit).await
     }
 
     /// Gives back every accepted command `node` has, for another node to claim.

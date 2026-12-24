@@ -137,7 +137,7 @@ pub struct HandlerRecord {
     pub load: i32,
 }
 
-/// A handler connected to another node.
+/// A handler with the node it is connected to, as another node sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandlerElsewhere {
     /// The node it is connected to.

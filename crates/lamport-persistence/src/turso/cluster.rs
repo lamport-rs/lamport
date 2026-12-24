@@ -42,6 +42,15 @@ fn record(row: &Row) -> Result<HandlerRecord> {
     })
 }
 
+/// Reads a handler from the columns of `row` that name it, its node, and the node's endpoint.
+fn connected(row: &Row) -> Result<HandlerElsewhere> {
+    Ok(HandlerElsewhere {
+        node: row.text(7)?,
+        endpoint: row.text(8)?,
+        handler: record(row)?,
+    })
+}
+
 #[async_trait]
 impl Cluster for Turso {
     async fn changes(&self) -> Result<Box<dyn ChangeFeed>> {
@@ -160,6 +169,24 @@ impl Cluster for Turso {
         tx.commit().await
     }
 
+    async fn handlers(&self, context: &str) -> Result<Vec<HandlerElsewhere>> {
+        self.db
+            .query(
+                Sql::new(
+                    "SELECT h.connection, h.kind, h.name, h.context, h.client_id, h.component, h.load, h.node, \
+                     h.endpoint FROM request_handlers h JOIN nodes n ON n.name = h.node WHERE h.context = ",
+                )
+                .bind(context)
+                .push(" AND n.seen_at > ")
+                .bind(now() - NODE_TIMEOUT_SECONDS)
+                .push(" ORDER BY h.kind, h.name, h.client_id, h.connection"),
+            )
+            .await?
+            .iter()
+            .map(connected)
+            .collect()
+    }
+
     async fn handlers_elsewhere(&self, node: &str) -> Result<Vec<HandlerElsewhere>> {
         self.db
             .query(
@@ -174,13 +201,7 @@ impl Cluster for Turso {
             )
             .await?
             .iter()
-            .map(|row| {
-                Ok(HandlerElsewhere {
-                    node: row.text(7)?,
-                    endpoint: row.text(8)?,
-                    handler: record(row)?,
-                })
-            })
+            .map(connected)
             .collect()
     }
 }

@@ -11,7 +11,8 @@ use std::time::Duration;
 use lamport_persistence::{
     Accepted, AcceptedCommand, AcceptedCount, AcceptedState, Change, Changes, CommandLookup, CommandRecord, Criterion,
     Database, Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, HeldCommand,
-    NewDcbEvent, NewInstruction, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
+    NewDcbEvent, NewInstruction, OpenCommand, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store,
+    StreamDefinition, Tag,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
@@ -482,6 +483,53 @@ async fn an_accepted_command_is_one_nodes_until_it_ends(subject: Subject) {
     ));
     assert!(store.set_command_deadline("c", None).await.unwrap());
     assert_eq!(store.command("c", "id").await.unwrap().deadline, None);
+}
+
+async fn the_accepted_commands_that_have_not_ended_are_listed_with_the_node_that_has_them(subject: Subject) {
+    let store = subject.store().await;
+    store.register_node("one", "localhost", 8124, 9024).await.unwrap();
+    store.register_node("two", "localhost", 8125, 9025).await.unwrap();
+    let hour = Duration::from_secs(3600);
+    let listed = async |limit| {
+        let open = store.open_commands("c", limit).await.unwrap();
+        assert!(open.iter().all(|command| command.age < hour / 2), "{open:?}");
+        open.into_iter()
+            .map(|OpenCommand { id, name, node, .. }| (id, name, node))
+            .collect::<Vec<_>>()
+    };
+    let row = |id: &str, node: Option<&str>| (id.to_owned(), "book".to_owned(), node.map(str::to_owned));
+    assert_eq!(listed(10).await, []);
+
+    held(&store, "one", "b", hour).await;
+    held(&store, "two", "a", hour).await;
+    let given_back = held(&store, "one", "c", hour).await;
+    store.release_command("c", "c", given_back).await.unwrap();
+    let ended = held(&store, "one", "d", hour).await;
+    store.end_command("c", "d", ended).await.unwrap();
+    let expired = held(&store, "one", "e", Duration::from_millis(1)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        listed(10).await,
+        [
+            row("b", Some("one")),
+            row("a", Some("two")),
+            row("c", None),
+            row("e", Some("one"))
+        ]
+    );
+    let open = store.open_commands("c", 10).await.unwrap();
+    assert!(open[0].remaining <= hour && open[0].remaining > hour / 2);
+    assert_eq!(open[3].remaining, Duration::ZERO);
+    store.end_command("c", "e", expired).await.unwrap();
+    assert_eq!(listed(2).await, [row("b", Some("one")), row("a", Some("two"))]);
+    assert_eq!(store.open_commands("nowhere", 10).await.unwrap(), []);
+
+    // A node that is gone sees nothing through.
+    store.remove_node("one").await.unwrap();
+    assert_eq!(
+        listed(10).await,
+        [row("b", None), row("a", Some("two")), row("c", None)]
+    );
 }
 
 async fn accepted_commands_are_counted_by_name_until_they_end(subject: Subject) {
@@ -1602,6 +1650,48 @@ fn handler(connection: &str, kind: HandlerKind, name: &str, load: i32) -> Handle
     }
 }
 
+async fn the_handlers_of_a_context_are_listed_whatever_node_they_are_connected_to(subject: Subject) {
+    let store = subject.open().await;
+    store.register_node("one", "localhost", 8124, 9024).await.unwrap();
+    store.register_node("two", "localhost", 8125, 9025).await.unwrap();
+    let at = |node: &str, handler: &HandlerRecord| HandlerElsewhere {
+        node: node.to_owned(),
+        endpoint: format!("http://{node}"),
+        handler: handler.clone(),
+    };
+    let query = handler("k-1", HandlerKind::Query, "a", 0);
+    let place = handler("k-1", HandlerKind::Command, "place", 100);
+    let also = handler("k-2", HandlerKind::Command, "place", 50);
+    let cancel = handler("k-2", HandlerKind::Command, "cancel", 100);
+    let another = HandlerRecord {
+        context: "d".to_owned(),
+        ..handler("k-3", HandlerKind::Command, "place", 100)
+    };
+    store
+        .publish_handlers("one", "http://one", &[query.clone(), place.clone(), another])
+        .await
+        .unwrap();
+    store
+        .publish_handlers("two", "http://two", &[also.clone(), cancel.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.handlers("c").await.unwrap(),
+        [
+            at("two", &cancel),
+            at("one", &place),
+            at("two", &also),
+            at("one", &query)
+        ]
+    );
+    assert_eq!(store.handlers("nowhere").await.unwrap(), []);
+    store.remove_node("one").await.unwrap();
+    assert_eq!(
+        store.handlers("c").await.unwrap(),
+        [at("two", &cancel), at("two", &also)]
+    );
+}
+
 async fn handlers_are_known_to_the_other_nodes_while_their_node_lives(subject: Subject) {
     let store = subject.open().await;
     let mut changes = store.changes().await.unwrap();
@@ -1661,6 +1751,8 @@ on_every_engine!(
     a_command_is_recorded_once_and_answered_from_its_record,
     an_accepted_command_is_one_nodes_until_it_ends,
     accepted_commands_are_counted_by_name_until_they_end,
+    the_accepted_commands_that_have_not_ended_are_listed_with_the_node_that_has_them,
+    the_handlers_of_a_context_are_listed_whatever_node_they_are_connected_to,
     the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another,
     the_events_of_a_command_are_appended_once_and_recorded_with_it,
     events_are_found_by_name_and_tags_and_read_with_their_tags,

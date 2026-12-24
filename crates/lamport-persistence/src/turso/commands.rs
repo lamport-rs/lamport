@@ -9,7 +9,10 @@ use crate::cluster::NODE_TIMEOUT_SECONDS;
 use crate::engine::{Commands, as_millis, from_millis, from_seconds};
 use crate::turso::sql::Sql;
 use crate::turso::{Turso, now};
-use crate::{AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, Result};
+use crate::{
+    AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, OpenCommand,
+    Result,
+};
 
 #[async_trait]
 impl Commands for Turso {
@@ -253,6 +256,35 @@ impl Commands for Turso {
                     context: row.text(0)?,
                     name: row.text(1)?,
                     commands: row.int(2)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn open_commands(&self, context: &str, limit: i64) -> Result<Vec<OpenCommand>> {
+        let at = now();
+        let rows = self
+            .db
+            .query(
+                Sql::new(
+                    "SELECT a.id, a.name, n.name, a.accepted_at, a.deadline_at \
+                     FROM accepted_commands a LEFT JOIN nodes n ON n.name = a.node AND n.seen_at > ",
+                )
+                .bind(at - NODE_TIMEOUT_SECONDS)
+                .push(" WHERE a.context = ")
+                .bind(context)
+                .push(" ORDER BY a.accepted_at, a.id LIMIT ")
+                .bind(limit),
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(OpenCommand {
+                    id: row.text(0)?,
+                    name: row.text(1)?,
+                    node: row.opt_text(2)?,
+                    age: from_seconds(at - row.real(3)?),
+                    remaining: from_seconds(row.real(4)? - at),
                 })
             })
             .collect()

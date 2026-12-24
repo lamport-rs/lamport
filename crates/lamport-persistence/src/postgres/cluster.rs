@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 use sqlx::Row;
-use sqlx::postgres::PgListener;
+use sqlx::postgres::{PgListener, PgRow};
 
 use crate::cluster::{
     ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_FORGOTTEN_SECONDS, NODE_TIMEOUT_SECONDS,
@@ -87,6 +87,23 @@ fn appended(payload: &str) -> Heard {
 /// One column of `handlers`, as a statement takes it.
 fn column<'a, T>(handlers: &'a [HandlerRecord], of: impl Fn(&'a HandlerRecord) -> T) -> Vec<T> {
     handlers.iter().map(of).collect()
+}
+
+/// Reads a handler from a row that holds its node, the node's endpoint, and what it is.
+fn connected(row: &PgRow) -> Result<HandlerElsewhere> {
+    Ok(HandlerElsewhere {
+        node: row.try_get(0)?,
+        endpoint: row.try_get(1)?,
+        handler: HandlerRecord {
+            connection: row.try_get(2)?,
+            kind: HandlerKind::parse(row.try_get(3)?),
+            name: row.try_get(4)?,
+            context: row.try_get(5)?,
+            client_id: row.try_get(6)?,
+            component: row.try_get(7)?,
+            load: row.try_get(8)?,
+        },
+    })
 }
 
 #[async_trait]
@@ -194,6 +211,20 @@ impl Cluster for Postgres {
         Ok(())
     }
 
+    async fn handlers(&self, context: &str) -> Result<Vec<HandlerElsewhere>> {
+        let rows = sqlx::query(
+            "SELECT h.node, h.endpoint, h.connection, h.kind, h.name, h.context, h.client_id, h.component, h.load \
+             FROM request_handlers h JOIN nodes n ON n.name = h.node \
+             WHERE h.context = $1 AND n.seen_at > now() - make_interval(secs => $2) \
+             ORDER BY h.kind, h.name, h.client_id, h.connection",
+        )
+        .bind(context)
+        .bind(NODE_TIMEOUT_SECONDS)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(connected).collect()
+    }
+
     async fn handlers_elsewhere(&self, node: &str) -> Result<Vec<HandlerElsewhere>> {
         let rows = sqlx::query(
             "SELECT h.node, h.endpoint, h.connection, h.kind, h.name, h.context, h.client_id, h.component, h.load \
@@ -205,23 +236,7 @@ impl Cluster for Postgres {
         .bind(NODE_TIMEOUT_SECONDS)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(HandlerElsewhere {
-                    node: row.try_get(0)?,
-                    endpoint: row.try_get(1)?,
-                    handler: HandlerRecord {
-                        connection: row.try_get(2)?,
-                        kind: HandlerKind::parse(row.try_get(3)?),
-                        name: row.try_get(4)?,
-                        context: row.try_get(5)?,
-                        client_id: row.try_get(6)?,
-                        component: row.try_get(7)?,
-                        load: row.try_get(8)?,
-                    },
-                })
-            })
-            .collect()
+        rows.iter().map(connected).collect()
     }
 }
 

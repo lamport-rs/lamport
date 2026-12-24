@@ -28,7 +28,7 @@ use crate::streams::{Assignment, SegmentStatus, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
     AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, ContextSummary, EventCacheUsage, HandlerElsewhere,
-    HandlerRecord, HeldCommand, NodeRecord, Reclaimed, Result, Stored,
+    HandlerRecord, HeldCommand, NodeRecord, OpenCommand, Reclaimed, Result, Stored,
 };
 
 /// A database engine: every concern of the store, and where it reads events from.
@@ -232,6 +232,7 @@ pub(crate) trait Cluster {
     async fn nodes(&self) -> Result<Vec<NodeRecord>>;
     async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()>;
     async fn handlers_elsewhere(&self, node: &str) -> Result<Vec<HandlerElsewhere>>;
+    async fn handlers(&self, context: &str) -> Result<Vec<HandlerElsewhere>>;
 }
 
 /// The records of the commands that were answered, which a command sent again is answered
@@ -258,6 +259,7 @@ pub(crate) trait Commands {
     async fn end_command(&self, context: &str, id: &str, hold: i64) -> Result<()>;
     async fn held_commands(&self, node: &str) -> Result<Vec<HeldCommand>>;
     async fn accepted_command_counts(&self) -> Result<Vec<AcceptedCount>>;
+    async fn open_commands(&self, context: &str, limit: i64) -> Result<Vec<OpenCommand>>;
     async fn release_commands(&self, node: &str) -> Result<()>;
     async fn release_command(&self, context: &str, id: &str, hold: i64) -> Result<()>;
     async fn claim_commands(

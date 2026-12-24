@@ -197,7 +197,7 @@ pub(crate) fn http_need(method: &Method, path: &str) -> HttpNeed {
             "v1",
             "contexts",
             context,
-            "events" | "aggregates" | "streams" | "processors",
+            "events" | "aggregates" | "streams" | "processors" | "commands" | "handlers",
             ..,
         ] if get => on(READ, context),
         ["api", "v1", "contexts", context, "streams", _] if delete => on(CHANGE, context),
@@ -407,6 +407,12 @@ mod tests {
             http_need(&Method::PUT, "/api/v1/contexts/orders/commands"),
             on(super::ADMINISTER, "orders")
         );
+        for listed in ["commands", "handlers"] {
+            assert_eq!(
+                http_need(&Method::GET, &format!("/api/v1/contexts/orders/{listed}")),
+                on(READ, "orders")
+            );
+        }
         assert_eq!(
             http_need(&Method::DELETE, "/v1/context/orders"),
             HttpNeed::Level(super::ADMINISTER, Some("orders".to_owned()))

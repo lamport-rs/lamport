@@ -1,4 +1,5 @@
-//! JSON API behind the web UI: contexts, events, aggregates, streams, and nodes. The event
+//! JSON API behind the web UI: contexts, events, aggregates, streams, the handlers of commands
+//! and queries, accepted commands, and nodes. The event
 //! processors are in [`crate::processor_api`].
 //!
 //! Every context is a DCB context; the `dcb` field of the replies is always `true` and is
@@ -12,11 +13,11 @@ use crate::proto::compat::REPORTED_VERSION;
 use axum::extract::{Extension, Path, Query as Parameters, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use lamport_eventstore::EventStore;
 use lamport_eventstore::record;
-use lamport_persistence::Error;
+use lamport_persistence::{ContextSummary, Error, HandlerElsewhere, HandlerKind};
 use serde_json::{Value, json};
 
 use crate::access::Caller;
@@ -29,6 +30,9 @@ const DEFAULT_PAGE: i64 = 50;
 
 /// Most rows a page of the event browser may hold.
 const MAX_PAGE: i64 = 500;
+
+/// Most accepted commands a listing shows one by one.
+const OPEN_COMMANDS_SHOWN: i64 = 100;
 
 /// Longest deadline the accepted commands of a context may have: a year.
 const LONGEST_DEADLINE: Duration = Duration::from_hours(365 * 24);
@@ -44,7 +48,8 @@ pub(crate) fn router() -> Router<Arc<EventStore>> {
         .route("/cluster", get(cluster))
         .route("/contexts", get(contexts).post(create_context))
         .route("/contexts/{context}", delete(delete_context))
-        .route("/contexts/{context}/commands", put(accept_commands))
+        .route("/contexts/{context}/commands", get(open_commands).put(accept_commands))
+        .route("/contexts/{context}/handlers", get(handlers))
         .route("/contexts/{context}/events", get(events))
         .route("/contexts/{context}/aggregates/{aggregate}", get(aggregate))
         .route("/contexts/{context}/streams", get(streams))
@@ -136,9 +141,7 @@ async fn contexts(State(store): Store, Extension(caller): Extension<Caller>) -> 
                 "dcb": true,
                 "events": context.events,
                 "snapshots": context.snapshots,
-                "commandDeadlineMs": context
-                    .command_deadline
-                    .map(|deadline| u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX)),
+                "commandDeadlineMs": context.command_deadline.map(millis),
                 "leader": leader.as_ref().and_then(|leader| leader.node.clone()),
                 "leaderEndpoint": leader.as_ref().and_then(|leader| leader.endpoint.clone()),
                 "leaderEpoch": leader.map_or(0, |leader| leader.epoch),
@@ -206,6 +209,75 @@ async fn accept_commands(
         return Err(Error::UnknownContext(context).into());
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Lists the accepted commands of a context that have not ended: how many there are of each
+/// name, and the oldest of them.
+async fn open_commands(State(store): Store, Path(context): Path<String>) -> Result<Json<Value>, Failure> {
+    let store = store.store();
+    let deadline = known(store, &context).await?.command_deadline;
+    let names: Vec<Value> = store
+        .accepted_command_counts()
+        .await?
+        .into_iter()
+        .filter(|counted| counted.context == context)
+        .map(|counted| json!({ "name": counted.name, "commands": counted.commands }))
+        .collect();
+    let oldest: Vec<Value> = store
+        .open_commands(&context, OPEN_COMMANDS_SHOWN)
+        .await?
+        .into_iter()
+        .map(|command| {
+            json!({
+                "id": command.id,
+                "name": command.name,
+                "node": command.node,
+                "ageMs": millis(command.age),
+                "remainingMs": millis(command.remaining),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "deadlineMs": deadline.map(millis),
+        "names": names,
+        "oldest": oldest,
+    })))
+}
+
+/// Lists the handlers of the commands and the queries of a context, on every node.
+async fn handlers(State(store): Store, Path(context): Path<String>) -> Result<Json<Value>, Failure> {
+    let store = store.store();
+    known(store, &context).await?;
+    let (mut commands, mut queries) = (Vec::new(), Vec::new());
+    for HandlerElsewhere { node, handler, .. } in store.handlers(&context).await? {
+        match handler.kind {
+            HandlerKind::Command => commands.push(json!({
+                "name": handler.name,
+                "client": handler.client_id,
+                "node": node,
+                "loadFactor": handler.load,
+            })),
+            HandlerKind::Query => queries.push(json!({
+                "name": handler.name,
+                "client": handler.client_id,
+                "component": handler.component,
+                "node": node,
+            })),
+        }
+    }
+    Ok(Json(json!({ "commands": commands, "queries": queries })))
+}
+
+/// Returns what is known of `context`, or that there is none.
+async fn known(store: &lamport_persistence::Store, context: &str) -> Result<ContextSummary, Failure> {
+    let contexts = store.context_summaries().await?;
+    let known = contexts.into_iter().find(|known| known.name == context);
+    known.ok_or_else(|| Error::UnknownContext(context.to_owned()).into())
+}
+
+/// Returns `duration` in milliseconds.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Renders a payload as text when it is text, and says how large it is when it is not.

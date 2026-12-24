@@ -11,8 +11,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use common::commands::{self, command, start};
 use common::identity::Issuer;
-use common::{Fixture, domain_event, event};
+use common::queries;
+use common::{EVENTUALLY, Fixture, domain_event, event};
 use lamport_frontend::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
 use lamport_frontend::proto::grpc::event::dcb::{AppendEventsRequest, Event as TaggedBody, Tag, TaggedEvent};
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
@@ -28,6 +30,83 @@ async fn get(url: String) -> Value {
     let response = reqwest::get(&url).await.expect("the request is sent");
     assert!(response.status().is_success(), "{url} answered {}", response.status());
     response.json().await.expect("the answer is JSON")
+}
+
+/// Asks for `url` until `ready` holds of the answer, and returns the last answer.
+async fn get_until(url: &str, ready: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + EVENTUALLY;
+    loop {
+        let answer = get(url.to_owned()).await;
+        if ready(&answer) || tokio::time::Instant::now() > deadline {
+            return answer;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_api_lists_handlers_and_accepted_commands() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let api = format!("{}/api/v1/contexts", fixture.http(0));
+
+    let none = json!({ "commands": [], "queries": [] });
+    assert_eq!(get(format!("{api}/orders/handlers")).await, none);
+    let nothing = json!({ "deadlineMs": null, "names": [], "oldest": [] });
+    assert_eq!(get(format!("{api}/orders/commands")).await, nothing);
+    for listed in ["commands", "handlers"] {
+        let missing = reqwest::get(format!("{api}/missing/{listed}")).await.unwrap();
+        assert_eq!(missing.status(), 404, "{listed}");
+    }
+
+    let mut commanded = commands::Handler::connect(channel.clone(), "worker-1");
+    commanded.subscribe("book").await;
+    let _asked = queries::Handler::of(&channel, "reader-1", "projections", "seats").await;
+    let handlers = get_until(&format!("{api}/orders/handlers"), |answer| {
+        answer["commands"][0].is_object() && answer["queries"][0].is_object()
+    })
+    .await;
+    assert_eq!(
+        handlers,
+        json!({
+            "commands": [{ "name": "book", "client": "worker-1", "node": "node-0", "loadFactor": 100 }],
+            "queries": [{ "name": "seats", "client": "reader-1", "component": "projections", "node": "node-0" }],
+        })
+    );
+
+    let accepting = reqwest::Client::new()
+        .put(format!("{api}/orders/commands"))
+        .json(&json!({ "deadlineMs": 3_600_000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepting.status(), 204);
+    let first = start(&channel, command("c-1", "book"));
+    let url = format!("{api}/orders/commands");
+    get_until(&url, |answer| answer["oldest"][0].is_object()).await;
+    let second = start(&channel, command("c-2", "cancel"));
+    let mut open = get_until(&url, |answer| {
+        // The two are read one after the other, so one may show a command before the other.
+        answer["oldest"][1].is_object() && answer["names"][1].is_object()
+    })
+    .await;
+    for (index, id) in ["c-1", "c-2"].into_iter().enumerate() {
+        let listed = open["oldest"][index].take();
+        assert_eq!((&listed["id"], &listed["node"]), (&json!(id), &json!("node-0")));
+        let (age, left) = (
+            listed["ageMs"].as_u64().unwrap(),
+            listed["remainingMs"].as_u64().unwrap(),
+        );
+        assert!(age < 60_000, "{age}");
+        assert!((3_500_000..=3_600_000).contains(&left), "{left}");
+    }
+    assert_eq!(open["deadlineMs"], 3_600_000);
+    assert_eq!(
+        open["names"],
+        json!([{ "name": "book", "commands": 1 }, { "name": "cancel", "commands": 1 }])
+    );
+    first.abort();
+    second.abort();
 }
 
 #[tokio::test]

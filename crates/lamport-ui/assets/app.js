@@ -12,6 +12,7 @@
     aggregates: "M12 3v18M12 7h6M12 12h8M12 17h5M6 7a1 1 0 1 0 0 .01M6 12a1 1 0 1 0 0 .01M6 17a1 1 0 1 0 0 .01",
     streams: "M3 7c4 0 4 4 8 4s4-4 8-4M3 13c4 0 4 4 8 4s4-4 8-4",
     processors: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4",
+    requests: "M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4",
     contexts: "M4 5h7v6H4zM13 5h7v6h-7zM4 13h7v6H4zM13 13h7v6h-7z",
     cluster: "M12 4a2 2 0 1 0 0 .01M5 18a2 2 0 1 0 0 .01M19 18a2 2 0 1 0 0 .01M12 6v5M12 11l-6 5M12 11l6 5",
   };
@@ -21,6 +22,7 @@
     ["aggregates", "Aggregates"],
     ["streams", "Streams"],
     ["processors", "Processors"],
+    ["requests", "Commands & queries"],
     ["contexts", "Contexts"],
     ["cluster", "Cluster"],
   ];
@@ -642,6 +644,77 @@
     return [pageHead("Processors", `Event processors of the applications connected to ${context.name}, and the segments each instance holds`), list];
   }
 
+  // ---- Commands and queries ---------------------------------------------------------
+
+  // Says how long `ms` milliseconds are, in the largest unit that has at least one of them.
+  function span(ms) {
+    for (const [unit, size] of [["d", 86400000], ["h", 3600000], ["min", 60000]]) {
+      if (ms >= size) return `${Math.floor(ms / size)} ${unit}`;
+    }
+    return `${Math.floor(ms / 1000)} s`;
+  }
+
+  function requestsPage() {
+    const context = currentContext();
+    if (!context) return noContext();
+    const body = h("div");
+    const mono = (text) => h("td", { class: "mono", text });
+    const table = (columns, rows) => h("table", null, h("thead", null, h("tr", null, columns.map((column) => h("th", { text: column })))), h("tbody", null, rows));
+    const card = (title, extra, content) => h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: title }), h("span", { class: "grow" }), extra), content);
+
+    function acceptedCard({ deadlineMs, names, oldest }) {
+      const total = names.reduce((sum, name) => sum + name.commands, 0);
+      const extra = deadlineMs === null ? pill("Off") : pill(`Deadline ${span(deadlineMs)}`, "green");
+      if (!total) {
+        const about = deadlineMs === null ? "This context answers a command that has no handler with an error, and keeps none." : "A command appears here until a handler has answered it or its deadline has passed.";
+        return card("Accepted commands", extra, empty("No accepted commands", about));
+      }
+      const rows = oldest.map((command) =>
+        h(
+          "tr",
+          null,
+          mono(command.name),
+          mono(command.id),
+          h("td", null, command.node ? h("span", { class: "mono", text: command.node }) : pill("Waits for a node", "amber")),
+          h("td", { text: span(command.ageMs) }),
+          h("td", null, command.remainingMs ? span(command.remainingMs) : pill("Deadline passed", "amber")),
+        ),
+      );
+      const more = total > oldest.length && h("div", { class: "card-body muted", text: `The oldest ${fmt(oldest.length)} of ${fmt(total)}` });
+      const counts = h("div", { class: "card-body form-row" }, names.map((name) => pill(`${name.name}: ${fmt(name.commands)}`)));
+      return card("Accepted commands", extra, [counts, table(["Command", "Identifier", "Node", "Age", "Time left"], rows), more]);
+    }
+
+    async function load() {
+      try {
+        const [handlers, accepted] = await Promise.all([api(`${contextPath()}/handlers`), api(`${contextPath()}/commands`)]);
+        body.replaceChildren(
+          card(
+            "Command handlers",
+            null,
+            handlers.commands.length
+              ? table(["Command", "Client", "Load factor", "Node"], handlers.commands.map((handler) => h("tr", null, mono(handler.name), mono(handler.client), mono(fmt(handler.loadFactor)), mono(handler.node))))
+              : empty("No command handlers", "A handler appears here while its application is connected."),
+          ),
+          card(
+            "Query handlers",
+            null,
+            handlers.queries.length
+              ? table(["Query", "Application", "Client", "Node"], handlers.queries.map((handler) => h("tr", null, mono(handler.name), mono(handler.component), mono(handler.client), mono(handler.node))))
+              : empty("No query handlers", "A handler appears here while its application is connected."),
+          ),
+          acceptedCard(accepted),
+        );
+      } catch (error) {
+        body.replaceChildren(h("div", { class: "error-box", text: error.message }));
+      }
+    }
+
+    load();
+    state.timer = setInterval(load, 3000);
+    return [pageHead("Commands & queries", `Who handles the commands and queries of ${context.name}, and the accepted commands that have not ended`), body];
+  }
+
   // ---- Contexts ---------------------------------------------------------------------
 
   function contextsPage() {
@@ -786,7 +859,7 @@
     const [page, argument] = location.hash.replace(/^#\/?/, "").split("/");
     const name = PAGES.some(([id]) => id === page) ? page : "events";
     for (const link of document.querySelectorAll("#nav a")) link.setAttribute("aria-current", link.dataset.page === name ? "page" : "false");
-    const pages = { events: eventsPage, aggregates: () => aggregatesPage(argument ? decodeURIComponent(argument) : ""), streams: streamsPage, processors: processorsPage, contexts: contextsPage, cluster: clusterPage };
+    const pages = { events: eventsPage, aggregates: () => aggregatesPage(argument ? decodeURIComponent(argument) : ""), streams: streamsPage, processors: processorsPage, requests: requestsPage, contexts: contextsPage, cluster: clusterPage };
     view.replaceChildren(...pages[name]());
     document.title = `${PAGES.find(([id]) => id === name)[1]} · lamport`;
   }
