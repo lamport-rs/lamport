@@ -18,10 +18,6 @@ Axon Server Connector for Java
   Apache License, Version 2.0. Used only to run its tests; it is not part of any build of
   Lamport.
 
-Pragmatic Rust Guidelines
-  .claude/skills/ms-rust, development tooling only, based on Microsoft's Pragmatic Rust
-  Guidelines (https://microsoft.github.io/rust-guidelines).
-
 Trademarks
   AxonIQ is a registered trademark of AxonIQ B.V., and Axon Server and Axon Framework are
   products of AxonIQ B.V. Lamport is an independent project. It is not
