@@ -26,7 +26,10 @@ use crate::processors::{
 };
 use crate::streams::{Assignment, SegmentStatus, StreamDefinition};
 use crate::tail::Tail;
-use crate::{CommandRecord, ContextSummary, EventCacheUsage, NodeRecord, Reclaimed, Result, Stored};
+use crate::{
+    CommandRecord, ContextSummary, EventCacheUsage, HandlerElsewhere, HandlerRecord, NodeRecord, Reclaimed, Result,
+    Stored,
+};
 
 /// A database engine: every concern of the store, and where it reads events from.
 pub(crate) trait Engine:
@@ -227,6 +230,8 @@ pub(crate) trait Cluster {
     async fn register_node(&self, name: &str, host_name: &str, grpc_port: i32, http_port: i32) -> Result<()>;
     async fn remove_node(&self, name: &str) -> Result<()>;
     async fn nodes(&self) -> Result<Vec<NodeRecord>>;
+    async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()>;
+    async fn handlers_elsewhere(&self, node: &str) -> Result<Vec<HandlerElsewhere>>;
 }
 
 /// The records of the commands that were answered: what a command sent again is answered

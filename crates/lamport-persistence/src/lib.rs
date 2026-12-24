@@ -37,7 +37,7 @@ use crate::append::Write;
 use crate::engine::Engine;
 
 pub use crate::append::Durability;
-pub use crate::cluster::{Change, Changes, NodeRecord};
+pub use crate::cluster::{Change, Changes, HandlerElsewhere, HandlerKind, HandlerRecord, NodeRecord};
 pub use crate::dcb::{Criterion, DcbAppend, NewDcbEvent, Tag};
 pub use crate::leadership::{ContextLeader, LeaderSession};
 pub use crate::processors::{
@@ -1241,6 +1241,31 @@ impl Store {
     /// Returns an error if the database fails.
     pub async fn nodes(&self) -> Result<Vec<NodeRecord>> {
         self.engine.nodes().await
+    }
+
+    /// Makes `handlers` the handlers connected to `node`, which other nodes reach at
+    /// `endpoint`, and announces it if that changes anything.
+    ///
+    /// They replace what the node published before, so publishing the same again is safe,
+    /// and restores what a database failover lost. No two of them have the same
+    /// connection, kind, and name. Handlers of nodes that have long been gone are removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()> {
+        self.engine.publish_handlers(node, endpoint, handlers).await
+    }
+
+    /// Returns the handlers connected to the nodes other than `node`, ordered by node,
+    /// connection, kind, and name. Those of a node that stopped refreshing its registration
+    /// are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn handlers_elsewhere(&self, node: &str) -> Result<Vec<HandlerElsewhere>> {
+        self.engine.handlers_elsewhere(node).await
     }
 
     /// Returns the leadership of every context, ordered by name.

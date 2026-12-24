@@ -4,9 +4,12 @@
 use async_trait::async_trait;
 use tokio::sync::broadcast::{self, error::RecvError};
 
-use crate::cluster::{ChangeFeed, Heard, NodeRecord};
+use crate::cluster::{
+    ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_FORGOTTEN_SECONDS, NODE_TIMEOUT_SECONDS,
+    NodeRecord,
+};
 use crate::engine::Cluster;
-use crate::turso::sql::Sql;
+use crate::turso::sql::{Row, Sql};
 use crate::turso::{Turso, now};
 use crate::{Change, Result};
 
@@ -24,6 +27,19 @@ impl ChangeFeed for Subscription {
             Err(RecvError::Closed) => std::future::pending().await,
         }
     }
+}
+
+/// Reads a handler from the seven columns of `row` that name it.
+fn record(row: &Row) -> Result<HandlerRecord> {
+    Ok(HandlerRecord {
+        connection: row.text(0)?,
+        kind: HandlerKind::parse(&row.text(1)?),
+        name: row.text(2)?,
+        context: row.text(3)?,
+        client_id: row.text(4)?,
+        component: row.text(5)?,
+        load: row.int32(6)?,
+    })
 }
 
 #[async_trait]
@@ -78,6 +94,91 @@ impl Cluster for Turso {
                     grpc_port: row.int32(2)?,
                     http_port: row.int32(3)?,
                     seconds_since_seen,
+                })
+            })
+            .collect()
+    }
+
+    async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let published = tx
+            .query(
+                Sql::new(
+                    "SELECT connection, kind, name, context, client_id, component, load, endpoint \
+                     FROM request_handlers WHERE node = ",
+                )
+                .bind(node),
+            )
+            .await?
+            .iter()
+            .map(|row| Ok((record(row)?, row.text(7)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let unchanged = published.len() == handlers.len()
+            && published
+                .iter()
+                .all(|(handler, at)| at == endpoint && handlers.contains(handler));
+        if !unchanged {
+            tx.execute(Sql::new("DELETE FROM request_handlers WHERE node = ").bind(node))
+                .await?;
+            for handler in handlers {
+                tx.execute(
+                    Sql::new(
+                        "INSERT INTO request_handlers \
+                         (connection, kind, name, context, client_id, component, load, node, endpoint) VALUES (",
+                    )
+                    .bind(handler.connection.as_str())
+                    .push(", ")
+                    .bind(handler.kind.as_str())
+                    .push(", ")
+                    .bind(handler.name.as_str())
+                    .push(", ")
+                    .bind(handler.context.as_str())
+                    .push(", ")
+                    .bind(handler.client_id.as_str())
+                    .push(", ")
+                    .bind(handler.component.as_str())
+                    .push(", ")
+                    .bind(handler.load)
+                    .push(", ")
+                    .bind(node)
+                    .push(", ")
+                    .bind(endpoint)
+                    .push(")"),
+                )
+                .await?;
+            }
+            tx.notify(Change::Handlers(node.to_owned()));
+        }
+        tx.execute(
+            Sql::new("DELETE FROM request_handlers WHERE node <> ")
+                .bind(node)
+                .push(" AND node IN (SELECT name FROM nodes WHERE seen_at < ")
+                .bind(now() - NODE_FORGOTTEN_SECONDS)
+                .push(")"),
+        )
+        .await?;
+        tx.commit().await
+    }
+
+    async fn handlers_elsewhere(&self, node: &str) -> Result<Vec<HandlerElsewhere>> {
+        self.db
+            .query(
+                Sql::new(
+                    "SELECT h.connection, h.kind, h.name, h.context, h.client_id, h.component, h.load, h.node, \
+                     h.endpoint FROM request_handlers h JOIN nodes n ON n.name = h.node WHERE h.node <> ",
+                )
+                .bind(node)
+                .push(" AND n.seen_at > ")
+                .bind(now() - NODE_TIMEOUT_SECONDS)
+                .push(" ORDER BY h.node, h.connection, h.kind, h.name"),
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(HandlerElsewhere {
+                    node: row.text(7)?,
+                    endpoint: row.text(8)?,
+                    handler: record(row)?,
                 })
             })
             .collect()

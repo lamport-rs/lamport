@@ -6,7 +6,10 @@ use async_trait::async_trait;
 use sqlx::Row;
 use sqlx::postgres::PgListener;
 
-use crate::cluster::{ChangeFeed, Heard, NodeRecord};
+use crate::cluster::{
+    ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_FORGOTTEN_SECONDS, NODE_TIMEOUT_SECONDS,
+    NodeRecord,
+};
 use crate::engine::Cluster;
 use crate::postgres::Postgres;
 use crate::{Change, Result};
@@ -36,6 +39,10 @@ pub(crate) const CREATED_CHANNEL: &str = "lamport_created";
 /// group name.
 pub(crate) const LEADER_CHANNEL: &str = "lamport_leaders";
 
+/// Notification channel for changes of the handlers connected to a node. The payload is the
+/// node's name.
+pub(crate) const HANDLERS_CHANNEL: &str = "lamport_handlers";
+
 /// The notifications of every channel, on a connection of their own.
 #[derive(Debug)]
 struct Listener(PgListener);
@@ -55,6 +62,7 @@ impl ChangeFeed for Listener {
                         STREAM_CHANNEL => Change::Stream(payload),
                         INSTRUCTION_CHANNEL => Change::Instruction(payload),
                         INSTRUCTION_RESULT_CHANNEL => Change::InstructionResult(payload),
+                        HANDLERS_CHANNEL => Change::Handlers(payload),
                         _ => continue,
                     };
                     return change.into();
@@ -76,6 +84,11 @@ fn appended(payload: &str) -> Heard {
     }
 }
 
+/// One column of `handlers`, as a statement takes it.
+fn column<'a, T>(handlers: &'a [HandlerRecord], of: impl Fn(&'a HandlerRecord) -> T) -> Vec<T> {
+    handlers.iter().map(of).collect()
+}
+
 #[async_trait]
 impl Cluster for Postgres {
     async fn changes(&self) -> Result<Box<dyn ChangeFeed>> {
@@ -89,6 +102,7 @@ impl Cluster for Postgres {
                 STREAM_CHANNEL,
                 INSTRUCTION_CHANNEL,
                 INSTRUCTION_RESULT_CHANNEL,
+                HANDLERS_CHANNEL,
             ])
             .await?;
         Ok(Box::new(Listener(listener)))
@@ -132,6 +146,79 @@ impl Cluster for Postgres {
                     grpc_port: row.try_get(2)?,
                     http_port: row.try_get(3)?,
                     seconds_since_seen: row.try_get(4)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()> {
+        // Only what differs is written, so a node may publish what it has as often as it likes.
+        sqlx::query(
+            "WITH given AS ( \
+               SELECT * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::int[]) \
+                 AS g (connection, kind, name, context, client_id, component, load) \
+             ), gone AS ( \
+               DELETE FROM request_handlers h WHERE h.node = $1 AND NOT EXISTS ( \
+                 SELECT 1 FROM given g WHERE g.connection = h.connection AND g.kind = h.kind AND g.name = h.name) \
+               RETURNING 1 \
+             ), put AS ( \
+               INSERT INTO request_handlers AS h \
+                 (connection, kind, name, context, client_id, component, load, node, endpoint) \
+               SELECT connection, kind, name, context, client_id, component, load, $1, $2 FROM given \
+               ON CONFLICT (connection, kind, name) DO UPDATE SET context = EXCLUDED.context, \
+                 client_id = EXCLUDED.client_id, component = EXCLUDED.component, load = EXCLUDED.load, \
+                 node = EXCLUDED.node, endpoint = EXCLUDED.endpoint \
+               WHERE (h.context, h.client_id, h.component, h.load, h.node, h.endpoint) IS DISTINCT FROM \
+                 (EXCLUDED.context, EXCLUDED.client_id, EXCLUDED.component, EXCLUDED.load, EXCLUDED.node, \
+                  EXCLUDED.endpoint) \
+               RETURNING 1 \
+             ), forgotten AS ( \
+               DELETE FROM request_handlers h USING nodes n \
+               WHERE h.node = n.name AND h.node <> $1 AND n.seen_at < now() - make_interval(secs => $11) \
+             ) \
+             SELECT pg_notify($10, $1) WHERE EXISTS (SELECT 1 FROM gone) OR EXISTS (SELECT 1 FROM put)",
+        )
+        .bind(node)
+        .bind(endpoint)
+        .bind(column(handlers, |handler| handler.connection.as_str()))
+        .bind(column(handlers, |handler| handler.kind.as_str()))
+        .bind(column(handlers, |handler| handler.name.as_str()))
+        .bind(column(handlers, |handler| handler.context.as_str()))
+        .bind(column(handlers, |handler| handler.client_id.as_str()))
+        .bind(column(handlers, |handler| handler.component.as_str()))
+        .bind(column(handlers, |handler| handler.load))
+        .bind(HANDLERS_CHANNEL)
+        .bind(NODE_FORGOTTEN_SECONDS)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn handlers_elsewhere(&self, node: &str) -> Result<Vec<HandlerElsewhere>> {
+        let rows = sqlx::query(
+            "SELECT h.node, h.endpoint, h.connection, h.kind, h.name, h.context, h.client_id, h.component, h.load \
+             FROM request_handlers h JOIN nodes n ON n.name = h.node \
+             WHERE h.node <> $1 AND n.seen_at > now() - make_interval(secs => $2) \
+             ORDER BY h.node, h.connection, h.kind, h.name",
+        )
+        .bind(node)
+        .bind(NODE_TIMEOUT_SECONDS)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(HandlerElsewhere {
+                    node: row.try_get(0)?,
+                    endpoint: row.try_get(1)?,
+                    handler: HandlerRecord {
+                        connection: row.try_get(2)?,
+                        kind: HandlerKind::parse(row.try_get(3)?),
+                        name: row.try_get(4)?,
+                        context: row.try_get(5)?,
+                        client_id: row.try_get(6)?,
+                        component: row.try_get(7)?,
+                        load: row.try_get(8)?,
+                    },
                 })
             })
             .collect()

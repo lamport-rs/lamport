@@ -129,6 +129,19 @@ CREATE TABLE platform_clients (
     seen_at   REAL NOT NULL
 );
 
+CREATE TABLE request_handlers (
+    connection TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    context    TEXT NOT NULL,
+    client_id  TEXT NOT NULL,
+    component  TEXT NOT NULL,
+    load       INTEGER NOT NULL,
+    node       TEXT NOT NULL,
+    endpoint   TEXT NOT NULL,
+    PRIMARY KEY (connection, kind, name)
+);
+
 CREATE TABLE processor_instances (
     stream_id   TEXT NOT NULL,
     processor   TEXT NOT NULL,

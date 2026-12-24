@@ -9,8 +9,9 @@ use std::net::Ipv6Addr;
 use std::time::Duration;
 
 use lamport_persistence::{
-    Change, Changes, CommandRecord, Criterion, Database, Durability, Error, EventCacheUsage, NewDcbEvent,
-    NewInstruction, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
+    Change, Changes, CommandRecord, Criterion, Database, Durability, Error, EventCacheUsage, HandlerElsewhere,
+    HandlerKind, HandlerRecord, NewDcbEvent, NewInstruction, Outcome, PlatformClient, ProcessorReport, Reclaimed,
+    Store, StreamDefinition, Tag,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
@@ -1317,7 +1318,66 @@ async fn a_context_made_anew_is_read_without_what_was_kept_of_the_old_one(subjec
     assert_eq!(sourced(&store, k(), 0, 10).await, (1, bodies(&[(0, "x")])));
 }
 
+fn handler(connection: &str, kind: HandlerKind, name: &str, load: i32) -> HandlerRecord {
+    HandlerRecord {
+        connection: connection.to_owned(),
+        kind,
+        context: "c".to_owned(),
+        name: name.to_owned(),
+        client_id: format!("client-of-{connection}"),
+        component: "app".to_owned(),
+        load,
+    }
+}
+
+async fn handlers_are_known_to_the_other_nodes_while_their_node_lives(subject: Subject) {
+    let store = subject.open().await;
+    let mut changes = store.changes().await.unwrap();
+    store.register_node("one", "localhost", 8124, 9024).await.unwrap();
+    store.register_node("two", "localhost", 8125, 9025).await.unwrap();
+    let elsewhere = |handler: &HandlerRecord| HandlerElsewhere {
+        node: "one".to_owned(),
+        endpoint: "http://one:8124".to_owned(),
+        handler: handler.clone(),
+    };
+    // One name is subscribed to as a command and as a query apart.
+    let command = handler("k-1", HandlerKind::Command, "place", 100);
+    let query = handler("k-1", HandlerKind::Query, "place", 0);
+    let other = handler("k-2", HandlerKind::Command, "place", 50);
+    let all = [command.clone(), query.clone(), other.clone()];
+
+    store.publish_handlers("one", "http://one:8124", &all).await.unwrap();
+    assert_eq!(
+        store.handlers_elsewhere("two").await.unwrap(),
+        [elsewhere(&command), elsewhere(&query), elsewhere(&other)]
+    );
+    assert_eq!(next_change(&mut changes).await, Change::Handlers("one".to_owned()));
+    // A node is not told of its own.
+    assert_eq!(store.handlers_elsewhere("one").await.unwrap(), []);
+
+    // Publishing the same again is not announced, nor is having none before and after: the
+    // next change is that of the last of these.
+    store.publish_handlers("one", "http://one:8124", &all).await.unwrap();
+    store.publish_handlers("two", "http://two:8125", &[]).await.unwrap();
+    let heavier = HandlerRecord { load: 200, ..command };
+    let left = std::slice::from_ref(&heavier);
+    store.publish_handlers("one", "http://one:8124", left).await.unwrap();
+    assert_eq!(store.handlers_elsewhere("two").await.unwrap(), [elsewhere(&heavier)]);
+    assert_eq!(next_change(&mut changes).await, Change::Handlers("one".to_owned()));
+
+    // A node that is not registered is not there to be sent anything.
+    store.remove_node("one").await.unwrap();
+    assert_eq!(store.handlers_elsewhere("two").await.unwrap(), []);
+    // Back again, it is where it was until it publishes anew.
+    store.register_node("one", "localhost", 8124, 9024).await.unwrap();
+    assert_eq!(store.handlers_elsewhere("two").await.unwrap(), [elsewhere(&heavier)]);
+    store.publish_handlers("one", "http://one:8124", &[]).await.unwrap();
+    assert_eq!(store.handlers_elsewhere("two").await.unwrap(), []);
+    assert_eq!(next_change(&mut changes).await, Change::Handlers("one".to_owned()));
+}
+
 on_every_engine!(
+    handlers_are_known_to_the_other_nodes_while_their_node_lives,
     events_matching_criteria_are_read_newest_first,
     the_database_answers_a_ping,
     contexts_are_created_once_and_deleted_with_what_they_hold,

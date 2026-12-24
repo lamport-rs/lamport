@@ -10,6 +10,10 @@ use crate::tail::Tail;
 /// are no longer sent to it.
 pub(crate) const NODE_TIMEOUT_SECONDS: f64 = 10.0;
 
+/// Seconds without a refreshed registration after which what a node published is removed by
+/// the others. A node that was away this long publishes its handlers again.
+pub(crate) const NODE_FORGOTTEN_SECONDS: f64 = 600.0;
+
 /// Something another connection, possibly on another node, did to a context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -27,6 +31,8 @@ pub enum Change {
     Instruction(String),
     /// A client answered the instruction with this identifier, or left without answering.
     InstructionResult(String),
+    /// The handlers of commands and queries connected to the node of this name changed.
+    Handlers(String),
     /// The feed of changes was interrupted, so changes may have been missed.
     Interrupted,
 }
@@ -87,6 +93,59 @@ impl Drop for Changes {
     fn drop(&mut self) {
         self.tail.unlisten();
     }
+}
+
+/// What a handler handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HandlerKind {
+    /// Commands.
+    Command,
+    /// Queries.
+    Query,
+}
+
+impl HandlerKind {
+    /// How the database names the kind.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::Query => "query",
+        }
+    }
+
+    pub(crate) fn parse(kind: &str) -> Self {
+        if kind == "query" { Self::Query } else { Self::Command }
+    }
+}
+
+/// The subscription of a connected handler to the commands or queries of one name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerRecord {
+    /// Identifies the handler's connection among those of every node.
+    pub connection: String,
+    /// What it handles.
+    pub kind: HandlerKind,
+    /// The context it handles them in.
+    pub context: String,
+    /// The name of the commands or queries.
+    pub name: String,
+    /// The handler, as it named itself.
+    pub client_id: String,
+    /// The application the handler is an instance of.
+    pub component: String,
+    /// Its share of the commands, relative to the other handlers of the name.
+    pub load: i32,
+}
+
+/// A handler connected to another node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerElsewhere {
+    /// The node it is connected to.
+    pub node: String,
+    /// Where other nodes reach that node.
+    pub endpoint: String,
+    /// What it subscribed to.
+    pub handler: HandlerRecord,
 }
 
 /// A node serving the database.

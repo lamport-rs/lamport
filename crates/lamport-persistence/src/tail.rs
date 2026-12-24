@@ -339,7 +339,7 @@ impl Tail {
             Change::Created(name) | Change::Deleted(name) => Self::forget_in(&mut state, name),
             // Another node may lead now, and append and change tags.
             Change::Leader(_) | Change::Interrupted => state.empty_all(),
-            Change::Stream(_) | Change::Instruction(_) | Change::InstructionResult(_) => {}
+            Change::Stream(_) | Change::Instruction(_) | Change::InstructionResult(_) | Change::Handlers(_) => {}
         }
     }
 

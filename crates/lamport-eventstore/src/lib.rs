@@ -483,8 +483,9 @@ impl EventStore {
             Change::InstructionResult(instruction_id) => {
                 let _ignored = self.instruction_results.send(Arc::from(instruction_id));
             }
-            // Handled where the subscription is.
-            Change::Interrupted => {}
+            // Nobody on this node follows the handlers of others yet, and an interruption is
+            // handled where the subscription is.
+            Change::Handlers(_) | Change::Interrupted => {}
         }
     }
 
