@@ -365,6 +365,7 @@ impl Contexts for Turso {
             "dcb_snapshots",
             "append_receipts",
             "commands",
+            "accepted_commands",
             "persistent_streams",
             "persistent_stream_connections",
             "persistent_stream_segments",

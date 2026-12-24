@@ -84,6 +84,46 @@ pub enum CommandRecord {
     Appended,
 }
 
+/// What a command is to be handled by: what is recorded of it, and whether its context
+/// accepts commands before they are handled.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandLookup {
+    /// What is recorded of the command, if anything is.
+    pub record: Option<CommandRecord>,
+    /// How long after it was accepted a command of the context is still given to a handler;
+    /// none if the context accepts no commands, or does not exist.
+    pub deadline: Option<Duration>,
+}
+
+/// What became of a command a node wanted to accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Accepted {
+    /// The node has the command, and is the one to see it through.
+    Here {
+        /// The time left until the command's deadline.
+        remaining: Duration,
+    },
+    /// Another node that lives has it.
+    Elsewhere,
+    /// It was handled before, and this is what is recorded of it.
+    Recorded(CommandRecord),
+}
+
+/// A command that was accepted by a node that is gone, claimed by another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedCommand {
+    /// The context the command was sent in.
+    pub context: String,
+    /// The identifier that names it.
+    pub id: String,
+    /// The name its handlers subscribe to.
+    pub name: String,
+    /// The command, in the form of the protocol that accepted it.
+    pub body: Vec<u8>,
+    /// The time left until its deadline.
+    pub remaining: Duration,
+}
+
 /// Failure of a storage operation.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -1309,12 +1349,13 @@ impl Store {
         self.engine.prune_append_receipts(age).await
     }
 
-    /// Returns what is recorded of the command `id` of `context`, if anything is.
+    /// Returns what is recorded of the command `id` of `context`, and whether the context
+    /// accepts commands.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn command(&self, context: &str, id: &str) -> Result<Option<CommandRecord>> {
+    pub async fn command(&self, context: &str, id: &str) -> Result<CommandLookup> {
         self.engine.command(context, id).await
     }
 
@@ -1338,6 +1379,105 @@ impl Store {
     /// Returns an error if the database fails.
     pub async fn prune_commands(&self, age: Duration, rows: i64) -> Result<u64> {
         self.engine.prune_commands(age, rows).await
+    }
+
+    /// Has `context` accept commands before they are handled, and give them to handlers
+    /// until `deadline` after that; with none, it accepts no more. Returns `false` if the
+    /// context does not exist. Commands accepted already keep their deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn set_command_deadline(&self, context: &str, deadline: Option<Duration>) -> Result<bool> {
+        self.engine.set_command_deadline(context, deadline).await
+    }
+
+    /// Accepts the command `id` of `context`, a command named `name`, for `node`: it is
+    /// stored until it ends, and `node` is the one to see it through.
+    ///
+    /// A command another node has is taken over if that node gave it back or is gone, with
+    /// the deadline it had. A command that is recorded is not accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownContext`] if the context does not exist, and an error if the
+    /// database fails.
+    pub async fn accept_command(
+        &self,
+        node: &str,
+        context: &str,
+        id: &str,
+        name: &str,
+        body: &[u8],
+        deadline: Duration,
+    ) -> Result<Accepted> {
+        let accepted = self
+            .engine
+            .accept_command(node, context, id, name, body, deadline)
+            .await?;
+        let Some(remaining) = accepted else {
+            return Ok(Accepted::Elsewhere);
+        };
+        // Looked up once the command is this node's: before, whoever had it could still
+        // have recorded its answer.
+        if let Some(record) = self.engine.command(context, id).await?.record {
+            self.engine.finish_command(node, context, id, name, None).await?;
+            return Ok(Accepted::Recorded(record));
+        }
+        Ok(Accepted::Here { remaining })
+    }
+
+    /// Ends the accepted command `id` of `context`. With an `answer`, the answer is
+    /// recorded as [`Store::record_command`] does, and the command ends whichever node has
+    /// it; without one it ends if `node` has it, and may be accepted anew.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn finish_command(
+        &self,
+        node: &str,
+        context: &str,
+        id: &str,
+        name: &str,
+        answer: Option<&[u8]>,
+    ) -> Result<()> {
+        self.engine.finish_command(node, context, id, name, answer).await
+    }
+
+    /// Gives back every accepted command `node` has, for another node to claim.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn release_commands(&self, node: &str) -> Result<()> {
+        self.engine.release_commands(node).await
+    }
+
+    /// Gives `node` at most `limit` of the accepted commands that no living node has, are
+    /// not past their deadline, and are for one of `handlers`, each a context and the name
+    /// of a command. Oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn claim_commands(
+        &self,
+        node: &str,
+        handlers: &[(String, String)],
+        limit: i64,
+    ) -> Result<Vec<AcceptedCommand>> {
+        self.engine.claim_commands(node, handlers, limit).await
+    }
+
+    /// Removes at most `rows` of the accepted commands that are past their deadline, and
+    /// returns how many it removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn prune_accepted_commands(&self, rows: i64) -> Result<u64> {
+        self.engine.prune_accepted_commands(rows).await
     }
 
     /// Opens the session `node` takes its group locks on.

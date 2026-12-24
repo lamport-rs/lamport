@@ -27,7 +27,7 @@ use lamport_gateway::proto::command_handlers_client::CommandHandlersClient;
 use lamport_gateway::proto::command_handlers_server::CommandHandlers;
 use lamport_gateway::proto::{self as between, CommandCall, CommandOutcome, command_outcome};
 use lamport_gateway::{Elsewhere, Handler, Outcome};
-use lamport_persistence::CommandRecord;
+use lamport_persistence::{CommandLookup, CommandRecord};
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::metadata::MetadataMap;
@@ -337,7 +337,7 @@ impl Remembered {
     async fn answer(&self, command: Command) -> CommandResponse {
         let (context, id) = &self.key;
         let store = self.events.store();
-        match store.command(context, id).await {
+        match store.command(context, id).await.map(|known| known.record) {
             Ok(Some(CommandRecord::Appended)) => return done_without_result(id),
             Ok(Some(CommandRecord::Answered(recorded))) => {
                 return CommandResponse::decode(recorded.as_slice()).unwrap_or_else(|error| {
@@ -361,13 +361,23 @@ impl Remembered {
             if let Err(error) = recorded {
                 tracing::warn!(name: "commands.record.unwritten", context, error = %error, "cannot record a command's answer");
             }
-        } else if response.error_code == COMMAND_HANDLER_LOST_CODE
-            && matches!(store.command(context, id).await, Ok(Some(CommandRecord::Appended)))
-        {
+        } else if response.error_code == COMMAND_HANDLER_LOST_CODE && self.appended().await {
             // Its handler stopped after it had appended.
             return done_without_result(id);
         }
         response
+    }
+
+    /// Whether the events of the command are stored, and no answer.
+    async fn appended(&self) -> bool {
+        let (context, id) = &self.key;
+        matches!(
+            self.events.store().command(context, id).await,
+            Ok(CommandLookup {
+                record: Some(CommandRecord::Appended),
+                ..
+            })
+        )
     }
 
     /// Builds the answer to the command `id` when it cannot be told whether it was answered

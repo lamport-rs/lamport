@@ -54,6 +54,9 @@ CREATE TABLE contexts (
     -- The name a deleted context had, and when it was deleted.
     former_name       text,
     deleted_at        timestamptz,
+    -- How long an accepted command is given to handlers; none if the context's commands
+    -- are not accepted before they are handled (accepted_commands).
+    command_deadline_ms bigint,
     CHECK ((name IS NULL) = (deleted_at IS NOT NULL)),
     CHECK (name IS NULL OR replication_group IS NOT NULL)
 );
@@ -148,6 +151,33 @@ CREATE TABLE commands (
     PRIMARY KEY (context_id, id)
 );
 CREATE INDEX commands_written_at ON commands (written_at);
+
+-- The commands that were accepted and have not ended, in contexts that accept them
+-- (contexts.command_deadline_ms).
+--
+-- An accepted command waits for a handler and is given to one again when its handler or
+-- its node is lost. The row goes when the command ends: with its answer, which joins
+-- "commands" in the same statement, with an error of its handler, or at its deadline.
+--
+-- One node has a command at a time, and sees it through. It has it for as long as it lives,
+-- which its row in "nodes" tells; a row without a node was given back. Another node takes a
+-- command that nobody living has when a client sends it there, or when it holds a handler
+-- for it.
+--
+-- Keyed as "commands" is, and logged for the same reason. What a deleted context leaves
+-- here is found by nobody, and is removed once past its deadline.
+CREATE TABLE accepted_commands (
+    context_id  bigint      NOT NULL,
+    id          text        NOT NULL,
+    name        text        NOT NULL,
+    -- The command, in the form of the protocol that accepted it.
+    body        bytea       NOT NULL,
+    node        text,
+    accepted_at timestamptz NOT NULL DEFAULT now(),
+    deadline_at timestamptz NOT NULL,
+    PRIMARY KEY (context_id, id)
+);
+CREATE INDEX accepted_commands_deadline_at ON accepted_commands (deadline_at);
 
 -- ---- The cluster ------------------------------------------------------------------------
 

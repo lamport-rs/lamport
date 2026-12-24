@@ -27,8 +27,8 @@ use crate::processors::{
 use crate::streams::{Assignment, SegmentStatus, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
-    CommandRecord, ContextSummary, EventCacheUsage, HandlerElsewhere, HandlerRecord, NodeRecord, Reclaimed, Result,
-    Stored,
+    AcceptedCommand, CommandLookup, ContextSummary, EventCacheUsage, HandlerElsewhere, HandlerRecord, NodeRecord,
+    Reclaimed, Result, Stored,
 };
 
 /// A database engine: every concern of the store, and where it reads events from.
@@ -234,13 +234,41 @@ pub(crate) trait Cluster {
     async fn handlers_elsewhere(&self, node: &str) -> Result<Vec<HandlerElsewhere>>;
 }
 
-/// The records of the commands that were answered: what a command sent again is answered
-/// with.
+/// The records of the commands that were answered, which a command sent again is answered
+/// with, and the commands that were accepted and have not ended.
 #[async_trait]
 pub(crate) trait Commands {
-    async fn command(&self, context: &str, id: &str) -> Result<Option<CommandRecord>>;
+    async fn command(&self, context: &str, id: &str) -> Result<CommandLookup>;
     async fn record_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<bool>;
     async fn prune_commands(&self, age: Duration, rows: i64) -> Result<u64>;
+    async fn set_command_deadline(&self, context: &str, deadline: Option<Duration>) -> Result<bool>;
+    /// Returns the time left until the command's deadline if `node` has the command now,
+    /// and nothing if another node has it.
+    async fn accept_command(
+        &self,
+        node: &str,
+        context: &str,
+        id: &str,
+        name: &str,
+        body: &[u8],
+        deadline: Duration,
+    ) -> Result<Option<Duration>>;
+    async fn finish_command(
+        &self,
+        node: &str,
+        context: &str,
+        id: &str,
+        name: &str,
+        answer: Option<&[u8]>,
+    ) -> Result<()>;
+    async fn release_commands(&self, node: &str) -> Result<()>;
+    async fn claim_commands(
+        &self,
+        node: &str,
+        handlers: &[(String, String)],
+        limit: i64,
+    ) -> Result<Vec<AcceptedCommand>>;
+    async fn prune_accepted_commands(&self, rows: i64) -> Result<u64>;
 }
 
 /// The leadership of replication groups: the registry, the sessions that hold the locks,
@@ -252,4 +280,19 @@ pub(crate) trait Leadership {
     async fn leaders_named(&self, name: &str) -> Result<Vec<ContextLeader>>;
     async fn prune_append_receipts(&self, age: Duration) -> Result<u64>;
     async fn leader_session(&self, node: &str, timeout: Duration) -> Result<Box<dyn LeaderLocks>>;
+}
+
+/// Returns `duration` in the whole milliseconds a column holds.
+pub(crate) fn as_millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Returns the duration of `millis`, none if negative.
+pub(crate) fn from_millis(millis: i64) -> Duration {
+    Duration::from_millis(u64::try_from(millis).unwrap_or(0))
+}
+
+/// Returns the duration of `seconds`, none if negative.
+pub(crate) fn from_seconds(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO)
 }

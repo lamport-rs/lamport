@@ -19,7 +19,9 @@ CREATE TABLE contexts (
     -- Position the next event appended gets.
     next_token        INTEGER NOT NULL DEFAULT 0,
     -- The epoch of the group's term, which a write that carries an epoch must match.
-    leader_epoch      INTEGER NOT NULL DEFAULT 0
+    leader_epoch      INTEGER NOT NULL DEFAULT 0,
+    -- How long an accepted command is given to handlers; none if commands are not accepted.
+    command_deadline_ms INTEGER
 );
 CREATE INDEX contexts_replication_group ON contexts (replication_group);
 
@@ -75,6 +77,18 @@ CREATE TABLE commands (
     name       TEXT NOT NULL DEFAULT '',
     answer     BLOB,
     written_at REAL NOT NULL,
+    PRIMARY KEY (context, id)
+);
+
+-- The commands that were accepted and have not ended. A row without a node was given back.
+CREATE TABLE accepted_commands (
+    context     TEXT NOT NULL,
+    id          TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    body        BLOB NOT NULL,
+    node        TEXT,
+    accepted_at REAL NOT NULL,
+    deadline_at REAL NOT NULL,
     PRIMARY KEY (context, id)
 );
 
