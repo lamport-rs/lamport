@@ -76,7 +76,8 @@ LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 cargo test -p la
 
 The tests under "Commands that are remembered" and "Commands whose events are appended once" are
 Lamport's own, and return at once against Axon Server, which handles a command each time it is
-sent.
+sent. Those under "Commands between nodes" start Lamport nodes of their own whatever server is
+named, and return at once on Turso, which serves one node.
 
 `framework-acceptance/run.sh` shows the last of these with an Axon Framework 5 application in place
 of a played client. It needs Java and is run by hand.

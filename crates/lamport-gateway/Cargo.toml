@@ -12,10 +12,18 @@ keywords = ["cqrs", "messaging"]
 categories = ["network-programming"]
 
 [dependencies]
+prost = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
+tonic = { workspace = true, features = ["channel"] }
+tonic-prost = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }
+
+[build-dependencies]
+protoc-bin-vendored = { workspace = true }
+tonic-prost-build = { workspace = true }
 
 [lints]
 workspace = true

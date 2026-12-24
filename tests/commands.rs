@@ -11,7 +11,7 @@ use lamport_tests as common;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use common::{ContextChannel, Fixture, QUIET, Subscription, Target, subscribe};
+use common::{ContextChannel, Fixture, Proxy, QUIET, Subscription, Target, subscribe};
 use lamport_frontend::proto::COMMAND_ID_METADATA_KEY;
 use lamport_frontend::proto::grpc::command::command_provider_inbound::Request as Inbound;
 use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as Outbound;
@@ -138,6 +138,15 @@ impl Handler {
     async fn command(&mut self) -> Command {
         loop {
             if let Some(Inbound::Command(command)) = self.inbound.next().await.request {
+                return command;
+            }
+        }
+    }
+
+    /// Returns the next command the server sends, however long it takes.
+    async fn command_or_wait(&mut self) -> Command {
+        loop {
+            if let Some(command) = self.command_soon().await {
                 return command;
             }
         }
@@ -401,6 +410,36 @@ async fn a_command_waits_until_its_handler_gives_a_permit() {
     for pending in [first, second, third] {
         assert_eq!(answer_of(pending).await.error_code, "");
     }
+}
+
+/// Sends 500 commands named `name` over one connection, has `handler` receive all of them
+/// before it answers any, and checks that each is answered.
+async fn have_many_under_way(sending: &ContextChannel, handler: &mut Handler, name: &str) {
+    handler.permit(1_000).await;
+    let sent: Vec<_> = (0..500)
+        .map(|index| start(sending, command(&format!("many-{index}"), name)))
+        .collect();
+    let mut received = Vec::new();
+    while received.len() < sent.len() {
+        let next = tokio::time::timeout(common::EVENTUALLY, handler.command_or_wait()).await;
+        received.push(next.unwrap_or_else(|_| panic!("only {} commands are under way", received.len())));
+    }
+    for command in &received {
+        handler.answer(command).await;
+    }
+    for pending in sent {
+        assert_eq!(answer_of(pending).await.error_code, "");
+    }
+}
+
+#[tokio::test]
+async fn hundreds_of_commands_of_one_connection_are_under_way_at_once() {
+    let target = Target::start().await;
+    let channel = target.channel().await;
+    let mut handler = Handler::connect(channel.clone(), "handler-1");
+    handler.subscribe("commands.many").await;
+
+    have_many_under_way(&channel, &mut handler, "commands.many").await;
 }
 
 /// Connector scenarios: `CommandChannelIntegrationTest#testUnsubscribedHandlersDoesNotReceiveCommands`
@@ -966,4 +1005,298 @@ async fn an_append_sent_on_to_the_leader_still_belongs_to_its_command() {
         assert_done_without_result(&answer_of(pending).await, &id);
     }
     assert_eq!(events_stored(&fixture.channel("default").await).await, 2);
+}
+
+// ---- Commands between nodes ---------------------------------------------------------------
+//
+// A command reaches a handler whichever node each of the two is connected to. The other
+// nodes hear of a subscription a moment after it was acknowledged.
+
+/// Starts `servers` nodes that share a database, unless the engine serves one node only.
+async fn nodes(prefix: &str, servers: usize) -> Option<Fixture> {
+    if common::embedded() {
+        return None;
+    }
+    let mut fixture = Fixture::start_as(prefix, Access::open()).await;
+    for _ in 1..servers {
+        fixture.add_server().await;
+    }
+    fixture.context("default").await;
+    Some(fixture)
+}
+
+/// Starts two nodes, the second of which the first reaches through a relay only, and
+/// returns the index of the second and the relay.
+async fn node_behind_a_relay(prefix: &str) -> Option<(Fixture, usize, Proxy)> {
+    let mut fixture = nodes(prefix, 1).await?;
+    let relay = Proxy::unbound().await;
+    let node = fixture
+        .add_server_with(Fixture::leader_settings(), Some(relay.port()))
+        .await;
+    relay.forward_to(&fixture.grpc(node));
+    Some((fixture, node, relay))
+}
+
+/// Dispatches `command` without waiting for its answer, again for as long as the node that
+/// is asked has not heard of its handler.
+fn start_once_known(channel: &ContextChannel, command: Command) -> JoinHandle<CommandResponse> {
+    let channel = channel.clone();
+    tokio::spawn(async move {
+        loop {
+            let response = CommandServiceClient::new(channel.clone())
+                .dispatch(command.clone())
+                .await
+                .expect("a dispatched command is answered, never refused")
+                .into_inner();
+            if response.error_code != NO_HANDLER {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+}
+
+async fn finished(dispatch: JoinHandle<CommandResponse>) -> CommandResponse {
+    tokio::time::timeout(common::EVENTUALLY, dispatch)
+        .await
+        .expect("the command is answered in time")
+        .expect("the dispatch goes well")
+}
+
+/// How long the nodes may take to notice that one of them died: its registration goes
+/// stale after 10 seconds, and the others look every 5.
+const DEATH_NOTICED: Duration = Duration::from_secs(25);
+
+/// Waits until `channel`'s node answers that nobody handles `name`.
+async fn until_nobody_handles(channel: &ContextChannel, name: &str) {
+    tokio::time::timeout(DEATH_NOTICED, async {
+        for attempt in 0.. {
+            let response = dispatch(channel, command(&format!("gone-{attempt}"), name)).await;
+            if response.error_code == NO_HANDLER {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the node hears that the handler left");
+}
+
+#[tokio::test]
+async fn a_command_reaches_a_handler_on_another_node_and_its_answer_comes_back() {
+    let Some(fixture) = nodes("between", 2).await else {
+        return;
+    };
+    let handling = fixture.channel_to(0, "default").await;
+    let sending = fixture.channel_to(1, "default").await;
+    let mut handler = handler_of(&handling, "commands.between").await;
+    let sent = routed("c-1", "commands.between", "key-1");
+
+    let pending = start_once_known(&sending, sent.clone());
+    let received = handler.command().await;
+    handler.answer(&received).await;
+
+    assert_eq!(received, sent);
+    let answer = finished(pending).await;
+    assert_eq!(text_of(answer.payload.as_ref()), "handler-1");
+    // Sent again to the other node, it is answered from its record.
+    assert_eq!(dispatch(&handling, sent).await, answer);
+    assert_eq!(handler.command_soon().await, None);
+    // Another context has no such handler.
+    let other = fixture.channel_to(1, "another").await;
+    assert_no_handler(
+        &dispatch(&other, command("c-2", "commands.between")).await,
+        "c-2",
+        "commands.between",
+    );
+}
+
+#[tokio::test]
+async fn a_routing_key_reaches_the_same_handler_from_every_node() {
+    let Some(fixture) = nodes("keys", 3).await else { return };
+    let mut tasks = Vec::new();
+    for server in 0..2 {
+        let channel = fixture.channel_to(server, "default").await;
+        let mut handler = Handler::connect(channel, &format!("handler-{server}"));
+        handler.permit(1_000).await;
+        handler.subscribe("commands.keys").await;
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let received = handler.command_or_wait().await;
+                handler.answer(&received).await;
+            }
+        }));
+    }
+    let mut channels = Vec::new();
+    for server in 0..3 {
+        channels.push(fixture.channel_to(server, "default").await);
+    }
+    // Every node knows both handlers once each has sent something to both.
+    for (server, channel) in channels.iter().enumerate() {
+        let mut seen = std::collections::BTreeSet::new();
+        for attempt in 0.. {
+            let response = dispatch(channel, command(&format!("w-{server}-{attempt}"), "commands.keys")).await;
+            if response.error_code.is_empty() {
+                seen.insert(text_of(response.payload.as_ref()));
+            }
+            if seen.len() == 2 {
+                break;
+            }
+            assert!(attempt < 2_000, "server {server} knows only {seen:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    let mut handlers = std::collections::BTreeSet::new();
+    for key in 0..20 {
+        let mut answers = std::collections::BTreeSet::new();
+        for (server, channel) in channels.iter().enumerate() {
+            let sent = routed(&format!("c-{key}-{server}"), "commands.keys", &format!("key-{key}"));
+            answers.insert(text_of(dispatch(channel, sent).await.payload.as_ref()));
+        }
+        assert_eq!(answers.len(), 1, "key {key} reached {answers:?}");
+        handlers.extend(answers);
+    }
+    assert_eq!(handlers.len(), 2, "both handlers get keys");
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_command_whose_handler_leaves_another_node_is_answered_as_lost() {
+    let Some(fixture) = nodes("leaves", 2).await else {
+        return;
+    };
+    let handling = fixture.channel_to(0, "default").await;
+    let sending = fixture.channel_to(1, "default").await;
+    let mut handler = handler_of(&handling, "commands.leaving").await;
+    let pending = start_once_known(&sending, command("c-1", "commands.leaving"));
+    handler.command().await;
+
+    handler.hang_up();
+
+    let answer = finished(pending).await;
+    assert_eq!(answer.error_code, HANDLER_LOST, "{answer:?}");
+    let message = &answer.error_message.as_ref().expect("an error message").message;
+    assert!(message.contains("handler-1"), "{message}");
+    until_nobody_handles(&sending, "commands.leaving").await;
+}
+
+#[tokio::test]
+async fn a_command_whose_handlers_node_dies_is_answered_as_lost() {
+    let Some((mut fixture, node, relay)) = node_behind_a_relay("dies").await else {
+        return;
+    };
+    let sending = fixture.channel_to(0, "default").await;
+    let handling = fixture.channel_to(node, "default").await;
+    let mut handler = handler_of(&handling, "commands.dying").await;
+    let pending = start_once_known(&sending, command("c-1", "commands.dying"));
+    handler.command().await;
+
+    // As a host that loses power: nothing is closed, and nothing is heard from it again.
+    relay.stall();
+    fixture.crash(node);
+
+    let answer = tokio::time::timeout(DEATH_NOTICED, pending)
+        .await
+        .expect("the command is answered once the node is known to be gone")
+        .expect("the dispatch goes well");
+    assert_eq!(answer.error_code, HANDLER_LOST, "{answer:?}");
+    // Its handlers are forgotten once the node's registration is no longer refreshed.
+    until_nobody_handles(&sending, "commands.dying").await;
+}
+
+#[tokio::test]
+async fn a_command_waits_on_another_node_for_a_permit_and_is_taken_back_when_its_sender_leaves() {
+    let Some(mut fixture) = nodes("waits", 1).await else {
+        return;
+    };
+    // Without records a command is given up with the call that sent it.
+    fixture.remember_commands_for(Duration::ZERO);
+    let (first, second) = (fixture.add_server().await, fixture.add_server().await);
+    let handling = fixture.channel_to(first, "default").await;
+    let sending = fixture.channel_to(second, "default").await;
+    let mut handler = Handler::connect(handling, "handler-1");
+    handler.subscribe("commands.waiting").await;
+
+    let given_up = start_once_known(&sending, command("given-up", "commands.waiting"));
+    tokio::time::sleep(SETTLE).await;
+    given_up.abort();
+    let kept = start_once_known(&sending, command("kept", "commands.waiting"));
+    tokio::time::sleep(SETTLE).await;
+    handler.permit(10).await;
+
+    let received = handler.command().await;
+    assert_eq!(received.message_identifier, "kept");
+    handler.answer(&received).await;
+    assert_eq!(finished(kept).await.error_code, "");
+}
+
+#[tokio::test]
+async fn a_handler_on_another_node_than_the_sender_appends_its_events_once() {
+    let Some(fixture) = nodes("appends", 3).await else {
+        return;
+    };
+    let handling = fixture.channel_to(0, "default").await;
+    let sending = fixture.channel_to(1, "default").await;
+    let elsewhere = fixture.channel_to(2, "default").await;
+    let mut handler = handler_of(&handling, "commands.appended").await;
+    let pending = start_once_known(&sending, command("c-1", "commands.appended"));
+    let received = handler.command().await;
+
+    // The node of the handler, not of the sender, sees the append and names its command.
+    append(&handling, "placed", Some(&received.message_identifier), None)
+        .await
+        .expect("the handler's events are stored");
+    let refused = append(&handling, "placed again", Some("c-1"), None).await.unwrap_err();
+    assert_eq!(refused.code(), Code::AlreadyExists, "{refused:?}");
+    handler.hang_up();
+
+    assert_done_without_result(&finished(pending).await, "c-1");
+    assert_done_without_result(&dispatch(&elsewhere, command("c-1", "commands.appended")).await, "c-1");
+    assert_eq!(events_stored(&sending).await, 1);
+}
+
+#[tokio::test]
+async fn a_command_whose_sender_is_cut_off_from_its_handler_keeps_its_answer() {
+    let Some((fixture, node, relay)) = node_behind_a_relay("cut-off").await else {
+        return;
+    };
+    let sending = fixture.channel_to(0, "default").await;
+    let handling = fixture.channel_to(node, "default").await;
+    let mut handler = handler_of(&handling, "commands.cut").await;
+    let pending = start_once_known(&sending, command("c-1", "commands.cut"));
+    let received = handler.command().await;
+
+    relay.disable();
+
+    let answer = finished(pending).await;
+    assert_eq!(answer.error_code, HANDLER_LOST, "{answer:?}");
+    // The handler goes on: its events are named after the command, and its answer is kept.
+    append(&handling, "placed", Some("c-1"), None)
+        .await
+        .expect("the handler's events are stored");
+    let refused = append(&handling, "placed again", Some("c-1"), None).await.unwrap_err();
+    assert_eq!(refused.code(), Code::AlreadyExists, "{refused:?}");
+    handler.answer(&received).await;
+    tokio::time::sleep(SETTLE).await;
+    let again = dispatch(&sending, command("c-1", "commands.cut")).await;
+    assert_eq!(text_of(again.payload.as_ref()), "handler-1", "{again:?}");
+}
+
+#[tokio::test]
+async fn hundreds_of_commands_are_under_way_at_once_between_two_nodes() {
+    let Some(fixture) = nodes("many", 2).await else {
+        return;
+    };
+    let handling = fixture.channel_to(0, "default").await;
+    let sending = fixture.channel_to(1, "default").await;
+    let mut handler = handler_of(&handling, "commands.many").await;
+    let pending = start_once_known(&sending, command("first", "commands.many"));
+    let first = handler.command().await;
+    handler.answer(&first).await;
+    finished(pending).await;
+
+    have_many_under_way(&sending, &mut handler, "commands.many").await;
 }

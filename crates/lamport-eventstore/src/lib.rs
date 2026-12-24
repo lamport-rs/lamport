@@ -87,6 +87,8 @@ pub struct EventStore {
     /// Names of the contexts that were created or deleted, or whose leader changed, as they
     /// are announced.
     context_changes: broadcast::Sender<Arc<str>>,
+    /// Changes when the handlers connected to a node may have.
+    handler_changes: watch::Sender<()>,
     /// Times the subscription to other nodes' changes was lost since this node started.
     interruptions: AtomicU64,
     /// How the subscription to other nodes' changes stands.
@@ -133,6 +135,7 @@ impl EventStore {
             instructions: broadcast::channel(ANNOUNCEMENT_BUFFER).0,
             instruction_results: broadcast::channel(ANNOUNCEMENT_BUFFER).0,
             context_changes: broadcast::channel(ANNOUNCEMENT_BUFFER).0,
+            handler_changes: watch::Sender::new(()),
             interruptions: AtomicU64::new(0),
             subscription: Mutex::new(SubscriptionState::default()),
             registered_at: Mutex::new(None),
@@ -242,6 +245,13 @@ impl EventStore {
         self.instructions.subscribe()
     }
 
+    /// Returns a receiver that hears when the handlers connected to any node may have
+    /// changed: when a node announced it, and when announcements may have been missed.
+    #[must_use]
+    pub fn handler_changes(&self) -> watch::Receiver<()> {
+        self.handler_changes.subscribe()
+    }
+
     /// Returns a receiver of the identifiers of the instructions a client answered, or left
     /// without answering, on any node.
     ///
@@ -287,6 +297,7 @@ impl EventStore {
         let _ignored = self.instructions.send(Arc::from(""));
         let _ignored = self.instruction_results.send(Arc::from(""));
         let _ignored = self.context_changes.send(Arc::from(""));
+        self.handler_changes.send_replace(());
     }
 
     /// Ends the streams on this node that watch `context`.
@@ -483,9 +494,11 @@ impl EventStore {
             Change::InstructionResult(instruction_id) => {
                 let _ignored = self.instruction_results.send(Arc::from(instruction_id));
             }
-            // Nobody on this node follows the handlers of others yet, and an interruption is
-            // handled where the subscription is.
-            Change::Handlers(_) | Change::Interrupted => {}
+            Change::Handlers(_) => {
+                self.handler_changes.send_replace(());
+            }
+            // Handled where the subscription is.
+            Change::Interrupted => {}
         }
     }
 

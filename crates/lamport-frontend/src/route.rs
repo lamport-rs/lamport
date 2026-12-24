@@ -147,27 +147,27 @@ fn in_transit(failure: &Status) -> bool {
     )
 }
 
-/// Sends writes where they are made.
+/// Connections to other nodes, by endpoint.
 #[derive(Debug)]
-pub(crate) struct Routing {
-    leaders: Arc<Leaders>,
+pub(crate) struct Nodes {
     /// How calls to other nodes speak TLS, if they do.
     tls: Option<ClientTlsConfig>,
-    /// Connections to other nodes, by endpoint.
+    /// How long a call may take, if that is limited.
+    call_timeout: Option<Duration>,
     channels: Mutex<HashMap<String, Channel>>,
 }
 
-impl Routing {
-    pub(crate) fn new(leaders: Arc<Leaders>, tls: Option<ClientTlsConfig>) -> Self {
+impl Nodes {
+    pub(crate) fn new(tls: Option<ClientTlsConfig>, call_timeout: Option<Duration>) -> Self {
         Self {
-            leaders,
             tls,
+            call_timeout,
             channels: Mutex::new(HashMap::new()),
         }
     }
 
     /// Returns a connection to the node at `endpoint`, making one if there is none.
-    async fn channel(&self, endpoint: &str) -> Result<Channel, tonic::transport::Error> {
+    pub(crate) async fn channel(&self, endpoint: &str) -> Result<Channel, tonic::transport::Error> {
         let connected = self
             .channels
             .lock()
@@ -182,8 +182,10 @@ impl Routing {
             // The node presents its own certificate: that is what it is known by.
             configured = configured.tls_config(tls.clone())?;
         }
+        if let Some(timeout) = self.call_timeout {
+            configured = configured.timeout(timeout);
+        }
         let channel = configured
-            .timeout(CALL_TIMEOUT)
             .http2_keep_alive_interval(KEEP_ALIVE)
             .keep_alive_timeout(KEEP_ALIVE)
             .keep_alive_while_idle(true)
@@ -196,23 +198,46 @@ impl Routing {
         Ok(channel)
     }
 
-    fn disconnect(&self, endpoint: &str) {
+    pub(crate) fn disconnect(&self, endpoint: &str) {
         self.channels
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(endpoint);
     }
+}
+
+/// Returns the metadata of `inbound` that goes with the call it came with when another node
+/// makes that call for its client: the context, who calls, and the trace.
+pub(crate) fn passed_on(inbound: &MetadataMap) -> MetadataMap {
+    let mut outbound = MetadataMap::new();
+    let keys = [CONTEXT_METADATA_KEY, ACCESS_TOKEN_METADATA_KEY, CLIENT_ID_METADATA_KEY];
+    for key in keys.into_iter().chain(PASSED_ON) {
+        if let Some(value) = inbound.get(key) {
+            outbound.insert(key, value.clone());
+        }
+    }
+    outbound
+}
+
+/// Sends writes where they are made.
+#[derive(Debug)]
+pub(crate) struct Routing {
+    leaders: Arc<Leaders>,
+    nodes: Nodes,
+}
+
+impl Routing {
+    pub(crate) fn new(leaders: Arc<Leaders>, tls: Option<ClientTlsConfig>) -> Self {
+        Self {
+            leaders,
+            nodes: Nodes::new(tls, Some(CALL_TIMEOUT)),
+        }
+    }
 
     /// Returns the metadata of the call this node makes on behalf of the call it received,
     /// under the identifier `id`.
     fn outbound(&self, inbound: &MetadataMap, id: &str) -> MetadataMap {
-        let mut outbound = MetadataMap::new();
-        let keys = [CONTEXT_METADATA_KEY, ACCESS_TOKEN_METADATA_KEY, CLIENT_ID_METADATA_KEY];
-        for key in keys.into_iter().chain(PASSED_ON) {
-            if let Some(value) = inbound.get(key) {
-                outbound.insert(key, value.clone());
-            }
-        }
+        let mut outbound = passed_on(inbound);
         if let Ok(node) = MetadataValue::try_from(self.leaders.node()) {
             outbound.insert(FORWARDED_BY_KEY, node);
         }
@@ -273,7 +298,7 @@ impl Routing {
                     }
                     outcome => return (outcome.map_err(status), Written::Here),
                 },
-                Located::There { endpoint, .. } if !forwarded => match self.channel(endpoint).await {
+                Located::There { endpoint, .. } if !forwarded => match self.nodes.channel(endpoint).await {
                     Ok(channel) => {
                         let id = id.get_or_insert_with(|| Uuid::new_v4().to_string()).clone();
                         match remote(channel, self.outbound(inbound, &id)).await {
@@ -284,7 +309,7 @@ impl Routing {
                             Err(refusal) if refusal.metadata().contains_key(NOT_LEADER_KEY) => {}
                             // The connection had broken since it was last used and could not
                             // be made again: the leader is gone, and got nothing of this call.
-                            Err(unreachable) if never_sent(&unreachable) => self.disconnect(endpoint),
+                            Err(unreachable) if never_sent(&unreachable) => self.nodes.disconnect(endpoint),
                             // Neither an answer of the leader, which would carry an error
                             // code, nor a refusal: the call failed on its way. The write may
                             // have been made, and is made again under the same identifier.
@@ -292,7 +317,7 @@ impl Routing {
                                 if !broken.metadata().contains_key(ERROR_CODE_METADATA_KEY) && in_transit(&broken) =>
                             {
                                 crate::metrics::resent(node, context);
-                                self.disconnect(endpoint);
+                                self.nodes.disconnect(endpoint);
                                 unanswered = Some(relayed(&broken));
                             }
                             Err(answer) => return (Err(relayed(&answer)), Written::There),

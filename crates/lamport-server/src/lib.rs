@@ -229,8 +229,9 @@ fn serve_http(
     Ok(())
 }
 
-/// The node's background work, besides relaying changes.
+/// The node's background work.
 struct Background {
+    node: Node,
     events: Arc<EventStore>,
     reclaim: ReclaimSettings,
     control: Arc<Control>,
@@ -245,6 +246,7 @@ impl Background {
     /// Runs every part of the work as a server task until `draining` is set.
     fn spawn(self, tasks: &mut JoinSet<Result<(), Error>>, draining: &watch::Receiver<bool>) {
         let Self {
+            node,
             events,
             reclaim,
             control,
@@ -258,9 +260,14 @@ impl Background {
             control.run(done).await;
             Ok(())
         });
+        let (deleted, done) = (Arc::clone(&events), stopped(draining.clone()));
+        tasks.spawn(async move {
+            deleted.reclaim_deleted(reclaim, done).await;
+            Ok(())
+        });
         let done = stopped(draining.clone());
         tasks.spawn(async move {
-            events.reclaim_deleted(reclaim, done).await;
+            events.run(&node, done).await;
             Ok(())
         });
         let done = stopped(draining.clone());
@@ -327,11 +334,17 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     let leaders = Arc::new(Leaders::new(
         Arc::clone(&events),
         node.name.clone(),
-        endpoint,
+        endpoint.clone(),
         config.leaders,
     ));
     let clients = Arc::new(Clients::new(Arc::clone(&events), node.clone(), config.clients));
-    let commands = Arc::new(Commands::new(Arc::clone(&events), &node.name, config.commands));
+    let commands = Arc::new(Commands::new(
+        Arc::clone(&events),
+        &node.name,
+        endpoint,
+        internode_tls.clone(),
+        config.commands,
+    ));
     let health = Arc::new(Health::new(Arc::clone(&events), Arc::clone(&leaders)));
     let (reporter, health_service) = tonic_health::server::health_reporter();
     // Until the first check, the node does not serve.
@@ -362,22 +375,17 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     let metrics = metrics_router(Arc::clone(&events), &leaders, &node)
         .merge(health::report_router(Arc::clone(&health), &node.name));
     serve_http(&mut tasks, metrics_listener, None, metrics, &draining)?;
-    let keys = config.access.keys();
     let background = Background {
-        events: Arc::clone(&events),
+        node,
+        events,
         reclaim: config.reclaim,
         control,
         clients,
         commands,
         leaders,
-        keys,
+        keys: config.access.keys(),
     };
     background.spawn(&mut tasks, &draining);
-    let done = stopped(draining.clone());
-    tasks.spawn(async move {
-        events.run(&node, done).await;
-        Ok(())
-    });
     tasks.spawn(async move {
         health::report_until_stopped(&health, &reporter, stopping, config.shutdown_delay).await;
         let _ignored = drain.send(true);

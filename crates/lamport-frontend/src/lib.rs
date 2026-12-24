@@ -29,6 +29,7 @@ mod processor_api;
 mod processors;
 mod queries;
 mod record;
+mod registry;
 mod route;
 mod streams;
 mod time;
@@ -52,6 +53,7 @@ use crate::proto::grpc::event::event_transformation_service_server::EventTransfo
 use crate::proto::grpc::query::query_service_server::QueryServiceServer;
 use crate::proto::grpc::streams::persistent_stream_service_server::PersistentStreamServiceServer;
 use lamport_eventstore::{EventStore, Leaders};
+use lamport_gateway::proto::command_handlers_server::CommandHandlersServer;
 use lamport_persistence::Error;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -81,9 +83,10 @@ const REPLY_BUFFER: usize = 64;
 /// Builds the gRPC services for the platform channel, every event-side service, event
 /// processor administration, commands, and queries.
 ///
-/// Commands go through `commands`, the command bus this node keeps in memory: a command
-/// reaches the handlers connected to this node, and no others. So does a query, through a
-/// query bus the services keep to themselves.
+/// Commands go through `commands`, the command bus this node keeps in memory, which knows
+/// the handlers of every node: a command for a handler on another node is sent on to that
+/// node. A query goes through a query bus the services keep to themselves, and reaches the
+/// handlers connected to this node, and no others.
 ///
 /// The event scheduler services are not among them: Lamport does not schedule events, and
 /// a call to one is answered as unimplemented. So is a call to any other administration
@@ -138,6 +141,9 @@ pub fn grpc_routes(
     .add_service(DcbSnapshotStoreServer::new(dcb()))
     .add_service(SnapshottedDcbEventStoreServer::new(dcb()))
     .add_service(CommandServiceServer::from_arc(Arc::clone(commands)))
+    .add_service(
+        CommandHandlersServer::from_arc(Arc::clone(commands)).max_decoding_message_size(commands::MAX_BETWEEN_NODES),
+    )
     .add_service(QueryServiceServer::new(queries::Queries::new(&name)));
     // Layers run outermost last: a call is observed first, so that a call access control
     // turns away is still traced and counted. Innermost, how the call's body ends is noted,

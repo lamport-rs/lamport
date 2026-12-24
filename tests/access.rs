@@ -3,12 +3,20 @@
 
 use lamport_tests as common;
 
+use std::time::Duration;
+
 use common::identity::Issuer;
 use common::{Fixture, event};
 use lamport_frontend::proto::compat::{
     ACCESS_TOKEN_METADATA_KEY, CONTEXT_METADATA_KEY, ERROR_CODE_METADATA_KEY, INVALID_TOKEN_CODE, MISSING_TOKEN_CODE,
+    NO_HANDLER_FOR_COMMAND_CODE,
 };
+use lamport_frontend::proto::grpc::FlowControl;
 use lamport_frontend::proto::grpc::admin::event_processor_admin_service_client::EventProcessorAdminServiceClient;
+use lamport_frontend::proto::grpc::command::command_provider_inbound::Request as ToHandler;
+use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as FromHandler;
+use lamport_frontend::proto::grpc::command::command_service_client::CommandServiceClient;
+use lamport_frontend::proto::grpc::command::{Command, CommandProviderOutbound, CommandResponse, CommandSubscription};
 use lamport_frontend::proto::grpc::event::GetLastTokenRequest;
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_server::Access;
@@ -327,6 +335,99 @@ async fn a_token_of_the_identity_provider_allows_what_its_roles_in_the_context_a
             .get_last_token(GetLastTokenRequest {})
             .await
             .expect("a reader of the system reads every context");
+    }
+}
+
+#[tokio::test]
+async fn a_command_is_sent_to_a_handler_on_another_node_with_the_token_of_its_sender() {
+    if common::embedded() {
+        return;
+    }
+    let issuer = Issuer::new();
+    let mut fixture = Fixture::start_as("between-access", issuer.access().await).await;
+    let second = fixture.add_server().await;
+    create(&fixture, &issuer.token("operator", &["lamport-system:admin"]), "orders").await;
+    let token = issuer.token("orders-service", &["orders:write"]);
+    let connect = async |server| {
+        CommandServiceClient::connect(fixture.grpc(server))
+            .await
+            .expect("the server accepts")
+    };
+    // The token comes in either header, and goes on in the one it came in.
+    let presenting = |header: &'static str, value: String| {
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert(CONTEXT_METADATA_KEY, MetadataValue::from_static("orders"));
+        metadata.insert(header, MetadataValue::try_from(value).unwrap());
+        metadata
+    };
+    let (requests, outbound) = tokio::sync::mpsc::channel(8);
+    for request in [
+        FromHandler::Subscribe(CommandSubscription {
+            command: "place".to_owned(),
+            client_id: "handler".to_owned(),
+            load_factor: 100,
+            ..CommandSubscription::default()
+        }),
+        FromHandler::FlowControl(FlowControl {
+            client_id: "handler".to_owned(),
+            permits: 10,
+        }),
+    ] {
+        requests.send(from_handler(request)).await.unwrap();
+    }
+    let stream = Request::from_parts(
+        presenting(ACCESS_TOKEN_METADATA_KEY, token.clone()),
+        tonic::Extensions::default(),
+        tokio_stream::wrappers::ReceiverStream::new(outbound),
+    );
+    let mut commands = connect(0).await.open_stream(stream).await.unwrap().into_inner();
+    tokio::spawn(async move {
+        while let Ok(Some(message)) = commands.message().await {
+            if let Some(ToHandler::Command(command)) = message.request {
+                let answer = FromHandler::CommandResponse(CommandResponse {
+                    request_identifier: command.message_identifier,
+                    ..CommandResponse::default()
+                });
+                requests.send(from_handler(answer)).await.unwrap();
+            }
+        }
+    });
+
+    let mut sender = connect(second).await;
+    for (id, metadata) in [
+        ("own", presenting(ACCESS_TOKEN_METADATA_KEY, token.clone())),
+        ("bearer", presenting("authorization", format!("Bearer {token}"))),
+    ] {
+        let answered = tokio::time::timeout(common::EVENTUALLY, async {
+            loop {
+                let command = Command {
+                    message_identifier: id.to_owned(),
+                    name: "place".to_owned(),
+                    ..Command::default()
+                };
+                let sent = Request::from_parts(metadata.clone(), tonic::Extensions::default(), command);
+                let response = sender
+                    .dispatch(sent)
+                    .await
+                    .expect("a writer sends commands")
+                    .into_inner();
+                // The node has not heard of the handler yet.
+                if response.error_code != NO_HANDLER_FOR_COMMAND_CODE {
+                    return response;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the node hears of the handler");
+        assert_eq!(answered.error_code, "", "{id}: {answered:?}");
+    }
+}
+
+fn from_handler(request: FromHandler) -> CommandProviderOutbound {
+    CommandProviderOutbound {
+        request: Some(request),
+        ..CommandProviderOutbound::default()
     }
 }
 

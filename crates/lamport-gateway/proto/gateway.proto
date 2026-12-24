@@ -1,0 +1,41 @@
+// What the nodes of Lamport say to each other to bring a request to a handler that is
+// connected to another node. Between nodes only: no client speaks it.
+syntax = "proto3";
+
+package lamport.gateway.v1;
+
+service CommandHandlers {
+  // Gives a command to a handler connected to the node that is called, and to no other.
+  // The call's metadata names the context, as a client's does.
+  rpc HandleCommand(CommandCall) returns (CommandOutcome);
+}
+
+message CommandCall {
+  // The handler's connection, as its node published it.
+  string connection = 1;
+  // The identifier the handler's answer names the command by.
+  string id = 2;
+  // The name the handler subscribed to.
+  string name = 3;
+  // Higher goes first among the commands that wait for the handler.
+  sint64 priority = 4;
+  // The command, in the form of the protocol both its sender and its handler speak.
+  bytes body = 5;
+}
+
+// What became of a command.
+message CommandOutcome {
+  oneof outcome {
+    // The handler's answer, in the form of the protocol the command came in.
+    bytes answered = 1;
+    // The handler left before it answered, or had left already.
+    Handler lost = 2;
+    // Too many commands wait for the handler. The command was not given to it.
+    Handler overloaded = 3;
+  }
+}
+
+message Handler {
+  // The handler, as it named itself; empty if it is not known.
+  string client = 1;
+}

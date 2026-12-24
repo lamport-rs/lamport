@@ -6,6 +6,8 @@ This is the only crate of the application that spells a literal of Axon Server's
 
 Writes are routed (`route.rs`): the node that leads the context makes them, and any other node sends the client's call on to it over gRPC and returns its answer. That covers event appends, snapshots, and tag changes. A write that got no answer is made again with whoever leads by then, and none is made twice.
 
+Commands are sent on as well (`commands.rs`), in Lamport's own protocol between nodes, to the node their handler is connected to. The nodes know each other's handlers from a table of the database, which `registry.rs` keeps in step. A command whose call breaks is answered as one whose handler left, and is not sent again: it may have been handled.
+
 ## Writing once when the answer may be lost
 
 A client whose call goes unanswered, because the node it called died or the connection broke, cannot know whether its append was written; no server can tell it, the one that knew being gone. Repeating the call would write the events twice.

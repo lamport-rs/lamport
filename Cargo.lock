@@ -2350,7 +2350,13 @@ dependencies = [
 name = "lamport-gateway"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "prost",
+ "protoc-bin-vendored",
  "tokio",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "uuid",
 ]
 
 [[package]]
