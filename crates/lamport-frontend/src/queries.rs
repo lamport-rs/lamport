@@ -7,19 +7,34 @@
 //! sends a handler into the instructions Axon Server's clients know, and what the bus made
 //! of a query into the responses they know. A query that could not be handled is answered,
 //! with an error code, and never refused: senders tell the two apart. Nothing is stored.
+//!
+//! For a handler connected to another node the bus gives this module a relay, and a task
+//! here carries what passes between the relay and the handler, in Lamport's own protocol
+//! (`lamport_gateway::proto`), which the handler's node serves here as well.
 
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use lamport_gateway::{Asked, Deliveries, Delivery, Query, QueryHandler, Reply, Told};
+use lamport_gateway::proto::query_handlers_client::QueryHandlersClient;
+use lamport_gateway::proto::query_handlers_server::QueryHandlers;
+use lamport_gateway::proto::{
+    self as between, QueryCall, QueryReply, SubscriptionCall, SubscriptionReply, query_call, query_reply,
+    subscription_call,
+};
+use lamport_gateway::{Deliveries, Delivery, Elsewhere, Query, Reply, Told};
+use prost::Message as _;
 use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
-use tonic::{Request, Response, Status, Streaming};
+use tonic::metadata::MetadataMap;
+use tonic::transport::{Channel, ClientTlsConfig};
+use tonic::{Extensions, Request, Response, Status, Streaming};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
+use crate::gateway::MAX_BETWEEN_NODES;
 use crate::proto::compat::{
     CLIENT_ID_METADATA_KEY, DEFAULT_QUERY_TIMEOUT_MS, NO_HANDLER_FOR_QUERY_CODE, OTHER_ERROR_CODE,
     QUERY_DISPATCH_ERROR_CODE, QUERY_HANDLER_LOST_CODE, UNSUPPORTED_INSTRUCTION_CODE,
@@ -34,28 +49,59 @@ use crate::proto::grpc::query::{
     SubscriptionQuery, SubscriptionQueryRequest, SubscriptionQueryResponse,
 };
 use crate::proto::grpc::{ErrorMessage, InstructionAck, MetaDataValue, ProcessingInstruction, ProcessingKey};
+use crate::route::{Nodes, passed_on};
 use crate::{ReplyStream, coded, context_of, reply_all, reply_channel};
 
 /// This node's query bus, for the queries, responses, and subscription messages of Axon
 /// Server's protocol.
-type Bus = lamport_gateway::Queries<QueryRequest, QueryResponse, SubscriptionQueryRequest, SubscriptionQueryResponse>;
+pub(crate) type Bus =
+    lamport_gateway::Queries<QueryRequest, QueryResponse, SubscriptionQueryRequest, SubscriptionQueryResponse>;
 
 /// A subscription query's side of the bus.
 type Watch = lamport_gateway::Watch<QueryRequest, QueryResponse, SubscriptionQueryRequest, SubscriptionQueryResponse>;
+
+/// The sender's side of a query at the bus.
+type Asked = lamport_gateway::Asked<QueryRequest, QueryResponse, SubscriptionQueryRequest, SubscriptionQueryResponse>;
+
+/// A handler's side of the bus.
+type QueryHandler =
+    lamport_gateway::QueryHandler<QueryRequest, QueryResponse, SubscriptionQueryRequest, SubscriptionQueryResponse>;
+
+/// A handler on another node, as it takes part in one query or subscription query.
+type Relay = lamport_gateway::Relay<QueryRequest, QueryResponse, SubscriptionQueryRequest, SubscriptionQueryResponse>;
 
 /// The query service of a node.
 #[derive(Debug)]
 pub(crate) struct Queries {
     bus: Arc<Bus>,
     node: Arc<str>,
+    /// Connections to the other nodes. A query takes as long as its handlers do, so calls
+    /// on them are not limited; a connection that broke ends them.
+    nodes: Arc<Nodes>,
 }
 
 impl Queries {
-    /// Creates the query service of the node named `node`, with nobody connected.
-    pub(crate) fn new(node: &str) -> Self {
+    /// Creates the query service of the node named `node`, with nobody connected. It speaks
+    /// TLS to the other nodes with `internode`, if given.
+    pub(crate) fn new(node: &str, internode: Option<ClientTlsConfig>) -> Self {
         Self {
             bus: Arc::new(Bus::new()),
             node: Arc::from(node),
+            nodes: Arc::new(Nodes::new(internode, None)),
+        }
+    }
+
+    pub(crate) fn bus(&self) -> &Bus {
+        &self.bus
+    }
+
+    /// Returns what connects this node to the others for the client that made the call with
+    /// `metadata`.
+    fn line(&self, metadata: &MetadataMap) -> Line {
+        Line {
+            nodes: Arc::clone(&self.nodes),
+            node: Arc::clone(&self.node),
+            metadata: passed_on(metadata),
         }
     }
 }
@@ -204,6 +250,7 @@ impl QueryService for Queries {
 
     async fn query(&self, request: Request<QueryRequest>) -> Result<Response<Self::QueryStream>, Status> {
         let context = context_of(&request);
+        let line = self.line(request.metadata());
         let mut query = request.into_inner();
         if query.message_identifier.is_empty() {
             // Handlers name the query they answer by its identifier.
@@ -218,6 +265,10 @@ impl QueryService for Queries {
                 priority: number(&query, ProcessingKey::Priority).unwrap_or(0),
                 single: single(&query),
                 body: query,
+            },
+            |relay| {
+                // The task ends with the query: when its handler is done, or its sender gone.
+                tokio::spawn(line.clone().query(relay).in_current_span());
             },
         );
         let Some(asked) = asked else {
@@ -248,8 +299,10 @@ impl QueryService for Queries {
         request: Request<Streaming<SubscriptionQueryRequest>>,
     ) -> Result<Response<Self::SubscriptionStream>, Status> {
         let context = context_of(&request);
+        let line = self.line(request.metadata());
         let (replies, stream) = reply_channel();
         let subscriber = Subscriber {
+            line,
             bus: Arc::clone(&self.bus),
             context,
             replies,
@@ -267,7 +320,7 @@ impl QueryService for Queries {
 /// It ends when the handlers of the query are done with it. Dropped earlier, by a sender
 /// that no longer reads, it ends the query at the bus.
 struct Responses {
-    asked: Asked<QueryRequest, QueryResponse, SubscriptionQueryRequest, SubscriptionQueryResponse>,
+    asked: Asked,
     id: String,
     name: String,
     node: Arc<str>,
@@ -284,9 +337,355 @@ impl Stream for Responses {
     }
 }
 
+/// What connects this node to the others, for one client.
+#[derive(Clone)]
+struct Line {
+    nodes: Arc<Nodes>,
+    node: Arc<str>,
+    /// What goes with the calls made for the client: its context, and who it is.
+    metadata: MetadataMap,
+}
+
+impl Line {
+    /// Returns a client of the node at `endpoint`, or `None` if it cannot be reached.
+    async fn client(&self, endpoint: &str) -> Option<QueryHandlersClient<Channel>> {
+        match self.nodes.channel(endpoint).await {
+            Ok(channel) => Some(QueryHandlersClient::new(channel).max_decoding_message_size(MAX_BETWEEN_NODES)),
+            Err(error) => {
+                self.broken(endpoint, &error);
+                None
+            }
+        }
+    }
+
+    fn call<T>(&self, calls: mpsc::UnboundedReceiver<T>) -> Request<UnboundedReceiverStream<T>> {
+        Request::from_parts(
+            self.metadata.clone(),
+            Extensions::default(),
+            UnboundedReceiverStream::new(calls),
+        )
+    }
+
+    fn broken(&self, endpoint: &str, error: &(dyn std::error::Error + 'static)) {
+        tracing::warn!(
+            name: "queries.node.unanswered",
+            endpoint,
+            error,
+            "the node at {{endpoint}} did not answer for its handler",
+        );
+        self.nodes.disconnect(endpoint);
+    }
+
+    /// Carries a query between `relay` and the handler it stands for, until the handler is
+    /// done with it or its sender is gone.
+    ///
+    /// When the call to the handler's node fails, the relay goes, which is a handler that
+    /// left.
+    async fn query(self, relay: Relay) {
+        let Relay {
+            elsewhere: Elsewhere { endpoint, subscription },
+            handler,
+            mut deliveries,
+        } = relay;
+        // The relay has a permit, so the query is there.
+        let Some(Delivery::Query { body, .. }) = deliveries.recv().await else {
+            return;
+        };
+        let (id, name) = (body.message_identifier.clone(), body.query.clone());
+        let (calls, outbound) = mpsc::unbounded_channel();
+        let call = |call| {
+            // A call that is over takes nothing more.
+            let _over = calls.send(QueryCall { call: Some(call) });
+        };
+        call(query_call::Call::Query(between::Query {
+            connection: subscription.connection,
+            id: id.clone(),
+            priority: number(&body, ProcessingKey::Priority).unwrap_or(0),
+            body: body.encode_to_vec(),
+        }));
+        let answered = async {
+            let mut replies = self
+                .client(&endpoint)
+                .await?
+                .handle_query(self.call(outbound))
+                .await
+                .map_err(|error| self.broken(&endpoint, &error))
+                .ok()?
+                .into_inner();
+            loop {
+                let reply = match replies.message().await {
+                    Ok(Some(reply)) => reply.reply?,
+                    Ok(None) => break,
+                    Err(error) => {
+                        self.broken(&endpoint, &error);
+                        return None;
+                    }
+                };
+                match reply {
+                    query_reply::Reply::Response(response) => {
+                        let response = QueryResponse::decode(response.as_slice()).ok()?;
+                        let failed = !response.error_code.is_empty();
+                        handler.respond(&id, response, failed);
+                    }
+                    query_reply::Reply::Overloaded(between::Handler { client }) => {
+                        let refused = response(Reply::Overloaded { client }, &id, &name, &self.node);
+                        handler.respond(&id, refused, true);
+                    }
+                    query_reply::Reply::Lost(_) => return None,
+                }
+            }
+            handler.complete(&id);
+            Some(())
+        };
+        let sent = async {
+            while let Some(delivery) = deliveries.recv().await {
+                match delivery {
+                    Delivery::Responses { permits, .. } => call(query_call::Call::Responses(permits)),
+                    Delivery::Cancel { .. } => return,
+                    Delivery::Query { .. } | Delivery::Subscription(_) => {}
+                }
+            }
+        };
+        // Whichever ends first ends the call, and with it the query at the handler's node.
+        tokio::select! {
+            _ = answered => {}
+            () = sent => {}
+        }
+    }
+
+    /// Carries a subscription query between `relay` and the handler it stands for, until
+    /// the subscription ends or the handler leaves.
+    async fn subscription(self, relay: Relay) {
+        let Relay {
+            elsewhere: Elsewhere { endpoint, subscription },
+            handler,
+            mut deliveries,
+        } = relay;
+        let Some(Delivery::Subscription(SubscriptionQueryRequest {
+            request: Some(FromSubscriber::Subscribe(subscribed)),
+        })) = deliveries.recv().await
+        else {
+            return;
+        };
+        let (calls, outbound) = mpsc::unbounded_channel();
+        let call = |call| {
+            // A call that is over takes nothing more.
+            let _over = calls.send(SubscriptionCall { call: Some(call) });
+        };
+        call(subscription_call::Call::Subscription(between::Subscription {
+            connection: subscription.connection,
+            body: subscribed.encode_to_vec(),
+        }));
+        let answered = async {
+            let mut replies = self
+                .client(&endpoint)
+                .await?
+                .handle_subscription(self.call(outbound))
+                .await
+                .map_err(|error| self.broken(&endpoint, &error))
+                .ok()?
+                .into_inner();
+            loop {
+                match replies.message().await {
+                    Ok(Some(SubscriptionReply { update })) => {
+                        let update = SubscriptionQueryResponse::decode(update.as_slice()).ok()?;
+                        handler.update(&subscribed.subscription_identifier, update);
+                    }
+                    Ok(None) => return Some(()),
+                    Err(error) => {
+                        self.broken(&endpoint, &error);
+                        return None;
+                    }
+                }
+            }
+        };
+        let sent = async {
+            while let Some(delivery) = deliveries.recv().await {
+                match delivery {
+                    Delivery::Subscription(SubscriptionQueryRequest {
+                        request: Some(FromSubscriber::Unsubscribe(_)),
+                    }) => return,
+                    Delivery::Subscription(said) => call(subscription_call::Call::Initial(said.encode_to_vec())),
+                    Delivery::Query { .. } | Delivery::Responses { .. } | Delivery::Cancel { .. } => {}
+                }
+            }
+        };
+        tokio::select! {
+            _ = answered => {}
+            () = sent => {}
+        }
+    }
+}
+
+/// The calls of another node, read for as long as what they are about goes on.
+struct Calls<T> {
+    calls: Streaming<T>,
+    over: bool,
+}
+
+impl<T> Calls<T> {
+    /// Passes the calls that have come to `take`, and returns whether there may be more.
+    /// Once there are none, the other node has ended what they were about.
+    fn take(&mut self, cx: &mut Context<'_>, mut take: impl FnMut(T)) -> bool {
+        while !self.over {
+            match Pin::new(&mut self.calls).poll_next(cx) {
+                Poll::Ready(Some(Ok(call))) => take(call),
+                Poll::Ready(Some(Err(_)) | None) => self.over = true,
+                Poll::Pending => return true,
+            }
+        }
+        false
+    }
+}
+
+/// The replies to a query of another node, as that node reads them.
+struct Delivered {
+    asked: Asked,
+    calls: Calls<QueryCall>,
+}
+
+impl Stream for Delivered {
+    type Item = Result<QueryReply, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Self { asked, calls } = &mut *self;
+        let goes_on = calls.take(cx, |call| {
+            if let Some(query_call::Call::Responses(permits)) = call.call {
+                asked.allow(permits);
+            }
+        });
+        if !goes_on {
+            return Poll::Ready(None);
+        }
+        asked.poll_next(cx).map(|reply| reply.map(|reply| Ok(replied(reply))))
+    }
+}
+
+fn replied(reply: Reply<QueryResponse>) -> QueryReply {
+    let handler = |client| between::Handler { client };
+    QueryReply {
+        reply: Some(match reply {
+            Reply::Response(response) => query_reply::Reply::Response(response.encode_to_vec()),
+            Reply::HandlerLost { client } => query_reply::Reply::Lost(handler(client)),
+            Reply::Overloaded { client } => query_reply::Reply::Overloaded(handler(client)),
+        }),
+    }
+}
+
+/// What a handler sends for a subscription query of another node, as that node reads it.
+struct Watched {
+    watch: Watch,
+    calls: Calls<SubscriptionCall>,
+}
+
+impl Stream for Watched {
+    type Item = Result<SubscriptionReply, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Self { watch, calls } = &mut *self;
+        let goes_on = calls.take(cx, |call| {
+            if let Some(subscription_call::Call::Initial(request)) = call.call
+                && let Ok(request) = SubscriptionQueryRequest::decode(request.as_slice())
+            {
+                watch.initial(&request);
+            }
+        });
+        if !goes_on {
+            return Poll::Ready(None);
+        }
+        watch.poll_next(cx).map(|told| match told {
+            Some(Told::Update(update)) => Some(Ok(SubscriptionReply {
+                update: update.encode_to_vec(),
+            })),
+            Some(Told::OutOfPermits) | None => None,
+        })
+    }
+}
+
+fn unreadable(what: &str, error: &prost::DecodeError) -> Status {
+    Status::invalid_argument(format!("the {what} cannot be read: {error}"))
+}
+
+#[tonic::async_trait]
+impl QueryHandlers for Queries {
+    type HandleQueryStream = ReplyStream<QueryReply>;
+    type HandleSubscriptionStream = ReplyStream<SubscriptionReply>;
+
+    /// Gives a query that another node was sent to the handler that node chose for it.
+    async fn handle_query(
+        &self,
+        request: Request<Streaming<QueryCall>>,
+    ) -> Result<Response<Self::HandleQueryStream>, Status> {
+        let context = context_of(&request);
+        let mut calls = request.into_inner();
+        let Some(QueryCall {
+            call: Some(query_call::Call::Query(query)),
+        }) = calls.message().await?
+        else {
+            return Err(Status::invalid_argument("the first message is the query"));
+        };
+        let body = QueryRequest::decode(query.body.as_slice()).map_err(|error| unreadable("query", &error))?;
+        let asked = self.bus.deliver(
+            &context,
+            &query.connection,
+            &Query {
+                id: query.id,
+                name: body.query.clone(),
+                priority: query.priority,
+                single: true,
+                body,
+            },
+        );
+        let Some(asked) = asked else {
+            let gone = Reply::HandlerLost { client: String::new() };
+            return Ok(Response::new(reply_all(vec![replied(gone)])));
+        };
+        let calls = Calls { calls, over: false };
+        Ok(Response::new(Box::pin(Delivered { asked, calls })))
+    }
+
+    /// Tells the handler that another node chose of a subscription query that node was sent.
+    async fn handle_subscription(
+        &self,
+        request: Request<Streaming<SubscriptionCall>>,
+    ) -> Result<Response<Self::HandleSubscriptionStream>, Status> {
+        let context = context_of(&request);
+        let mut calls = request.into_inner();
+        let Some(SubscriptionCall {
+            call: Some(subscription_call::Call::Subscription(subscription)),
+        }) = calls.message().await?
+        else {
+            return Err(Status::invalid_argument("the first message is the subscription query"));
+        };
+        let query = SubscriptionQuery::decode(subscription.body.as_slice())
+            .map_err(|error| unreadable("subscription query", &error))?;
+        let (subscribe, unsubscribe) = told(&query);
+        let watch = self.bus.deliver_subscription(
+            &context,
+            &subscription.connection,
+            &query.subscription_identifier,
+            (&subscribe, unsubscribe),
+        );
+        let Some(watch) = watch else {
+            return Ok(Response::new(reply_all(Vec::new())));
+        };
+        let calls = Calls { calls, over: false };
+        Ok(Response::new(Box::pin(Watched { watch, calls })))
+    }
+}
+
+/// Returns what the handlers of `subscription` are told when it begins, and when it ends.
+fn told(subscription: &SubscriptionQuery) -> (SubscriptionQueryRequest, SubscriptionQueryRequest) {
+    let said = |said| SubscriptionQueryRequest { request: Some(said) };
+    (
+        said(FromSubscriber::Subscribe(subscription.clone())),
+        said(FromSubscriber::Unsubscribe(subscription.clone())),
+    )
+}
+
 /// A handler's stream.
 struct Connection {
-    handler: QueryHandler<QueryRequest, QueryResponse, SubscriptionQueryRequest, SubscriptionQueryResponse>,
+    handler: QueryHandler,
     node: Arc<str>,
     replies: mpsc::Sender<Result<QueryProviderInbound, Status>>,
 }
@@ -382,6 +781,7 @@ impl Connection {
 /// A subscriber's stream: one subscription query.
 struct Subscriber {
     bus: Arc<Bus>,
+    line: Line,
     context: String,
     replies: mpsc::Sender<Result<SubscriptionQueryResponse, Status>>,
     /// The subscription, once the subscriber has begun it.
@@ -460,18 +860,16 @@ impl Subscriber {
             .query_request
             .as_ref()
             .map_or("", |query| query.query.as_str());
-        let subscribe = SubscriptionQueryRequest {
-            request: Some(FromSubscriber::Subscribe(subscription.clone())),
-        };
-        let unsubscribe = SubscriptionQueryRequest {
-            request: Some(FromSubscriber::Unsubscribe(subscription.clone())),
-        };
+        let (subscribe, unsubscribe) = told(subscription);
         let Some(watch) = self.bus.watch(
             &self.context,
             name,
             &subscription.subscription_identifier,
-            &subscribe,
-            unsubscribe,
+            (&subscribe, unsubscribe),
+            |relay| {
+                // The task ends with the subscription, or with its handler.
+                tokio::spawn(self.line.clone().subscription(relay).in_current_span());
+            },
         ) else {
             // The status and the message are what clients take for "nobody handles it".
             return Err(coded(Status::cancelled(NO_HANDLER_FOR_QUERY_CODE), OTHER_ERROR_CODE));

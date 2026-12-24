@@ -4,8 +4,10 @@
 //! wire type: a frontend gives it its own command and answer types, and translates what the
 //! bus decides into what its protocol's clients expect.
 //!
-//! The command bus also reaches handlers on other nodes. What the nodes say to each other
-//! for that is Lamport's own protocol, in [`proto`]; a frontend serves it and calls it.
+//! [`Queries`] is the query bus, in the same way.
+//!
+//! Both also reach handlers on other nodes. What the nodes say to each other for that is
+//! Lamport's own protocol, in [`proto`]; a frontend serves it and calls it.
 
 mod commands;
 mod queries;
@@ -23,4 +25,6 @@ pub mod proto {
 }
 
 pub use crate::commands::{Command, Commands, Elsewhere, Handler, Outcome, Subscription};
-pub use crate::queries::{Asked, Deliveries, Delivery, Queries, Query, QueryHandler, Reply, Told, Watch};
+pub use crate::queries::{
+    Asked, Deliveries, Delivery, Queries, Query, QueryHandler, QuerySubscription, Relay, Reply, Told, Watch,
+};

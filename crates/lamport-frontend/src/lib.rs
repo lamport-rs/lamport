@@ -21,6 +21,7 @@ mod control;
 mod dcb;
 mod events;
 mod expression;
+mod gateway;
 mod http;
 pub mod metrics;
 mod observe;
@@ -29,7 +30,6 @@ mod processor_api;
 mod processors;
 mod queries;
 mod record;
-mod registry;
 mod route;
 mod streams;
 mod time;
@@ -38,6 +38,7 @@ mod transformation;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::gateway::MAX_BETWEEN_NODES;
 use crate::proto::compat::{
     CONSISTENCY_CONDITION_NOT_MET, CONTEXT_METADATA_KEY, ERROR_CODE_METADATA_KEY, MARKER_AHEAD_END,
     MARKER_AHEAD_MIDDLE, MARKER_AHEAD_START, NO_LEADER_CODE, NO_LEADER_START, OTHER_ERROR_CODE,
@@ -54,6 +55,7 @@ use crate::proto::grpc::query::query_service_server::QueryServiceServer;
 use crate::proto::grpc::streams::persistent_stream_service_server::PersistentStreamServiceServer;
 use lamport_eventstore::{EventStore, Leaders};
 use lamport_gateway::proto::command_handlers_server::CommandHandlersServer;
+use lamport_gateway::proto::query_handlers_server::QueryHandlersServer;
 use lamport_persistence::Error;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -64,8 +66,9 @@ use tonic::transport::ClientTlsConfig;
 use tonic::{Request, Status};
 
 pub use crate::clients::{ClientSettings, Clients};
-pub use crate::commands::{CommandSettings, Commands};
+pub use crate::commands::CommandSettings;
 pub use crate::control::{Control, ProcessorSettings};
+pub use crate::gateway::Gateway;
 pub use crate::http::{http_router, metrics_router};
 pub use lamport_eventstore::{LeaderSettings, Node};
 
@@ -83,10 +86,9 @@ const REPLY_BUFFER: usize = 64;
 /// Builds the gRPC services for the platform channel, every event-side service, event
 /// processor administration, commands, and queries.
 ///
-/// Commands go through `commands`, the command bus this node keeps in memory, which knows
-/// the handlers of every node: a command for a handler on another node is sent on to that
-/// node. A query goes through a query bus the services keep to themselves, and reaches the
-/// handlers connected to this node, and no others.
+/// Commands and queries go through `gateway`, the buses this node keeps in memory, which
+/// know the handlers of every node: what is for a handler on another node is sent on to
+/// that node.
 ///
 /// The event scheduler services are not among them: Lamport does not schedule events, and
 /// a call to one is answered as unimplemented. So is a call to any other administration
@@ -109,7 +111,7 @@ pub fn grpc_routes(
     control: &Arc<Control>,
     leaders: &Arc<Leaders>,
     clients: &Arc<Clients>,
-    commands: &Arc<Commands>,
+    gateway: &Gateway,
     node: Node,
     access: lamport_security::authentication::Authentication,
     internode: Option<ClientTlsConfig>,
@@ -117,7 +119,14 @@ pub fn grpc_routes(
     let name = node.name.clone();
     let store = || Arc::clone(events);
     let routing = Arc::new(route::Routing::new(Arc::clone(leaders), internode));
-    let dcb = || dcb::Dcb::new(store(), Arc::clone(&routing), Arc::clone(commands), name.clone());
+    let dcb = || {
+        dcb::Dcb::new(
+            store(),
+            Arc::clone(&routing),
+            Arc::clone(&gateway.commands),
+            name.clone(),
+        )
+    };
     let routes = Routes::new(PlatformServiceServer::new(platform::Platform::new(
         node,
         store(),
@@ -140,11 +149,14 @@ pub fn grpc_routes(
     .add_service(DcbEventStoreServer::new(dcb()))
     .add_service(DcbSnapshotStoreServer::new(dcb()))
     .add_service(SnapshottedDcbEventStoreServer::new(dcb()))
-    .add_service(CommandServiceServer::from_arc(Arc::clone(commands)))
+    .add_service(CommandServiceServer::from_arc(Arc::clone(&gateway.commands)))
     .add_service(
-        CommandHandlersServer::from_arc(Arc::clone(commands)).max_decoding_message_size(commands::MAX_BETWEEN_NODES),
+        CommandHandlersServer::from_arc(Arc::clone(&gateway.commands)).max_decoding_message_size(MAX_BETWEEN_NODES),
     )
-    .add_service(QueryServiceServer::new(queries::Queries::new(&name)));
+    .add_service(QueryServiceServer::from_arc(Arc::clone(&gateway.queries)))
+    .add_service(
+        QueryHandlersServer::from_arc(Arc::clone(&gateway.queries)).max_decoding_message_size(MAX_BETWEEN_NODES),
+    );
     // Layers run outermost last: a call is observed first, so that a call access control
     // turns away is still traced and counted. Innermost, how the call's body ends is noted,
     // so that an append the client cancelled is not written.

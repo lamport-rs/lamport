@@ -39,3 +39,66 @@ message Handler {
   // The handler, as it named itself; empty if it is not known.
   string client = 1;
 }
+
+service QueryHandlers {
+  // Gives a query to a handler connected to the node that is called, and to no other.
+  // The replies end when the handler is done with the query. A caller that ends the call
+  // before that has the query cancelled.
+  rpc HandleQuery(stream QueryCall) returns (stream QueryReply);
+  // Tells a handler connected to the node that is called of a subscription query, and
+  // returns what it sends for it. The subscription ends with the call.
+  rpc HandleSubscription(stream SubscriptionCall) returns (stream SubscriptionReply);
+}
+
+message QueryCall {
+  oneof call {
+    // The query: the first message, and no other.
+    Query query = 1;
+    // The handler may send this many more responses. The first ones come with the query,
+    // from the handler's own node.
+    uint64 responses = 2;
+  }
+}
+
+message Query {
+  // The handler's connection, as its node published it.
+  string connection = 1;
+  // The identifier the handler's responses name the query by.
+  string id = 2;
+  // Higher goes first among the queries that wait for the handler.
+  sint64 priority = 3;
+  // The query, in the form of the protocol both its sender and its handler speak.
+  bytes body = 4;
+}
+
+message QueryReply {
+  oneof reply {
+    // A response of the handler, in the form of the protocol the query came in.
+    bytes response = 1;
+    // The handler left before it was done with the query, or had left already.
+    Handler lost = 2;
+    // Too many queries wait for the handler. The query was not given to it.
+    Handler overloaded = 3;
+  }
+}
+
+message SubscriptionCall {
+  oneof call {
+    // The subscription query: the first message, and no other.
+    Subscription subscription = 1;
+    // The request for an initial result, in the form of the subscriber's protocol.
+    bytes initial = 2;
+  }
+}
+
+message Subscription {
+  // The handler's connection, as its node published it.
+  string connection = 1;
+  // The subscription query, in the form of the protocol both sides speak.
+  bytes body = 2;
+}
+
+message SubscriptionReply {
+  // What the handler sent for the subscription, in the form of its protocol.
+  bytes update = 1;
+}

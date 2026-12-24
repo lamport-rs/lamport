@@ -90,13 +90,14 @@ pub struct Subscription {
     pub load: u32,
 }
 
-/// The subscription of a handler that is connected to another node.
+/// The subscription of a handler that is connected to another node: to commands, or to
+/// queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Elsewhere {
+pub struct Elsewhere<S = Subscription> {
     /// Where the node is reached that the handler is connected to.
     pub endpoint: String,
     /// What the handler subscribed to.
-    pub subscription: Subscription,
+    pub subscription: S,
 }
 
 impl<C, R> fmt::Debug for Commands<C, R> {
@@ -256,8 +257,14 @@ impl Chosen<'_> {
 }
 
 /// Names the connection `connection` of the bus `instance` among those of every node.
-fn connection_name(instance: &str, connection: u64) -> String {
+pub(crate) fn connection_name(instance: &str, connection: u64) -> String {
     format!("{instance}-{connection}")
+}
+
+/// Returns the connection of the bus `instance` that `name` names, if it names one of that
+/// bus.
+pub(crate) fn connection_named(instance: &str, name: &str) -> Option<u64> {
+    name.strip_prefix(instance)?.strip_prefix('-')?.parse().ok()
 }
 
 impl<C, R> State<C, R> {
@@ -401,10 +408,7 @@ impl<C, R> Commands<C, R> {
     /// another context than its sender was let into, it is lost.
     pub async fn deliver(&self, context: &str, connection: &str, command: Command<C>) -> Outcome<R> {
         let gone = || Outcome::HandlerLost { client: String::new() };
-        let Some(connection) = connection
-            .strip_prefix(&self.instance)
-            .and_then(|rest| rest.strip_prefix('-')?.parse().ok())
-        else {
+        let Some(connection) = connection_named(&self.instance, connection) else {
             return gone();
         };
         let (reply, outcome) = oneshot::channel();

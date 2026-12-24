@@ -36,6 +36,7 @@ use tonic::{Extensions, Request, Response, Status, Streaming};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
+use crate::gateway::MAX_BETWEEN_NODES;
 use crate::proto::compat::{
     CLIENT_ID_METADATA_KEY, COMMAND_DISPATCH_ERROR_CODE, COMMAND_HANDLER_LOST_CODE, NO_HANDLER_FOR_COMMAND_CODE,
     NO_HANDLER_FOR_COMMAND_START, UNSUPPORTED_INSTRUCTION_CODE,
@@ -47,7 +48,7 @@ use crate::proto::grpc::command::{Command, CommandProviderInbound, CommandProvid
 use crate::proto::grpc::meta_data_value::Data;
 use crate::proto::grpc::{ErrorMessage, InstructionAck, ProcessingKey};
 use crate::route::{Nodes, passed_on};
-use crate::{ReplyStream, context_of, registry, reply_channel};
+use crate::{ReplyStream, context_of, reply_channel};
 
 /// This node's command bus, for the commands and answers of Axon Server's protocol.
 pub(crate) type Bus = lamport_gateway::Commands<Command, CommandResponse>;
@@ -92,10 +93,6 @@ type Running = Mutex<HashMap<Key, watch::Receiver<Option<CommandResponse>>>>;
 /// them are under way.
 type Visiting = Mutex<HashMap<Key, usize>>;
 
-/// Largest message of the protocol between nodes. A command a client may send is at most
-/// half of it, so one is never too large to be sent on.
-pub(crate) const MAX_BETWEEN_NODES: usize = 8 * 1024 * 1024;
-
 /// Where the commands of a node are handled: by handlers connected to it, and by handlers
 /// connected to the other nodes.
 #[derive(Debug)]
@@ -111,10 +108,8 @@ struct Handling {
 /// The commands of one node: the bus its handlers are connected to, and the record of the
 /// commands that were answered.
 #[derive(Debug)]
-pub struct Commands {
+pub(crate) struct Commands {
     handling: Arc<Handling>,
-    /// Where the other nodes reach this one.
-    endpoint: String,
     events: Arc<EventStore>,
     settings: CommandSettings,
     running: Arc<Running>,
@@ -125,13 +120,10 @@ impl Commands {
     /// Creates the command bus of the node `node`, which remembers answered commands in the
     /// database of `events` as `settings` says.
     ///
-    /// The other nodes reach this one at `endpoint`, and this one speaks TLS to them with
-    /// `internode`, if given.
-    #[must_use]
-    pub fn new(
+    /// It speaks TLS to the other nodes with `internode`, if given.
+    pub(crate) fn new(
         events: Arc<EventStore>,
         node: &str,
-        endpoint: String,
         internode: Option<ClientTlsConfig>,
         settings: CommandSettings,
     ) -> Self {
@@ -141,12 +133,15 @@ impl Commands {
                 node: Arc::from(node),
                 nodes: Nodes::new(internode, None),
             }),
-            endpoint,
             events,
             settings,
             running: Arc::default(),
             visiting: Arc::default(),
         }
+    }
+
+    pub(crate) fn bus(&self) -> &Bus {
+        &self.handling.bus
     }
 
     /// Returns whether this node remembers commands. Where it does not, no append records
@@ -171,35 +166,11 @@ impl Commands {
                 .contains_key(&key)
     }
 
-    /// Keeps the handlers of this node and those of the others known to each other, and
-    /// removes old records of commands, until `shutdown` completes.
-    pub async fn run(&self, shutdown: impl Future<Output = ()>) {
-        let (stop, stopped) = watch::channel(false);
-        let stopping = |mut stopped: watch::Receiver<bool>| async move {
-            // The sender lives until this function returns.
-            let _stopped = stopped.wait_for(|stopped| *stopped).await;
-        };
-        tokio::join!(
-            async {
-                shutdown.await;
-                stop.send_replace(true);
-            },
-            registry::follow(
-                &self.events,
-                &self.handling.node,
-                &self.endpoint,
-                &self.handling.bus,
-                stopping(stopped.clone()),
-            ),
-            self.prune(stopping(stopped.clone())),
-        );
-    }
-
     /// Removes the records of commands that are older than the retention, a bounded number
     /// at a time, until `shutdown` completes.
     ///
     /// Every node does this. Nodes that look at the same time remove different records.
-    async fn prune(&self, shutdown: impl Future<Output = ()>) {
+    pub(crate) async fn prune(&self, shutdown: impl Future<Output = ()>) {
         let retention = self.settings.retention;
         if retention.is_zero() {
             return shutdown.await;

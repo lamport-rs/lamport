@@ -24,7 +24,7 @@ pub use lamport_eventstore::ReclaimSettings;
 use lamport_eventstore::health::Health;
 use lamport_eventstore::{EventStore, Leaders};
 pub use lamport_frontend::{ClientSettings, CommandSettings, LeaderSettings, ProcessorSettings};
-use lamport_frontend::{Clients, Commands, Control, Node, grpc_routes, http_router, metrics_router};
+use lamport_frontend::{Clients, Control, Gateway, Node, grpc_routes, http_router, metrics_router};
 use lamport_persistence::Store;
 pub use lamport_persistence::{Database, Durability};
 pub use lamport_security as security;
@@ -236,7 +236,7 @@ struct Background {
     reclaim: ReclaimSettings,
     control: Arc<Control>,
     clients: Arc<Clients>,
-    commands: Arc<Commands>,
+    gateway: Gateway,
     leaders: Arc<Leaders>,
     /// The identity provider's keys, if calls are authorized by its tokens.
     keys: Option<Arc<KeyProvider>>,
@@ -251,7 +251,7 @@ impl Background {
             reclaim,
             control,
             clients,
-            commands,
+            gateway,
             leaders,
             keys,
         } = self;
@@ -277,7 +277,7 @@ impl Background {
         });
         let done = stopped(draining.clone());
         tasks.spawn(async move {
-            commands.run(done).await;
+            gateway.run(done).await;
             Ok(())
         });
         let done = stopped(draining.clone());
@@ -327,7 +327,8 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     let (drain, draining) = watch::channel(false);
     let mut tasks = JoinSet::new();
     let control = Arc::new(Control::new(Arc::clone(&events), config.processors));
-    // Where the other nodes send the appends to the contexts this node leads.
+    // Where the other nodes send appends to the contexts this node leads, and requests for
+    // the handlers connected to it.
     let internal_port = config.internal_grpc_port.unwrap_or(grpc_addr.port());
     let scheme = if internode_tls.is_some() { "https" } else { "http" };
     let endpoint = format!("{scheme}://{}:{internal_port}", config.internal_host_name);
@@ -338,13 +339,13 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         config.leaders,
     ));
     let clients = Arc::new(Clients::new(Arc::clone(&events), node.clone(), config.clients));
-    let commands = Arc::new(Commands::new(
+    let gateway = Gateway::new(
         Arc::clone(&events),
         &node.name,
         endpoint,
         internode_tls.clone(),
         config.commands,
-    ));
+    );
     let health = Arc::new(Health::new(Arc::clone(&events), Arc::clone(&leaders)));
     let (reporter, health_service) = tonic_health::server::health_reporter();
     // Until the first check, the node does not serve.
@@ -358,7 +359,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         &control,
         &leaders,
         &clients,
-        &commands,
+        &gateway,
         node.clone(),
         config.access.clone(),
         internode_tls,
@@ -381,7 +382,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         reclaim: config.reclaim,
         control,
         clients,
-        commands,
+        gateway,
         leaders,
         keys: config.access.keys(),
     };

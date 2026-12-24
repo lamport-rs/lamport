@@ -13,9 +13,8 @@ It serves:
 - event processor administration
 
 > [!IMPORTANT]
-> Queries reach handlers connected to the same node only, so in a cluster your application still
-> handles them itself. Commands reach handlers on every node. Commands are tried with Axon Framework
-> 5.0.5 on one node, queries with the Java connector's own tests and not yet with the framework.
+> Commands are tried with Axon Framework 5.0.5 on one node, queries with the Java connector's own
+> tests and not yet with the framework. Neither is tried with an application on a cluster yet.
 
 Lamport can run as a cluster of nodes that share one PostgreSQL database. Clustering is
 experimental.
@@ -74,9 +73,7 @@ top of [`main.rs`](crates/lamport-server/src/main.rs).
 ### Connecting an Axon Framework application
 
 Tried with Axon Framework 5.0.5 and its `axon-server-connector` module. That module sends commands
-and queries through the server unless told otherwise. One node of Lamport passes both on to their
-handlers. In a cluster a query reaches only the handlers connected to the node it was sent to, so
-keep queries in your application there by turning a default off:
+and queries through the server unless told otherwise, and Lamport passes both on to their handlers:
 
 ```java
 var server = new AxonServerConfiguration();
@@ -84,19 +81,21 @@ server.setServers("localhost:8124");
 
 EventSourcingConfigurer.create()
     .componentRegistry(registry -> registry
-        .registerComponent(AxonServerConfiguration.class, config -> server)
-        .disableEnhancer("org.axonframework.messaging.queryhandling.distributed.DistributedQueryBusConfigurationEnhancer"));
+        .registerComponent(AxonServerConfiguration.class, config -> server));
 ```
 
-### Commands in a cluster
+### Commands and queries in a cluster
 
-A command reaches its handler whichever nodes the sender and the handler are connected to. Every
-node picks the same handler for a routing key.
+A command or a query reaches its handlers whichever nodes they and the sender are connected to.
+Every node picks the same handler for a routing key.
 
 - **New handler**: known to the other nodes a moment after it subscribed
-- **Handler's node dies**: the commands it had are answered with `AXONIQ-4001` within about 10
-  seconds. So are new ones for its handlers, until the other nodes forget them, about 15 seconds
-  after the node died. Send such a command again: if its events were stored, nothing runs twice
+- **Handler's node dies**: the commands and queries it had are answered with `AXONIQ-4001` within
+  about 10 seconds. So are new ones for its handlers, until the other nodes forget them, about 15
+  seconds after the node died. Send such a command again: if its events were stored, nothing runs
+  twice
+- **Subscription query**: goes on with the handlers that are left. Its sender is not told that a
+  handler or its node is gone
 - **Ports**: nodes reach each other at `LAMPORT_INTERNAL_HOST_NAME` and `LAMPORT_INTERNAL_GRPC_PORT`
 
 ### Commands sent twice
@@ -154,8 +153,8 @@ handler how much time is left, and the sender decides how long to wait.
 - **Upgrades**: none before the first beta
 - **Commands**: passed from node to node in memory. Answers are kept in the database, which every
   node reads
-- **Queries**: one node only, where sender and handler are both connected. A subscription query
-  does not reach handlers that subscribe after it
+- **Queries**: passed from node to node in memory. A subscription query does not reach handlers
+  that subscribe after it
 - **Event scheduling**: not supported
 - **Contexts**: DCB only
 - **Access**: open to anyone who can reach the ports, until you configure tokens and TLS

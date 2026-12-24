@@ -35,6 +35,7 @@ use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use lamport_gateway::proto::command_handlers_server::SERVICE_NAME as COMMAND_HANDLERS;
+use lamport_gateway::proto::query_handlers_server::SERVICE_NAME as QUERY_HANDLERS;
 use lamport_security::audit::Entry;
 pub(crate) use lamport_security::authentication::Authentication as Access;
 use lamport_security::authentication::Identified;
@@ -142,8 +143,10 @@ pub(crate) fn grpc_need(service: &str, method: &str) -> Need {
         | (DCB_SNAPSHOT_STORE, "List" | "GetLast")
         | (SNAPSHOTTED_DCB_EVENT_STORE, "Source")
         | (PERSISTENT_STREAMS, "OpenStream" | "ListStreams")
-        // Asking a query changes nothing.
+        // Asking a query changes nothing. Another node sends on a client's query, with the
+        // client's token.
         | (QUERIES, "Query" | "Subscription")
+        | (QUERY_HANDLERS, "HandleQuery" | "HandleSubscription")
         | (PROCESSOR_ADMIN, "GetAllEventProcessors" | "GetEventProcessorsByComponent" | "GetBalancingStrategies") => {
             READ
         }
@@ -345,7 +348,7 @@ mod tests {
 
     use super::{
         CHANGE, CLUSTER_ADMIN, CLUSTER_READ, COMMAND_HANDLERS, COMMANDS, EVENT_STORE, HttpNeed, PERSISTENT_STREAMS,
-        PLATFORM, PROCESSOR_ADMIN, QUERIES, READ, Target, WRITE, grpc_need, http_need, percent_decoded,
+        PLATFORM, PROCESSOR_ADMIN, QUERIES, QUERY_HANDLERS, READ, Target, WRITE, grpc_need, http_need, percent_decoded,
     };
     use crate::proto::grpc::event::dcb::dcb_event_store_server::SERVICE_NAME as DCB_EVENT_STORE;
 
@@ -359,6 +362,8 @@ mod tests {
         assert_eq!(grpc_need(COMMANDS, "Dispatch"), WRITE);
         assert_eq!(grpc_need(COMMANDS, "OpenStream"), WRITE);
         assert_eq!(grpc_need(QUERIES, "Query"), READ);
+        assert_eq!(grpc_need(QUERY_HANDLERS, "HandleQuery"), READ);
+        assert_eq!(grpc_need(QUERY_HANDLERS, "HandleSubscription"), READ);
         assert_eq!(grpc_need(QUERIES, "Subscription"), READ);
         assert_eq!(grpc_need(QUERIES, "OpenStream"), WRITE);
         assert_eq!(grpc_need(COMMAND_HANDLERS, "HandleCommand"), WRITE);

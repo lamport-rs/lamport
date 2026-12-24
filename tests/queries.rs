@@ -1,7 +1,8 @@
-//! Queries on one node: handlers subscribe on a stream and say how many queries they take,
+//! Queries: handlers subscribe on a stream and say how many queries they take,
 //! and a query reaches one handler of each application that handles its name and is
 //! answered through the server. Every test asserts what Axon Server answers, as the probe's
 //! `queries` scenario recorded it; run them against Axon Server with `LAMPORT_TEST_SERVER`.
+//! The tests under "Queries between nodes" hold several nodes of Lamport to the same.
 //!
 //! The connector's query tests run unchanged in the connector harness.
 
@@ -9,7 +10,7 @@ use lamport_tests as common;
 
 use std::time::Duration;
 
-use common::{ContextChannel, QUIET, Subscription, Target, subscribe};
+use common::{ContextChannel, Fixture, Proxy, QUIET, Subscription, Target, subscribe};
 use lamport_frontend::proto::grpc::meta_data_value::Data;
 use lamport_frontend::proto::grpc::query::query_provider_inbound::Request as Inbound;
 use lamport_frontend::proto::grpc::query::query_provider_outbound::Request as Outbound;
@@ -23,6 +24,7 @@ use lamport_frontend::proto::grpc::query::{
 use lamport_frontend::proto::grpc::{
     ErrorMessage, FlowControl, InstructionAck, MetaDataValue, ProcessingInstruction, ProcessingKey, SerializedObject,
 };
+use lamport_server::Access;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
@@ -989,4 +991,317 @@ async fn a_subscription_query_that_ends_is_ended_at_its_handlers_and_passes_noth
     drop(subscriber);
     let said = handler.said().await;
     assert_eq!(ended(&said), Some("s-2"), "{said:?}");
+}
+
+// ---- Queries between nodes ----------------------------------------------------------------
+//
+// A query reaches its handlers whichever nodes they and its sender are connected to, and
+// everything the tests above assert holds between nodes as well. The other nodes hear of a
+// subscription a moment after it was acknowledged.
+
+/// How long the nodes may take to notice that one of them died: its registration goes
+/// stale after 10 seconds, and the others look every 5.
+const DEATH_NOTICED: Duration = Duration::from_secs(25);
+
+/// How long a handler is given to be sent a query it may not be asked.
+const MOMENT: Duration = Duration::from_millis(100);
+
+/// Starts `servers` nodes that share a database, and returns a channel to each, unless the
+/// engine serves one node only.
+async fn nodes(prefix: &str, servers: usize) -> Option<(Fixture, Vec<ContextChannel>)> {
+    if common::embedded() {
+        return None;
+    }
+    let mut fixture = Fixture::start_as(prefix, Access::open()).await;
+    for _ in 1..servers {
+        fixture.add_server().await;
+    }
+    fixture.context("default").await;
+    let mut channels = Vec::new();
+    for server in 0..servers {
+        channels.push(fixture.channel_to(server, "default").await);
+    }
+    Some((fixture, channels))
+}
+
+/// Has the node of `sending` ask each of `handlers` at least one query named `name`, so
+/// that it is known to have heard of them all, and reads what they were sent for it.
+async fn introduce(sending: &ContextChannel, name: &str, handlers: &mut [&mut Handler]) {
+    let mut unknown: std::collections::BTreeSet<String> =
+        handlers.iter().map(|handler| handler.client.clone()).collect();
+    for attempt in 0..100 {
+        let _responses = ask(sending, query(&format!("introduction-{attempt}"), name));
+        for handler in &mut *handlers {
+            while let Some(message) = handler.inbound.next_within(MOMENT).await {
+                if let Some(Inbound::Query(query)) = message.request {
+                    handler.answer(&query).await;
+                    unknown.remove(&handler.client);
+                }
+            }
+        }
+        if unknown.is_empty() {
+            for handler in &mut *handlers {
+                while handler.inbound.next_within(MOMENT).await.is_some() {}
+            }
+            return;
+        }
+    }
+    panic!("the node has not heard of {unknown:?}");
+}
+
+#[tokio::test]
+async fn a_query_reaches_one_handler_of_each_application_whatever_its_node() {
+    let Some((_fixture, channels)) = nodes("scattered", 3).await else {
+        return;
+    };
+    let name = "queries.scattered";
+    let mut first = Handler::of(&channels[0], "handler-a1", "app-a", name).await;
+    let mut second = Handler::of(&channels[1], "handler-a2", "app-a", name).await;
+    let mut other = Handler::of(&channels[1], "handler-b1", "app-b", name).await;
+    introduce(&channels[2], name, &mut [&mut first, &mut second, &mut other]).await;
+
+    let mut asked = std::collections::BTreeSet::new();
+    for attempt in 0..4 {
+        let sent = asking_for(&format!("q-{attempt}"), name, -1);
+        let mut responses = ask(&channels[2], sent.clone());
+        let received = other.query().await;
+        assert_eq!(received.payload, sent.payload);
+        let Some(Data::NumberValue(left)) = carried(&received, ProcessingKey::Timeout) else {
+            panic!("no time left in {received:?}");
+        };
+        assert!((4_000..=5_000).contains(&left), "{left}");
+        other.answer(&received).await;
+        // The instances of an application take turns, on whatever node each is.
+        let instance = if let Ok(query) = tokio::time::timeout(QUIET, first.query()).await {
+            first.answer(&query).await;
+            assert_eq!(second.query_soon().await, None);
+            "handler-a1 (1)"
+        } else {
+            let query = second.query().await;
+            second.answer(&query).await;
+            "handler-a2 (1)"
+        };
+        asked.insert(instance);
+        let mut answers = responses_of(&mut responses).await;
+        answers.sort();
+        assert_eq!(answers, [instance, "handler-b1 (1)"]);
+    }
+    assert_eq!(asked.len(), 2, "both instances take turns: {asked:?}");
+}
+
+#[tokio::test]
+async fn a_handler_on_another_node_is_allowed_more_responses_only_as_the_sender_takes_them() {
+    let Some((_fixture, channels)) = nodes("streamed", 2).await else {
+        return;
+    };
+    let name = "queries.long";
+    let mut handler = Handler::of(&channels[0], "handler-1", "app", name).await;
+    introduce(&channels[1], name, &mut [&mut handler]).await;
+
+    let mut responses = ask(&channels[1], query("q-1", name));
+    let received = handler.query().await;
+    let mut allowed = 0;
+    for number in 1..=100 {
+        while allowed == 0 {
+            allowed += handler.allowed("q-1").await;
+        }
+        handler.respond(&received, number).await;
+        allowed -= 1;
+    }
+    handler.complete(&received).await;
+
+    let expected: Vec<String> = (1..=100).map(|number| format!("handler-1 ({number})")).collect();
+    assert_eq!(responses_of(&mut responses).await, expected);
+    handler.cancelled("q-1").await;
+}
+
+#[tokio::test]
+async fn a_handler_on_another_node_is_told_when_the_sender_of_a_query_no_longer_waits() {
+    let Some((_fixture, channels)) = nodes("cancelled", 2).await else {
+        return;
+    };
+    let name = "queries.left";
+    let mut handler = Handler::of(&channels[0], "handler-1", "app", name).await;
+    introduce(&channels[1], name, &mut [&mut handler]).await;
+
+    let abandoned = ask(&channels[1], query("q-1", name));
+    assert_eq!(handler.query().await.message_identifier, "q-1");
+    drop(abandoned);
+    handler.cancelled("q-1").await;
+
+    // One that still waited for a permit is not sent.
+    let mut idle = Handler::connect(channels[0].clone(), "handler-2", "app");
+    idle.subscribe("queries.idle").await;
+    idle.permit(1).await;
+    introduce(&channels[1], "queries.idle", &mut [&mut idle]).await;
+    let abandoned = ask(&channels[1], query("q-2", "queries.idle"));
+    tokio::time::sleep(SETTLE).await;
+    drop(abandoned);
+    tokio::time::sleep(SETTLE).await;
+    let _waiting = ask(&channels[1], query("q-3", "queries.idle"));
+    idle.permit(1).await;
+    assert_eq!(idle.query().await.message_identifier, "q-3");
+}
+
+#[tokio::test]
+async fn an_error_from_another_node_is_kept_back_and_dropped_when_an_application_answers_after_it() {
+    let Some((_fixture, channels)) = nodes("errors", 3).await else {
+        return;
+    };
+    let name = "queries.mixed";
+    let mut failing = Handler::of(&channels[0], "handler-a1", "app-a", name).await;
+    let mut other = Handler::of(&channels[1], "handler-b1", "app-b", name).await;
+    introduce(&channels[2], name, &mut [&mut failing, &mut other]).await;
+
+    // The error comes first, though its handler completes the query last.
+    let mut responses = ask(&channels[2], asking_for("q-1", name, -1));
+    let refused = failing.query().await;
+    failing.refuse(&refused).await;
+    tokio::time::sleep(SETTLE).await;
+    let received = other.query().await;
+    other.answer(&received).await;
+    assert_eq!(responses.next().await, other.response(&received, 1));
+    failing.complete(&refused).await;
+    assert_ended(&mut responses).await;
+
+    // Followed by no answer it is passed on last, unchanged.
+    let mut responses = ask(&channels[2], asking_for("q-2", name, -1));
+    let received = other.query().await;
+    other.answer(&received).await;
+    assert_eq!(responses.next().await, other.response(&received, 1));
+    let refused = failing.query().await;
+    failing.refuse(&refused).await;
+    failing.complete(&refused).await;
+    assert_eq!(responses.next().await, failing.refusal(&refused));
+    assert_ended(&mut responses).await;
+}
+
+#[tokio::test]
+async fn a_query_whose_handler_leaves_another_node_is_answered_with_an_error_that_names_it() {
+    let Some((_fixture, channels)) = nodes("leaving", 2).await else {
+        return;
+    };
+    let name = "queries.leaving";
+    let mut handler = Handler::of(&channels[0], "handler-1", "app", name).await;
+    introduce(&channels[1], name, &mut [&mut handler]).await;
+
+    let mut responses = ask(&channels[1], query("q-1", name));
+    let received = handler.query().await;
+    handler.respond(&received, 1).await;
+    assert_eq!(responses.next().await, handler.response(&received, 1));
+    handler.hang_up();
+
+    let lost = responses.next().await;
+    assert_eq!(lost.error_code, HANDLER_LOST, "{lost:?}");
+    assert!(lost.error_message.expect("a message").message.contains("handler-1"));
+    assert_ended(&mut responses).await;
+    // The other node hears that nobody is left.
+    tokio::time::timeout(common::EVENTUALLY, async {
+        while ask(&channels[1], query("q-2", name)).next().await.error_code != NO_HANDLER {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the node hears that the handler left");
+}
+
+#[tokio::test]
+async fn a_query_whose_handlers_node_dies_is_answered_with_an_error() {
+    let Some((mut fixture, channels)) = nodes("dying", 1).await else {
+        return;
+    };
+    let relay = Proxy::unbound().await;
+    let node = fixture
+        .add_server_with(Fixture::leader_settings(), Some(relay.port()))
+        .await;
+    relay.forward_to(&fixture.grpc(node));
+    let name = "queries.dying";
+    let mut handler = Handler::of(&fixture.channel_to(node, "default").await, "handler-1", "app", name).await;
+    introduce(&channels[0], name, &mut [&mut handler]).await;
+    let mut responses = ask(&channels[0], query("q-1", name));
+    handler.query().await;
+
+    // As a host that loses power: nothing is closed, and nothing is heard from it again.
+    relay.stall();
+    fixture.crash(node);
+
+    let lost = responses.next_within(DEATH_NOTICED).await.expect("an answer");
+    assert_eq!(lost.error_code, HANDLER_LOST, "{lost:?}");
+    assert!(lost.error_message.expect("a message").message.contains("handler-1"));
+    assert_ended(&mut responses).await;
+}
+
+#[tokio::test]
+async fn a_subscription_query_is_told_to_the_handlers_on_every_node_and_passes_on_what_they_send() {
+    let Some((_fixture, channels)) = nodes("watched", 3).await else {
+        return;
+    };
+    let name = "queries.watched";
+    let mut first = Handler::of(&channels[0], "handler-a1", "app-a", name).await;
+    // Two handlers on one node, which name the subscription alike.
+    let mut second = Handler::of(&channels[1], "handler-a2", "app-a", name).await;
+    let mut other = Handler::of(&channels[1], "handler-b1", "app-b", name).await;
+    introduce(&channels[2], name, &mut [&mut first, &mut second, &mut other]).await;
+
+    let mut subscriber = Subscriber::subscribed(&channels[2], "s-1", name, 6).await;
+    for handler in [&mut first, &mut second, &mut other] {
+        let said = handler.said().await;
+        assert_eq!(said, Said::Subscribe(subscriber.subscription(0)));
+    }
+    for (number, handler) in [(1, &first), (2, &second), (3, &other)] {
+        handler.publish(handler.update("s-1", number)).await;
+        assert_eq!(subscriber.updates.next().await, handler.update("s-1", number));
+    }
+
+    // An initial result is asked of one handler of each application.
+    subscriber.ask_initial_result().await;
+    let mut asked = 0;
+    for handler in [&mut first, &mut second, &mut other] {
+        if let Some(said) = handler.said_soon().await {
+            #[expect(deprecated, reason = "clients still ask for an initial result this way")]
+            let expected = Said::GetInitialResult(subscriber.subscription(0));
+            assert_eq!(said, expected);
+            handler.publish(handler.update("s-1", 4)).await;
+            assert_eq!(subscriber.updates.next().await, handler.update("s-1", 4));
+            asked += 1;
+        }
+    }
+    assert_eq!(asked, 2, "one instance of app-a, and app-b");
+
+    // A handler that leaves is not the subscriber's concern, and the others go on.
+    second.hang_up();
+    other.publish(other.update("s-1", 5)).await;
+    assert_eq!(subscriber.updates.next().await, other.update("s-1", 5));
+    // That was the last permit.
+    first.publish(first.update("s-1", 6)).await;
+    let failure = subscriber.updates.ended().await.expect("a failure");
+    assert_eq!(failure.code(), Code::Cancelled, "{failure:?}");
+    for handler in [&mut first, &mut other] {
+        assert_eq!(ended(&handler.said().await), Some("s-1"));
+    }
+}
+
+#[tokio::test]
+async fn a_subscription_query_that_ends_is_ended_at_its_handlers_on_other_nodes() {
+    let Some((_fixture, channels)) = nodes("ending", 2).await else {
+        return;
+    };
+    let name = "queries.ending";
+    let mut handler = Handler::of(&channels[0], "handler-1", "app", name).await;
+    introduce(&channels[1], name, &mut [&mut handler]).await;
+
+    // Ended by its subscriber, the stream stays open and silent.
+    let mut subscriber = Subscriber::subscribed(&channels[1], "s-1", name, 10).await;
+    assert_eq!(begun(&handler.said().await), Some("s-1"));
+    subscriber.unsubscribe().await;
+    assert_eq!(ended(&handler.said().await), Some("s-1"));
+    handler.publish(handler.update("s-1", 1)).await;
+    subscriber.updates.assert_quiet().await;
+    assert_eq!(ended(&handler.said().await), Some("s-1"));
+
+    // A subscriber that hangs up ends it as well.
+    let subscriber = Subscriber::subscribed(&channels[1], "s-2", name, 10).await;
+    assert_eq!(begun(&handler.said().await), Some("s-2"));
+    drop(subscriber);
+    assert_eq!(ended(&handler.said().await), Some("s-2"));
 }

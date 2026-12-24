@@ -96,6 +96,9 @@ subscription queries. The tests pass against Axon Server too:
 LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 cargo test -p lamport-tests --test queries
 ```
 
+The tests under "Queries between nodes" start Lamport nodes of their own whatever server is named,
+and return at once on Turso, which serves one node.
+
 Where the order of two messages decides the outcome (an error before or after another handler's
 answer), a test waits between them, because Axon Server passes messages of two streams on in
 either order.
