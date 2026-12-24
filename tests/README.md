@@ -86,6 +86,13 @@ The connector's `CommandChannelIntegrationTest` is not rewritten here scenario f
 of it tests how the connector itself reconnects. It runs unchanged in the connector harness, and
 the tests here name the scenarios a server takes part in.
 
+`durable_commands.rs` holds what Lamport does in a context that accepts commands, which Axon Server
+has nothing like: it always starts Lamport nodes of its own. The tests of a node that died wait up to
+25 seconds for the others to notice.
+
+What the test files of commands share, a handler and a sender as a test drives them, is in
+`support/commands.rs`.
+
 ## Queries
 
 `queries.rs` holds the query bus to what Axon Server answers, case by case, as the probe's

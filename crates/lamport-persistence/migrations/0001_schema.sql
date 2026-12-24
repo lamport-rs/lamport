@@ -164,8 +164,13 @@ CREATE INDEX commands_written_at ON commands (written_at);
 -- command that nobody living has when a client sends it there, or when it holds a handler
 -- for it.
 --
+-- Each time a node takes a command the row gets a new hold, a number of the sequence. The
+-- node names it in everything it does to the row from then on, so that what a holder
+-- before it still does changes nothing.
+--
 -- Keyed as "commands" is, and logged for the same reason. What a deleted context leaves
--- here is found by nobody, and is removed once past its deadline.
+-- here is found by nobody, and is removed with what the context stored.
+CREATE SEQUENCE accepted_command_holds;
 CREATE TABLE accepted_commands (
     context_id  bigint      NOT NULL,
     id          text        NOT NULL,
@@ -173,11 +178,14 @@ CREATE TABLE accepted_commands (
     -- The command, in the form of the protocol that accepted it.
     body        bytea       NOT NULL,
     node        text,
+    hold        bigint      NOT NULL,
     accepted_at timestamptz NOT NULL DEFAULT now(),
     deadline_at timestamptz NOT NULL,
     PRIMARY KEY (context_id, id)
 );
 CREATE INDEX accepted_commands_deadline_at ON accepted_commands (deadline_at);
+-- What a node claims: the commands of the names its handlers subscribe to, oldest first.
+CREATE INDEX accepted_commands_name ON accepted_commands (context_id, name, accepted_at);
 
 -- ---- The cluster ------------------------------------------------------------------------
 

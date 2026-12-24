@@ -100,13 +100,26 @@ pub struct CommandLookup {
 pub enum Accepted {
     /// The node has the command, and is the one to see it through.
     Here {
+        /// The number of this hold on the command: see [`AcceptedCommand::hold`].
+        hold: i64,
         /// The time left until the command's deadline.
         remaining: Duration,
     },
     /// Another node that lives has it.
     Elsewhere,
-    /// It was handled before, and this is what is recorded of it.
+}
+
+/// What the holder of an accepted command finds of it, before it gives the command to a
+/// handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcceptedState {
+    /// The hold stands, and nothing is recorded of the command.
+    Held,
+    /// The command was handled, and this is what is recorded of it.
     Recorded(CommandRecord),
+    /// The hold stands no longer, and nothing is recorded of the command: it ended, it was
+    /// given back, another took it, or its context is gone.
+    Gone,
 }
 
 /// A command that was accepted by a node that is gone, claimed by another.
@@ -120,6 +133,10 @@ pub struct AcceptedCommand {
     pub name: String,
     /// The command, in the form of the protocol that accepted it.
     pub body: Vec<u8>,
+    /// The number of this hold on the command. A command gets a new one each time a node
+    /// accepts or claims it, and whoever has it names it when it asks for the command's
+    /// state, gives it back, or ends it: what an earlier holder still does changes nothing.
+    pub hold: i64,
     /// The time left until its deadline.
     pub remaining: Duration,
 }
@@ -201,6 +218,9 @@ pub struct ContextSummary {
     pub events: i64,
     /// Number of snapshots stored.
     pub snapshots: i64,
+    /// How long an accepted command of the context is given to handlers; none if it
+    /// accepts none.
+    pub command_deadline: Option<Duration>,
 }
 
 /// A stored body together with its position.
@@ -1372,7 +1392,8 @@ impl Store {
     }
 
     /// Removes at most `rows` of the command records that are older than `age`, oldest
-    /// first, and returns how many it removed.
+    /// first, and returns how many it removed. The record of a command that is still
+    /// accepted stays: it is what keeps the command from being handled again.
     ///
     /// # Errors
     ///
@@ -1393,10 +1414,11 @@ impl Store {
     }
 
     /// Accepts the command `id` of `context`, a command named `name`, for `node`: it is
-    /// stored until it ends, and `node` is the one to see it through.
+    /// stored until it ends, and `node` is the one to see it through, under a new hold.
     ///
     /// A command another node has is taken over if that node gave it back or is gone, with
-    /// the deadline it had. A command that is recorded is not accepted.
+    /// the deadline it had. Whether the command was handled before is not looked at: see
+    /// [`Store::accepted_command`].
     ///
     /// # Errors
     ///
@@ -1415,34 +1437,46 @@ impl Store {
             .engine
             .accept_command(node, context, id, name, body, deadline)
             .await?;
-        let Some(remaining) = accepted else {
-            return Ok(Accepted::Elsewhere);
-        };
-        // Looked up once the command is this node's: before, whoever had it could still
-        // have recorded its answer.
-        if let Some(record) = self.engine.command(context, id).await?.record {
-            self.engine.finish_command(node, context, id, name, None).await?;
-            return Ok(Accepted::Recorded(record));
-        }
-        Ok(Accepted::Here { remaining })
+        Ok(
+            accepted.map_or(Accepted::Elsewhere, |(hold, remaining)| Accepted::Here {
+                hold,
+                remaining,
+            }),
+        )
     }
 
-    /// Ends the accepted command `id` of `context`. With an `answer`, the answer is
-    /// recorded as [`Store::record_command`] does, and the command ends whichever node has
-    /// it; without one it ends if `node` has it, and may be accepted anew.
+    /// Returns what the holder under `hold` finds of the command `id` of `context`: what is
+    /// recorded of it, or else whether the hold stands.
+    ///
+    /// A node asks before it gives the command to a handler, and only after it accepted or
+    /// claimed the command: whoever had it before may have recorded it until then.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn finish_command(
-        &self,
-        node: &str,
-        context: &str,
-        id: &str,
-        name: &str,
-        answer: Option<&[u8]>,
-    ) -> Result<()> {
-        self.engine.finish_command(node, context, id, name, answer).await
+    pub async fn accepted_command(&self, context: &str, id: &str, hold: i64) -> Result<AcceptedState> {
+        self.engine.accepted_command(context, id, hold).await
+    }
+
+    /// Records `answer` as what the accepted command `id` of `context`, a command named
+    /// `name`, was answered with, as [`Store::record_command`] does, and ends the command,
+    /// whoever has it. Both or neither: the command is never neither accepted nor recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn finish_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<()> {
+        self.engine.finish_command(context, id, name, answer).await
+    }
+
+    /// Ends the accepted command `id` of `context` without a record, if `hold` stands or
+    /// was given back and not taken since. The command may be accepted anew.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn end_command(&self, context: &str, id: &str, hold: i64) -> Result<()> {
+        self.engine.end_command(context, id, hold).await
     }
 
     /// Gives back every accepted command `node` has, for another node to claim.
@@ -1454,9 +1488,18 @@ impl Store {
         self.engine.release_commands(node).await
     }
 
+    /// Gives back the accepted command `id` of `context` if `hold` stands.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn release_command(&self, context: &str, id: &str, hold: i64) -> Result<()> {
+        self.engine.release_command(context, id, hold).await
+    }
+
     /// Gives `node` at most `limit` of the accepted commands that no living node has, are
     /// not past their deadline, and are for one of `handlers`, each a context and the name
-    /// of a command. Oldest first.
+    /// of a command, each under a new hold. Oldest first.
     ///
     /// # Errors
     ///
@@ -1470,8 +1513,9 @@ impl Store {
         self.engine.claim_commands(node, handlers, limit).await
     }
 
-    /// Removes at most `rows` of the accepted commands that are past their deadline, and
-    /// returns how many it removed.
+    /// Removes at most `rows` of the accepted commands that are past their deadline and that
+    /// no living node has, and returns how many it removed. What a living node has is its
+    /// own to end: a handler may still be at it.
     ///
     /// # Errors
     ///

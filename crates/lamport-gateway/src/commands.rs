@@ -73,6 +73,8 @@ pub struct Commands<C, R> {
     instance: String,
     /// Changes with every subscription that begins, ends, or changes.
     subscriptions: watch::Sender<()>,
+    /// Changes with those, and with the handlers known on other nodes.
+    handlers: watch::Sender<()>,
 }
 
 /// The subscription of a handler connected to a node, as other nodes are told of it.
@@ -246,6 +248,15 @@ enum Chosen<'a> {
     There(&'a Elsewhere),
 }
 
+/// The handlers a command is dispatched among.
+#[derive(Clone, Copy)]
+enum Among {
+    /// Those of every node.
+    All,
+    /// Those connected to this bus.
+    Here,
+}
+
 impl Chosen<'_> {
     /// The name of the handler's connection, on any node.
     fn connection(&self, instance: &str) -> String {
@@ -269,8 +280,9 @@ pub(crate) fn connection_named(instance: &str, name: &str) -> Option<u64> {
 
 impl<C, R> State<C, R> {
     /// Picks the handler of a command by its key, among the subscribers to its name on
-    /// every node. Nodes that know the same handlers pick the same one.
-    fn choose(&self, instance: &str, context: &str, name: &str, key: &str) -> Option<Chosen<'_>> {
+    /// every node, or on this one if `among` says so. Nodes that know the same handlers
+    /// pick the same one.
+    fn choose(&self, instance: &str, among: Among, context: &str, name: &str, key: &str) -> Option<Chosen<'_>> {
         fn named<'a, S>(all: &'a HashMap<String, HashMap<String, Vec<S>>>, context: &str, name: &str) -> &'a [S] {
             all.get(context)
                 .and_then(|names| names.get(name))
@@ -283,7 +295,11 @@ impl<C, R> State<C, R> {
                 Chosen::Here(subscriber.connection),
             ))
         });
-        let there = named(&self.elsewhere, context, name).iter().map(|handler| {
+        let elsewhere = match among {
+            Among::All => named(&self.elsewhere, context, name),
+            Among::Here => &[],
+        };
+        let there = elsewhere.iter().map(|handler| {
             let Subscription { client, load, .. } = &handler.subscription;
             (score(key, client, *load), Chosen::There(handler))
         });
@@ -341,6 +357,7 @@ impl<C, R> Commands<C, R> {
             }),
             instance: Uuid::new_v4().to_string(),
             subscriptions: watch::Sender::new(()),
+            handlers: watch::Sender::new(()),
         }
     }
 
@@ -394,7 +411,7 @@ impl<C, R> Commands<C, R> {
         F: Future<Output = Outcome<R>>,
     {
         let (reply, outcome) = oneshot::channel();
-        match self.enqueue(context, command, reply) {
+        match self.enqueue(Among::All, context, command, reply) {
             Ok(None) => outcome.await.unwrap_or(Outcome::HandlerLost { client: String::new() }),
             Ok(Some((handler, command))) => send(handler, command).await,
             Err(refused) => refused,
@@ -457,6 +474,19 @@ impl<C, R> Commands<C, R> {
         self.subscriptions.subscribe()
     }
 
+    /// Returns a receiver that hears of every change to the handlers a command is
+    /// dispatched among: those connected here, and those known on other nodes.
+    #[must_use]
+    pub fn handler_changes(&self) -> watch::Receiver<()> {
+        self.handlers.subscribe()
+    }
+
+    /// Tells of a change to the subscriptions of this bus.
+    fn changed(&self) {
+        self.subscriptions.send_replace(());
+        self.handlers.send_replace(());
+    }
+
     /// Makes `handlers` the handlers this bus knows on other nodes.
     pub fn know(&self, handlers: Vec<Elsewhere>) {
         let mut elsewhere: HashMap<String, HashMap<String, Vec<Elsewhere>>> = HashMap::new();
@@ -469,13 +499,48 @@ impl<C, R> Commands<C, R> {
                 .or_default()
                 .push(handler);
         }
-        self.state().elsewhere = elsewhere;
+        let mut state = self.state();
+        if state.elsewhere != elsewhere {
+            state.elsewhere = elsewhere;
+            self.handlers.send_replace(());
+        }
+    }
+
+    /// Gives `command` to a handler of its name in `context` that is connected to this bus
+    /// and returns what became of it, as [`Commands::dispatch`] does; handlers known on
+    /// other nodes are not considered.
+    pub async fn dispatch_here(&self, context: &str, command: Command<C>) -> Outcome<R> {
+        let (reply, outcome) = oneshot::channel();
+        match self.enqueue(Among::Here, context, command, reply) {
+            Ok(None) => outcome.await.unwrap_or(Outcome::HandlerLost { client: String::new() }),
+            Ok(Some(_)) => Outcome::NoHandler,
+            Err(refused) => refused,
+        }
+    }
+
+    /// Returns whether a command named `name` has a handler in `context`: one connected to
+    /// this bus, or one known on another node.
+    #[must_use]
+    pub fn handles(&self, context: &str, name: &str) -> bool {
+        self.state()
+            .choose(&self.instance, Among::All, context, name, "")
+            .is_some()
+    }
+
+    /// Returns whether a command named `name` has a handler in `context` that is connected
+    /// to this bus.
+    #[must_use]
+    pub fn handles_here(&self, context: &str, name: &str) -> bool {
+        self.state()
+            .choose(&self.instance, Among::Here, context, name, "")
+            .is_some()
     }
 
     /// Returns the handler to send `command` to if it is on another node, with the command.
     /// Otherwise has the command wait for its handler, whose outcome `reply` gets.
     fn enqueue(
         &self,
+        among: Among,
         context: &str,
         command: Command<C>,
         reply: oneshot::Sender<Outcome<R>>,
@@ -491,7 +556,7 @@ impl<C, R> Commands<C, R> {
                 &rotation
             }
         };
-        let connection = match state.choose(&self.instance, context, &command.name, key) {
+        let connection = match state.choose(&self.instance, among, context, &command.name, key) {
             None => return Err(Outcome::NoHandler),
             Some(Chosen::Here(connection)) => connection,
             Some(Chosen::There(handler)) => {
@@ -531,7 +596,7 @@ impl<C, R> Handler<C, R> {
             && handler.client != client
         {
             client.clone_into(&mut handler.client);
-            self.bus.subscriptions.send_replace(());
+            self.bus.changed();
         }
     }
 
@@ -565,7 +630,7 @@ impl<C, R> Handler<C, R> {
                 load,
             }),
         }
-        self.bus.subscriptions.send_replace(());
+        self.bus.changed();
     }
 
     /// Ends the handler's subscription to the commands named `name`.
@@ -591,7 +656,7 @@ impl<C, R> Handler<C, R> {
         if names.is_empty() {
             subscribers.remove(&handler.context);
         }
-        self.bus.subscriptions.send_replace(());
+        self.bus.changed();
     }
 
     /// Lets the bus send the handler `permits` more commands.
@@ -643,7 +708,7 @@ impl<C, R> Drop for Handler<C, R> {
             }
         }
         drop(state);
-        self.bus.subscriptions.send_replace(());
+        self.bus.changed();
         let lost = || Outcome::HandlerLost {
             client: handler.client.clone(),
         };
@@ -713,6 +778,79 @@ mod tests {
     /// Polls a dispatch once, which is what gives the command to its handler.
     fn started<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
         future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// A handler of `name` in the context `context` on another node.
+    fn on_another_node(client: &str, name: &str) -> Elsewhere {
+        Elsewhere {
+            endpoint: "http://another:8124".to_owned(),
+            subscription: Subscription {
+                connection: format!("another-{client}"),
+                context: "context".to_owned(),
+                name: name.to_owned(),
+                client: client.to_owned(),
+                load: 1_000_000,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_for_this_node_goes_to_a_handler_connected_here_or_to_none() {
+        let bus = Arc::new(Bus::new());
+        // It would get every command that is dispatched among all handlers.
+        bus.know(vec![
+            on_another_node("there", "name"),
+            on_another_node("there", "other"),
+        ]);
+        let (handler, mut commands) = handler(&bus, "here", "name", 1);
+
+        let mut dispatched = pin!(bus.dispatch_here("context", command("c-1", "name")));
+        assert!(started(dispatched.as_mut()).is_pending());
+        assert_eq!(commands.recv().await, Some("body"));
+        handler.answer("c-1", "done");
+
+        assert_eq!(dispatched.await, Outcome::Answered("done"));
+        assert_eq!(
+            bus.dispatch_here("context", command("c-2", "other")).await,
+            Outcome::NoHandler
+        );
+    }
+
+    #[tokio::test]
+    async fn who_waits_for_a_handler_hears_of_one_on_any_node() {
+        let bus = Arc::new(Bus::new());
+        let mut changes = bus.handler_changes();
+        assert!(!changes.has_changed().unwrap());
+
+        bus.know(vec![on_another_node("there", "name")]);
+        assert!(changes.has_changed().unwrap(), "one on another node");
+        changes.mark_unchanged();
+        // Read again every so often, the same handlers are no news.
+        bus.know(vec![on_another_node("there", "name")]);
+        assert!(!changes.has_changed().unwrap(), "the same handlers");
+
+        let (_handler, _commands) = handler(&bus, "here", "name", 1);
+        assert!(changes.has_changed().unwrap(), "one connected here");
+    }
+
+    #[tokio::test]
+    async fn a_command_has_a_handler_where_one_subscribes_to_its_name_in_its_context() {
+        let bus = Arc::new(Bus::new());
+        assert!(!bus.handles("context", "name"));
+
+        bus.know(vec![on_another_node("there", "name")]);
+        assert!(bus.handles("context", "name"), "one on another node");
+        assert!(!bus.handles_here("context", "name"), "none connected here");
+
+        let (handler, _commands) = handler(&bus, "here", "name", 1);
+        assert!(bus.handles_here("context", "name"), "one connected here");
+        assert!(!bus.handles_here("context", "other"));
+        assert!(!bus.handles_here("elsewhere", "name"));
+        assert!(!bus.handles("elsewhere", "name"));
+
+        drop(handler);
+        assert!(!bus.handles_here("context", "name"), "it left");
+        assert!(bus.handles("context", "name"));
     }
 
     #[tokio::test]

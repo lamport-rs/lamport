@@ -20,6 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   same answer and is not handled again (`LAMPORT_COMMAND_RETENTION_MS`, 24 hours)
 - A command's events appended once: the append a handler makes records its command in the same
   statement, by the events' `causationId` or the request metadata `lamport-command-id`
+- Durable commands, turned on per context (`PUT /api/v1/contexts/{context}/commands`): stored before
+  they are handled, kept until a handler connects, given to another handler or node when one dies,
+  answered from their record when sent again
 - Query bus: queries to one handler per application, streamed responses with permits, subscription
   queries
 - Commands and queries across nodes: handlers reached whichever node they are connected to

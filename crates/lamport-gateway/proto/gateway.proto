@@ -21,6 +21,10 @@ message CommandCall {
   sint64 priority = 4;
   // The command, in the form of the protocol both its sender and its handler speak.
   bytes body = 5;
+  // The command is stored until it ends, where it was sent. The node that is called then
+  // records an answer that reports success before it returns it: the caller may be gone
+  // without this node knowing, and the answer with it.
+  bool accepted = 6;
 }
 
 // What became of a command.

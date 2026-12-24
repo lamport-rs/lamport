@@ -10,7 +10,7 @@ use sqlx::Row as _;
 use crate::cluster::NODE_TIMEOUT_SECONDS;
 use crate::engine::{Commands, as_millis, from_millis, from_seconds};
 use crate::postgres::Postgres;
-use crate::{AcceptedCommand, CommandLookup, CommandRecord, Error, Result};
+use crate::{AcceptedCommand, AcceptedState, CommandLookup, CommandRecord, Error, Result};
 
 #[async_trait]
 impl Commands for Postgres {
@@ -54,8 +54,9 @@ impl Commands for Postgres {
     async fn prune_commands(&self, age: Duration, rows: i64) -> Result<u64> {
         let removed = sqlx::query(
             "DELETE FROM commands WHERE (context_id, id) IN \
-             (SELECT context_id, id FROM commands WHERE written_at < now() - make_interval(secs => $1) \
-              ORDER BY written_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
+             (SELECT m.context_id, m.id FROM commands m WHERE m.written_at < now() - make_interval(secs => $1) \
+              AND NOT EXISTS (SELECT 1 FROM accepted_commands a WHERE a.context_id = m.context_id AND a.id = m.id) \
+              ORDER BY m.written_at LIMIT $2 FOR UPDATE SKIP LOCKED)",
         )
         .bind(age.as_secs_f64())
         .bind(rows)
@@ -81,18 +82,20 @@ impl Commands for Postgres {
         name: &str,
         body: &[u8],
         deadline: Duration,
-    ) -> Result<Option<Duration>> {
-        let accepted: Option<Option<f64>> = sqlx::query_scalar(
+    ) -> Result<Option<(i64, Duration)>> {
+        let row = sqlx::query(
             "WITH c AS (SELECT id FROM contexts WHERE name = $1), taken AS ( \
-               INSERT INTO accepted_commands AS a (context_id, id, name, body, node, deadline_at) \
-               SELECT c.id, $2, $3, $4, $5, now() + make_interval(secs => $6) FROM c \
-               ON CONFLICT (context_id, id) DO UPDATE SET node = EXCLUDED.node, deadline_at = \
+               INSERT INTO accepted_commands AS a (context_id, id, name, body, node, hold, deadline_at) \
+               SELECT c.id, $2, $3, $4, $5, nextval('accepted_command_holds'), now() + make_interval(secs => $6) \
+               FROM c \
+               ON CONFLICT (context_id, id) DO UPDATE SET node = EXCLUDED.node, hold = EXCLUDED.hold, deadline_at = \
                  CASE WHEN a.deadline_at > now() THEN a.deadline_at ELSE EXCLUDED.deadline_at END \
                WHERE a.node IS NULL OR a.node = EXCLUDED.node OR NOT EXISTS ( \
                  SELECT 1 FROM nodes n WHERE n.name = a.node AND n.seen_at > now() - make_interval(secs => $7)) \
-               RETURNING a.deadline_at \
+               RETURNING a.hold, a.deadline_at \
              ) \
-             SELECT extract(epoch FROM (SELECT deadline_at FROM taken) - now())::float8 FROM c",
+             SELECT (SELECT hold FROM taken), \
+               extract(epoch FROM (SELECT deadline_at FROM taken) - now())::float8 FROM c",
         )
         .bind(context)
         .bind(id)
@@ -102,31 +105,40 @@ impl Commands for Postgres {
         .bind(deadline.as_secs_f64())
         .bind(NODE_TIMEOUT_SECONDS)
         .fetch_optional(&self.pool)
-        .await?;
-        let remaining = accepted.ok_or_else(|| Error::UnknownContext(context.to_owned()))?;
-        Ok(remaining.map(from_seconds))
+        .await?
+        .ok_or_else(|| Error::UnknownContext(context.to_owned()))?;
+        let hold: Option<i64> = row.try_get(0)?;
+        let remaining: Option<f64> = row.try_get(1)?;
+        Ok(hold.zip(remaining.map(from_seconds)))
     }
 
-    async fn finish_command(
-        &self,
-        node: &str,
-        context: &str,
-        id: &str,
-        name: &str,
-        answer: Option<&[u8]>,
-    ) -> Result<()> {
-        let Some(answer) = answer else {
-            sqlx::query(
-                "DELETE FROM accepted_commands \
-                 WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND id = $2 AND node = $3",
-            )
-            .bind(context)
-            .bind(id)
-            .bind(node)
-            .execute(&self.pool)
-            .await?;
-            return Ok(());
+    async fn accepted_command(&self, context: &str, id: &str, hold: i64) -> Result<AcceptedState> {
+        let row = sqlx::query(
+            "SELECT m.id IS NOT NULL, m.answer, COALESCE(a.hold = $3 AND a.node IS NOT NULL, false) \
+             FROM contexts c LEFT JOIN commands m ON m.context_id = c.id AND m.id = $2 \
+             LEFT JOIN accepted_commands a ON a.context_id = c.id AND a.id = $2 WHERE c.name = $1",
+        )
+        .bind(context)
+        .bind(id)
+        .bind(hold)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(AcceptedState::Gone);
         };
+        if row.try_get(0)? {
+            let answer: Option<Vec<u8>> = row.try_get(1)?;
+            let record = answer.map_or(CommandRecord::Appended, CommandRecord::Answered);
+            return Ok(AcceptedState::Recorded(record));
+        }
+        Ok(if row.try_get(2)? {
+            AcceptedState::Held
+        } else {
+            AcceptedState::Gone
+        })
+    }
+
+    async fn finish_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<()> {
         // One statement, so that the command is never neither accepted nor recorded.
         sqlx::query(
             "WITH c AS (SELECT id FROM contexts WHERE name = $1), ended AS ( \
@@ -145,11 +157,37 @@ impl Commands for Postgres {
         Ok(())
     }
 
+    async fn end_command(&self, context: &str, id: &str, hold: i64) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM accepted_commands \
+             WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND id = $2 AND hold = $3",
+        )
+        .bind(context)
+        .bind(id)
+        .bind(hold)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn release_commands(&self, node: &str) -> Result<()> {
         sqlx::query("UPDATE accepted_commands SET node = NULL WHERE node = $1")
             .bind(node)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    async fn release_command(&self, context: &str, id: &str, hold: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE accepted_commands SET node = NULL \
+             WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND id = $2 AND hold = $3",
+        )
+        .bind(context)
+        .bind(id)
+        .bind(hold)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -168,11 +206,11 @@ impl Commands for Postgres {
                    SELECT 1 FROM nodes n WHERE n.name = a.node AND n.seen_at > now() - make_interval(secs => $5))) \
                ORDER BY a.accepted_at LIMIT $4 FOR UPDATE OF a SKIP LOCKED \
              ), claimed AS ( \
-               UPDATE accepted_commands a SET node = $1 FROM free f \
+               UPDATE accepted_commands a SET node = $1, hold = nextval('accepted_command_holds') FROM free f \
                WHERE a.context_id = f.context_id AND a.id = f.id \
-               RETURNING f.context, a.id, a.name, a.body, a.deadline_at, a.accepted_at \
+               RETURNING f.context, a.id, a.name, a.body, a.deadline_at, a.accepted_at, a.hold \
              ) \
-             SELECT context, id, name, body, extract(epoch FROM deadline_at - now())::float8 \
+             SELECT context, id, name, body, extract(epoch FROM deadline_at - now())::float8, hold \
              FROM claimed ORDER BY accepted_at",
         )
         .bind(node)
@@ -189,6 +227,7 @@ impl Commands for Postgres {
                     id: row.try_get(1)?,
                     name: row.try_get(2)?,
                     body: row.try_get(3)?,
+                    hold: row.try_get(5)?,
                     remaining: from_seconds(row.try_get(4)?),
                 })
             })
@@ -198,10 +237,13 @@ impl Commands for Postgres {
     async fn prune_accepted_commands(&self, rows: i64) -> Result<u64> {
         let removed = sqlx::query(
             "DELETE FROM accepted_commands WHERE (context_id, id) IN \
-             (SELECT context_id, id FROM accepted_commands WHERE deadline_at <= now() \
-              ORDER BY deadline_at LIMIT $1 FOR UPDATE SKIP LOCKED)",
+             (SELECT a.context_id, a.id FROM accepted_commands a WHERE a.deadline_at <= now() \
+              AND (a.node IS NULL OR NOT EXISTS ( \
+                SELECT 1 FROM nodes n WHERE n.name = a.node AND n.seen_at > now() - make_interval(secs => $2))) \
+              ORDER BY a.deadline_at LIMIT $1 FOR UPDATE SKIP LOCKED)",
         )
         .bind(rows)
+        .bind(NODE_TIMEOUT_SECONDS)
         .execute(&self.pool)
         .await?;
         Ok(removed.rows_affected())

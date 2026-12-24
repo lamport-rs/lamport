@@ -13,6 +13,7 @@
     reason = "a test fixture: it panics to fail the test, and its values are for tests to use"
 )]
 
+pub mod commands;
 pub mod identity;
 pub mod pki;
 
@@ -108,6 +109,8 @@ pub struct Fixture {
     /// How the web UI of the servers started from now on signs its users in.
     sso: Option<SsoSettings>,
     prefix: String,
+    /// The index of the server whose name the next one gets, if not its own.
+    named_after: Option<usize>,
     /// How the servers started from now on spread clients over the nodes.
     clients: ClientSettings,
     /// How the servers started from now on remember answered commands.
@@ -179,6 +182,7 @@ impl Fixture {
             http_client: reqwest::Client::new(),
             sso: None,
             prefix: prefix.to_owned(),
+            named_after: None,
             // Clients stay with the server a test connects them to, unless the test says
             // otherwise.
             clients: ClientSettings {
@@ -304,6 +308,14 @@ impl Fixture {
         self.add_server_with(Self::leader_settings(), None).await
     }
 
+    /// Starts another server under the name of `server`, which has ended, as a node that is
+    /// started again is, and returns its index.
+    pub async fn start_again(&mut self, server: usize) -> usize {
+        assert!(self.servers[server].is_none(), "the server has ended");
+        self.named_after = Some(server);
+        self.add_server().await
+    }
+
     /// Has the web UI of the servers started from now on sign its users in as `sso` says.
     pub fn sign_in_with(&mut self, sso: SsoSettings) {
         self.sso = Some(sso);
@@ -324,6 +336,8 @@ impl Fixture {
     /// test has put something between them.
     pub async fn add_server_with(&mut self, leaders: LeaderSettings, internal_grpc_port: Option<u16>) -> usize {
         let index = self.servers.len();
+        let named_after = self.named_after.take().unwrap_or(index);
+        let node_name = self.node(named_after);
         let database = if let Some(url) = &self.database_url {
             Database::Postgres {
                 url: url.clone(),
@@ -341,7 +355,7 @@ impl Fixture {
             grpc_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             http_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             metrics_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            node_name: format!("{}-{index}", self.prefix),
+            node_name,
             host_name: "localhost".to_owned(),
             internal_host_name: "localhost".to_owned(),
             internal_grpc_port,

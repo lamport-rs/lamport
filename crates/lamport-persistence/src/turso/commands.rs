@@ -9,7 +9,7 @@ use crate::cluster::NODE_TIMEOUT_SECONDS;
 use crate::engine::{Commands, as_millis, from_millis, from_seconds};
 use crate::turso::sql::Sql;
 use crate::turso::{Turso, now};
-use crate::{AcceptedCommand, CommandLookup, CommandRecord, Error, Result};
+use crate::{AcceptedCommand, AcceptedState, CommandLookup, CommandRecord, Error, Result};
 
 #[async_trait]
 impl Commands for Turso {
@@ -74,9 +74,12 @@ impl Commands for Turso {
     async fn prune_commands(&self, age: Duration, rows: i64) -> Result<u64> {
         self.db
             .execute(
-                Sql::new("DELETE FROM commands WHERE rowid IN (SELECT rowid FROM commands WHERE written_at < ")
+                Sql::new("DELETE FROM commands WHERE rowid IN (SELECT m.rowid FROM commands m WHERE m.written_at < ")
                     .bind(now() - age.as_secs_f64())
-                    .push(" ORDER BY written_at LIMIT ")
+                    .push(
+                        " AND NOT EXISTS (SELECT 1 FROM accepted_commands a \
+                         WHERE a.context = m.context AND a.id = m.id) ORDER BY m.written_at LIMIT ",
+                    )
                     .bind(rows)
                     .push(")"),
             )
@@ -104,7 +107,7 @@ impl Commands for Turso {
         name: &str,
         body: &[u8],
         deadline: Duration,
-    ) -> Result<Option<Duration>> {
+    ) -> Result<Option<(i64, Duration)>> {
         let at = now();
         let tx = self.db.begin().await?;
         let known = tx
@@ -137,9 +140,11 @@ impl Commands for Turso {
                 deadline_at = first;
             }
         }
+        let hold = self.db.hold();
         tx.execute(
             Sql::new(
-                "INSERT INTO accepted_commands (context, id, name, body, node, accepted_at, deadline_at) VALUES (",
+                "INSERT INTO accepted_commands (context, id, name, body, node, hold, accepted_at, deadline_at) \
+                 VALUES (",
             )
             .bind(context)
             .push(", ")
@@ -151,42 +156,91 @@ impl Commands for Turso {
             .push(", ")
             .bind(node)
             .push(", ")
+            .bind(hold)
+            .push(", ")
             .bind(at)
             .push(", ")
             .bind(deadline_at)
             .push(
-                ") ON CONFLICT (context, id) DO UPDATE SET node = excluded.node, \
+                ") ON CONFLICT (context, id) DO UPDATE SET node = excluded.node, hold = excluded.hold, \
                      deadline_at = excluded.deadline_at",
             ),
         )
         .await?;
         tx.commit().await?;
-        Ok(Some(from_seconds(deadline_at - at)))
+        Ok(Some((hold, from_seconds(deadline_at - at))))
     }
 
-    async fn finish_command(
-        &self,
-        node: &str,
-        context: &str,
-        id: &str,
-        name: &str,
-        answer: Option<&[u8]>,
-    ) -> Result<()> {
-        let mut ended = Sql::new("DELETE FROM accepted_commands WHERE context = ");
-        ended.bind(context).push(" AND id = ").bind(id);
-        if let Some(answer) = answer {
-            // Recorded first: found neither accepted nor recorded, the command would run again.
-            self.record_command(context, id, name, answer).await?;
-        } else {
-            ended.push(" AND node = ").bind(node);
+    async fn accepted_command(&self, context: &str, id: &str, hold: i64) -> Result<AcceptedState> {
+        if let Some(record) = self.command(context, id).await?.record {
+            return Ok(AcceptedState::Recorded(record));
         }
-        self.db.execute(&ended).await?;
+        let held = self
+            .db
+            .query(
+                Sql::new(
+                    "SELECT 1 FROM accepted_commands a JOIN contexts c ON c.name = a.context \
+                     WHERE a.node IS NOT NULL AND a.context = ",
+                )
+                .bind(context)
+                .push(" AND a.id = ")
+                .bind(id)
+                .push(" AND a.hold = ")
+                .bind(hold),
+            )
+            .await?;
+        Ok(if held.is_empty() {
+            AcceptedState::Gone
+        } else {
+            AcceptedState::Held
+        })
+    }
+
+    async fn finish_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<()> {
+        // Recorded first: found neither accepted nor recorded, the command would run again.
+        self.record_command(context, id, name, answer).await?;
+        self.db
+            .execute(
+                Sql::new("DELETE FROM accepted_commands WHERE context = ")
+                    .bind(context)
+                    .push(" AND id = ")
+                    .bind(id),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn end_command(&self, context: &str, id: &str, hold: i64) -> Result<()> {
+        self.db
+            .execute(
+                Sql::new("DELETE FROM accepted_commands WHERE context = ")
+                    .bind(context)
+                    .push(" AND id = ")
+                    .bind(id)
+                    .push(" AND hold = ")
+                    .bind(hold),
+            )
+            .await?;
         Ok(())
     }
 
     async fn release_commands(&self, node: &str) -> Result<()> {
         self.db
             .execute(Sql::new("UPDATE accepted_commands SET node = NULL WHERE node = ").bind(node))
+            .await?;
+        Ok(())
+    }
+
+    async fn release_command(&self, context: &str, id: &str, hold: i64) -> Result<()> {
+        self.db
+            .execute(
+                Sql::new("UPDATE accepted_commands SET node = NULL WHERE context = ")
+                    .bind(context)
+                    .push(" AND id = ")
+                    .bind(id)
+                    .push(" AND hold = ")
+                    .bind(hold),
+            )
             .await?;
         Ok(())
     }
@@ -221,11 +275,14 @@ impl Commands for Turso {
                 id: row.text(1)?,
                 name: row.text(2)?,
                 body: row.blob(3)?,
+                hold: self.db.hold(),
                 remaining: from_seconds(row.real(4)? - at),
             };
             tx.execute(
                 Sql::new("UPDATE accepted_commands SET node = ")
                     .bind(node)
+                    .push(", hold = ")
+                    .bind(command.hold)
                     .push(" WHERE context = ")
                     .bind(command.context.as_str())
                     .push(" AND id = ")
@@ -239,11 +296,14 @@ impl Commands for Turso {
     }
 
     async fn prune_accepted_commands(&self, rows: i64) -> Result<u64> {
+        let at = now();
         self.db
             .execute(
                 Sql::new("DELETE FROM accepted_commands WHERE rowid IN (SELECT rowid FROM accepted_commands WHERE deadline_at <= ")
-                    .bind(now())
-                    .push(" ORDER BY deadline_at LIMIT ")
+                    .bind(at)
+                    .push(" AND (node IS NULL OR node NOT IN (SELECT name FROM nodes WHERE seen_at > ")
+                    .bind(at - NODE_TIMEOUT_SECONDS)
+                    .push(")) ORDER BY deadline_at LIMIT ")
                     .bind(rows)
                     .push(")"),
             )

@@ -1,0 +1,483 @@
+//! Durable commands: those of a context that accepts commands before they are handled.
+//!
+//! Such a command is stored first, and then given to handlers until it ends: a handler
+//! answers it, with a result or an error, or its deadline passes. It waits while it has no
+//! handler, and is given to one again when the one that had it is lost. So it may be handled
+//! more than once; what its handler appends is stored once, as for every command.
+//!
+//! One node has an accepted command at a time. The node it was sent to has it until it
+//! ends, and gives it to handlers of any node. What a node that is gone had, or gave back,
+//! is claimed by a node with a handler for it, which gives it to its own handlers only:
+//! nobody's call stands behind it any more that another node could look at.
+//!
+//! A node has a command under a hold, a number the database gives out anew each time the
+//! command is taken. The node names it in all it writes about the command, and asks whether
+//! it still stands before it gives the command to a handler. So a node that was taken for
+//! gone, and whose command another node took, does no harm when it goes on.
+
+use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
+use std::ops::ControlFlow;
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
+
+use lamport_gateway::Outcome;
+use lamport_persistence::{Accepted, AcceptedCommand, AcceptedState, Error};
+use prost::Message as _;
+use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::time::{Instant, MissedTickBehavior};
+use tracing::Instrument as _;
+
+use super::{Commands, Key, Memory, Reach, Remembered, failed};
+use crate::proto::compat::COMMAND_DISPATCH_ERROR_CODE;
+use crate::proto::grpc::command::{Command, CommandResponse};
+
+/// How long a command waits after it lost its first handler before it is given to another.
+/// Each further loss doubles it.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+
+/// The longest it waits.
+const LONGEST_PAUSE: Duration = Duration::from_mins(1);
+
+/// How long a node waits the first time before it looks again at a command that another
+/// node has, or makes a write again that the database did not take. Each further time
+/// doubles it.
+const FIRST_LOOK: Duration = Duration::from_millis(100);
+
+/// The longest it waits between two looks, or two tries.
+const LONGEST_LOOK: Duration = Duration::from_secs(2);
+
+/// How often a node looks for commands to claim when none of its handlers changed.
+const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Most commands a node claims in one statement.
+const CLAIM_BATCH: usize = 100;
+
+/// Most commands a node has claimed that have not ended.
+pub(super) const MAX_CLAIMED: usize = 1_000;
+
+/// A node's hold on an accepted command.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    /// The number the database knows the hold by.
+    number: i64,
+    /// From when on the command is given to no other handler.
+    deadline: Instant,
+}
+
+impl Hold {
+    fn new(number: i64, remaining: Duration) -> Self {
+        Self {
+            number,
+            deadline: Instant::now() + remaining,
+        }
+    }
+}
+
+/// What a command waits for before it is looked at again.
+enum Wait {
+    /// A change to the handlers it may be given to.
+    Handler,
+    /// Some time, which grows with each wait.
+    Pause,
+}
+
+impl Memory {
+    /// Makes a write that an accepted command depends on, again until the database takes it
+    /// or the node stops. Left unmade, the command would be nobody's while its row says it
+    /// is this node's, or it would be handled again though it is done.
+    pub(super) async fn written<F>(&self, context: &str, write: impl Fn() -> F)
+    where
+        F: Future<Output = lamport_persistence::Result<()>>,
+    {
+        let mut pause = FIRST_LOOK;
+        loop {
+            let Err(error) = write().await else {
+                return;
+            };
+            tracing::warn!(name: "commands.accepted.unwritten", context, error = %error, "cannot write what became of an accepted command, and tries again");
+            tokio::select! {
+                () = self.stopped() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(LONGEST_LOOK);
+        }
+    }
+
+    /// Records `answer` as what the command `key`, a command named `name`, was answered
+    /// with, and ends the command if it was accepted.
+    pub(super) async fn finished(&self, key: &Key, name: &str, answer: &[u8]) {
+        let (context, id) = key;
+        let store = self.events.store();
+        self.written(context, || store.finish_command(context, id, name, answer))
+            .await;
+    }
+}
+
+impl Remembered {
+    /// Accepts `command` and sees it through, or waits for its end if another node has it.
+    /// It is given to handlers until `deadline` after it was accepted.
+    pub(super) async fn see_through(&self, command: Command, deadline: Duration) -> CommandResponse {
+        let hold = match self.accept(&command, deadline).await {
+            ControlFlow::Continue(hold) => hold,
+            ControlFlow::Break(answer) => return answer,
+        };
+        if let Some(answer) = self.deliver(command, hold).await {
+            return answer;
+        }
+        failed(
+            self.key.1.clone(),
+            COMMAND_DISPATCH_ERROR_CODE,
+            "the command is accepted, and this node has it no longer: send it again to wait for its answer".to_owned(),
+            &self.handling.node,
+        )
+    }
+
+    /// Has this node accept the command and returns its hold on it, or returns what to
+    /// answer if the command is not to be given to a handler.
+    ///
+    /// While another node has the command this waits: until that node recorded its answer,
+    /// or ended it without one, after which it is accepted here and runs again.
+    async fn accept(&self, command: &Command, deadline: Duration) -> ControlFlow<CommandResponse, Hold> {
+        let (context, id) = &self.key;
+        let memory = &self.memory;
+        let body = command.encode_to_vec();
+        let mut pause = FIRST_LOOK;
+        loop {
+            let accepted = async {
+                memory.free_earlier().await?;
+                let store = memory.events.store();
+                store
+                    .accept_command(&memory.node, context, id, &command.name, &body, deadline)
+                    .await
+            };
+            match accepted.await {
+                Ok(Accepted::Here { hold, remaining }) => return ControlFlow::Continue(Hold::new(hold, remaining)),
+                Ok(Accepted::Elsewhere) => {}
+                Err(Error::UnknownContext(_)) => {
+                    return ControlFlow::Break(self.unknown(id, "its context is gone"));
+                }
+                // Whether it is stored is not known then, so it is not left at that: stored and
+                // not seen through, the command would be this node's and nobody's.
+                Err(error) => {
+                    tracing::warn!(name: "commands.unaccepted", context, error = %error, "cannot store a command to be handled, and tries again");
+                }
+            }
+            tokio::select! {
+                () = memory.stopped() => {
+                    return ControlFlow::Break(self.unknown(id, "this node stops, and does not have it"));
+                }
+                () = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(LONGEST_LOOK);
+        }
+    }
+
+    /// Gives `command`, which this node has under `hold`, to handlers until one answers it,
+    /// and returns the answer. Once its deadline has passed it is given to no other handler,
+    /// and is answered with its last failure.
+    ///
+    /// Returns nothing if this node has the command no longer: it gave the command back, or
+    /// another node took it.
+    async fn deliver(&self, command: Command, hold: Hold) -> Option<CommandResponse> {
+        let (context, id) = &self.key;
+        let name = command.name.as_str();
+        let mut handlers = self.handling.bus.handler_changes();
+        let mut pause = FIRST_PAUSE;
+        let mut failure = Outcome::NoHandler;
+        // A handler connected here may still be at it, for the node that had it before. It is
+        // waited for, however long it takes: what it answers with success is recorded.
+        while self.memory.visited(&self.key) {
+            failure = Outcome::HandlerLost { client: String::new() };
+            tokio::select! {
+                () = self.memory.stopped() => return Some(self.handling.answer_for(id.clone(), name, failure)),
+                () = tokio::time::sleep(FIRST_LOOK) => {}
+            }
+        }
+        // Whether the command's state is to be read although no handler is in reach: it was not
+        // known after a handler was lost, which may have stored the command's events.
+        let mut look = false;
+        loop {
+            handlers.mark_unchanged();
+            let reachable = match self.reach {
+                Reach::Everywhere(_) => self.handling.bus.handles(context, name),
+                Reach::Here => self.handling.bus.handles_here(context, name),
+            };
+            // Before it is given to a handler, each time: whoever had the command may have
+            // recorded it, and another node may have taken it from this one.
+            let known = if reachable || look {
+                match self.standing(hold).await {
+                    ControlFlow::Break(over) => return over,
+                    ControlFlow::Continue(known) => known,
+                }
+            } else {
+                true
+            };
+            look = !known;
+            let wait = if !known {
+                Wait::Pause
+            } else if !reachable {
+                if matches!(self.reach, Reach::Here) {
+                    // Its handler may have connected to another node, which is to have it.
+                    self.give_back(hold).await;
+                    return None;
+                }
+                failure = Outcome::NoHandler;
+                Wait::Handler
+            } else if Instant::now() >= hold.deadline {
+                self.end(hold).await;
+                break;
+            } else {
+                match self.handling.tried(context, &self.reach, command.clone(), true).await {
+                    Outcome::Answered(response) => return Some(self.answered(name, response, hold).await),
+                    // The node of its handler takes the token of its sender no longer, so this
+                    // node cannot bring it there. That node claims it, and needs no token.
+                    _ if self.reach.refused() => {
+                        self.give_back(hold).await;
+                        return None;
+                    }
+                    Outcome::NoHandler => {
+                        failure = Outcome::NoHandler;
+                        Wait::Handler
+                    }
+                    outcome => {
+                        if matches!(outcome, Outcome::HandlerLost { .. }) {
+                            // It may have stored the command's events: then the command is done.
+                            match self.standing(hold).await {
+                                ControlFlow::Break(over) => return over,
+                                ControlFlow::Continue(known) => look = !known,
+                            }
+                        }
+                        failure = outcome;
+                        Wait::Pause
+                    }
+                }
+            };
+            let again = async {
+                match wait {
+                    // The bus lives as long as this does, so there is always news to come.
+                    Wait::Handler => drop(handlers.changed().await),
+                    Wait::Pause => tokio::time::sleep(pause).await,
+                }
+            };
+            tokio::select! {
+                biased;
+                // It stays accepted: a node that stops gives back what it has.
+                () = self.memory.stopped() => break,
+                () = tokio::time::sleep_until(hold.deadline) => {
+                    self.end(hold).await;
+                    break;
+                }
+                () = again => {}
+            }
+            if matches!(wait, Wait::Pause) {
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+        }
+        Some(self.handling.answer_for(id.clone(), name, failure))
+    }
+
+    /// Reads what became of the command, which this node has under `hold`.
+    ///
+    /// Breaks with how it is over for this node: with the answer of a command that is
+    /// recorded, which is ended then, or with nothing if the hold stands no longer. Continues
+    /// otherwise, with whether the database said that the hold stands.
+    async fn standing(&self, hold: Hold) -> ControlFlow<Option<CommandResponse>, bool> {
+        let (context, id) = &self.key;
+        match self
+            .memory
+            .events
+            .store()
+            .accepted_command(context, id, hold.number)
+            .await
+        {
+            Ok(AcceptedState::Held) => ControlFlow::Continue(true),
+            Ok(AcceptedState::Recorded(record)) => {
+                self.end(hold).await;
+                ControlFlow::Break(Some(self.recorded(record)))
+            }
+            Ok(AcceptedState::Gone) => ControlFlow::Break(None),
+            // Whether it is done is not known, so it is not given to a handler now.
+            Err(error) => {
+                tracing::warn!(name: "commands.record.unread", context, error = %error, "cannot tell whether a command was handled before");
+                ControlFlow::Continue(false)
+            }
+        }
+    }
+
+    /// Ends the command, whose handler answered it with `response`, and returns its answer.
+    ///
+    /// An error is dropped if the command's events are stored: the command is done then, and
+    /// the error may only say that a handler before this one stored them.
+    async fn answered(&self, name: &str, response: CommandResponse, hold: Hold) -> CommandResponse {
+        let (context, id) = &self.key;
+        if response.error_code.is_empty() {
+            self.memory.finished(&self.key, name, &response.encode_to_vec()).await;
+            return response;
+        }
+        let known = self.memory.events.store().command(context, id).await;
+        self.end(hold).await;
+        match known.map(|known| known.record) {
+            Ok(Some(record)) => self.recorded(record),
+            Ok(None) | Err(_) => response,
+        }
+    }
+
+    /// Ends the command, which this node has under `hold`, without a record.
+    async fn end(&self, hold: Hold) {
+        let (context, id) = &self.key;
+        let store = self.memory.events.store();
+        self.memory
+            .written(context, || store.end_command(context, id, hold.number))
+            .await;
+    }
+
+    /// Gives the command, which this node has under `hold`, back for another node to claim.
+    ///
+    /// It is under way here no longer from before that: sent here again meanwhile, it is
+    /// accepted under a new hold, which giving back this one leaves alone.
+    async fn give_back(&self, hold: Hold) {
+        let (context, id) = &self.key;
+        self.leave();
+        let store = self.memory.events.store();
+        self.memory
+            .written(context, || store.release_command(context, id, hold.number))
+            .await;
+    }
+
+    /// Sees a claimed command through.
+    async fn resume(
+        self,
+        command: Command,
+        hold: Hold,
+        done: watch::Sender<Option<CommandResponse>>,
+        _slot: OwnedSemaphorePermit,
+    ) {
+        let answer = self.deliver(command, hold).await;
+        // Under way here no longer, now that its end is written.
+        drop(self);
+        if answer.is_some() {
+            let _nobody_waits = done.send(answer);
+        }
+    }
+}
+
+impl Commands {
+    /// Claims the accepted commands that no living node has, for the handlers connected to
+    /// this one, until `shutdown` completes. Then gives back what this node has.
+    pub(crate) async fn claim(&self, shutdown: impl Future<Output = ()>) {
+        if !self.remembers() {
+            return shutdown.await;
+        }
+        let mut handlers = self.bus().subscription_changes();
+        let mut look = tokio::time::interval(CLAIM_INTERVAL);
+        look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                _ = look.tick() => {}
+                Ok(()) = handlers.changed() => {}
+            }
+            handlers.mark_unchanged();
+            loop {
+                match self.claim_some().await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(name: "commands.unclaimed", error = %error, "cannot look for commands to claim");
+                        break;
+                    }
+                }
+            }
+        }
+        let memory = &self.memory;
+        memory.stopping.send_replace(true);
+        if let Err(error) = memory.events.store().release_commands(&memory.node).await {
+            tracing::warn!(name: "commands.unreleased", error = %error, "cannot give back the commands of this node");
+        }
+    }
+
+    /// Claims some commands and has them seen through. Returns whether there may be more.
+    async fn claim_some(&self) -> lamport_persistence::Result<bool> {
+        // Also without a handler here: other nodes may have one for what this one had.
+        self.memory.free_earlier().await?;
+        let most = self.claimed.available_permits().min(CLAIM_BATCH);
+        let handlers: BTreeSet<Key> = self
+            .bus()
+            .subscriptions()
+            .into_iter()
+            .map(|subscription| (subscription.context, subscription.name))
+            .collect();
+        if most == 0 || handlers.is_empty() {
+            return Ok(false);
+        }
+        let handlers: Vec<Key> = handlers.into_iter().collect();
+        let limit = i64::try_from(most).unwrap_or(i64::MAX);
+        let store = self.memory.events.store();
+        let claimed = store.claim_commands(&self.memory.node, &handlers, limit).await?;
+        let more = claimed.len() == most;
+        for command in claimed {
+            // Only this function takes slots, and it claimed no more than there are.
+            if let Ok(slot) = Arc::clone(&self.claimed).try_acquire_owned() {
+                self.take_over(command, slot).await;
+            }
+        }
+        Ok(more)
+    }
+
+    /// Has the command `claimed` seen through by a task of its own.
+    async fn take_over(&self, claimed: AcceptedCommand, slot: OwnedSemaphorePermit) {
+        let AcceptedCommand {
+            context,
+            id,
+            body,
+            hold,
+            remaining,
+            ..
+        } = claimed;
+        let memory = &self.memory;
+        let store = memory.events.store();
+        let command = match Command::decode(body.as_slice()) {
+            Ok(command) => command,
+            Err(error) => {
+                tracing::error!(name: "commands.accepted.unreadable", context, error = %error, "an accepted command cannot be read, and is given up");
+                memory
+                    .written(&context, || store.end_command(&context, &id, hold))
+                    .await;
+                return;
+            }
+        };
+        let key: Key = (context, id);
+        let (done, answer) = watch::channel(None);
+        let under_way = match memory
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key.clone())
+        {
+            Entry::Occupied(_) => true,
+            Entry::Vacant(free) => {
+                free.insert(answer);
+                false
+            }
+        };
+        if under_way {
+            // It was sent to this node meanwhile, and whoever sees it through here accepts it
+            // under a hold of its own. This one is given back, which changes nothing if that
+            // has happened already.
+            let (context, id) = &key;
+            memory
+                .written(context, || store.release_command(context, id, hold))
+                .await;
+            return;
+        }
+        let remembered = Remembered::new(&self.handling, memory, Reach::Here, key);
+        // The task ends with the command, or when the node stops.
+        tokio::spawn(
+            remembered
+                .resume(command, Hold::new(hold, remaining), done, slot)
+                .in_current_span(),
+        );
+    }
+}

@@ -84,6 +84,7 @@ async fn the_api_lists_events_aggregates_streams_and_nodes() {
             "dcb": true,
             "events": 5,
             "snapshots": 1,
+            "commandDeadlineMs": null,
             "leader": "node-0",
             "leaderEndpoint": endpoint,
             "leaderEpoch": 1,

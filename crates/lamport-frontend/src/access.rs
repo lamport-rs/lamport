@@ -202,7 +202,9 @@ pub(crate) fn http_need(method: &Method, path: &str) -> HttpNeed {
         ] if get => on(READ, context),
         ["api", "v1", "contexts", context, "streams", _] if delete => on(CHANGE, context),
         ["api", "v1", "contexts", context, "streams", _, "reset"] if post => on(CHANGE, context),
-        ["api", "v1", "contexts", context, "processors", _, ..] => on(ADMINISTER, context),
+        ["api", "v1", "contexts", context, "commands"] | ["api", "v1", "contexts", context, "processors", _, ..] => {
+            on(ADMINISTER, context)
+        }
         _ => cluster(CLUSTER_ADMIN),
     }
 }
@@ -401,6 +403,10 @@ mod tests {
             panic!("pausing a processor applies to its context");
         };
         assert_eq!((need.level, context.as_str()), (Level::Admin, "orders"));
+        assert_eq!(
+            http_need(&Method::PUT, "/api/v1/contexts/orders/commands"),
+            on(super::ADMINISTER, "orders")
+        );
         assert_eq!(
             http_need(&Method::DELETE, "/v1/context/orders"),
             HttpNeed::Level(super::ADMINISTER, Some("orders".to_owned()))

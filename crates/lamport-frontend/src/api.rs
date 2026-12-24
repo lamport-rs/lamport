@@ -6,12 +6,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::proto::compat::REPORTED_VERSION;
 use axum::extract::{Extension, Path, Query as Parameters, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use lamport_eventstore::EventStore;
 use lamport_eventstore::record;
@@ -29,6 +30,9 @@ const DEFAULT_PAGE: i64 = 50;
 /// Most rows a page of the event browser may hold.
 const MAX_PAGE: i64 = 500;
 
+/// Longest deadline the accepted commands of a context may have: a year.
+const LONGEST_DEADLINE: Duration = Duration::from_hours(365 * 24);
+
 /// Seconds without a refreshed registration after which a node is shown as disconnected.
 const NODE_STALE_AFTER_SECONDS: i64 = 10;
 
@@ -40,6 +44,7 @@ pub(crate) fn router() -> Router<Arc<EventStore>> {
         .route("/cluster", get(cluster))
         .route("/contexts", get(contexts).post(create_context))
         .route("/contexts/{context}", delete(delete_context))
+        .route("/contexts/{context}/commands", put(accept_commands))
         .route("/contexts/{context}/events", get(events))
         .route("/contexts/{context}/aggregates/{aggregate}", get(aggregate))
         .route("/contexts/{context}/streams", get(streams))
@@ -131,6 +136,9 @@ async fn contexts(State(store): Store, Extension(caller): Extension<Caller>) -> 
                 "dcb": true,
                 "events": context.events,
                 "snapshots": context.snapshots,
+                "commandDeadlineMs": context
+                    .command_deadline
+                    .map(|deadline| u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX)),
                 "leader": leader.as_ref().and_then(|leader| leader.node.clone()),
                 "leaderEndpoint": leader.as_ref().and_then(|leader| leader.endpoint.clone()),
                 "leaderEpoch": leader.map_or(0, |leader| leader.epoch),
@@ -172,6 +180,31 @@ async fn create_context(State(store): Store, Json(request): Json<Value>) -> Resu
 
 async fn delete_context(State(store): Store, Path(context): Path<String>) -> Result<StatusCode, Failure> {
     store.delete_context(&context).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Has the context accept commands before they are handled, and give each to handlers for
+/// `deadlineMs`, or accept no more commands if that is null.
+async fn accept_commands(
+    State(store): Store,
+    Path(context): Path<String>,
+    Json(request): Json<Value>,
+) -> Result<StatusCode, Failure> {
+    let deadline = match request.get("deadlineMs") {
+        Some(Value::Null) => None,
+        given => Some(
+            given
+                .and_then(Value::as_u64)
+                .map(Duration::from_millis)
+                .filter(|deadline| !deadline.is_zero() && *deadline <= LONGEST_DEADLINE)
+                .ok_or_else(|| {
+                    bad_request("deadlineMs is the time a command is given to handlers for: null, or 1 to 31536000000")
+                })?,
+        ),
+    };
+    if !store.store().set_command_deadline(&context, deadline).await? {
+        return Err(Error::UnknownContext(context).into());
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -9,9 +9,9 @@ use std::net::Ipv6Addr;
 use std::time::Duration;
 
 use lamport_persistence::{
-    Accepted, AcceptedCommand, Change, Changes, CommandLookup, CommandRecord, Criterion, Database, Durability, Error,
-    EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, NewDcbEvent, NewInstruction, Outcome,
-    PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
+    Accepted, AcceptedCommand, AcceptedState, Change, Changes, CommandLookup, CommandRecord, Criterion, Database,
+    Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, NewDcbEvent, NewInstruction,
+    Outcome, PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
@@ -386,6 +386,19 @@ async fn accept(store: &Store, node: &str, id: &str, deadline: Duration) -> Acce
         .unwrap()
 }
 
+/// Has `node` take the command `id` of the context `c` and returns the number of its hold.
+async fn held(store: &Store, node: &str, id: &str, deadline: Duration) -> i64 {
+    match accept(store, node, id, deadline).await {
+        Accepted::Here { hold, .. } => hold,
+        Accepted::Elsewhere => panic!("{node} has the command {id}"),
+    }
+}
+
+/// Returns what the holder under `hold` finds of the command `id` of the context `c`.
+async fn state(store: &Store, id: &str, hold: i64) -> AcceptedState {
+    store.accepted_command("c", id, hold).await.unwrap()
+}
+
 async fn an_accepted_command_is_one_nodes_until_it_ends(subject: Subject) {
     let store = subject.store().await;
     store.register_node("one", "localhost", 8124, 9024).await.unwrap();
@@ -397,37 +410,60 @@ async fn an_accepted_command_is_one_nodes_until_it_ends(subject: Subject) {
     assert!(store.set_command_deadline("c", Some(hour)).await.unwrap());
     assert!(!store.set_command_deadline("nowhere", Some(hour)).await.unwrap());
     assert_eq!(store.command("c", "id").await.unwrap().deadline, Some(hour));
+    let summary = store.context_summaries().await.unwrap().remove(0);
+    assert_eq!(summary.command_deadline, Some(hour));
 
-    let Accepted::Here { remaining } = accept(&store, "one", "id", hour).await else {
+    let Accepted::Here { hold: first, remaining } = accept(&store, "one", "id", hour).await else {
         panic!("the node has the command");
     };
     assert!(remaining <= hour && remaining > hour / 2, "{remaining:?}");
+    assert_eq!(state(&store, "id", first).await, AcceptedState::Held);
     assert_eq!(accept(&store, "two", "id", hour).await, Accepted::Elsewhere);
-    // The node that has it is given it again, with what is left of its first deadline.
-    let Accepted::Here { remaining } = accept(&store, "one", "id", hour * 9).await else {
+    // The node that has it is given it again, with what is left of its first deadline, and
+    // under a new hold: the one before stands no longer.
+    let Accepted::Here { hold, remaining } = accept(&store, "one", "id", hour * 9).await else {
         panic!("the node still has the command");
     };
     assert!(remaining <= hour, "{remaining:?}");
+    assert_ne!(hold, first);
+    assert_eq!(state(&store, "id", hold).await, AcceptedState::Held);
+    assert_eq!(state(&store, "id", first).await, AcceptedState::Gone);
+    assert_eq!(state(&store, "other", hold).await, AcceptedState::Gone);
+    assert_eq!(
+        store.accepted_command("nowhere", "id", hold).await.unwrap(),
+        AcceptedState::Gone
+    );
 
-    // One that ended without an answer is accepted anew, by whoever is sent it, and only the
-    // node that has a command ends it that way.
-    store.finish_command("two", "c", "id", "book", None).await.unwrap();
+    // One that ended without an answer is accepted anew, by whoever is sent it, and only its
+    // holder ends it that way, or gives it back.
+    store.end_command("c", "id", first).await.unwrap();
+    store.release_command("c", "id", first).await.unwrap();
+    assert_eq!(state(&store, "id", hold).await, AcceptedState::Held);
     assert_eq!(accept(&store, "two", "id", hour).await, Accepted::Elsewhere);
-    store.finish_command("one", "c", "id", "book", None).await.unwrap();
-    assert!(matches!(accept(&store, "two", "id", hour).await, Accepted::Here { .. }));
+    store.end_command("c", "id", hold).await.unwrap();
+    assert_eq!(state(&store, "id", hold).await, AcceptedState::Gone);
+    let second = held(&store, "two", "id", hour).await;
 
-    // An answer is recorded whichever node brings it, and ends the command.
-    store
-        .finish_command("one", "c", "id", "book", Some(b"answer"))
-        .await
-        .unwrap();
+    // An answer is recorded whoever brings it, and ends the command.
+    store.finish_command("c", "id", "book", b"answer").await.unwrap();
     let answered = CommandRecord::Answered(b"answer".to_vec());
     assert_eq!(store.command("c", "id").await.unwrap().record, Some(answered.clone()));
-    assert_eq!(accept(&store, "one", "id", hour).await, Accepted::Recorded(answered));
-    // Finding the record left nothing accepted.
+    assert_eq!(state(&store, "id", second).await, AcceptedState::Recorded(answered));
     let book = [("c".to_owned(), "book".to_owned())];
-    store.release_commands("one").await.unwrap();
-    assert_eq!(store.claim_commands("two", &book, 10).await.unwrap(), []);
+    store.release_commands("two").await.unwrap();
+    assert_eq!(store.claim_commands("one", &book, 10).await.unwrap(), []);
+
+    // What is recorded of a command comes before who has it, and stays for as long as the
+    // command is accepted, however old: without it the command would be handled again.
+    let late = held(&store, "one", "late", hour).await;
+    assert!(store.record_command("c", "late", "book", b"done").await.unwrap());
+    let done = AcceptedState::Recorded(CommandRecord::Answered(b"done".to_vec()));
+    assert_eq!(state(&store, "late", late).await, done);
+    assert_eq!(state(&store, "late", first).await, done);
+    assert_eq!(store.prune_commands(Duration::ZERO, 10).await.unwrap(), 1);
+    assert_eq!(state(&store, "late", late).await, done);
+    store.end_command("c", "late", late).await.unwrap();
+    assert_eq!(store.prune_commands(Duration::ZERO, 10).await.unwrap(), 1);
 
     assert!(matches!(
         store
@@ -445,17 +481,19 @@ async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(sub
     store.register_node("two", "localhost", 8125, 9025).await.unwrap();
     let hour = Duration::from_secs(3600);
     let book = [("c".to_owned(), "book".to_owned())];
+    let mut holds = Vec::new();
     for id in ["a", "b", "d"] {
-        assert!(matches!(accept(&store, "one", id, hour).await, Accepted::Here { .. }));
+        holds.push(held(&store, "one", id, hour).await);
     }
     let ids = |claimed: Vec<AcceptedCommand>| claimed.into_iter().map(|command| command.id).collect::<Vec<_>>();
 
     // Nobody claims from a node that lives.
     assert_eq!(store.claim_commands("two", &book, 10).await.unwrap(), []);
 
-    // A node that stops gives its commands back. They are claimed oldest first, a bounded
-    // number at a time, by a node with a handler for them.
+    // A node that stops gives its commands back, and has them no longer. They are claimed
+    // oldest first, a bounded number at a time, by a node with a handler for them.
     store.release_commands("one").await.unwrap();
+    assert_eq!(state(&store, "a", holds[0]).await, AcceptedState::Gone);
     let elsewhere = [
         ("d".to_owned(), "book".to_owned()),
         ("c".to_owned(), "cancel".to_owned()),
@@ -473,13 +511,33 @@ async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(sub
     );
     assert_eq!(claimed[0].body, b"body");
     assert!(claimed[0].remaining <= hour && claimed[0].remaining > hour / 2);
+    // It is claimed under a new hold, so what the node that had it still does changes nothing.
+    assert_eq!(state(&store, "a", claimed[0].hold).await, AcceptedState::Held);
+    store.end_command("c", "a", holds[0]).await.unwrap();
+    store.release_command("c", "a", holds[0]).await.unwrap();
+    assert_eq!(state(&store, "a", claimed[0].hold).await, AcceptedState::Held);
     // One that is sent again is taken by the node it is sent to.
-    assert!(matches!(accept(&store, "one", "b", hour).await, Accepted::Here { .. }));
+    let sent_again = held(&store, "one", "b", hour).await;
+    let claimed = store.claim_commands("two", &book, 10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, "d");
+
+    // A holder gives back the command it has, and no other.
+    store.release_command("c", "b", claimed[0].hold).await.unwrap();
+    assert_eq!(store.claim_commands("two", &book, 10).await.unwrap(), []);
+    store.release_command("c", "d", claimed[0].hold).await.unwrap();
+    assert_eq!(state(&store, "d", claimed[0].hold).await, AcceptedState::Gone);
     assert_eq!(ids(store.claim_commands("two", &book, 10).await.unwrap()), ["d"]);
+    // Given back and not taken yet, a command is still ended by whoever had it last.
+    let given_back = held(&store, "two", "e", hour).await;
+    store.release_command("c", "e", given_back).await.unwrap();
+    store.end_command("c", "e", given_back).await.unwrap();
+    assert_eq!(store.claim_commands("two", &book, 10).await.unwrap(), []);
 
     // A node that is no longer registered is gone, and what it had is claimed or taken over.
     store.remove_node("one").await.unwrap();
     assert_eq!(ids(store.claim_commands("two", &book, 10).await.unwrap()), ["b"]);
+    assert_eq!(state(&store, "b", sent_again).await, AcceptedState::Gone);
     store.remove_node("two").await.unwrap();
     store.register_node("one", "localhost", 8124, 9024).await.unwrap();
     assert!(matches!(accept(&store, "one", "a", hour).await, Accepted::Here { .. }));
@@ -491,6 +549,9 @@ async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(sub
             Accepted::Here { .. }
         ));
     }
+    // What a living node has is its own to end, past its deadline too: a handler may still
+    // be at it.
+    assert_eq!(store.prune_accepted_commands(10).await.unwrap(), 0);
     store.release_commands("one").await.unwrap();
     assert_eq!(
         ids(store.claim_commands("one", &book, 10).await.unwrap()),
@@ -500,11 +561,15 @@ async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(sub
     assert_eq!(store.prune_accepted_commands(10).await.unwrap(), 1);
 
     // What a context accepted is not found once the context is gone, nor in the next one of
-    // its name.
+    // its name, and is removed with what the context stored.
+    let last = held(&store, "one", "z", Duration::ZERO).await;
     store.release_commands("one").await.unwrap();
     assert!(store.delete_context("c").await.unwrap());
     assert!(store.create_context("c").await.unwrap());
     assert_eq!(store.claim_commands("one", &book, 10).await.unwrap(), []);
+    assert_eq!(state(&store, "z", last).await, AcceptedState::Gone);
+    reclaim_all(&store, 100).await;
+    assert_eq!(store.prune_accepted_commands(10).await.unwrap(), 0);
 }
 
 async fn a_command_is_recorded_once_and_answered_from_its_record(subject: Subject) {

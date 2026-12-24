@@ -80,17 +80,20 @@ CREATE TABLE commands (
     PRIMARY KEY (context, id)
 );
 
--- The commands that were accepted and have not ended. A row without a node was given back.
+-- The commands that were accepted and have not ended. A row without a node was given back;
+-- the hold is a number the row gets anew each time it is taken.
 CREATE TABLE accepted_commands (
     context     TEXT NOT NULL,
     id          TEXT NOT NULL,
     name        TEXT NOT NULL,
     body        BLOB NOT NULL,
     node        TEXT,
+    hold        INTEGER NOT NULL,
     accepted_at REAL NOT NULL,
     deadline_at REAL NOT NULL,
     PRIMARY KEY (context, id)
 );
+CREATE INDEX accepted_commands_name ON accepted_commands (context, name, accepted_at);
 
 CREATE TABLE persistent_streams (
     context           TEXT    NOT NULL,

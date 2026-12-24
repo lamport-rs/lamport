@@ -127,6 +127,41 @@ send a new identifier, so this covers a sender that repeats a message, not one t
 Axon Server handles a command each time it is sent. Set the retention to `0` for that: nothing is
 recorded then, by an answer or by an append.
 
+### Durable commands
+
+A context can accept commands before they are handled. A command sent there is stored first and then
+given to handlers until one answers it, so neither a missing handler nor a handler or node that dies
+loses it. Off unless you turn it on for a context, with the time a command is tried for:
+
+```bash
+curl -X PUT http://localhost:9024/api/v1/contexts/default/commands \
+  -H 'content-type: application/json' -d '{"deadlineMs": 3600000}'     # null turns it off
+```
+
+| What happens | Ordinary context | Context that accepts commands |
+| --- | --- | --- |
+| No handler | `AXONIQ-4000` at once | Waits for a handler |
+| Handler or its node dies | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
+| Sender's node dies | Command sent again by the sender | Another node with a handler finishes it, about 15 seconds later |
+| Sender leaves | Runs if a handler has it | Runs |
+| Handler answers with an error | Error, command over | Error, command over. Success if the command's events are stored |
+| Deadline passes | None | Last failure, command over. A handler at work is waited for |
+| Context deleted | None | Waiting commands end, given to nobody |
+
+- **Answer not caught**: send the command again under its identifier and get the kept answer, or wait
+  for the one under way, on any node
+- **Handled at least once**: a handler that died may have done part of its work. Its events are stored
+  once however often the command is handled; anything else it does (an email, a call) has to stand
+  being repeated
+- **Senders wait longer**: a command nobody handles is answered at its deadline, not at once. Choose
+  the deadline with that in mind, or have senders stop waiting and ask again
+- **Token that expires while a command waits**: the command still reaches a handler on another node.
+  The call that sent it is answered with `AXONIQ-4003` then, and gets the answer by sending the
+  command again
+- **Cost**: one more write and one more read for each command. One more write when the handler is
+  connected to another node than the sender
+- **Needs**: a message identifier, and a retention above `0`
+
 ### Queries
 
 Lamport passes a query on to the applications that subscribed to its name, and their responses
@@ -152,7 +187,7 @@ handler how much time is left, and the sender decides how long to wait.
 
 - **Upgrades**: none before the first beta
 - **Commands**: passed from node to node in memory. Answers are kept in the database, which every
-  node reads
+  node reads, and so are the commands of a context that accepts them
 - **Queries**: passed from node to node in memory. A subscription query does not reach handlers
   that subscribe after it
 - **Event scheduling**: not supported

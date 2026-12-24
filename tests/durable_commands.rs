@@ -1,0 +1,647 @@
+//! Durable commands: in a context that accepts commands, a command is stored before it is
+//! given to a handler, and is given to one until it succeeds, a handler answers it with an
+//! error, or its deadline passes. This is Lamport's own, so nothing here is held against
+//! Axon Server.
+
+use lamport_tests as common;
+
+use std::time::{Duration, Instant};
+
+use common::commands::{
+    Handler, answer_of, append, assert_done_without_result, command, dispatch, events_stored, handler_of,
+    node_behind_a_relay, nodes, start, text_of,
+};
+use common::identity::Issuer;
+use common::{EVENTUALLY, Fixture};
+use lamport_frontend::proto::compat::{ACCESS_TOKEN_METADATA_KEY, CONTEXT_METADATA_KEY};
+use lamport_frontend::proto::grpc::command::command_provider_inbound::Request as ToHandler;
+use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as FromHandler;
+use lamport_frontend::proto::grpc::command::command_service_client::CommandServiceClient;
+use lamport_frontend::proto::grpc::command::{Command, CommandProviderOutbound, CommandResponse, CommandSubscription};
+use lamport_frontend::proto::grpc::{ErrorMessage, FlowControl};
+use lamport_server::Access;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tonic::Request;
+use tonic::metadata::{MetadataMap, MetadataValue};
+
+/// Error code of a command nobody handles.
+const NO_HANDLER: &str = "AXONIQ-4000";
+
+/// Error code of a command whose handler left before answering.
+const HANDLER_LOST: &str = "AXONIQ-4001";
+
+/// Error code a handler reports for a command it could not execute.
+const EXECUTION_ERROR: &str = "AXONIQ-4002";
+
+/// Error code of a command that was not given to a handler, or is this node's no longer.
+const NOT_DISPATCHED: &str = "AXONIQ-4003";
+
+/// A deadline no test reaches.
+const HOUR: Duration = Duration::from_hours(1);
+
+/// How long the servers get to take in what a test just did.
+const SETTLE: Duration = Duration::from_millis(300);
+
+/// How long the nodes may take to give the commands of one that died to another: its
+/// registration goes stale after 10 seconds, and the others look every 5.
+const DEATH_NOTICED: Duration = Duration::from_secs(25);
+
+/// Returns the next command `handler` is sent within the time a lost one takes to be
+/// given to another.
+async fn redelivered(handler: &mut Handler) -> Command {
+    tokio::time::timeout(EVENTUALLY, handler.command_or_wait())
+        .await
+        .expect("the command is given to another handler")
+}
+
+/// Waits until the database answers `sql` with `expected`.
+async fn until_stored(fixture: &Fixture, sql: &str, expected: &str) {
+    let stored = async {
+        while fixture.in_database(sql).await.trim() != expected {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(EVENTUALLY, stored)
+        .await
+        .unwrap_or_else(|_| panic!("`{sql}` did not come to {expected}"));
+}
+
+/// Waits until the database answers `sql` with `expected`, however long that takes.
+async fn until_stored_whenever(fixture: &Fixture, sql: &str, expected: &str) {
+    while fixture.in_database(sql).await.trim() != expected {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits until a node has the accepted command `id`.
+async fn until_accepted(fixture: &Fixture, id: &str) {
+    let held = format!("SELECT count(*) FROM accepted_commands WHERE id = '{id}' AND node IS NOT NULL");
+    until_stored(fixture, &held, "1").await;
+}
+
+/// Waits until the answer of the command `id` is recorded and the command has ended.
+async fn until_finished(fixture: &Fixture, id: &str) {
+    let recorded = format!("SELECT count(*) FROM commands WHERE id = '{id}' AND answer IS NOT NULL");
+    until_stored(fixture, &recorded, "1").await;
+    let accepted = format!("SELECT count(*) FROM accepted_commands WHERE id = '{id}'");
+    until_stored(fixture, &accepted, "0").await;
+}
+
+/// The error a handler answers `id` with when it could not execute it.
+fn failure_of(id: &str) -> CommandResponse {
+    CommandResponse {
+        message_identifier: "failure".to_owned(),
+        error_code: EXECUTION_ERROR.to_owned(),
+        error_message: Some(ErrorMessage::default()),
+        request_identifier: id.to_owned(),
+        ..CommandResponse::default()
+    }
+}
+
+/// Has the context `context` accept commands with `deadline`, or accept none if it is null.
+async fn accept_commands(fixture: &Fixture, context: &str, deadline: Value) -> StatusCode {
+    reqwest::Client::new()
+        .put(format!("{}/api/v1/contexts/{context}/commands", fixture.http(0)))
+        .json(&json!({ "deadlineMs": deadline }))
+        .send()
+        .await
+        .expect("the request is sent")
+        .status()
+}
+
+/// Starts a server whose context `default` accepts commands with `deadline`.
+async fn accepting(deadline: Duration) -> Fixture {
+    let fixture = Fixture::start().await;
+    fixture.context("default").await;
+    let deadline = json!(u64::try_from(deadline.as_millis()).unwrap());
+    assert_eq!(accept_commands(&fixture, "default", deadline).await, 204);
+    fixture
+}
+
+#[tokio::test]
+async fn a_command_sent_before_there_is_a_handler_runs_once_one_connects() {
+    let fixture = accepting(HOUR).await;
+    let channel = fixture.channel("default").await;
+    let pending = start(&channel, command("c-1", "durable.early"));
+    let given_up = start(&channel, command("c-2", "durable.early"));
+    tokio::time::sleep(SETTLE).await;
+    assert!(!pending.is_finished(), "the command waits for a handler");
+    // A command stays accepted when its sender leaves.
+    given_up.abort();
+
+    let mut handler = handler_of(&channel, "durable.early").await;
+    let mut received = [handler.command().await, handler.command().await];
+    received.sort_by(|left, right| left.message_identifier.cmp(&right.message_identifier));
+    for command in &received {
+        handler.answer(command).await;
+    }
+
+    assert_eq!(
+        received,
+        [command("c-1", "durable.early"), command("c-2", "durable.early")]
+    );
+    assert_eq!(text_of(answer_of(pending).await.payload.as_ref()), "handler-1");
+    let again = dispatch(&channel, command("c-2", "durable.early")).await;
+    assert_eq!(text_of(again.payload.as_ref()), "handler-1");
+    assert_eq!(handler.command_soon().await, None);
+}
+
+#[tokio::test]
+async fn a_command_whose_handler_leaves_is_given_to_another() {
+    let fixture = accepting(HOUR).await;
+    let channel = fixture.channel("default").await;
+    let mut first = handler_of(&channel, "durable.leaves").await;
+    let pending = start(&channel, command("c-1", "durable.leaves"));
+    first.command().await;
+
+    first.hang_up();
+    let mut second = Handler::connect(channel.clone(), "handler-2");
+    second.permit(10).await;
+    second.subscribe("durable.leaves").await;
+
+    let received = redelivered(&mut second).await;
+    assert_eq!(received, command("c-1", "durable.leaves"));
+    second.answer(&received).await;
+    assert_eq!(text_of(answer_of(pending).await.payload.as_ref()), "handler-2");
+}
+
+#[tokio::test]
+async fn a_command_whose_events_are_stored_is_given_to_no_other_handler() {
+    let fixture = accepting(HOUR).await;
+    let channel = fixture.channel("default").await;
+    let mut first = handler_of(&channel, "durable.stored").await;
+    let mut second = Handler::connect(channel.clone(), "handler-2");
+    second.permit(10).await;
+    let pending = start(&channel, command("c-1", "durable.stored"));
+    first.command().await;
+    second.subscribe("durable.stored").await;
+
+    append(&channel, "placed", Some("c-1"), None)
+        .await
+        .expect("the handler's events are stored");
+    first.hang_up();
+
+    assert_done_without_result(&answer_of(pending).await, "c-1");
+    assert_eq!(second.command_soon().await, None);
+    assert_eq!(events_stored(&channel).await, 1);
+}
+
+#[tokio::test]
+async fn an_error_of_the_handler_ends_an_accepted_command() {
+    let fixture = accepting(HOUR).await;
+    let channel = fixture.channel("default").await;
+    let mut handler = handler_of(&channel, "durable.fails").await;
+    let pending = start(&channel, command("c-1", "durable.fails"));
+    handler.command().await;
+
+    handler.respond(failure_of("c-1")).await;
+
+    assert_eq!(answer_of(pending).await.error_code, EXECUTION_ERROR);
+    // It is not tried again by the server, and runs again when it is sent again.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(handler.command_soon().await, None);
+    let pending = start(&channel, command("c-1", "durable.fails"));
+    let received = handler.command().await;
+    handler.answer(&received).await;
+    assert_eq!(answer_of(pending).await.error_code, "");
+}
+
+#[tokio::test]
+async fn a_command_is_answered_with_its_last_failure_once_its_deadline_passes() {
+    let deadline = Duration::from_millis(1_500);
+    let fixture = accepting(deadline).await;
+    let channel = fixture.channel("default").await;
+    let mut leaving = handler_of(&channel, "durable.lost").await;
+    let sent = Instant::now();
+    let unhandled = start(&channel, command("c-1", "durable.late"));
+    let lost = start(&channel, command("c-2", "durable.lost"));
+    leaving.command().await;
+    // Lost near its deadline, it is not tried again within it.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    leaving.hang_up();
+
+    assert_eq!(answer_of(unhandled).await.error_code, NO_HANDLER);
+    assert_eq!(answer_of(lost).await.error_code, HANDLER_LOST);
+    assert!(sent.elapsed() >= deadline, "{:?}", sent.elapsed());
+    // It is over: a handler that connects now does not get it.
+    let mut late = handler_of(&channel, "durable.late").await;
+    assert_eq!(late.command_soon().await, None);
+}
+
+#[tokio::test]
+async fn an_error_of_a_handler_is_dropped_when_the_events_of_the_command_are_stored() {
+    let fixture = accepting(HOUR).await;
+    let channel = fixture.channel("default").await;
+    let mut handler = handler_of(&channel, "durable.half").await;
+    let pending = start(&channel, command("c-1", "durable.half"));
+    handler.command().await;
+
+    append(&channel, "placed", Some("c-1"), None)
+        .await
+        .expect("the handler's events are stored");
+    handler.respond(failure_of("c-1")).await;
+
+    // What it changed is stored, so the command is done, whatever went wrong after.
+    assert_done_without_result(&answer_of(pending).await, "c-1");
+    assert_done_without_result(&dispatch(&channel, command("c-1", "durable.half")).await, "c-1");
+    assert_eq!(handler.command_soon().await, None);
+    assert_eq!(events_stored(&channel).await, 1);
+}
+
+#[tokio::test]
+async fn a_command_that_waits_in_a_context_that_is_deleted_is_given_to_nobody() {
+    let fixture = accepting(HOUR).await;
+    let channel = fixture.channel("default").await;
+    let pending = start(&channel, command("c-1", "durable.gone"));
+    tokio::time::sleep(SETTLE).await;
+    assert!(!pending.is_finished(), "the command waits for a handler");
+
+    let deleted = reqwest::Client::new()
+        .delete(format!("{}/v1/context/default", fixture.http(0)))
+        .send()
+        .await
+        .expect("the request is sent");
+    assert!(deleted.status().is_success(), "{deleted:?}");
+    // The context of that name is another one from here on.
+    let channel = fixture.context("default").await;
+    let mut handler = handler_of(&channel, "durable.gone").await;
+
+    assert_eq!(answer_of(pending).await.error_code, NOT_DISPATCHED);
+    assert_eq!(handler.command_soon().await, None);
+}
+
+#[tokio::test]
+async fn a_context_accepts_commands_from_when_it_is_told_to_until_it_is_told_not_to() {
+    let fixture = accepting(HOUR).await;
+    let channel = fixture.channel("default").await;
+    let other = fixture.context("other").await;
+
+    let elsewhere = dispatch(&other, command("c-1", "durable.nobody")).await;
+    assert_eq!(elsewhere.error_code, NO_HANDLER);
+
+    assert_eq!(accept_commands(&fixture, "default", Value::Null).await, 204);
+    let answer = dispatch(&channel, command("c-1", "durable.nobody")).await;
+    assert_eq!(answer.error_code, NO_HANDLER);
+
+    // What does not say how long is refused, and so is a context that is not there.
+    for deadline in [json!(0), json!(-1), json!("soon")] {
+        assert_eq!(accept_commands(&fixture, "default", deadline).await, 400);
+    }
+    assert_eq!(accept_commands(&fixture, "nowhere", json!(1_000)).await, 404);
+}
+
+#[tokio::test]
+async fn nothing_is_accepted_where_no_command_is_remembered() {
+    let mut fixture = Fixture::start_as("durable-forgets", Access::open()).await;
+    if common::embedded() {
+        return;
+    }
+    fixture.context("default").await;
+    assert_eq!(accept_commands(&fixture, "default", json!(3_600_000)).await, 204);
+    fixture.remember_commands_for(Duration::ZERO);
+    let node = fixture.add_server().await;
+    let channel = fixture.channel_to(node, "default").await;
+
+    let answer = dispatch(&channel, command("c-1", "durable.nobody")).await;
+
+    assert_eq!(answer.error_code, NO_HANDLER);
+}
+
+/// Starts `servers` nodes whose context `default` accepts commands, unless the tests run
+/// on an engine with one node only.
+async fn nodes_accepting(prefix: &str, servers: usize) -> Option<Fixture> {
+    let fixture = nodes(prefix, servers).await?;
+    assert_eq!(accept_commands(&fixture, "default", json!(3_600_000)).await, 204);
+    Some(fixture)
+}
+
+#[tokio::test]
+async fn a_command_whose_node_dies_is_finished_by_another() {
+    let Some(mut fixture) = nodes_accepting("durable-dies", 2).await else {
+        return;
+    };
+    let dying = fixture.channel_to(1, "default").await;
+    let living = fixture.channel_to(0, "default").await;
+    let mut lost = handler_of(&dying, "durable.dies").await;
+    let _unanswered = start(&dying, command("c-1", "durable.dies"));
+    lost.command().await;
+
+    fixture.crash(1);
+    let mut handler = Handler::connect(living.clone(), "handler-2");
+    handler.permit(10).await;
+    handler.subscribe("durable.dies").await;
+
+    let received = tokio::time::timeout(DEATH_NOTICED, handler.command_or_wait())
+        .await
+        .expect("the command is claimed once its node is known to be gone");
+    assert_eq!(received, command("c-1", "durable.dies"));
+    append(&living, "placed", Some("c-1"), None)
+        .await
+        .expect("the handler's events are stored");
+    // Its events are named after it where it is handled now.
+    append(&living, "placed again", Some("c-1"), None).await.unwrap_err();
+    handler.answer(&received).await;
+    until_finished(&fixture, "c-1").await;
+    let answer = dispatch(&living, command("c-1", "durable.dies")).await;
+    assert_eq!(text_of(answer.payload.as_ref()), "handler-2");
+    assert_eq!(events_stored(&living).await, 1);
+}
+
+#[tokio::test]
+async fn a_node_that_stops_gives_its_commands_back() {
+    let Some(mut fixture) = nodes_accepting("durable-stops", 2).await else {
+        return;
+    };
+    let stopping = fixture.channel_to(1, "default").await;
+    let staying = fixture.channel_to(0, "default").await;
+    let _unanswered = start(&stopping, command("c-1", "durable.stops"));
+    until_accepted(&fixture, "c-1").await;
+
+    fixture.stop(1).await;
+    // Given back, not left to be found once the node is known to be gone.
+    let given_back = "SELECT count(*) FROM accepted_commands WHERE id = 'c-1' AND node IS NULL";
+    assert_eq!(fixture.in_database(given_back).await.trim(), "1");
+    let mut handler = handler_of(&staying, "durable.stops").await;
+
+    let received = tokio::time::timeout(EVENTUALLY / 2, handler.command_or_wait())
+        .await
+        .expect("the command is claimed");
+    assert_eq!(received, command("c-1", "durable.stops"));
+    handler.answer(&received).await;
+    until_finished(&fixture, "c-1").await;
+}
+
+#[tokio::test]
+async fn a_node_that_starts_again_gives_back_what_it_had() {
+    let Some(mut fixture) = nodes_accepting("durable-again", 2).await else {
+        return;
+    };
+    let dying = fixture.channel_to(1, "default").await;
+    let staying = fixture.channel_to(0, "default").await;
+    let _unanswered = start(&dying, command("c-1", "durable.again"));
+    until_accepted(&fixture, "c-1").await;
+
+    // The node lives on by its name, but not what it was doing.
+    fixture.crash(1);
+    fixture.start_again(1).await;
+    let mut handler = handler_of(&staying, "durable.again").await;
+
+    let received = redelivered(&mut handler).await;
+    assert_eq!(received, command("c-1", "durable.again"));
+    handler.answer(&received).await;
+    until_finished(&fixture, "c-1").await;
+}
+
+#[tokio::test]
+async fn a_claimed_command_follows_its_handler_to_another_node() {
+    let Some(mut fixture) = nodes_accepting("durable-moves", 3).await else {
+        return;
+    };
+    let stopping = fixture.channel_to(2, "default").await;
+    let _unanswered = start(&stopping, command("c-1", "durable.moves"));
+    until_accepted(&fixture, "c-1").await;
+    fixture.stop(2).await;
+    let mut handler = handler_of(&fixture.channel_to(0, "default").await, "durable.moves").await;
+    redelivered(&mut handler).await;
+
+    handler.hang_up();
+    let mut handler = handler_of(&fixture.channel_to(1, "default").await, "durable.moves").await;
+
+    let received = redelivered(&mut handler).await;
+    assert_eq!(received, command("c-1", "durable.moves"));
+    handler.answer(&received).await;
+    until_finished(&fixture, "c-1").await;
+}
+
+/// Starts two nodes whose context `default` accepts commands, with a handler of `name` on
+/// the second, which the first reaches through a relay, and a command `c-1` that was sent
+/// to the first and is with that handler. Then the first node dies as a host that loses
+/// power does: nothing is closed, and nothing is heard from it again. Its tasks live on in
+/// this process, cut off from the other node.
+///
+/// Returns the fixture, a channel to the node that is left, the handler, and the command
+/// it was given.
+async fn handler_whose_senders_node_died(
+    prefix: &str,
+    name: &str,
+) -> Option<(Fixture, common::ContextChannel, Handler, Command)> {
+    let (mut fixture, node, relay) = node_behind_a_relay(prefix).await?;
+    assert_eq!(accept_commands(&fixture, "default", json!(3_600_000)).await, 204);
+    let handling = fixture.channel_to(node, "default").await;
+    let sending = fixture.channel_to(0, "default").await;
+    let mut handler = handler_of(&handling, name).await;
+    let _unanswered = start(&sending, command("c-1", name));
+    let received = handler.command().await;
+    relay.stall();
+    fixture.crash(0);
+    // The relay stays as it is for as long as the test runs.
+    std::mem::forget(relay);
+    Some((fixture, handling, handler, received))
+}
+
+#[tokio::test]
+async fn the_answer_of_a_handler_is_kept_when_the_senders_node_died_without_a_word() {
+    let Some((fixture, handling, mut handler, received)) =
+        handler_whose_senders_node_died("durable-still", "durable.still").await
+    else {
+        return;
+    };
+
+    // The handler's node cannot know yet that the other is gone. The answer is recorded all
+    // the same, and ends the command.
+    handler.answer(&received).await;
+    until_finished(&fixture, "c-1").await;
+
+    let again = tokio::time::timeout(DEATH_NOTICED, handler.command_or_wait()).await;
+    assert!(again.is_err(), "{again:?}");
+    let answer = dispatch(&handling, command("c-1", "durable.still")).await;
+    assert_eq!(text_of(answer.payload.as_ref()), "handler-1");
+    assert_eq!(handler.command_soon().await, None);
+}
+
+#[tokio::test]
+async fn a_sender_that_asks_again_after_its_node_died_gets_the_answer_of_the_handler_still_at_it() {
+    let Some((fixture, handling, mut handler, received)) =
+        handler_whose_senders_node_died("durable-asks", "durable.asks").await
+    else {
+        return;
+    };
+
+    let asked_again = start(&handling, command("c-1", "durable.asks"));
+
+    // The node that is left takes the command over once the other is known to be gone, and
+    // waits for the handler that is still at it.
+    let taken_over = format!(
+        "SELECT count(*) FROM accepted_commands WHERE id = 'c-1' AND node = '{}'",
+        fixture.node(1)
+    );
+    tokio::time::timeout(DEATH_NOTICED, until_stored_whenever(&fixture, &taken_over, "1"))
+        .await
+        .expect("the command is taken over");
+    assert_eq!(handler.command_soon().await, None);
+    handler.answer(&received).await;
+    assert_eq!(text_of(answer_of(asked_again).await.payload.as_ref()), "handler-1");
+    assert_eq!(handler.command_soon().await, None);
+    until_finished(&fixture, "c-1").await;
+}
+
+#[tokio::test]
+async fn a_handler_still_at_a_command_is_waited_for_past_the_deadline() {
+    let Some(mut fixture) = nodes("durable-works", 2).await else {
+        return;
+    };
+    let deadline = Duration::from_millis(1_500);
+    assert_eq!(accept_commands(&fixture, "default", json!(1_500)).await, 204);
+    let handling = fixture.channel_to(0, "default").await;
+    let sending = fixture.channel_to(1, "default").await;
+    let mut handler = handler_of(&handling, "durable.works").await;
+    let _unanswered = start(&sending, command("c-1", "durable.works"));
+    let received = handler.command().await;
+
+    // The node the command was sent to stops, and its sender asks the other one, which the
+    // handler is connected to.
+    fixture.stop(1).await;
+    let asked_again = start(&handling, command("c-1", "durable.works"));
+    tokio::time::sleep(deadline * 2).await;
+
+    // The deadline ends the attempts, not a handler at work.
+    assert!(!asked_again.is_finished(), "the handler is waited for");
+    handler.answer(&received).await;
+    assert_eq!(text_of(answer_of(asked_again).await.payload.as_ref()), "handler-1");
+    assert_eq!(handler.command_soon().await, None);
+}
+
+/// The metadata of a call in the context `orders` that presents `token`.
+fn presenting(token: &str) -> MetadataMap {
+    let mut metadata = MetadataMap::new();
+    metadata.insert(CONTEXT_METADATA_KEY, MetadataValue::from_static("orders"));
+    metadata.insert(ACCESS_TOKEN_METADATA_KEY, MetadataValue::try_from(token).unwrap());
+    metadata
+}
+
+#[tokio::test]
+async fn a_command_reaches_a_handler_on_another_node_after_the_token_of_its_sender_expired() {
+    if common::embedded() {
+        return;
+    }
+    let issuer = Issuer::new();
+    let mut fixture = Fixture::start_as("durable-token", issuer.access().await).await;
+    let second = fixture.add_server().await;
+    let admin = issuer.token("operator", &["lamport-system:admin"]);
+    let http = reqwest::Client::new();
+    let created = http
+        .post(format!("{}/api/v1/contexts", fixture.http(0)))
+        .bearer_auth(&admin)
+        .json(&json!({ "name": "orders" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let accepting = http
+        .put(format!("{}/api/v1/contexts/orders/commands", fixture.http(0)))
+        .bearer_auth(&admin)
+        .json(&json!({ "deadlineMs": 3_600_000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepting.status(), 204);
+    let connect = async |server| {
+        CommandServiceClient::connect(fixture.grpc(server))
+            .await
+            .expect("the server accepts")
+    };
+    let place = |id: &str| Command {
+        message_identifier: id.to_owned(),
+        name: "place".to_owned(),
+        ..Command::default()
+    };
+
+    // Sent with a token that is good for a moment, to a node without a handler for it.
+    let lifetime = 3;
+    let brief = issuer.sign(&json!({
+        "sub": "orders-service", "exp": common::identity::now() + lifetime, "permissions": ["orders:write"],
+    }));
+    let mut sender = connect(second).await;
+    let sent = Request::from_parts(presenting(&brief), tonic::Extensions::default(), place("c-1"));
+    let unanswered = tokio::spawn(async move { sender.dispatch(sent).await });
+    until_accepted(&fixture, "c-1").await;
+    tokio::time::sleep(Duration::from_secs(lifetime + 1)).await;
+
+    // A handler connects to the other node, which takes the sender's token no longer.
+    let token = issuer.token("orders-service", &["orders:write"]);
+    let (requests, outbound) = tokio::sync::mpsc::channel(8);
+    let from_handler = |request| CommandProviderOutbound {
+        request: Some(request),
+        ..CommandProviderOutbound::default()
+    };
+    for request in [
+        FromHandler::Subscribe(CommandSubscription {
+            command: "place".to_owned(),
+            client_id: "handler".to_owned(),
+            load_factor: 100,
+            ..CommandSubscription::default()
+        }),
+        FromHandler::FlowControl(FlowControl {
+            client_id: "handler".to_owned(),
+            permits: 10,
+        }),
+    ] {
+        requests.send(from_handler(request)).await.unwrap();
+    }
+    let stream = Request::from_parts(
+        presenting(&token),
+        tonic::Extensions::default(),
+        tokio_stream::wrappers::ReceiverStream::new(outbound),
+    );
+    let mut commands = connect(0).await.open_stream(stream).await.unwrap().into_inner();
+    let received = tokio::time::timeout(EVENTUALLY * 2, async {
+        loop {
+            let message = commands.message().await.expect("the stream is open");
+            if let Some(ToHandler::Command(command)) = message.expect("the stream goes on").request {
+                return command;
+            }
+        }
+    })
+    .await
+    .expect("the handler's node claims the command, and gives it to the handler");
+    assert_eq!(received.message_identifier, "c-1");
+    let answer = FromHandler::CommandResponse(CommandResponse {
+        request_identifier: received.message_identifier,
+        ..CommandResponse::default()
+    });
+    requests.send(from_handler(answer)).await.unwrap();
+    until_finished(&fixture, "c-1").await;
+
+    // The call that sent it is told to ask again, and is answered when it does.
+    let first = tokio::time::timeout(EVENTUALLY, unanswered)
+        .await
+        .expect("the first call is answered")
+        .expect("the dispatch goes well")
+        .expect("a dispatched command is answered, never refused")
+        .into_inner();
+    assert_eq!(first.error_code, NOT_DISPATCHED, "{first:?}");
+    let again = Request::from_parts(presenting(&token), tonic::Extensions::default(), place("c-1"));
+    let answer = connect(second).await.dispatch(again).await.unwrap().into_inner();
+    assert_eq!(answer.error_code, "", "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_command_sent_to_another_node_meanwhile_waits_for_the_same_answer() {
+    let Some(fixture) = nodes_accepting("durable-twice", 2).await else {
+        return;
+    };
+    let first = fixture.channel_to(0, "default").await;
+    let second = fixture.channel_to(1, "default").await;
+    let mut handler = handler_of(&first, "durable.twice").await;
+    let one = start(&first, command("c-1", "durable.twice"));
+    let received = handler.command().await;
+    let two = start(&second, command("c-1", "durable.twice"));
+
+    assert_eq!(handler.command_soon().await, None);
+    handler.answer(&received).await;
+
+    let answer = answer_of(one).await;
+    assert_eq!(answer_of(two).await, answer);
+    assert_eq!(handler.command_soon().await, None);
+}

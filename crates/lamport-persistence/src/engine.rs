@@ -27,8 +27,8 @@ use crate::processors::{
 use crate::streams::{Assignment, SegmentStatus, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
-    AcceptedCommand, CommandLookup, ContextSummary, EventCacheUsage, HandlerElsewhere, HandlerRecord, NodeRecord,
-    Reclaimed, Result, Stored,
+    AcceptedCommand, AcceptedState, CommandLookup, ContextSummary, EventCacheUsage, HandlerElsewhere, HandlerRecord,
+    NodeRecord, Reclaimed, Result, Stored,
 };
 
 /// A database engine: every concern of the store, and where it reads events from.
@@ -242,8 +242,8 @@ pub(crate) trait Commands {
     async fn record_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<bool>;
     async fn prune_commands(&self, age: Duration, rows: i64) -> Result<u64>;
     async fn set_command_deadline(&self, context: &str, deadline: Option<Duration>) -> Result<bool>;
-    /// Returns the time left until the command's deadline if `node` has the command now,
-    /// and nothing if another node has it.
+    /// Returns the number of the new hold and the time left until the command's deadline
+    /// if `node` has the command now, and nothing if another node has it.
     async fn accept_command(
         &self,
         node: &str,
@@ -252,16 +252,12 @@ pub(crate) trait Commands {
         name: &str,
         body: &[u8],
         deadline: Duration,
-    ) -> Result<Option<Duration>>;
-    async fn finish_command(
-        &self,
-        node: &str,
-        context: &str,
-        id: &str,
-        name: &str,
-        answer: Option<&[u8]>,
-    ) -> Result<()>;
+    ) -> Result<Option<(i64, Duration)>>;
+    async fn accepted_command(&self, context: &str, id: &str, hold: i64) -> Result<AcceptedState>;
+    async fn finish_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<()>;
+    async fn end_command(&self, context: &str, id: &str, hold: i64) -> Result<()>;
     async fn release_commands(&self, node: &str) -> Result<()>;
+    async fn release_command(&self, context: &str, id: &str, hold: i64) -> Result<()>;
     async fn claim_commands(
         &self,
         node: &str,

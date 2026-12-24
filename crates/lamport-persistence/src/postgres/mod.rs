@@ -21,7 +21,7 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::{PgConnection, Row};
 
 use crate::append::{Appends, Durability, Locked};
-use crate::engine::{Contexts, Engine, Health};
+use crate::engine::{Contexts, Engine, Health, from_millis};
 use crate::histories::Histories;
 use crate::known::Known;
 use crate::tail::Tail;
@@ -319,7 +319,7 @@ impl Contexts for Postgres {
         };
         // Each table's primary key begins with the context, so the rows of one context are
         // found by an index range; they go a batch at a time, by their physical address.
-        for table in ["dcb_tags", "dcb_events", "dcb_snapshots"] {
+        for table in ["dcb_tags", "dcb_events", "dcb_snapshots", "accepted_commands"] {
             let removed = sqlx::query(&format!(
                 "DELETE FROM {table} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {table} WHERE context_id = $1 LIMIT $2))"
             ))
@@ -352,7 +352,7 @@ impl Contexts for Postgres {
     async fn context_summaries(&self) -> Result<Vec<ContextSummary>> {
         let rows = sqlx::query(
             "SELECT c.name, c.replication_group, c.next_token, \
-             (SELECT COUNT(*) FROM dcb_snapshots s WHERE s.context_id = c.id) \
+             (SELECT COUNT(*) FROM dcb_snapshots s WHERE s.context_id = c.id), c.command_deadline_ms \
              FROM contexts c WHERE c.name IS NOT NULL ORDER BY c.name",
         )
         .fetch_all(&self.pool)
@@ -364,6 +364,7 @@ impl Contexts for Postgres {
                     group: row.try_get(1)?,
                     events: row.try_get(2)?,
                     snapshots: row.try_get(3)?,
+                    command_deadline: row.try_get::<Option<i64>, _>(4)?.map(from_millis),
                 })
             })
             .collect()
