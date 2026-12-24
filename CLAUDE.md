@@ -284,10 +284,6 @@ Commit each time a functional step is green: the change works and its tests pass
 - The summary says what was achieved, so the log reads as a record of progress. Name the connector scenarios that turned green in the body when a commit makes them pass.
 - Work on a feature branch, not on `main`.
 
-## Skills
-
-`.claude/skills/` holds the project's skills. Read `ms-rust` and `rusty-dev` before writing Rust or editing a manifest. `rusty-dev/scripts/verify.sh` runs format, lints, the feature-less build, tests, and doctests in one go, from the repository root.
-
 ## MCP servers
 
 Configured in `.mcp.json`.
