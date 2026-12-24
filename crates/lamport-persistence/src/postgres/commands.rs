@@ -10,7 +10,7 @@ use sqlx::Row as _;
 use crate::cluster::NODE_TIMEOUT_SECONDS;
 use crate::engine::{Commands, as_millis, from_millis, from_seconds};
 use crate::postgres::Postgres;
-use crate::{AcceptedCommand, AcceptedState, CommandLookup, CommandRecord, Error, Result};
+use crate::{AcceptedCommand, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, Result};
 
 #[async_trait]
 impl Commands for Postgres {
@@ -168,6 +168,25 @@ impl Commands for Postgres {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn held_commands(&self, node: &str) -> Result<Vec<HeldCommand>> {
+        let rows = sqlx::query(
+            "SELECT c.name, a.id, a.hold FROM accepted_commands a JOIN contexts c ON c.id = a.context_id \
+             WHERE a.node = $1 AND c.name IS NOT NULL",
+        )
+        .bind(node)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(HeldCommand {
+                    context: row.try_get(0)?,
+                    id: row.try_get(1)?,
+                    hold: row.try_get(2)?,
+                })
+            })
+            .collect()
     }
 
     async fn release_commands(&self, node: &str) -> Result<()> {

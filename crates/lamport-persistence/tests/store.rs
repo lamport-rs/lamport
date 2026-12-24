@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use lamport_persistence::{
     Accepted, AcceptedCommand, AcceptedState, Change, Changes, CommandLookup, CommandRecord, Criterion, Database,
-    Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, NewDcbEvent, NewInstruction,
-    Outcome, PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
+    Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, HeldCommand, NewDcbEvent,
+    NewInstruction, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
@@ -444,6 +444,15 @@ async fn an_accepted_command_is_one_nodes_until_it_ends(subject: Subject) {
     assert_eq!(state(&store, "id", hold).await, AcceptedState::Gone);
     let second = held(&store, "two", "id", hour).await;
 
+    // One that is taken over past its deadline gets a new one: it is sent anew.
+    let past = held(&store, "one", "past", Duration::ZERO).await;
+    store.release_command("c", "past", past).await.unwrap();
+    let Accepted::Here { hold: anew, remaining } = accept(&store, "two", "past", hour).await else {
+        panic!("the command was given back");
+    };
+    assert!(remaining <= hour && remaining > hour / 2, "{remaining:?}");
+    store.end_command("c", "past", anew).await.unwrap();
+
     // An answer is recorded whoever brings it, and ends the command.
     store.finish_command("c", "id", "book", b"answer").await.unwrap();
     let answered = CommandRecord::Answered(b"answer".to_vec());
@@ -533,6 +542,33 @@ async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(sub
     store.release_command("c", "e", given_back).await.unwrap();
     store.end_command("c", "e", given_back).await.unwrap();
     assert_eq!(store.claim_commands("two", &book, 10).await.unwrap(), []);
+
+    // A node finds what it has, each under the hold it has it under, and nothing that was
+    // given back or is another node's.
+    let mine = async || {
+        let mut held = store.held_commands("two").await.unwrap();
+        held.sort_by(|left, right| left.id.cmp(&right.id));
+        held.into_iter()
+            .map(|HeldCommand { context, id, hold }| (context, id, hold))
+            .collect::<Vec<_>>()
+    };
+    let found = held(&store, "two", "f", hour).await;
+    let given_back = held(&store, "two", "g", hour).await;
+    store.release_command("c", "g", given_back).await.unwrap();
+    let before = mine().await;
+    assert_eq!(
+        before.iter().map(|(_, id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["a", "d", "f"]
+    );
+    assert_eq!(before[2], ("c".to_owned(), "f".to_owned(), found));
+    assert_eq!(store.held_commands("nobody").await.unwrap(), []);
+    // One that is taken anew after the node looked is not given back by what it found.
+    let anew = held(&store, "two", "f", hour).await;
+    store.release_command("c", "f", found).await.unwrap();
+    assert_eq!(state(&store, "f", anew).await, AcceptedState::Held);
+    assert_eq!(mine().await[2].2, anew);
+    store.end_command("c", "f", anew).await.unwrap();
+    store.end_command("c", "g", given_back).await.unwrap();
 
     // A node that is no longer registered is gone, and what it had is claimed or taken over.
     store.remove_node("one").await.unwrap();

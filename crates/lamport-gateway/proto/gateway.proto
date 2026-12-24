@@ -25,6 +25,9 @@ message CommandCall {
   // records an answer that reports success before it returns it: the caller may be gone
   // without this node knowing, and the answer with it.
   bool accepted = 6;
+  // The command is taken back if the handler has not been sent it within this many
+  // milliseconds, for want of a permit. Zero: it waits for as long as the handler takes.
+  uint64 sent_within_ms = 7;
 }
 
 // What became of a command.
@@ -36,6 +39,9 @@ message CommandOutcome {
     Handler lost = 2;
     // Too many commands wait for the handler. The command was not given to it.
     Handler overloaded = 3;
+    // The handler had no permit for the command in the time the call allowed. The command
+    // was taken back, and not sent to it.
+    Handler unsent = 4;
   }
 }
 

@@ -122,6 +122,17 @@ pub enum AcceptedState {
     Gone,
 }
 
+/// An accepted command as the node that has it is found to hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldCommand {
+    /// The context of the command.
+    pub context: String,
+    /// The identifier of the command.
+    pub id: String,
+    /// The hold the node has it under.
+    pub hold: i64,
+}
+
 /// A command that was accepted by a node that is gone, claimed by another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedCommand {
@@ -1417,8 +1428,8 @@ impl Store {
     /// stored until it ends, and `node` is the one to see it through, under a new hold.
     ///
     /// A command another node has is taken over if that node gave it back or is gone, with
-    /// the deadline it had. Whether the command was handled before is not looked at: see
-    /// [`Store::accepted_command`].
+    /// what is left of its deadline, or with `deadline` anew once that has passed. Whether
+    /// the command was handled before is not looked at: see [`Store::accepted_command`].
     ///
     /// # Errors
     ///
@@ -1477,6 +1488,15 @@ impl Store {
     /// Returns an error if the database fails.
     pub async fn end_command(&self, context: &str, id: &str, hold: i64) -> Result<()> {
         self.engine.end_command(context, id, hold).await
+    }
+
+    /// Returns the accepted commands `node` has, each with the hold it has it under.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn held_commands(&self, node: &str) -> Result<Vec<HeldCommand>> {
+        self.engine.held_commands(node).await
     }
 
     /// Gives back every accepted command `node` has, for another node to claim.

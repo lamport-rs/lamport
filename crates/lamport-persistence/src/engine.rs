@@ -28,7 +28,7 @@ use crate::streams::{Assignment, SegmentStatus, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
     AcceptedCommand, AcceptedState, CommandLookup, ContextSummary, EventCacheUsage, HandlerElsewhere, HandlerRecord,
-    NodeRecord, Reclaimed, Result, Stored,
+    HeldCommand, NodeRecord, Reclaimed, Result, Stored,
 };
 
 /// A database engine: every concern of the store, and where it reads events from.
@@ -256,6 +256,7 @@ pub(crate) trait Commands {
     async fn accepted_command(&self, context: &str, id: &str, hold: i64) -> Result<AcceptedState>;
     async fn finish_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<()>;
     async fn end_command(&self, context: &str, id: &str, hold: i64) -> Result<()>;
+    async fn held_commands(&self, node: &str) -> Result<Vec<HeldCommand>>;
     async fn release_commands(&self, node: &str) -> Result<()>;
     async fn release_command(&self, context: &str, id: &str, hold: i64) -> Result<()>;
     async fn claim_commands(

@@ -13,13 +13,13 @@ categories = ["network-programming"]
 
 [dependencies]
 prost = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tonic = { workspace = true, features = ["channel"] }
 tonic-prost = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }

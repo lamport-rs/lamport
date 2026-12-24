@@ -12,12 +12,13 @@
 //!
 //! Everything the bus decides is decided under one lock and without I/O.
 
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// Number of commands that may wait for one handler's permits.
@@ -43,6 +44,9 @@ pub struct Command<C> {
     pub priority: i64,
     /// The command as the handler is to receive it.
     pub body: C,
+    /// When the command is taken back if its handler has not been sent it by then, for want
+    /// of a permit. Without one it waits for as long as its handler takes.
+    pub sent_by: Option<Instant>,
 }
 
 /// What became of a dispatched command.
@@ -61,6 +65,12 @@ pub enum Outcome<R> {
     /// Too many commands already wait for the handler it would be given to. The command
     /// was not given to anyone.
     Overloaded {
+        /// The handler, as it named itself.
+        client: String,
+    },
+    /// The handler it was given to had no permit for it in the time the command allowed. The
+    /// command was taken back, and was not sent to it.
+    Unsent {
         /// The handler, as it named itself.
         client: String,
     },
@@ -140,49 +150,39 @@ struct Connected<C, R> {
     /// The handler as it named itself, empty until it did.
     client: String,
     permits: u64,
-    waiting: BinaryHeap<Waiting<C, R>>,
+    /// The commands that wait for a permit, the next to be sent first.
+    waiting: BTreeMap<Turn, Waiting<C, R>>,
     /// The commands the handler was sent and has not answered, by identifier. Commands that
     /// share an identifier are answered in the order they were sent.
     open: HashMap<String, VecDeque<oneshot::Sender<Outcome<R>>>>,
     deliveries: mpsc::UnboundedSender<C>,
 }
 
+/// When a command that waits is sent: the higher priority first, then the earlier command,
+/// by its number, which no other has.
+type Turn = (Reverse<i64>, u64);
+
+/// Where a command waits for its handler's permit.
+struct Place {
+    connection: u64,
+    turn: Turn,
+    /// When the command is taken back if it still waits.
+    sent_by: Option<Instant>,
+}
+
 struct Waiting<C, R> {
-    priority: i64,
-    sequence: u64,
     id: String,
     body: C,
     reply: oneshot::Sender<Outcome<R>>,
-}
-
-impl<C, R> PartialEq for Waiting<C, R> {
-    fn eq(&self, other: &Self) -> bool {
-        self.sequence == other.sequence
-    }
-}
-
-impl<C, R> Eq for Waiting<C, R> {}
-
-impl<C, R> PartialOrd for Waiting<C, R> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<C, R> Ord for Waiting<C, R> {
-    /// The greater goes first: the higher priority, then the earlier command.
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.priority
-            .cmp(&other.priority)
-            .then_with(|| other.sequence.cmp(&self.sequence))
-    }
 }
 
 impl<C, R> Connected<C, R> {
     /// Sends the handler the commands it has permits for.
     fn deliver(&mut self) {
         while self.permits > 0 {
-            let Some(next) = self.waiting.pop() else { return };
+            let Some((_, next)) = self.waiting.pop_first() else {
+                return;
+            };
             // A sender that stopped waiting has no use for an answer, and its command is
             // not worth a permit.
             if next.reply.is_closed() {
@@ -315,12 +315,13 @@ impl<C, R> State<C, R> {
     }
 
     /// Has `command` wait for the handler `connection`, and sends it if there is a permit.
+    /// Returns where it waits.
     fn give(
         &mut self,
         connection: u64,
         command: Command<C>,
         reply: oneshot::Sender<Outcome<R>>,
-    ) -> Result<(), Outcome<R>> {
+    ) -> Result<Place, Outcome<R>> {
         let sequence = self.next_command;
         self.next_command += 1;
         let Some(handler) = self.handlers.get_mut(&connection) else {
@@ -331,15 +332,28 @@ impl<C, R> State<C, R> {
                 client: handler.client.clone(),
             });
         }
-        handler.waiting.push(Waiting {
-            priority: command.priority,
-            sequence,
+        let turn = (Reverse(command.priority), sequence);
+        let waiting = Waiting {
             id: command.id,
             body: command.body,
             reply,
-        });
+        };
+        handler.waiting.insert(turn, waiting);
         handler.deliver();
-        Ok(())
+        Ok(Place {
+            connection,
+            turn,
+            sent_by: command.sent_by,
+        })
+    }
+
+    /// Takes back the command that waits at `place`, and returns the handler it waited for
+    /// as it named itself. Returns nothing if the command waits no longer: it was sent to
+    /// its handler, or the handler left.
+    fn take_back(&mut self, place: &Place) -> Option<String> {
+        let handler = self.handlers.get_mut(&place.connection)?;
+        handler.waiting.remove(&place.turn)?;
+        Some(handler.client.clone())
     }
 }
 
@@ -383,7 +397,7 @@ impl<C, R> Commands<C, R> {
                 context: context.to_owned(),
                 client: String::new(),
                 permits: 0,
-                waiting: BinaryHeap::new(),
+                waiting: BTreeMap::new(),
                 open: HashMap::new(),
                 deliveries,
             },
@@ -399,6 +413,8 @@ impl<C, R> Commands<C, R> {
     ///
     /// The handler is chosen before this first waits. A sender that stops waiting leaves the
     /// command with its handler if it was sent there already, and takes it back otherwise.
+    /// So does a command that names a time to be sent by ([`Command::sent_by`]), when that
+    /// time passes: it is answered as unsent then, or stays with the handler that has it.
     /// If the handler is connected to another node, `send` sends the command there and
     /// returns what became of it.
     pub async fn dispatch<F>(
@@ -412,9 +428,30 @@ impl<C, R> Commands<C, R> {
     {
         let (reply, outcome) = oneshot::channel();
         match self.enqueue(Among::All, context, command, reply) {
-            Ok(None) => outcome.await.unwrap_or(Outcome::HandlerLost { client: String::new() }),
-            Ok(Some((handler, command))) => send(handler, command).await,
+            Ok(Placed::Here(place)) => self.outcome(place, outcome).await,
+            Ok(Placed::There(handler, command)) => send(handler, command).await,
             Err(refused) => refused,
+        }
+    }
+
+    /// Returns what became of the command that waits at `place`, whose handler answers
+    /// `outcome`. The command is taken back if its time to be sent passes first.
+    async fn outcome(&self, place: Place, mut outcome: oneshot::Receiver<Outcome<R>>) -> Outcome<R> {
+        let lost = || Outcome::HandlerLost { client: String::new() };
+        let Some(sent_by) = place.sent_by else {
+            return outcome.await.unwrap_or_else(|_| lost());
+        };
+        tokio::select! {
+            biased;
+            answered = &mut outcome => return answered.unwrap_or_else(|_| lost()),
+            () = tokio::time::sleep_until(sent_by) => {}
+        }
+        // Whether it was sent is decided under the lock, so it is taken back or its handler
+        // has it, never both.
+        let taken_back = self.state().take_back(&place);
+        match taken_back {
+            Some(client) => Outcome::Unsent { client },
+            None => outcome.await.unwrap_or_else(|_| lost()),
         }
     }
 
@@ -422,14 +459,15 @@ impl<C, R> Commands<C, R> {
     /// one of `context` whose connection to this node is named `connection`.
     ///
     /// The command goes to no other handler. If that one has left, or is connected to
-    /// another context than its sender was let into, it is lost.
+    /// another context than its sender was let into, it is lost. It is taken back at the time
+    /// it names, as [`Commands::dispatch`] does it.
     pub async fn deliver(&self, context: &str, connection: &str, command: Command<C>) -> Outcome<R> {
         let gone = || Outcome::HandlerLost { client: String::new() };
         let Some(connection) = connection_named(&self.instance, connection) else {
             return gone();
         };
         let (reply, outcome) = oneshot::channel();
-        {
+        let place = {
             let mut state = self.state();
             if state
                 .handlers
@@ -438,11 +476,12 @@ impl<C, R> Commands<C, R> {
             {
                 return gone();
             }
-            if let Err(refused) = state.give(connection, command, reply) {
-                return refused;
+            match state.give(connection, command, reply) {
+                Ok(place) => place,
+                Err(refused) => return refused,
             }
-        }
-        outcome.await.unwrap_or_else(|_| gone())
+        };
+        self.outcome(place, outcome).await
     }
 
     /// Returns the subscriptions of the handlers connected to this bus.
@@ -512,8 +551,8 @@ impl<C, R> Commands<C, R> {
     pub async fn dispatch_here(&self, context: &str, command: Command<C>) -> Outcome<R> {
         let (reply, outcome) = oneshot::channel();
         match self.enqueue(Among::Here, context, command, reply) {
-            Ok(None) => outcome.await.unwrap_or(Outcome::HandlerLost { client: String::new() }),
-            Ok(Some(_)) => Outcome::NoHandler,
+            Ok(Placed::Here(place)) => self.outcome(place, outcome).await,
+            Ok(Placed::There(..)) => Outcome::NoHandler,
             Err(refused) => refused,
         }
     }
@@ -536,15 +575,15 @@ impl<C, R> Commands<C, R> {
             .is_some()
     }
 
-    /// Returns the handler to send `command` to if it is on another node, with the command.
-    /// Otherwise has the command wait for its handler, whose outcome `reply` gets.
+    /// Has `command` wait for its handler, whose outcome `reply` gets, or returns the handler
+    /// with the command if it is on another node.
     fn enqueue(
         &self,
         among: Among,
         context: &str,
         command: Command<C>,
         reply: oneshot::Sender<Outcome<R>>,
-    ) -> Result<Option<(Elsewhere, Command<C>)>, Outcome<R>> {
+    ) -> Result<Placed<C>, Outcome<R>> {
         let mut state = self.state();
         // Without a key the identifier spreads the commands, and without either their order does.
         let rotation;
@@ -563,12 +602,19 @@ impl<C, R> Commands<C, R> {
                 let handler = handler.clone();
                 // The order of commands spreads those without a key or an identifier.
                 state.next_command += 1;
-                return Ok(Some((handler, command)));
+                return Ok(Placed::There(handler, command));
             }
         };
-        state.give(connection, command, reply)?;
-        Ok(None)
+        state.give(connection, command, reply).map(Placed::Here)
     }
+}
+
+/// What was made of a command that was dispatched.
+enum Placed<C> {
+    /// It waits for a handler connected to this bus.
+    Here(Place),
+    /// Its handler is on another node, where the caller is to send it.
+    There(Elsewhere, Command<C>),
 }
 
 /// A connected handler's side of the bus. Dropping it disconnects the handler.
@@ -715,7 +761,7 @@ impl<C, R> Drop for Handler<C, R> {
         for reply in handler.open.into_values().flatten() {
             let _gone = reply.send(lost());
         }
-        for waiting in handler.waiting {
+        for waiting in handler.waiting.into_values() {
             let _gone = waiting.reply.send(lost());
         }
     }
@@ -726,6 +772,9 @@ mod tests {
     use std::pin::pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use tokio::time::{Instant, timeout};
 
     use super::{Command, Commands, Elsewhere, Handler, MAX_WAITING, Outcome, Subscription, score};
 
@@ -738,6 +787,7 @@ mod tests {
             routing_key: None,
             priority: 0,
             body: "body",
+            sent_by: None,
         }
     }
 
@@ -814,6 +864,50 @@ mod tests {
             bus.dispatch_here("context", command("c-2", "other")).await,
             Outcome::NoHandler
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_is_taken_back_when_its_handler_has_no_permit_for_it_in_time() {
+        let bus = Arc::new(Bus::new());
+        let (handler, mut commands) = handler(&bus, "slow", "name", 1);
+        let second = Duration::from_secs(1);
+        let within = |seconds, id: &str| Command {
+            sent_by: Some(Instant::now() + second * seconds),
+            ..command(id, "name")
+        };
+        let too_late = second * 60;
+
+        // The first is sent in time, so it stays with its handler for as long as that takes.
+        let mut first = pin!(dispatch(&bus, "context", within(1, "c-1")));
+        assert!(started(first.as_mut()).is_pending());
+        assert_eq!(commands.recv().await, Some("body"));
+        // The second has no permit by its time. It is taken back, here and for a handler
+        // another node chose, and the handler is never sent it.
+        let unsent = Outcome::Unsent {
+            client: "slow".to_owned(),
+        };
+        let waited = timeout(too_late, dispatch(&bus, "context", within(2, "c-2"))).await;
+        assert_eq!(waited, Ok(unsent.clone()));
+        let waited = timeout(too_late, bus.dispatch_here("context", within(2, "c-3"))).await;
+        assert_eq!(waited, Ok(unsent.clone()));
+        let connection = bus.subscriptions().remove(0).connection;
+        let waited = timeout(too_late, bus.deliver("context", &connection, within(2, "c-4"))).await;
+        assert_eq!(waited, Ok(unsent));
+
+        handler.permit(5);
+        // Its time has passed long ago, and its handler has it: it is not taken back.
+        assert!(started(first.as_mut()).is_pending());
+        handler.answer("c-1", "done");
+        assert_eq!(first.await, Outcome::Answered("done"));
+        assert!(commands.try_recv().is_err(), "a command that was taken back was sent");
+        // One that gets its permit in time is sent, and no later time takes it back.
+        let mut last = pin!(dispatch(&bus, "context", within(1, "c-5")));
+        assert!(started(last.as_mut()).is_pending());
+        assert_eq!(commands.recv().await, Some("body"));
+        tokio::time::sleep(too_late).await;
+        assert!(started(last.as_mut()).is_pending());
+        handler.answer("c-5", "late");
+        assert_eq!(last.await, Outcome::Answered("late"));
     }
 
     #[tokio::test]

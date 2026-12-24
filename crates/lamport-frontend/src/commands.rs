@@ -36,6 +36,7 @@ use lamport_gateway::{Elsewhere, Handler, Outcome};
 use lamport_persistence::CommandRecord;
 use prost::Message as _;
 use tokio::sync::{OnceCell, Semaphore, mpsc, oneshot, watch};
+use tokio::time::Instant;
 use tonic::metadata::MetadataMap;
 use tonic::transport::ClientTlsConfig;
 use tonic::{Extensions, Request, Response, Status, Streaming};
@@ -299,21 +300,28 @@ impl Commands {
 
 impl Handling {
     /// Gives `command` to a handler of its name within `reach` and returns what became of it.
-    /// `accepted` says that the command is stored until it ends.
-    async fn tried(&self, context: &str, reach: &Reach, command: Command, accepted: bool) -> Outcome<CommandResponse> {
+    ///
+    /// `accepted` is given for a command that is stored until it ends: the deadline of its
+    /// hold, by which it is taken back from a handler that has not been sent it.
+    async fn tried(
+        &self,
+        context: &str,
+        reach: &Reach,
+        command: Command,
+        accepted: Option<Instant>,
+    ) -> Outcome<CommandResponse> {
         let routed = lamport_gateway::Command {
             id: command.message_identifier.clone(),
             name: command.name.clone(),
             routing_key: routing_key(&command),
             priority: priority(&command),
             body: command,
+            sent_by: accepted,
         };
         match reach {
             Reach::Everywhere(call) => {
                 self.bus
-                    .dispatch(context, routed, |handler, command| {
-                        self.sent_on(handler, call, accepted, command)
-                    })
+                    .dispatch(context, routed, |handler, command| self.sent_on(handler, call, command))
                     .await
             }
             Reach::Here => self.bus.dispatch_here(context, routed).await,
@@ -343,13 +351,22 @@ impl Handling {
                 format!("too many commands wait for {}", named(&client)),
                 &self.node,
             ),
+            Outcome::Unsent { client } => failed(
+                id,
+                COMMAND_DISPATCH_ERROR_CODE,
+                format!(
+                    "{} took no more commands before the deadline of the command {name}",
+                    named(&client)
+                ),
+                &self.node,
+            ),
         }
     }
 
     /// Gives `command` to a handler of its name and returns the answer to it.
     async fn handled(&self, context: &str, reach: &Reach, command: Command) -> CommandResponse {
         let (id, name) = (command.message_identifier.clone(), command.name.clone());
-        let outcome = self.tried(context, reach, command, false).await;
+        let outcome = self.tried(context, reach, command, None).await;
         self.answer_for(id, &name, outcome)
     }
 
@@ -359,11 +376,13 @@ impl Handling {
     /// A call that fails says nothing of how far the command got, so its handler counts as
     /// lost, as one does that left this node. It is not sent again: it may have been
     /// executed. A call the other node refused for its token is marked as refused in `call`.
+    ///
+    /// A command that names a time to be sent by is an accepted one. The other node is told
+    /// so, and how long the handler has to take it.
     async fn sent_on(
         &self,
         handler: Elsewhere,
         call: &Call,
-        accepted: bool,
         command: lamport_gateway::Command<Command>,
     ) -> Outcome<CommandResponse> {
         let Elsewhere { endpoint, subscription } = handler;
@@ -390,7 +409,12 @@ impl Handling {
             name: command.name,
             priority: command.priority,
             body: command.body.encode_to_vec(),
-            accepted,
+            accepted: command.sent_by.is_some(),
+            sent_within_ms: command.sent_by.map_or(0, |sent_by| {
+                let left = sent_by.saturating_duration_since(Instant::now());
+                // Zero would say that there is no limit.
+                u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)
+            }),
         };
         let sent = Request::from_parts(passed_on(&call.metadata), Extensions::default(), sent);
         let answered = CommandHandlersClient::new(channel)
@@ -402,6 +426,7 @@ impl Handling {
                 CommandResponse::decode(response.as_slice()).map_or_else(|_| lost(), Outcome::Answered)
             }
             Ok(Some(command_outcome::Outcome::Overloaded(handler))) => Outcome::Overloaded { client: handler.client },
+            Ok(Some(command_outcome::Outcome::Unsent(handler))) => Outcome::Unsent { client: handler.client },
             Ok(Some(command_outcome::Outcome::Lost(_)) | None) => lost(),
             // The node answered, so the connection is good: it is the sender's token it takes
             // no longer.
@@ -739,6 +764,7 @@ fn outcome_between_nodes(outcome: Outcome<CommandResponse>) -> CommandOutcome {
         outcome: Some(match outcome {
             Outcome::Answered(response) => command_outcome::Outcome::Answered(response.encode_to_vec()),
             Outcome::Overloaded { client } => command_outcome::Outcome::Overloaded(handler(client)),
+            Outcome::Unsent { client } => command_outcome::Outcome::Unsent(handler(client)),
             Outcome::HandlerLost { client } => command_outcome::Outcome::Lost(handler(client)),
             Outcome::NoHandler => command_outcome::Outcome::Lost(handler(String::new())),
         }),
@@ -751,7 +777,8 @@ impl CommandHandlers for Commands {
     ///
     /// A command that is remembered stays with its handler if the other node goes away: its
     /// events must still be named after it, and its answer is recorded here then. The answer
-    /// of an accepted command is recorded here in any case, before it is returned.
+    /// of an accepted command is recorded here in any case, before it is returned. Such a
+    /// command is taken back when the handler has no permit for it in the time the call names.
     async fn handle_command(&self, request: Request<CommandCall>) -> Result<Response<CommandOutcome>, Status> {
         let context = context_of(&request);
         let call = request.into_inner();
@@ -764,6 +791,7 @@ impl CommandHandlers for Commands {
             routing_key: None,
             priority: call.priority,
             body,
+            sent_by: (call.sent_within_ms > 0).then(|| Instant::now() + Duration::from_millis(call.sent_within_ms)),
         };
         if !self.remembers() || id.is_empty() {
             let outcome = self.handling.bus.deliver(&context, &call.connection, command).await;

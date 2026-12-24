@@ -141,11 +141,13 @@ curl -X PUT http://localhost:9024/api/v1/contexts/default/commands \
 | What happens | Ordinary context | Context that accepts commands |
 | --- | --- | --- |
 | No handler | `AXONIQ-4000` at once | Waits for a handler |
+| Handler gives no permit | Waits for one | Waits until the deadline, then `AXONIQ-4003`, command over |
 | Handler or its node dies | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
 | Sender's node dies | Command sent again by the sender | Another node with a handler finishes it, about 15 seconds later |
+| Sender's node stops | Command sent again by the sender | Another node with a handler finishes it, within 5 seconds. `AXONIQ-4003` to a sender that waits |
 | Sender leaves | Runs if a handler has it | Runs |
 | Handler answers with an error | Error, command over | Error, command over. Success if the command's events are stored |
-| Deadline passes | None | Last failure, command over. A handler at work is waited for |
+| Deadline passes | None | Last failure, command over. Success if the command's events are stored. A handler at work is waited for |
 | Context deleted | None | Waiting commands end, given to nobody |
 
 - **Answer not caught**: send the command again under its identifier and get the kept answer, or wait
@@ -155,9 +157,10 @@ curl -X PUT http://localhost:9024/api/v1/contexts/default/commands \
   being repeated
 - **Senders wait longer**: a command nobody handles is answered at its deadline, not at once. Choose
   the deadline with that in mind, or have senders stop waiting and ask again
-- **Token that expires while a command waits**: the command still reaches a handler on another node.
-  The call that sent it is answered with `AXONIQ-4003` then, and gets the answer by sending the
-  command again
+- **`AXONIQ-4003` from a context that accepts commands**: the command is still accepted, or was
+  never sent to a handler. Send it again. A node that stops answers so, and so does a node that
+  cannot bring a command to a handler on another node because the sender's token expired while the
+  command waited: that node takes the command over
 - **Cost**: one more write and one more read for each command. One more write when the handler is
   connected to another node than the sender
 - **Needs**: a message identifier, and a retention above `0`

@@ -11,9 +11,10 @@
 //! nobody's call stands behind it any more that another node could look at.
 //!
 //! A node has a command under a hold, a number the database gives out anew each time the
-//! command is taken. The node names it in all it writes about the command, and asks whether
-//! it still stands before it gives the command to a handler. So a node that was taken for
-//! gone, and whose command another node took, does no harm when it goes on.
+//! command is taken. The node names it when it ends the command without a record or gives
+//! it back, and asks whether it still stands before it gives the command to a handler. So a
+//! node that was taken for gone, and whose command another node took, does no harm when it
+//! goes on. Only an answer is recorded whoever brings it.
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::Entry;
@@ -22,7 +23,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use lamport_gateway::Outcome;
-use lamport_persistence::{Accepted, AcceptedCommand, AcceptedState, Error};
+use lamport_persistence::{Accepted, AcceptedCommand, AcceptedState, Error, HeldCommand};
 use prost::Message as _;
 use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -56,6 +57,10 @@ const CLAIM_BATCH: usize = 100;
 /// Most commands a node has claimed that have not ended.
 pub(super) const MAX_CLAIMED: usize = 1_000;
 
+/// How long after a claim that failed a node goes on looking for what it claimed all the
+/// same: the database may still be at the statement when the node hears that it failed.
+const STRAYS_SOUGHT: Duration = Duration::from_mins(1);
+
 /// A node's hold on an accepted command.
 #[derive(Debug, Clone, Copy)]
 struct Hold {
@@ -80,6 +85,41 @@ enum Wait {
     Handler,
     /// Some time, which grows with each wait.
     Pause,
+    /// Whichever comes first. After the time its state is read: a handler that was given
+    /// the command and counts as lost may still record it.
+    Look,
+}
+
+impl Wait {
+    /// Completes when what the command waits for has come: the time `until`, or a change to
+    /// `handlers`. Returns whether it was the time.
+    async fn over(&self, until: Instant, handlers: &mut watch::Receiver<()>) -> bool {
+        let time = tokio::time::sleep_until(until);
+        match self {
+            // The bus lives as long as the command waits, so there is always news to come.
+            Self::Handler => {
+                drop(handlers.changed().await);
+                false
+            }
+            Self::Pause => {
+                time.await;
+                true
+            }
+            Self::Look => tokio::select! {
+                _ = handlers.changed() => false,
+                () = time => true,
+            },
+        }
+    }
+}
+
+/// Returns whether a node looks for more commands to claim at once, after it asked for at
+/// most `most`, was given `claimed`, and has `taken` of those seen through.
+///
+/// A full batch says that there may be more. One that was not all taken does not: what the
+/// node gave straight back would be claimed again at once, and given back again.
+const fn more_to_claim(most: usize, claimed: usize, taken: usize) -> bool {
+    claimed == most && taken == claimed
 }
 
 impl Memory {
@@ -175,28 +215,36 @@ impl Remembered {
 
     /// Gives `command`, which this node has under `hold`, to handlers until one answers it,
     /// and returns the answer. Once its deadline has passed it is given to no other handler,
-    /// and is answered with its last failure.
+    /// and is answered with what is recorded of it, or else with its last failure.
     ///
-    /// Returns nothing if this node has the command no longer: it gave the command back, or
-    /// another node took it.
+    /// Returns nothing if this node has the command no longer, or sees it through no longer:
+    /// it gave the command back, another node took it, or this node stops. The command stays
+    /// accepted then.
     async fn deliver(&self, command: Command, hold: Hold) -> Option<CommandResponse> {
         let (context, id) = &self.key;
         let name = command.name.as_str();
         let mut handlers = self.handling.bus.handler_changes();
         let mut pause = FIRST_PAUSE;
         let mut failure = Outcome::NoHandler;
+        // Whether a handler was given the command and did not answer: it may still be at it.
+        let mut lost = false;
         // A handler connected here may still be at it, for the node that had it before. It is
         // waited for, however long it takes: what it answers with success is recorded.
         while self.memory.visited(&self.key) {
+            lost = true;
             failure = Outcome::HandlerLost { client: String::new() };
             tokio::select! {
-                () = self.memory.stopped() => return Some(self.handling.answer_for(id.clone(), name, failure)),
+                () = self.memory.stopped() => return None,
                 () = tokio::time::sleep(FIRST_LOOK) => {}
             }
         }
-        // Whether the command's state is to be read although no handler is in reach: it was not
-        // known after a handler was lost, which may have stored the command's events.
-        let mut look = false;
+        // Whether the command's state is to be read although no handler is in reach. At first
+        // it is: whoever had the command before may have recorded it. Later it is when the
+        // state was not known, or a lost handler may have recorded it since.
+        let mut look = true;
+        // When a command that waits for a look is looked at. It stays when handlers change
+        // meanwhile, which those of other commands may do all the time.
+        let mut look_at = None;
         loop {
             handlers.mark_unchanged();
             let reachable = match self.reach {
@@ -222,13 +270,21 @@ impl Remembered {
                     self.give_back(hold).await;
                     return None;
                 }
-                failure = Outcome::NoHandler;
-                Wait::Handler
+                if lost {
+                    Wait::Look
+                } else {
+                    failure = Outcome::NoHandler;
+                    Wait::Handler
+                }
             } else if Instant::now() >= hold.deadline {
+                // Its state was just read: nothing is recorded of it.
                 self.end(hold).await;
-                break;
+                return Some(self.handling.answer_for(id.clone(), name, failure));
             } else {
-                match self.handling.tried(context, &self.reach, command.clone(), true).await {
+                let tried = self
+                    .handling
+                    .tried(context, &self.reach, command.clone(), Some(hold.deadline));
+                match tried.await {
                     Outcome::Answered(response) => return Some(self.answered(name, response, hold).await),
                     // The node of its handler takes the token of its sender no longer, so this
                     // node cannot bring it there. That node claims it, and needs no token.
@@ -242,6 +298,7 @@ impl Remembered {
                     }
                     outcome => {
                         if matches!(outcome, Outcome::HandlerLost { .. }) {
+                            lost = true;
                             // It may have stored the command's events: then the command is done.
                             match self.standing(hold).await {
                                 ControlFlow::Break(over) => return over,
@@ -253,28 +310,48 @@ impl Remembered {
                     }
                 }
             };
-            let again = async {
-                match wait {
-                    // The bus lives as long as this does, so there is always news to come.
-                    Wait::Handler => drop(handlers.changed().await),
-                    Wait::Pause => tokio::time::sleep(pause).await,
-                }
+            let paused = Instant::now() + pause;
+            let until = match wait {
+                Wait::Look => *look_at.get_or_insert(paused),
+                Wait::Handler | Wait::Pause => paused,
             };
             tokio::select! {
                 biased;
                 // It stays accepted: a node that stops gives back what it has.
-                () = self.memory.stopped() => break,
-                () = tokio::time::sleep_until(hold.deadline) => {
-                    self.end(hold).await;
-                    break;
+                () = self.memory.stopped() => return None,
+                () = tokio::time::sleep_until(hold.deadline) => return self.expired(hold, name, failure).await,
+                passed = wait.over(until, &mut handlers) => if passed {
+                    look = true;
+                    look_at = None;
+                    pause = (pause * 2).min(LONGEST_PAUSE);
                 }
-                () = again => {}
-            }
-            if matches!(wait, Wait::Pause) {
-                pause = (pause * 2).min(LONGEST_PAUSE);
             }
         }
-        Some(self.handling.answer_for(id.clone(), name, failure))
+    }
+
+    /// Ends the command, which this node has under `hold` and whose deadline has passed, and
+    /// returns its answer: what is recorded of it, or else `failure`. Returns nothing if this
+    /// node has it no longer.
+    ///
+    /// The record is looked for once more, because a handler that counted as lost may have
+    /// recorded the command while it waited for another. Until the database says whether
+    /// there is one, the command is not given up.
+    async fn expired(&self, hold: Hold, name: &str, failure: Outcome<CommandResponse>) -> Option<CommandResponse> {
+        let mut pause = FIRST_LOOK;
+        loop {
+            match self.standing(hold).await {
+                ControlFlow::Break(over) => return over,
+                ControlFlow::Continue(true) => break,
+                ControlFlow::Continue(false) => {}
+            }
+            tokio::select! {
+                () = self.memory.stopped() => return None,
+                () = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(LONGEST_LOOK);
+        }
+        self.end(hold).await;
+        Some(self.handling.answer_for(self.key.1.clone(), name, failure))
     }
 
     /// Reads what became of the command, which this node has under `hold`.
@@ -372,24 +449,27 @@ impl Commands {
         let mut handlers = self.bus().subscription_changes();
         let mut look = tokio::time::interval(CLAIM_INTERVAL);
         look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // Until when this node may have commands that it does not see through.
+        let mut strays = None;
+        // Whether the last claim says that there is more to claim at once.
+        let mut more = false;
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
+                biased;
                 () = &mut shutdown => break,
+                () = std::future::ready(()), if more => {}
                 _ = look.tick() => {}
                 Ok(()) = handlers.changed() => {}
             }
             handlers.mark_unchanged();
-            loop {
-                match self.claim_some().await {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(error) => {
-                        tracing::warn!(name: "commands.unclaimed", error = %error, "cannot look for commands to claim");
-                        break;
-                    }
+            more = match self.claim_some(&mut strays).await {
+                Ok(more) => more,
+                Err(error) => {
+                    tracing::warn!(name: "commands.unclaimed", error = %error, "cannot look for commands to claim");
+                    false
                 }
-            }
+            };
         }
         let memory = &self.memory;
         memory.stopping.send_replace(true);
@@ -398,10 +478,43 @@ impl Commands {
         }
     }
 
+    /// Gives back the commands this node has by their rows and does not see through, while
+    /// there may be some: `strays` says until when, and is cleared after the last look.
+    ///
+    /// A claim that failed may have been made all the same, when its answer was lost on the
+    /// way. Its commands would be this node's for as long as it lives, with nobody at them.
+    ///
+    /// The rows are read first, and compared with what is under way after. A command is under
+    /// way from before this node accepts it, so one that was read and is not under way now
+    /// either ended meanwhile or has nobody at it. It is given back under the hold that was
+    /// read, so one that was accepted anew since stays with who accepted it. Claims are made
+    /// by the task that runs this, between two of these.
+    async fn give_back_strays(&self, strays: &mut Option<Instant>) -> lamport_persistence::Result<()> {
+        let Some(until) = *strays else {
+            return Ok(());
+        };
+        let last = Instant::now() >= until;
+        let memory = &self.memory;
+        let store = memory.events.store();
+        let mut held = store.held_commands(&memory.node).await?;
+        {
+            let running = memory.running.lock().unwrap_or_else(PoisonError::into_inner);
+            held.retain(|held| !running.contains_key(&(held.context.clone(), held.id.clone())));
+        };
+        for HeldCommand { context, id, hold } in held {
+            store.release_command(&context, &id, hold).await?;
+        }
+        if last {
+            *strays = None;
+        }
+        Ok(())
+    }
+
     /// Claims some commands and has them seen through. Returns whether there may be more.
-    async fn claim_some(&self) -> lamport_persistence::Result<bool> {
+    async fn claim_some(&self, strays: &mut Option<Instant>) -> lamport_persistence::Result<bool> {
         // Also without a handler here: other nodes may have one for what this one had.
         self.memory.free_earlier().await?;
+        self.give_back_strays(strays).await?;
         let most = self.claimed.available_permits().min(CLAIM_BATCH);
         let handlers: BTreeSet<Key> = self
             .bus()
@@ -415,19 +528,29 @@ impl Commands {
         let handlers: Vec<Key> = handlers.into_iter().collect();
         let limit = i64::try_from(most).unwrap_or(i64::MAX);
         let store = self.memory.events.store();
-        let claimed = store.claim_commands(&self.memory.node, &handlers, limit).await?;
-        let more = claimed.len() == most;
+        let claimed = match store.claim_commands(&self.memory.node, &handlers, limit).await {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                *strays = Some(Instant::now() + STRAYS_SOUGHT);
+                return Err(error);
+            }
+        };
+        let (found, mut taken) = (claimed.len(), 0);
         for command in claimed {
             // Only this function takes slots, and it claimed no more than there are.
-            if let Ok(slot) = Arc::clone(&self.claimed).try_acquire_owned() {
-                self.take_over(command, slot).await;
+            if let Ok(slot) = Arc::clone(&self.claimed).try_acquire_owned()
+                && self.take_over(command, slot).await
+            {
+                taken += 1;
             }
         }
-        Ok(more)
+        Ok(more_to_claim(most, found, taken))
     }
 
-    /// Has the command `claimed` seen through by a task of its own.
-    async fn take_over(&self, claimed: AcceptedCommand, slot: OwnedSemaphorePermit) {
+    /// Has the command `claimed` seen through by a task of its own. Returns whether it has:
+    /// a command that cannot be read is given up, and one that is under way here already is
+    /// given back.
+    async fn take_over(&self, claimed: AcceptedCommand, slot: OwnedSemaphorePermit) -> bool {
         let AcceptedCommand {
             context,
             id,
@@ -445,7 +568,7 @@ impl Commands {
                 memory
                     .written(&context, || store.end_command(&context, &id, hold))
                     .await;
-                return;
+                return false;
             }
         };
         let key: Key = (context, id);
@@ -470,7 +593,7 @@ impl Commands {
             memory
                 .written(context, || store.release_command(context, id, hold))
                 .await;
-            return;
+            return false;
         }
         let remembered = Remembered::new(&self.handling, memory, Reach::Here, key);
         // The task ends with the command, or when the node stops.
@@ -479,5 +602,21 @@ impl Commands {
                 .resume(command, Hold::new(hold, remaining), done, slot)
                 .in_current_span(),
         );
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::more_to_claim;
+
+    #[test]
+    fn a_node_claims_more_at_once_only_after_a_full_batch_that_it_took_whole() {
+        assert!(more_to_claim(100, 100, 100));
+        assert!(!more_to_claim(100, 99, 99), "there were no more");
+        assert!(!more_to_claim(100, 0, 0));
+        // What it gave straight back is free again, and would come with the next batch.
+        assert!(!more_to_claim(100, 100, 99));
+        assert!(!more_to_claim(100, 100, 0));
     }
 }

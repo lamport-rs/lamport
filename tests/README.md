@@ -88,7 +88,9 @@ the tests here name the scenarios a server takes part in.
 
 `durable_commands.rs` holds what Lamport does in a context that accepts commands, which Axon Server
 has nothing like: it always starts Lamport nodes of its own. The tests of a node that died wait up to
-25 seconds for the others to notice.
+25 seconds for the others to notice. Where a test needs what no client can bring about, it writes to
+the database itself: a record made behind a node's back, a command that is a node's by its row only,
+and claims that fail because a column has another name for six seconds.
 
 What the test files of commands share, a handler and a sender as a test drives them, is in
 `support/commands.rs`.
