@@ -16,6 +16,7 @@
 pub mod commands;
 pub mod identity;
 pub mod pki;
+pub mod queries;
 
 use std::fmt::Debug;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
