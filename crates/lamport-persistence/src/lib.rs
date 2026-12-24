@@ -133,6 +133,17 @@ pub struct HeldCommand {
     pub hold: i64,
 }
 
+/// The accepted commands of one name in a context that have not ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedCount {
+    /// The context of the commands.
+    pub context: String,
+    /// The name their handlers subscribe to.
+    pub name: String,
+    /// How many there are.
+    pub commands: i64,
+}
+
 /// A command that was accepted by a node that is gone, claimed by another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedCommand {
@@ -1497,6 +1508,15 @@ impl Store {
     /// Returns an error if the database fails.
     pub async fn held_commands(&self, node: &str) -> Result<Vec<HeldCommand>> {
         self.engine.held_commands(node).await
+    }
+
+    /// Counts the accepted commands that have not ended, by context and name, in that order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn accepted_command_counts(&self) -> Result<Vec<AcceptedCount>> {
+        self.engine.accepted_command_counts().await
     }
 
     /// Gives back every accepted command `node` has, for another node to claim.

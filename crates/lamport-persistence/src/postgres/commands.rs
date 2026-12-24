@@ -10,7 +10,7 @@ use sqlx::Row as _;
 use crate::cluster::NODE_TIMEOUT_SECONDS;
 use crate::engine::{Commands, as_millis, from_millis, from_seconds};
 use crate::postgres::Postgres;
-use crate::{AcceptedCommand, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, Result};
+use crate::{AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, Result};
 
 #[async_trait]
 impl Commands for Postgres {
@@ -184,6 +184,26 @@ impl Commands for Postgres {
                     context: row.try_get(0)?,
                     id: row.try_get(1)?,
                     hold: row.try_get(2)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn accepted_command_counts(&self) -> Result<Vec<AcceptedCount>> {
+        // Counted by the identifier first, which the index on it is in the order of.
+        let rows = sqlx::query(
+            "SELECT c.name, a.name, a.commands FROM \
+             (SELECT context_id, name, count(*) AS commands FROM accepted_commands GROUP BY context_id, name) a \
+             JOIN contexts c ON c.id = a.context_id WHERE c.name IS NOT NULL ORDER BY 1, 2",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(AcceptedCount {
+                    context: row.try_get(0)?,
+                    name: row.try_get(1)?,
+                    commands: row.try_get(2)?,
                 })
             })
             .collect()

@@ -9,9 +9,9 @@ use std::net::Ipv6Addr;
 use std::time::Duration;
 
 use lamport_persistence::{
-    Accepted, AcceptedCommand, AcceptedState, Change, Changes, CommandLookup, CommandRecord, Criterion, Database,
-    Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, HeldCommand, NewDcbEvent,
-    NewInstruction, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
+    Accepted, AcceptedCommand, AcceptedCount, AcceptedState, Change, Changes, CommandLookup, CommandRecord, Criterion,
+    Database, Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, HeldCommand,
+    NewDcbEvent, NewInstruction, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
@@ -482,6 +482,48 @@ async fn an_accepted_command_is_one_nodes_until_it_ends(subject: Subject) {
     ));
     assert!(store.set_command_deadline("c", None).await.unwrap());
     assert_eq!(store.command("c", "id").await.unwrap().deadline, None);
+}
+
+async fn accepted_commands_are_counted_by_name_until_they_end(subject: Subject) {
+    let store = subject.store().await;
+    store.register_node("one", "localhost", 8124, 9024).await.unwrap();
+    store.create_context("b").await.unwrap();
+    let hour = Duration::from_secs(3600);
+    let counted = async || {
+        store
+            .accepted_command_counts()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(
+                |AcceptedCount {
+                     context,
+                     name,
+                     commands,
+                 }| format!("{context} {name} {commands}"),
+            )
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counted().await, Vec::<String>::new());
+
+    let first = held(&store, "one", "1", hour).await;
+    // Whether a node has it or not, it has not ended.
+    let given_back = held(&store, "one", "2", hour).await;
+    store.release_command("c", "2", given_back).await.unwrap();
+    store
+        .accept_command("one", "c", "3", "cancel", b"body", hour)
+        .await
+        .unwrap();
+    store
+        .accept_command("one", "b", "1", "book", b"body", hour)
+        .await
+        .unwrap();
+    assert_eq!(counted().await, ["b book 1", "c book 2", "c cancel 1"]);
+
+    store.end_command("c", "1", first).await.unwrap();
+    store.finish_command("c", "3", "cancel", b"answer").await.unwrap();
+    store.delete_context("b").await.unwrap();
+    assert_eq!(counted().await, ["c book 1"]);
 }
 
 async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(subject: Subject) {
@@ -1618,6 +1660,7 @@ on_every_engine!(
     an_append_made_again_under_its_receipt_is_answered_as_the_first_time,
     a_command_is_recorded_once_and_answered_from_its_record,
     an_accepted_command_is_one_nodes_until_it_ends,
+    accepted_commands_are_counted_by_name_until_they_end,
     the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another,
     the_events_of_a_command_are_appended_once_and_recorded_with_it,
     events_are_found_by_name_and_tags_and_read_with_their_tags,

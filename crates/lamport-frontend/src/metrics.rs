@@ -1,7 +1,7 @@
 //! The metrics a node records, all of them Lamport's own.
 //!
 //! Each operation clients ask for (appending, reading an aggregate, sourcing, streaming,
-//! storing and reading snapshots) is a [`Family`]: how long it takes, how many are in
+//! storing and reading snapshots, sending commands, asking queries) is a [`Family`]: how long it takes, how many are in
 //! progress, how much work it did, and how often it failed. Beside them are the gauges of
 //! what is stored, the clients connected, the RPC surface, tracking and persistent streams,
 //! change notifications between nodes, the leadership of contexts, and this node's database
@@ -22,7 +22,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use lamport_gateway::Queue;
+use lamport_persistence::AcceptedCount;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
+
+use crate::proto::compat::ERROR_CODE_START;
 
 /// Label naming the node that reports a metric.
 pub const NODE_LABEL: &str = "node";
@@ -116,6 +120,60 @@ pub const SNAPSHOT_READ: Family = Family {
     count: Some("lamport_snapshots_read_total"),
     errors: None,
 };
+
+/// Commands sent to this node; the unit of work is a command answered with success.
+///
+/// All but the commands in progress are by name ([`NAME_LABEL`]). Errors are counted by their code ([`CODE_LABEL`]). A command
+/// sent on to a handler of another node is measured by the node it was sent to.
+pub const COMMAND: Family = Family {
+    duration: Some("lamport_commands_duration_seconds"),
+    active: "lamport_commands_active",
+    count: Some("lamport_commands_answered_total"),
+    errors: Some("lamport_commands_errors_total"),
+};
+
+/// Queries asked of this node, by name, as commands are. A query's duration is the time
+/// until its last response.
+pub const QUERY: Family = Family {
+    duration: Some("lamport_queries_duration_seconds"),
+    active: "lamport_queries_active",
+    count: Some("lamport_queries_answered_total"),
+    errors: Some("lamport_queries_errors_total"),
+};
+
+/// Label naming the command or the query a metric is about.
+///
+/// It is empty for a name that has no handler: only the names of handlers are labels, so that senders cannot make up series.
+/// [`COMMANDS_ACCEPTED`] alone names commands without one, which is what it is there to show.
+pub const NAME_LABEL: &str = "name";
+
+/// Label carrying the error code of a command or a query, or `other` for a code that is not
+/// one of the protocol's.
+pub const CODE_LABEL: &str = "code";
+
+/// Counter: commands answered from the record of the time they were answered before, by
+/// context and name. They are among the commands answered.
+pub const COMMANDS_RECALLED: &str = "lamport_commands_recalled_total";
+
+/// Gauge: accepted commands that have not ended, on any node, by context and name.
+pub const COMMANDS_ACCEPTED: &str = "lamport_commands_accepted";
+
+/// Gauge: handlers of commands connected to this node, by context and name.
+pub const COMMAND_HANDLERS: &str = "lamport_command_handlers";
+
+/// Gauge: commands that wait for a permit of a handler connected to this node, by context
+/// and name.
+pub const COMMANDS_WAITING: &str = "lamport_commands_waiting";
+
+/// Gauge: handlers of queries connected to this node, by context and name.
+pub const QUERY_HANDLERS: &str = "lamport_query_handlers";
+
+/// Gauge: queries that wait for a permit of a handler connected to this node, by context and
+/// name.
+pub const QUERIES_WAITING: &str = "lamport_queries_waiting";
+
+/// Gauge: subscription queries open on this node, by context.
+pub const SUBSCRIPTION_QUERIES: &str = "lamport_subscription_queries_active";
 
 /// Counter: gRPC calls answered, by service, method, and status.
 const RPC_CALLS: &str = "lamport_rpc_server_calls_total";
@@ -211,6 +269,8 @@ fn ready() {
             (&STREAM, "stream requests", "stream requests served"),
             (&SNAPSHOT_APPEND, "append snapshot requests", "snapshots appended"),
             (&SNAPSHOT_READ, "read snapshot requests", "snapshots read"),
+            (&COMMAND, "commands", "commands answered with success"),
+            (&QUERY, "queries", "queries answered without an error"),
         ];
         for (family, requests, units) in families {
             describe_gauge!(family.active, format!("Number of active {requests}"));
@@ -260,7 +320,28 @@ fn ready() {
             "Bytes of event bodies this node holds in memory to answer reads with"
         );
         describe_leadership();
+        describe_requests();
     });
+}
+
+/// Describes the metrics of commands and queries beside their families.
+fn describe_requests() {
+    describe_counter!(
+        COMMANDS_RECALLED,
+        "Commands answered from the record of the time they were answered before"
+    );
+    describe_gauge!(COMMANDS_ACCEPTED, "Accepted commands that have not ended, on any node");
+    describe_gauge!(COMMAND_HANDLERS, "Handlers of commands connected to this node");
+    describe_gauge!(
+        COMMANDS_WAITING,
+        "Commands that wait for a permit of a handler connected to this node"
+    );
+    describe_gauge!(QUERY_HANDLERS, "Handlers of queries connected to this node");
+    describe_gauge!(
+        QUERIES_WAITING,
+        "Queries that wait for a permit of a handler connected to this node"
+    );
+    describe_gauge!(SUBSCRIPTION_QUERIES, "Subscription queries open on this node");
 }
 
 /// Describes the metrics of the leadership of contexts.
@@ -346,11 +427,39 @@ impl Operation {
         if let Some(count) = self.family.count {
             counter!(count, &labels).increment(units);
         }
+        self.keep_reporting();
+    }
+
+    /// Has the gauge of operations in progress reported for as long as the context exists.
+    fn keep_reporting(&self) {
         measured().lock().unwrap_or_else(PoisonError::into_inner).insert((
             *self.family,
             self.node.clone(),
             self.context.clone(),
         ));
+    }
+
+    /// Records that the command or the query named `name` was answered with the error
+    /// `code`, or without an error if that is empty.
+    ///
+    /// `name` is empty for one that has no handler ([`NAME_LABEL`]).
+    pub(crate) fn answered(self, name: &str, code: &str) {
+        let seconds = self.started.elapsed().as_secs_f64();
+        let [node, context] = labels(&self.node, &self.context);
+        let name = (NAME_LABEL, name.to_owned());
+        if code.is_empty() {
+            let labels = [node, context, name];
+            if let Some(duration) = self.family.duration {
+                histogram!(duration, &labels).record(seconds);
+            }
+            if let Some(count) = self.family.count {
+                counter!(count, &labels).increment(1);
+            }
+        } else if let Some(errors) = self.family.errors {
+            let code = (CODE_LABEL, code_label(code).to_owned());
+            counter!(errors, &[node, context, name, code]).increment(1);
+        }
+        self.keep_reporting();
     }
 
     /// Records that the operation failed with `status`.
@@ -384,6 +493,21 @@ impl Operation {
             Err(status) => self.failed(status),
         }
     }
+}
+
+/// Returns `code` if it is an error code of the protocol, and one name for all others: a
+/// handler may answer with any text, and each would be a series of its own.
+fn code_label(code: &str) -> &str {
+    let number = code.strip_prefix(ERROR_CODE_START).unwrap_or_default();
+    let known = (1..=5).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit());
+    if known { code } else { "other" }
+}
+
+/// Records that `node` answered the command named `name` from its record.
+pub(crate) fn recalled(node: &str, context: &str, name: &str) {
+    ready();
+    let [node, context] = labels(node, context);
+    counter!(COMMANDS_RECALLED, &[node, context, (NAME_LABEL, name.to_owned())]).increment(1);
 }
 
 impl Drop for Operation {
@@ -454,6 +578,11 @@ impl Open {
     /// Counts a tracking stream as open until the returned value is dropped.
     pub(crate) fn tracking_stream(node: &str, context: &str) -> Self {
         Self::new(TRACKING_STREAMS, node, context)
+    }
+
+    /// Counts a subscription query as open until the returned value is dropped.
+    pub(crate) fn subscription_query(node: &str, context: &str) -> Self {
+        Self::new(SUBSCRIPTION_QUERIES, node, context)
     }
 
     /// Counts a persistent stream connection as open until the returned value is dropped.
@@ -561,6 +690,62 @@ pub(crate) struct Snapshot {
     /// Contexts and replication groups this node leads, and the terms as leader of a group
     /// it began, lost, and handed over since it started.
     pub(crate) leadership: (usize, usize, u64, u64, u64),
+    /// The commands and the queries at the handlers connected to this node.
+    pub(crate) commands: Vec<Queue>,
+    pub(crate) queries: Vec<Queue>,
+    /// The accepted commands of every node.
+    pub(crate) accepted: Vec<AcceptedCount>,
+}
+
+/// A gauge of a node by context and name: the gauge, the node, the context, and the name.
+type NamedGauge = (&'static str, String, String, String);
+
+/// Sets the gauges by name of `node` to `values`, and those it set before and has no value
+/// for now to zero, once. They age out of the rendering after that.
+fn set_named(node: &str, values: HashMap<NamedGauge, f64>) {
+    static SET: OnceLock<Mutex<HashSet<NamedGauge>>> = OnceLock::new();
+    let set = |(gauge, node, context, name): &NamedGauge, value: f64| {
+        let [node, context] = labels(node, context);
+        gauge!(*gauge, &[node, context, (NAME_LABEL, name.clone())]).set(value);
+    };
+    let mut before = SET
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    before.retain(|named| {
+        let gone = named.1 == node && !values.contains_key(named);
+        if gone {
+            set(named, 0.0);
+        }
+        !gone
+    });
+    for (named, value) in values {
+        set(&named, value);
+        before.insert(named);
+    }
+}
+
+/// Sets the gauges of the handlers of commands and queries, and of what waits for them.
+#[allow(clippy::cast_precision_loss, reason = "counts stay far below 2^53")]
+fn set_requests(node: &str, snapshot: &Snapshot) {
+    let of = |gauge, context: &str, name: &str| (gauge, node.to_owned(), context.to_owned(), name.to_owned());
+    let mut values = HashMap::new();
+    for (queues, handlers, waiting) in [
+        (&snapshot.commands, COMMAND_HANDLERS, COMMANDS_WAITING),
+        (&snapshot.queries, QUERY_HANDLERS, QUERIES_WAITING),
+    ] {
+        for queue in queues {
+            values.insert(of(handlers, &queue.context, &queue.name), queue.handlers as f64);
+            values.insert(of(waiting, &queue.context, &queue.name), queue.waiting as f64);
+        }
+    }
+    for accepted in &snapshot.accepted {
+        values.insert(
+            of(COMMANDS_ACCEPTED, &accepted.context, &accepted.name),
+            accepted.commands as f64,
+        );
+    }
+    set_named(node, values);
 }
 
 /// Renders every metric in the Prometheus text format, after refreshing the gauges that
@@ -626,6 +811,8 @@ pub(crate) fn render(node: &str, snapshot: &Snapshot) -> String {
     counter!(LEADER_ELECTIONS, &[(NODE_LABEL, node.to_owned())]).absolute(elections);
     counter!(LEADER_LOSSES, &[(NODE_LABEL, node.to_owned())]).absolute(losses);
 
+    set_requests(node, snapshot);
+
     let mut all = measured().lock().unwrap_or_else(PoisonError::into_inner);
     // A deleted context stops being refreshed, so its gauges age out of the rendering.
     all.retain(|(_, measured_node, context)| {
@@ -637,4 +824,18 @@ pub(crate) fn render(node: &str, snapshot: &Snapshot) -> String {
     }
     drop(all);
     lamport_telemetry::prometheus().render()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::code_label;
+
+    #[test]
+    fn a_code_that_is_not_the_protocols_shares_one_label_with_all_others() {
+        assert_eq!(code_label("AXONIQ-4002"), "AXONIQ-4002");
+        assert_eq!(code_label("AXONIQ-11000"), "AXONIQ-11000");
+        for made_up in ["AXONIQ-", "AXONIQ-123456", "AXONIQ-40x", "order-17", "4002"] {
+            assert_eq!(code_label(made_up), "other", "{made_up}");
+        }
+    }
 }

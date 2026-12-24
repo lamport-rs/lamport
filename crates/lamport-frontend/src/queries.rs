@@ -35,6 +35,7 @@ use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::gateway::MAX_BETWEEN_NODES;
+use crate::metrics::{Open, Operation, QUERY};
 use crate::proto::compat::{
     CLIENT_ID_METADATA_KEY, DEFAULT_QUERY_TIMEOUT_MS, NO_HANDLER_FOR_QUERY_CODE, OTHER_ERROR_CODE,
     QUERY_DISPATCH_ERROR_CODE, QUERY_HANDLER_LOST_CODE, UNSUPPORTED_INSTRUCTION_CODE,
@@ -257,6 +258,7 @@ impl QueryService for Queries {
             query.message_identifier = Uuid::new_v4().to_string();
         }
         let (id, name) = (query.message_identifier.clone(), query.query.clone());
+        let measured = Operation::start(&QUERY, &self.node, &context);
         let asked = self.bus.ask(
             &context,
             &Query {
@@ -272,6 +274,7 @@ impl QueryService for Queries {
             },
         );
         let Some(asked) = asked else {
+            measured.answered("", NO_HANDLER_FOR_QUERY_CODE);
             let nobody = failed(
                 &id,
                 NO_HANDLER_FOR_QUERY_CODE,
@@ -285,6 +288,8 @@ impl QueryService for Queries {
             id,
             name,
             node: Arc::clone(&self.node),
+            measured: Some(measured),
+            code: None,
         };
         // As clients see it: nothing, not even response headers, before the first response.
         // A sender that gives up before then drops this call, and the query with it.
@@ -304,6 +309,7 @@ impl QueryService for Queries {
         let subscriber = Subscriber {
             line,
             bus: Arc::clone(&self.bus),
+            _open: Open::subscription_query(&self.node, &context),
             context,
             replies,
             watch: None,
@@ -324,6 +330,29 @@ struct Responses {
     id: String,
     name: String,
     node: Arc<str>,
+    /// The query as metrics measure it, until it ended.
+    measured: Option<Operation>,
+    /// The error code of the response passed on last, empty if it has none, once there is one.
+    code: Option<String>,
+}
+
+impl Responses {
+    /// Measures the query as ended by what was passed on last.
+    fn ended(&mut self) {
+        if let Some(measured) = self.measured.take() {
+            measured.answered(&self.name, self.code.as_deref().unwrap_or_default());
+        }
+    }
+}
+
+impl Drop for Responses {
+    /// A sender may leave once it has the response it asked for, without reading on to the
+    /// end. One that leaves before the first response gave the query up.
+    fn drop(&mut self) {
+        if self.code.is_some() {
+            self.ended();
+        }
+    }
 }
 
 impl Stream for Responses {
@@ -331,9 +360,15 @@ impl Stream for Responses {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        this.asked
-            .poll_next(cx)
-            .map(|reply| reply.map(|reply| Ok(response(reply, &this.id, &this.name, &this.node))))
+        this.asked.poll_next(cx).map(|reply| {
+            let Some(reply) = reply else {
+                this.ended();
+                return None;
+            };
+            let response = response(reply, &this.id, &this.name, &this.node);
+            this.code = Some(response.error_code.clone());
+            Some(Ok(response))
+        })
     }
 }
 
@@ -788,6 +823,8 @@ struct Subscriber {
     watch: Option<Watch>,
     /// The permits the subscriber gave before it began the subscription.
     permits: u64,
+    /// Counts the subscription query as open for as long as its stream is.
+    _open: Open,
 }
 
 impl Subscriber {

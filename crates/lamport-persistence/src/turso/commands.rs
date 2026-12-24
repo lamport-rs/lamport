@@ -9,7 +9,7 @@ use crate::cluster::NODE_TIMEOUT_SECONDS;
 use crate::engine::{Commands, as_millis, from_millis, from_seconds};
 use crate::turso::sql::Sql;
 use crate::turso::{Turso, now};
-use crate::{AcceptedCommand, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, Result};
+use crate::{AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, Result};
 
 #[async_trait]
 impl Commands for Turso {
@@ -235,6 +235,24 @@ impl Commands for Turso {
                     context: row.text(0)?,
                     id: row.text(1)?,
                     hold: row.int(2)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn accepted_command_counts(&self) -> Result<Vec<AcceptedCount>> {
+        let rows = self
+            .db
+            .query(&Sql::new(
+                "SELECT context, name, count(*) FROM accepted_commands GROUP BY context, name ORDER BY context, name",
+            ))
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(AcceptedCount {
+                    context: row.text(0)?,
+                    name: row.text(1)?,
+                    commands: row.int(2)?,
                 })
             })
             .collect()

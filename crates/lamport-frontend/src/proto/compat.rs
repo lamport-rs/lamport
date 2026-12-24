@@ -70,6 +70,9 @@ pub const INVALID_IDENTIFIER: &str = "unknown field: ";
 /// Response metadata key that carries the machine-readable error code of a failed call.
 pub const ERROR_CODE_METADATA_KEY: &str = "axoniq-errorcode";
 
+/// What every error code of the protocol starts with, before its number.
+pub const ERROR_CODE_START: &str = "AXONIQ-";
+
 /// Error code for an aggregate event whose sequence number is not the next one.
 pub const INVALID_SEQUENCE_CODE: &str = "AXONIQ-2000";
 

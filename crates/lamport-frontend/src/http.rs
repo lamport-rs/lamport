@@ -11,8 +11,11 @@ use axum::{Json, Router};
 use lamport_eventstore::{EventStore, Leaders, Node};
 
 use crate::access::{Access, Caller};
+use crate::commands::Commands;
 use crate::control::Control;
+use crate::gateway::Gateway;
 use crate::metrics::{SegmentProgress, Snapshot};
+use crate::queries::Queries;
 use lamport_persistence::Error;
 use serde_json::{Value, json};
 
@@ -74,20 +77,33 @@ fn accepted(message: &str) -> (StatusCode, Json<Value>) {
 /// Builds the metrics endpoint: `GET /metrics`, the node's metrics in the Prometheus text
 /// format. It is open, and meant for a listener of its own.
 ///
-/// `leaders` is this node's part in the leadership of contexts, whose numbers are among the
-/// metrics.
-pub fn metrics_router(store: Arc<EventStore>, leaders: &Arc<Leaders>, node: &Node) -> Router {
+/// `leaders` is this node's part in the leadership of contexts, and `gateway` its buses,
+/// whose numbers are among the metrics.
+pub fn metrics_router(store: Arc<EventStore>, leaders: &Arc<Leaders>, gateway: &Gateway, node: &Node) -> Router {
     let (leaders, name) = (Arc::clone(leaders), node.name.clone());
+    let (commands, queries) = (Arc::clone(&gateway.commands), Arc::clone(&gateway.queries));
     Router::new()
         .route(
             "/metrics",
-            get(move |State(store): State<Arc<EventStore>>| prometheus(store, Arc::clone(&leaders), name.clone())),
+            get(move |State(store): State<Arc<EventStore>>| {
+                prometheus(
+                    store,
+                    Arc::clone(&leaders),
+                    (Arc::clone(&commands), Arc::clone(&queries)),
+                    name.clone(),
+                )
+            }),
         )
         .with_state(store)
 }
 
 /// Renders the node's metrics in the Prometheus text format.
-async fn prometheus(store: Arc<EventStore>, leaders: Arc<Leaders>, node: String) -> Result<impl IntoResponse, Failure> {
+async fn prometheus(
+    store: Arc<EventStore>,
+    leaders: Arc<Leaders>,
+    (commands, queries): (Arc<Commands>, Arc<Queries>),
+    node: String,
+) -> Result<impl IntoResponse, Failure> {
     let contexts = store.store().context_summaries().await?;
     let mut segments = Vec::new();
     for context in &contexts {
@@ -120,6 +136,9 @@ async fn prometheus(store: Arc<EventStore>, leaders: Arc<Leaders>, node: String)
             leaders.losses(),
             leaders.handovers(),
         ),
+        commands: commands.bus().queues(),
+        queries: queries.bus().queues(),
+        accepted: store.store().accepted_command_counts().await?,
     };
     let body = crate::metrics::render(&node, &snapshot);
     Ok((

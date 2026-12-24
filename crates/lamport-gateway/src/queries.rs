@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use crate::commands::{Elsewhere, connection_name, connection_named};
+use crate::commands::{Elsewhere, Queue, connection_name, connection_named, queued};
 
 /// Number of queries that may wait for one handler's permits.
 ///
@@ -236,6 +236,7 @@ struct Waiting<Q> {
     /// The number of the query.
     query: u64,
     id: String,
+    name: String,
     body: Q,
     since: Instant,
 }
@@ -414,6 +415,7 @@ impl<Q, R, S, U> State<Q, R, S, U> {
             sequence: number,
             query: number,
             id: query.id.clone(),
+            name: query.name.clone(),
             body: query.body.clone(),
             since,
         });
@@ -752,6 +754,28 @@ impl<Q, R, S, U> Queries<Q, R, S, U> {
             }
         }
         all
+    }
+
+    /// Returns what the handlers connected to this bus subscribe to and what waits for
+    /// them, by context and name.
+    #[must_use]
+    pub fn queues(&self) -> Vec<Queue> {
+        let state = self.state();
+        let subscribed = state.subscribers.iter().flat_map(|(context, names)| {
+            names
+                .iter()
+                .map(|(name, subscribers)| (context.as_str(), name.as_str(), subscribers.len()))
+        });
+        // What waits for a handler on another node waits there.
+        let here = state.handlers.values().filter(|handler| !handler.relay);
+        let waiting = here.flat_map(|handler| {
+            let wanted = handler
+                .waiting
+                .iter()
+                .filter(|waiting| state.queries.contains_key(&waiting.query));
+            wanted.map(|waiting| (handler.context.as_str(), waiting.name.as_str()))
+        });
+        queued(subscribed, waiting)
     }
 
     /// Returns a receiver that hears of every change to what [`Queries::subscriptions`]
@@ -1248,7 +1272,7 @@ mod tests {
 
     use super::{
         Asked, Delivery, Elsewhere, FIRST_RESPONSES, MAX_WAITING, MORE_RESPONSES, Queries, Query, QueryHandler,
-        QuerySubscription, Relay, Reply, Told, Watch,
+        QuerySubscription, Queue, Relay, Reply, Told, Watch,
     };
 
     type Bus = Queries<&'static str, &'static str, &'static str, &'static str>;
@@ -1864,6 +1888,42 @@ mod tests {
                 .deliver_subscription("another", "", "s-1", (&"subscribe", "unsubscribe"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_queue_holds_what_waits_for_the_handlers_connected_here() {
+        let bus = Arc::new(Bus::new());
+        let queue = |name: &str, handlers, waiting| Queue {
+            context: "context".to_owned(),
+            name: name.to_owned(),
+            handlers,
+            waiting,
+        };
+        let (first, _sent) = handler(&bus, "first", "app", "name", 0);
+        first.subscribe("idle");
+        let (_second, _more) = handler(&bus, "second", "other app", "name", 1);
+        bus.know(vec![Elsewhere {
+            endpoint: "http://another:8124".to_owned(),
+            subscription: QuerySubscription {
+                connection: "another-1".to_owned(),
+                context: "context".to_owned(),
+                name: "name".to_owned(),
+                client: "there".to_owned(),
+                component: "third app".to_owned(),
+            },
+        }]);
+        let mut relays = Vec::new();
+        // One handler has a permit, and the one on another node is its own node's to count.
+        let given_up = bus.ask("context", &query("q-1", "name"), |relay| relays.push(relay));
+        let asked = bus.ask("context", &query("q-2", "name"), |relay| relays.push(relay));
+        assert_eq!(relays.len(), 2);
+        assert_eq!(bus.queues(), [queue("idle", 1, 0), queue("name", 2, 3)]);
+        drop(given_up);
+        assert_eq!(bus.queues(), [queue("idle", 1, 0), queue("name", 2, 2)]);
+        first.permit(5);
+        assert_eq!(bus.queues(), [queue("idle", 1, 0), queue("name", 2, 1)]);
+        drop(asked);
+        assert_eq!(bus.queues(), [queue("idle", 1, 0), queue("name", 2, 0)]);
     }
 
     #[test]

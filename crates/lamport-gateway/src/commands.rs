@@ -112,6 +112,44 @@ pub struct Elsewhere<S = Subscription> {
     pub subscription: S,
 }
 
+/// The requests of one name in a context, at the handlers connected to one node.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Queue {
+    /// The context of the requests.
+    pub context: String,
+    /// The name handlers subscribe to.
+    pub name: String,
+    /// The handlers subscribed to it.
+    pub handlers: usize,
+    /// The requests that wait for a permit of the handler they were given to.
+    pub waiting: usize,
+}
+
+/// Returns the queues of the names that have a subscriber or a request that waits, by context
+/// and name: `subscribed` gives how many handlers each has, and `waiting` names the context
+/// and the name of each request that waits.
+pub(crate) fn queued<'a>(
+    subscribed: impl Iterator<Item = (&'a str, &'a str, usize)>,
+    waiting: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Vec<Queue> {
+    let mut queues: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
+    for (context, name, handlers) in subscribed.filter(|(_, _, handlers)| *handlers > 0) {
+        queues.entry((context, name)).or_default().0 += handlers;
+    }
+    for of in waiting {
+        queues.entry(of).or_default().1 += 1;
+    }
+    queues
+        .into_iter()
+        .map(|((context, name), (handlers, waiting))| Queue {
+            context: context.to_owned(),
+            name: name.to_owned(),
+            handlers,
+            waiting,
+        })
+        .collect()
+}
+
 impl<C, R> fmt::Debug for Commands<C, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.state();
@@ -172,6 +210,7 @@ struct Place {
 
 struct Waiting<C, R> {
     id: String,
+    name: String,
     body: C,
     reply: oneshot::Sender<Outcome<R>>,
 }
@@ -335,6 +374,7 @@ impl<C, R> State<C, R> {
         let turn = (Reverse(command.priority), sequence);
         let waiting = Waiting {
             id: command.id,
+            name: command.name,
             body: command.body,
             reply,
         };
@@ -504,6 +544,24 @@ impl<C, R> Commands<C, R> {
             }
         }
         all
+    }
+
+    /// Returns what the handlers connected to this bus subscribe to and what waits for
+    /// them, by context and name.
+    #[must_use]
+    pub fn queues(&self) -> Vec<Queue> {
+        let state = self.state();
+        let subscribed = state.subscribers.iter().flat_map(|(context, names)| {
+            names
+                .iter()
+                .map(|(name, subscribers)| (context.as_str(), name.as_str(), subscribers.len()))
+        });
+        let waiting = state.handlers.values().flat_map(|handler| {
+            // What nobody waits for any more is dropped when its turn comes.
+            let wanted = handler.waiting.values().filter(|command| !command.reply.is_closed());
+            wanted.map(|command| (handler.context.as_str(), command.name.as_str()))
+        });
+        queued(subscribed, waiting)
     }
 
     /// Returns a receiver that hears of every change to what [`Commands::subscriptions`]
@@ -776,7 +834,7 @@ mod tests {
 
     use tokio::time::{Instant, timeout};
 
-    use super::{Command, Commands, Elsewhere, Handler, MAX_WAITING, Outcome, Subscription, score};
+    use super::{Command, Commands, Elsewhere, Handler, MAX_WAITING, Outcome, Queue, Subscription, score};
 
     type Bus = Commands<&'static str, &'static str>;
 
@@ -864,6 +922,39 @@ mod tests {
             bus.dispatch_here("context", command("c-2", "other")).await,
             Outcome::NoHandler
         );
+    }
+
+    #[tokio::test]
+    async fn a_queue_holds_what_waits_for_the_handlers_connected_here() {
+        let bus = Arc::new(Bus::new());
+        let queue = |name: &str, handlers, waiting| Queue {
+            context: "context".to_owned(),
+            name: name.to_owned(),
+            handlers,
+            waiting,
+        };
+        bus.know(vec![on_another_node("there", "other")]);
+        assert_eq!(bus.queues(), []);
+
+        let (first, _commands) = handler(&bus, "first", "name", 0);
+        first.subscribe("idle", 0);
+        let (second, _more) = handler(&bus, "second", "name", 0);
+        let mut one = Box::pin(dispatch(&bus, "context", command("c-1", "name")));
+        let mut two = Box::pin(dispatch(&bus, "context", command("c-2", "name")));
+        assert!(started(one.as_mut()).is_pending());
+        assert!(started(two.as_mut()).is_pending());
+        assert_eq!(bus.queues(), [queue("idle", 1, 0), queue("name", 2, 2)]);
+
+        // What its sender gave up waits for nobody, and what was sent waits no longer.
+        drop(one);
+        assert_eq!(bus.queues(), [queue("idle", 1, 0), queue("name", 2, 1)]);
+        // A command stays with its handler when that unsubscribes.
+        first.unsubscribe("name");
+        second.unsubscribe("name");
+        assert_eq!(bus.queues(), [queue("idle", 1, 0), queue("name", 0, 1)]);
+        first.permit(2);
+        second.permit(2);
+        assert_eq!(bus.queues(), [queue("idle", 1, 0)]);
     }
 
     #[tokio::test(start_paused = true)]

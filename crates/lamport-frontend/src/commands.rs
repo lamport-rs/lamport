@@ -44,6 +44,7 @@ use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::gateway::MAX_BETWEEN_NODES;
+use crate::metrics::{COMMAND, Operation};
 use crate::proto::compat::{
     CLIENT_ID_METADATA_KEY, COMMAND_DISPATCH_ERROR_CODE, COMMAND_HANDLER_LOST_CODE, ERROR_CODE_METADATA_KEY,
     INVALID_TOKEN_CODE, NO_HANDLER_FOR_COMMAND_CODE, NO_HANDLER_FOR_COMMAND_START, UNSUPPORTED_INSTRUCTION_CODE,
@@ -302,6 +303,12 @@ impl Commands {
 }
 
 impl Handling {
+    /// Returns what metrics call the command `name` of `context`: its name if it has a
+    /// handler, or nothing.
+    fn shown<'a>(&self, context: &str, name: &'a str) -> &'a str {
+        if self.bus.handles(context, name) { name } else { "" }
+    }
+
     /// Gives `command` to a handler of its name within `reach` and returns what became of it.
     ///
     /// `accepted` is given for a command that is stored until it ends: the deadline of its
@@ -513,7 +520,11 @@ impl Remembered {
             }
         };
         match (known.record, known.deadline) {
-            (Some(record), _) => self.recorded(record),
+            (Some(record), _) => {
+                let name = self.handling.shown(context, &command.name);
+                crate::metrics::recalled(&self.handling.node, context, name);
+                self.recorded(record)
+            }
             (None, Some(deadline)) => self.see_through(command, deadline).await,
             (None, None) => self.handled_once(command).await,
         }
@@ -670,10 +681,27 @@ impl CommandService for Commands {
     async fn dispatch(&self, request: Request<Command>) -> Result<Response<CommandResponse>, Status> {
         let context = context_of(&request);
         let (metadata, _, command) = request.into_parts();
+        let name = command.name.clone();
+        let measured = Operation::start(&COMMAND, &self.handling.node, &context);
+        // A handler that comes or goes meanwhile makes the name one that has a handler too.
+        let handled = self.handling.bus.handles(&context, &name);
+        let response = self.answered(context.clone(), metadata, command).await;
+        let shown = if handled {
+            &name
+        } else {
+            self.handling.shown(&context, &name)
+        };
+        measured.answered(shown, &response.error_code);
+        Ok(Response::new(response))
+    }
+}
+
+impl Commands {
+    /// Returns the answer to `command`, which was sent in `context` by a call with `metadata`.
+    async fn answered(&self, context: String, metadata: MetadataMap, command: Command) -> CommandResponse {
         if !self.remembers() || command.message_identifier.is_empty() {
             let reach = Reach::Everywhere(Call::new(metadata));
-            let response = self.handling.handled(&context, &reach, command).await;
-            return Ok(Response::new(response));
+            return self.handling.handled(&context, &reach, command).await;
         }
         let id = command.message_identifier.clone();
         let key = (context, id.clone());
@@ -683,23 +711,21 @@ impl CommandService for Commands {
             if let Ok(answered) = answer.wait_for(Option::is_some).await
                 && let Some(response) = answered.clone()
             {
-                return Ok(Response::new(response));
+                return response;
             }
             // A command claimed from another node may be given back before it ends. It is this
             // call's to see through then.
             if call.is_none() {
-                return Ok(Response::new(failed(
+                return failed(
                     id,
                     COMMAND_DISPATCH_ERROR_CODE,
                     "the command was given up before it was answered".to_owned(),
                     &self.handling.node,
-                )));
+                );
             }
         }
     }
-}
 
-impl Commands {
     /// Returns where the answer of the command `key` will be. If the command is not under way
     /// on this node, it is started as `call` has it, which is taken then.
     fn under_way_or_started(

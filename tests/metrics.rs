@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use lamport_server::Access;
 
-use common::{Fixture, assert_quiet, domain_event, drain, event, next, take};
+use common::commands::{self, answer_of, command, dispatch, start};
+use common::queries::{self, ask, query};
+use common::{EVENTUALLY, Fixture, assert_quiet, domain_event, drain, event, next, take};
 use lamport_frontend::metrics::{self as metric, Family};
+use lamport_frontend::proto::grpc::command::CommandResponse;
 use lamport_frontend::proto::grpc::control::platform_inbound_instruction::Request as Inbound;
 use lamport_frontend::proto::grpc::control::platform_service_client::PlatformServiceClient;
 use lamport_frontend::proto::grpc::control::{ClientIdentification, PlatformInboundInstruction};
@@ -18,6 +21,8 @@ use lamport_frontend::proto::grpc::event::dcb::{
 };
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{GetAggregateEventsRequest, GetAggregateSnapshotsRequest, GetEventsRequest};
+use lamport_frontend::proto::grpc::query::query_service_client::QueryServiceClient;
+use lamport_frontend::proto::grpc::query::{SubscriptionQuery, SubscriptionQueryRequest, subscription_query_request};
 use lamport_frontend::proto::grpc::streams::persistent_stream_service_client::PersistentStreamServiceClient;
 use lamport_frontend::proto::grpc::streams::stream_request::Request as StreamAction;
 use lamport_frontend::proto::grpc::streams::{
@@ -554,4 +559,214 @@ async fn streams_calls_and_the_node_itself_are_measured() {
     for absent in ["storage_size", "force_seconds", "replication_", "segments_count"] {
         assert!(!scrape.contains(absent), "{absent} is not published by Lamport");
     }
+}
+
+fn named<'a>(node: &'a str, name: &'a str) -> [(&'static str, &'a str); 3] {
+    [
+        (metric::NODE_LABEL, node),
+        (metric::CONTEXT_LABEL, "default"),
+        (metric::NAME_LABEL, name),
+    ]
+}
+
+fn with_code<'a>(node: &'a str, name: &'a str, code: &'a str) -> [(&'static str, &'a str); 4] {
+    let [node, context, name] = named(node, name);
+    [node, context, name, (metric::CODE_LABEL, code)]
+}
+
+#[tokio::test]
+async fn commands_are_measured_by_the_names_that_have_handlers() {
+    let node = "commands-0";
+    let fixture = Fixture::start_as("commands", Access::open()).await;
+    let channel = fixture.context("default").await;
+    let mut handler = commands::handler_of(&channel, "book").await;
+    let answered = async |handler: &mut commands::Handler, id: &str| {
+        let sent = start(&channel, command(id, "book"));
+        let received = handler.command().await;
+        handler.answer(&received).await;
+        assert_eq!(answer_of(sent).await.error_code, "");
+    };
+
+    answered(&mut handler, "c-1").await;
+    answered(&mut handler, "c-2").await;
+    // Sent again, it is answered from its record.
+    assert_eq!(dispatch(&channel, command("c-1", "book")).await.error_code, "");
+    // An error of the protocol is counted by its code, and any other as one of the rest.
+    for (id, code) in [("c-3", "AXONIQ-4002"), ("c-4", "made-up-by-the-handler")] {
+        let sent = start(&channel, command(id, "book"));
+        let received = handler.command().await;
+        handler
+            .respond(CommandResponse {
+                error_code: code.to_owned(),
+                request_identifier: received.message_identifier,
+                ..CommandResponse::default()
+            })
+            .await;
+        assert_eq!(answer_of(sent).await.error_code, code);
+    }
+    // Nobody handles these, so their names are the sender's own.
+    dispatch(&channel, command("c-5", "made-up-1")).await;
+    dispatch(&channel, command("c-6", "made-up-2")).await;
+
+    let scraped = scrape(&fixture).await;
+    let book = named(node, "book");
+    assert_eq!(sample(&scraped, metric::COMMAND.count.unwrap(), &book), Some(3.0));
+    let durations = format!("{}_count", metric::COMMAND.duration.unwrap());
+    assert_eq!(sample(&scraped, &durations, &book), Some(3.0));
+    assert_eq!(sample(&scraped, metric::COMMANDS_RECALLED, &book), Some(1.0));
+    let active = of(node, "default");
+    assert_eq!(sample(&scraped, metric::COMMAND.active, &active), Some(0.0));
+    for (name, code, errors) in [
+        ("book", "AXONIQ-4002", 1.0),
+        ("book", "other", 1.0),
+        ("", "AXONIQ-4000", 2.0),
+    ] {
+        let labels = with_code(node, name, code);
+        assert_eq!(
+            sample(&scraped, metric::COMMAND.errors.unwrap(), &labels),
+            Some(errors),
+            "{name} {code}"
+        );
+    }
+    assert!(!scraped.contains("made-up"), "a name nobody handles is no label");
+}
+
+#[tokio::test]
+async fn commands_that_wait_are_counted_until_they_do_not() {
+    let node = "waiting-0";
+    let fixture = Fixture::start_as("waiting", Access::open()).await;
+    let channel = fixture.context("default").await;
+    let url = format!("{}/api/v1/contexts/default/commands", fixture.http(0));
+    let accepting = reqwest::Client::new()
+        .put(url)
+        .json(&serde_json::json!({ "deadlineMs": 3_600_000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepting.status(), 204);
+    let read = |scraped: &str, name: &str| {
+        [
+            metric::COMMAND_HANDLERS,
+            metric::COMMANDS_WAITING,
+            metric::COMMANDS_ACCEPTED,
+        ]
+        .map(|gauge| sample(scraped, gauge, &named(node, name)))
+    };
+    let until = async |name: &str, expected: [Option<f64>; 3]| {
+        let scraped = scrape_until(&fixture, |scraped| read(scraped, name) == expected).await;
+        assert_eq!(read(&scraped, name), expected, "{name}");
+    };
+
+    let mut handler = commands::Handler::connect(channel.clone(), "slow");
+    handler.subscribe("book").await;
+    until("book", [Some(1.0), Some(0.0), None]).await;
+    let first = start(&channel, command("c-1", "book"));
+    let second = start(&channel, command("c-2", "book"));
+    let nobodys = start(&channel, command("c-3", "cancel"));
+    until("book", [Some(1.0), Some(2.0), Some(2.0)]).await;
+    // An accepted command without a handler waits as well, stored rather than at a handler.
+    until("cancel", [None, None, Some(1.0)]).await;
+    let sending = sample(&scrape(&fixture).await, metric::COMMAND.active, &of(node, "default"));
+    assert_eq!(sending, Some(3.0));
+
+    handler.permit(5).await;
+    for _ in 0..2 {
+        let received = handler.command().await;
+        handler.answer(&received).await;
+    }
+    answer_of(first).await;
+    answer_of(second).await;
+    // What is no more is said to be none, not left as it was.
+    until("book", [Some(1.0), Some(0.0), Some(0.0)]).await;
+    handler.hang_up();
+    until("book", [Some(0.0), Some(0.0), Some(0.0)]).await;
+    nobodys.abort();
+}
+
+#[tokio::test]
+async fn queries_are_measured_by_the_names_that_have_handlers() {
+    let node = "queries-0";
+    let fixture = Fixture::start_as("queries", Access::open()).await;
+    let channel = fixture.context("default").await;
+    let mut handler = queries::Handler::of(&channel, "one", "app", "seats").await;
+
+    let mut answered = ask(&channel, query("q-1", "seats"));
+    let received = handler.query().await;
+    handler.answer(&received).await;
+    assert_eq!(answered.drain().await.len(), 1);
+    let mut refused = ask(&channel, query("q-2", "seats"));
+    let received = handler.query().await;
+    handler.refuse(&received).await;
+    handler.complete(&received).await;
+    assert_eq!(refused.drain().await[0].error_code, queries::EXECUTION_ERROR);
+    ask(&channel, query("q-3", "made-up")).drain().await;
+    // A sender that has its first response and leaves was answered.
+    let mut first_only = ask(&channel, query("q-5", "seats"));
+    let received = handler.query().await;
+    handler.respond(&received, 1).await;
+    first_only.next().await;
+    first_only.close();
+    handler.cancelled("q-5").await;
+    // A query whose sender leaves without one is neither answered nor an error.
+    let given_up = ask(&channel, query("q-4", "seats"));
+    handler.query().await;
+    let open = scrape_until(&fixture, |scraped| {
+        sample(scraped, metric::QUERY.active, &of(node, "default")) == Some(1.0)
+    })
+    .await;
+    assert_eq!(sample(&open, metric::QUERY.active, &of(node, "default")), Some(1.0));
+    given_up.close();
+
+    let scraped = scrape_until(&fixture, |scraped| {
+        sample(scraped, metric::QUERY.active, &of(node, "default")) == Some(0.0)
+    })
+    .await;
+    let seats = named(node, "seats");
+    assert_eq!(sample(&scraped, metric::QUERY.active, &of(node, "default")), Some(0.0));
+    assert_eq!(sample(&scraped, metric::QUERY.count.unwrap(), &seats), Some(2.0));
+    let durations = format!("{}_count", metric::QUERY.duration.unwrap());
+    assert_eq!(sample(&scraped, &durations, &seats), Some(2.0));
+    for (name, code) in [("seats", queries::EXECUTION_ERROR), ("", "AXONIQ-5000")] {
+        assert_eq!(
+            sample(&scraped, metric::QUERY.errors.unwrap(), &with_code(node, name, code)),
+            Some(1.0),
+            "{name} {code}"
+        );
+    }
+    assert_eq!(sample(&scraped, metric::QUERY_HANDLERS, &seats), Some(1.0));
+    assert_eq!(sample(&scraped, metric::QUERIES_WAITING, &seats), Some(0.0));
+    assert!(!scraped.contains("made-up"), "a name nobody handles is no label");
+}
+
+#[tokio::test]
+async fn subscription_queries_are_counted_while_they_are_open() {
+    let node = "watching-0";
+    let fixture = Fixture::start_as("watching", Access::open()).await;
+    let channel = fixture.context("default").await;
+    let _handler = queries::Handler::of(&channel, "one", "app", "seats").await;
+    let (requests, outbound) = mpsc::channel(4);
+    let subscribed = SubscriptionQueryRequest {
+        request: Some(subscription_query_request::Request::Subscribe(SubscriptionQuery {
+            subscription_identifier: "s-1".to_owned(),
+            query_request: Some(query("q-1", "seats")),
+            ..SubscriptionQuery::default()
+        })),
+    };
+    requests.send(subscribed).await.unwrap();
+    let open = async |expected: f64| {
+        let labels = of(node, "default");
+        let read = |scraped: &str| sample(scraped, metric::SUBSCRIPTION_QUERIES, &labels);
+        let scraped = scrape_until(&fixture, |scraped| read(scraped) == Some(expected)).await;
+        assert_eq!(read(&scraped), Some(expected));
+    };
+    let updates = tokio::time::timeout(
+        EVENTUALLY,
+        QueryServiceClient::new(channel).subscription(ReceiverStream::new(outbound)),
+    )
+    .await
+    .expect("the stream opens")
+    .unwrap();
+    open(1.0).await;
+    drop((requests, updates));
+    open(0.0).await;
 }

@@ -373,7 +373,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         config.sso.map(lamport_ui::Sso::new).transpose()?.map(Arc::new),
     ));
     serve_http(&mut tasks, http_listener, http_tls, router, &draining)?;
-    let metrics = metrics_router(Arc::clone(&events), &leaders, &node)
+    let metrics = metrics_router(Arc::clone(&events), &leaders, &gateway, &node)
         .merge(health::report_router(Arc::clone(&health), &node.name));
     serve_http(&mut tasks, metrics_listener, None, metrics, &draining)?;
     let background = Background {
