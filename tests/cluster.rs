@@ -181,6 +181,15 @@ async fn a_persistent_stream_change_is_announced_as_one() {
 
     store.delete_stream("orders", "invoices").await.unwrap();
 
-    let change = tokio::time::timeout(EVENTUALLY, changes.next()).await.unwrap();
+    // The context was just created, so the news of its first leader may still come.
+    let not_of_leaders = async {
+        loop {
+            match changes.next().await {
+                Change::Leader(_) => {}
+                change => break change,
+            }
+        }
+    };
+    let change = tokio::time::timeout(EVENTUALLY, not_of_leaders).await.unwrap();
     assert_eq!(change, Change::Stream("orders/invoices".to_owned()));
 }
