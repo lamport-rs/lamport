@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the event integration tests of the Java connector for Axon Server against one server
-# image, unmodified: Lamport's, or Axon Server's own to see what it does.
+# Runs the event and command integration tests of the Java connector for Axon Server against
+# one server image, unmodified: Lamport's, or Axon Server's own to see what it does.
 #
 #   tests/connector-acceptance/run.sh [IMAGE] [-- MAVEN-ARGS...]
 #
@@ -8,8 +8,8 @@
 # with server/build.sh), or Axon Server, for example axoniq/axonserver:2026.1.6. Either runs
 # as a single node. The connector is the submodule axonserver-connector-java, at the commit
 # this repository pins; the script fetches it if it is missing. CONNECTOR_TESTS names the test
-# classes (default: the four event classes). Reports go to
-# target/connector-acceptance/results/<image>.
+# classes (default: the four event classes; CommandChannelIntegrationTest is run by name).
+# Reports go to target/connector-acceptance/results/<image>.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"

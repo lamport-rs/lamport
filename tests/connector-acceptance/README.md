@@ -1,6 +1,6 @@
 # The connector's acceptance tests
 
-The event integration tests of the Java connector for Axon Server
+The event and command integration tests of the Java connector for Axon Server
 (`AxonIQ/axonserver-connector-java`), run unmodified against one server image: Lamport's,
 or Axon Server's own to compare.
 
@@ -12,7 +12,8 @@ CONNECTOR_TESTS=DcbEndToEndTest tests/connector-acceptance/run.sh # one test cla
 ```
 
 The tests are `EventHandlingIntegrationTest`, `DcbEndToEndTest`, `DcbSnapshotChannelTest`, and
-`ETChannelTest`. They need Docker, a JDK, and Maven on the host. The connector's own fixture
+`ETChannelTest`, which `run.sh` runs by default, and `CommandChannelIntegrationTest`, which
+`CONNECTOR_TESTS` names. They need Docker, a JDK, and Maven on the host. The connector's own fixture
 starts the image with Testcontainers, waits on `/actuator/health` on port 8024, initializes the
 `default` context over HTTP, and reaches gRPC on port 8124 through a Toxiproxy container.
 
@@ -40,7 +41,7 @@ schedule events, so those two tests are skipped against it.
 ## Results
 
 Connector 2026.1.0, each server as one node. Axon Server was run on 2026-12-16, Lamport on
-2026-12-20 with PostgreSQL 18.7:
+2026-12-20 with PostgreSQL 18.7; `CommandChannelIntegrationTest` on both on 2026-12-24:
 
 | Test class | Axon Server 2026.1.6 | Lamport |
 | --- | --- | --- |
@@ -48,6 +49,7 @@ Connector 2026.1.0, each server as one node. Axon Server was run on 2026-12-16, 
 | `DcbSnapshotChannelTest` | 15 skipped | 15 skipped |
 | `EventHandlingIntegrationTest` | 14 passed | 6 passed, 6 failed, 2 skipped |
 | `ETChannelTest` | 4 passed | 4 failed |
+| `CommandChannelIntegrationTest` | 9 passed | 9 passed |
 
 The connector runs `EventHandlingIntegrationTest` and `ETChannelTest` on a classic context. 
 Lamport has DCB contexts only, so it answers them the way Axon Server answers on a DCB context:

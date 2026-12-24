@@ -21,6 +21,7 @@
 
 use crate::proto::compat::{ACCESS_TOKEN_METADATA_KEY, CONTEXT_METADATA_KEY, INVALID_TOKEN_CODE, MISSING_TOKEN_CODE};
 use crate::proto::grpc::admin::event_processor_admin_service_server::SERVICE_NAME as PROCESSOR_ADMIN;
+use crate::proto::grpc::command::command_service_server::SERVICE_NAME as COMMANDS;
 use crate::proto::grpc::control::platform_service_server::SERVICE_NAME as PLATFORM;
 use crate::proto::grpc::event::dcb::dcb_event_store_server::SERVICE_NAME as DCB_EVENT_STORE;
 use crate::proto::grpc::event::dcb::dcb_snapshot_store_server::SERVICE_NAME as DCB_SNAPSHOT_STORE;
@@ -144,7 +145,9 @@ pub(crate) fn grpc_need(service: &str, method: &str) -> Need {
         }
         (EVENT_STORE, "AppendEvent" | "AppendSnapshot")
         | (DCB_EVENT_STORE, "Append" | "AddTags" | "RemoveTags")
-        | (DCB_SNAPSHOT_STORE, "Add" | "Delete") => WRITE,
+        | (DCB_SNAPSHOT_STORE, "Add" | "Delete")
+        // Sending a command and handling one both change the context's applications.
+        | (COMMANDS, "Dispatch" | "OpenStream") => WRITE,
         (PERSISTENT_STREAMS, "CreateStream" | "DeleteStream" | "UpdateStream" | "ResetStream") => CHANGE,
         (PROCESSOR_ADMIN, _) => ADMINISTER,
         _ => CLUSTER_ADMIN,
@@ -333,8 +336,8 @@ mod tests {
     use lamport_security::Access as Level;
 
     use super::{
-        CHANGE, CLUSTER_ADMIN, CLUSTER_READ, EVENT_STORE, HttpNeed, PERSISTENT_STREAMS, PLATFORM, PROCESSOR_ADMIN,
-        READ, Target, WRITE, grpc_need, http_need, percent_decoded,
+        CHANGE, CLUSTER_ADMIN, CLUSTER_READ, COMMANDS, EVENT_STORE, HttpNeed, PERSISTENT_STREAMS, PLATFORM,
+        PROCESSOR_ADMIN, READ, Target, WRITE, grpc_need, http_need, percent_decoded,
     };
     use crate::proto::grpc::event::dcb::dcb_event_store_server::SERVICE_NAME as DCB_EVENT_STORE;
 
@@ -345,6 +348,8 @@ mod tests {
         assert_eq!(grpc_need(DCB_EVENT_STORE, "Source"), READ);
         assert_eq!(grpc_need(DCB_EVENT_STORE, "Append"), WRITE);
         assert_eq!(grpc_need(DCB_EVENT_STORE, "RemoveTags"), WRITE);
+        assert_eq!(grpc_need(COMMANDS, "Dispatch"), WRITE);
+        assert_eq!(grpc_need(COMMANDS, "OpenStream"), WRITE);
         assert_eq!(grpc_need(PLATFORM, "OpenStream"), READ);
         assert_eq!(grpc_need(PERSISTENT_STREAMS, "OpenStream"), READ);
         assert_eq!(grpc_need(PERSISTENT_STREAMS, "ResetStream"), CHANGE);

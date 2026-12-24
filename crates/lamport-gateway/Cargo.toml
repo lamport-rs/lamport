@@ -1,0 +1,21 @@
+[package]
+name = "lamport-gateway"
+description = "The Lamport gateway: commands routed from their senders to the handlers that subscribed to them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["cqrs", "messaging"]
+categories = ["network-programming"]
+
+[dependencies]
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

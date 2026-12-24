@@ -13,7 +13,8 @@ It serves:
 - event processor administration
 
 > [!IMPORTANT]
-> Commands and queries are planned, not supported yet. Until then your application handles them itself.
+> Commands reach handlers connected to the same node, which is a start and not yet tried with Axon
+> Framework. Queries are planned. Until both are done your application handles them itself.
 
 Lamport can run as a cluster of nodes that share one PostgreSQL database. Clustering is
 experimental.
@@ -72,7 +73,7 @@ top of [`main.rs`](crates/lamport-server/src/main.rs).
 ### Connecting an Axon Framework application
 
 Tried with Axon Framework 5.0.5 and its `axon-server-connector` module. That module sends commands
-and queries through the server unless told otherwise, and Lamport doesn't handle them yet. Keep both
+and queries through the server unless told otherwise, and Lamport doesn't handle them fully yet. Keep both
 in your application by turning two defaults off:
 
 ```java
@@ -86,12 +87,13 @@ EventSourcingConfigurer.create()
         .disableEnhancer("org.axonframework.messaging.queryhandling.distributed.DistributedQueryBusConfigurationEnhancer"));
 ```
 
-Without them, the first command fails with `UNIMPLEMENTED`.
+Without the second, the first query fails with `UNIMPLEMENTED`.
 
 ## Limits
 
 - **Upgrades**: none before the first beta
-- **Commands and queries**: not supported yet
+- **Commands**: one node only, where sender and handler are both connected
+- **Queries**: not supported yet
 - **Event scheduling**: not supported
 - **Contexts**: DCB only
 - **Access**: open to anyone who can reach the ports, until you configure tokens and TLS

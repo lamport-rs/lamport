@@ -2328,6 +2328,7 @@ dependencies = [
  "http-body",
  "hyper-util",
  "lamport-eventstore",
+ "lamport-gateway",
  "lamport-persistence",
  "lamport-security",
  "lamport-telemetry",
@@ -2343,6 +2344,13 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "lamport-gateway"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]

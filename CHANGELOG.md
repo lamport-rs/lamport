@@ -15,3 +15,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Access tokens, OIDC, and TLS, to PostgreSQL included
 - Prometheus metrics and OpenTelemetry export
 - Health checks for containers
+- Command bus on one node: subscription, routing by key and load factor, permits, priorities

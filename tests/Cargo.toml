@@ -82,6 +82,10 @@ name = "cluster"
 path = "cluster.rs"
 
 [[test]]
+name = "commands"
+path = "commands.rs"
+
+[[test]]
 name = "http"
 path = "http.rs"
 

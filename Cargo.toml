@@ -2,6 +2,7 @@
 members = [
     "crates/lamport-eventstore",
     "crates/lamport-frontend",
+    "crates/lamport-gateway",
     "crates/lamport-persistence",
     "crates/lamport-security",
     "crates/lamport-server",

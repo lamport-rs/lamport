@@ -66,6 +66,24 @@ pub const ERROR_CODE_METADATA_KEY: &str = "axoniq-errorcode";
 /// Error code for an aggregate event whose sequence number is not the next one.
 pub const INVALID_SEQUENCE_CODE: &str = "AXONIQ-2000";
 
+/// Error code of the answer to a command nobody handles.
+pub const NO_HANDLER_FOR_COMMAND_CODE: &str = "AXONIQ-4000";
+
+/// Start of the message of the answer to a command nobody handles, followed by the name of
+/// the command.
+///
+/// Clients compare this text with the name, verbatim.
+pub const NO_HANDLER_FOR_COMMAND_START: &str = "No Handler for command: ";
+
+/// Error code of the answer to a command whose handler disconnected before answering it.
+pub const COMMAND_HANDLER_LOST_CODE: &str = "AXONIQ-4001";
+
+/// Error code of the answer to a command that could not be given to a handler.
+pub const COMMAND_DISPATCH_ERROR_CODE: &str = "AXONIQ-4003";
+
+/// Error code of the acknowledgement of an instruction the server does not know.
+pub const UNSUPPORTED_INSTRUCTION_CODE: &str = "AXONIQ-1002";
+
 /// Error code for a failure that has no more specific code.
 pub const OTHER_ERROR_CODE: &str = "AXONIQ-0001";
 

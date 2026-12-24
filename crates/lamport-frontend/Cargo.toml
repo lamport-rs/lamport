@@ -29,6 +29,7 @@ uuid = { workspace = true, features = ["v4"] }
 
 # local deps
 lamport-eventstore = { path = "../lamport-eventstore" }
+lamport-gateway = { path = "../lamport-gateway" }
 lamport-persistence = { path = "../lamport-persistence" }
 lamport-security = { path = "../lamport-security" }
 lamport-telemetry = { path = "../lamport-telemetry" }

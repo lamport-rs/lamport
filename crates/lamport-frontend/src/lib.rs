@@ -1,6 +1,6 @@
 //! The frontend of Lamport for clients of Axon Server.
 //!
-//! [`grpc_routes`] builds the gRPC services clients use for events, and [`http_router`]
+//! [`grpc_routes`] builds the gRPC services clients use for events and commands, and [`http_router`]
 //! builds the HTTP endpoints used to manage contexts and check health. Both are thin: they
 //! translate between the wire types and the event store, and map its errors to statuses.
 //! The wire contracts themselves are in [`proto`].
@@ -16,6 +16,7 @@ mod aggregate;
 mod api;
 mod cancel;
 mod clients;
+mod commands;
 mod control;
 mod dcb;
 mod events;
@@ -40,6 +41,7 @@ use crate::proto::compat::{
     MARKER_AHEAD_MIDDLE, MARKER_AHEAD_START, NO_LEADER_CODE, NO_LEADER_START, OTHER_ERROR_CODE,
 };
 use crate::proto::grpc::admin::event_processor_admin_service_server::EventProcessorAdminServiceServer;
+use crate::proto::grpc::command::command_service_server::CommandServiceServer;
 use crate::proto::grpc::control::platform_service_server::PlatformServiceServer;
 use crate::proto::grpc::event::dcb::dcb_event_store_server::DcbEventStoreServer;
 use crate::proto::grpc::event::dcb::dcb_snapshot_store_server::DcbSnapshotStoreServer;
@@ -73,8 +75,11 @@ const READ_BATCH: i64 = 256;
 /// Number of replies buffered per stream before the producer waits for the client.
 const REPLY_BUFFER: usize = 64;
 
-/// Builds the gRPC services for the platform channel, every event-side service, and event
-/// processor administration.
+/// Builds the gRPC services for the platform channel, every event-side service, event
+/// processor administration, and commands.
+///
+/// Commands go through a command bus this node keeps in memory: a command reaches the
+/// handlers connected to this node, and no others.
 ///
 /// The event scheduler services are not among them: Lamport does not schedule events, and
 /// a call to one is answered as unimplemented. So is a call to any other administration
@@ -122,7 +127,11 @@ pub fn grpc_routes(
     )))
     .add_service(DcbEventStoreServer::new(dcb()))
     .add_service(DcbSnapshotStoreServer::new(dcb()))
-    .add_service(SnapshottedDcbEventStoreServer::new(dcb()));
+    .add_service(SnapshottedDcbEventStoreServer::new(dcb()))
+    .add_service(CommandServiceServer::new(commands::Commands::new(
+        Arc::new(commands::Bus::new()),
+        &name,
+    )));
     // Layers run outermost last: a call is observed first, so that a call access control
     // turns away is still traced and counted. Innermost, how the call's body ends is noted,
     // so that an append the client cancelled is not written.

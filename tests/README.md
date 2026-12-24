@@ -65,6 +65,19 @@ reaches into PostgreSQL itself (`Fixture::database_url`, `Fixture::in_database`,
 `Fixture::require_postgres`), fails at once saying so, because a development server is one
 node on its own database.
 
+## Commands
+
+`commands.rs` holds the command bus to what Axon Server answers, case by case, as the probe's
+`commands` scenario recorded it. The tests pass against Axon Server too:
+
+```bash
+LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 cargo test -p lamport-tests --test commands
+```
+
+The connector's `CommandChannelIntegrationTest` is not rewritten here scenario for scenario: most
+of it tests how the connector itself reconnects. It runs unchanged in the connector harness, and
+the tests here name the scenarios a server takes part in.
+
 ## Everything else
 
 The other files cover what Lamport does beyond those scenarios: the aggregate API in depth
