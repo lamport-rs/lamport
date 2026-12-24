@@ -72,8 +72,8 @@ CREATE TABLE append_receipts (
 CREATE TABLE commands (
     context    TEXT NOT NULL,
     id         TEXT NOT NULL,
-    name       TEXT NOT NULL,
-    answer     BLOB NOT NULL,
+    name       TEXT NOT NULL DEFAULT '',
+    answer     BLOB,
     written_at REAL NOT NULL,
     PRIMARY KEY (context, id)
 );

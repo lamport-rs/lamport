@@ -5,24 +5,30 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::Result;
 use crate::engine::Commands;
 use crate::turso::sql::Sql;
 use crate::turso::{Turso, now};
+use crate::{CommandRecord, Result};
 
 #[async_trait]
 impl Commands for Turso {
-    async fn command_answer(&self, context: &str, id: &str) -> Result<Option<Vec<u8>>> {
+    async fn command(&self, context: &str, id: &str) -> Result<Option<CommandRecord>> {
         self.db
             .query(
-                Sql::new("SELECT answer FROM commands WHERE context = ")
+                Sql::new("SELECT answer IS NOT NULL, COALESCE(answer, x'') FROM commands WHERE context = ")
                     .bind(context)
                     .push(" AND id = ")
                     .bind(id),
             )
             .await?
             .first()
-            .map(|row| row.blob(0))
+            .map(|row| {
+                Ok(if row.bool(0)? {
+                    CommandRecord::Answered(row.blob(1)?)
+                } else {
+                    CommandRecord::Appended
+                })
+            })
             .transpose()
     }
 
@@ -47,7 +53,10 @@ impl Commands for Turso {
                     .bind(answer)
                     .push(", ")
                     .bind(now())
-                    .push(") ON CONFLICT DO NOTHING"),
+                    .push(
+                        ") ON CONFLICT (context, id) DO UPDATE SET name = excluded.name, answer = excluded.answer \
+                         WHERE commands.answer IS NULL",
+                    ),
             )
             .await?;
         tx.commit().await?;

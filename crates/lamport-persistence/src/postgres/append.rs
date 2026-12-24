@@ -15,7 +15,7 @@
 //! would hold the context's lock through the work the database does for a notification at
 //! commit, and make every append wait for it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
@@ -84,7 +84,7 @@ impl Writer {
                 .map_err(before)?;
             append::with_proven(&proven, append::stored_violations(&unproven, answers))
         };
-        let decision = append::decide(context, head, HashMap::new(), &violated, writes);
+        let decision = append::decide(context, head, append::Before::default(), &violated, writes);
         let unsure = decision
             .outcomes
             .iter()
@@ -149,7 +149,13 @@ impl Writer {
             .await
             .map_err(|error| before(error.into()))?;
         let violated = append::with_proven(&proven, append::stored_violations(&unproven, answers));
-        let decision = append::decide(context, locked, receipts, &violated, writes);
+        let held = append::Before {
+            receipts,
+            commands: recorded_commands(&mut tx, context, writes)
+                .await
+                .map_err(|error| before(error.into()))?,
+        };
+        let decision = append::decide(context, locked, held, &violated, writes);
         if !decision.stores {
             self.known.found(context, locked);
             return Ok(Written::outcomes(decision.outcomes));
@@ -265,17 +271,44 @@ async fn written_before(
         .collect()
 }
 
-/// Stores the accepted events with their tags and the receipts of the appends accepted
-/// under an identifier, and moves the context's position on. The caller announces it once
-/// it is committed.
+/// Reads which of the commands that `writes` name have a record. Costs nothing for appends
+/// that name none.
+async fn recorded_commands(
+    tx: &mut sqlx::PgConnection,
+    context: &str,
+    writes: &[&Write],
+) -> sqlx::Result<HashSet<String>> {
+    let ids: Vec<&str> = writes.iter().filter_map(|write| write.command.as_deref()).collect();
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let recorded = sqlx::query_scalar(
+        "SELECT id FROM commands WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND id = ANY($2)",
+    )
+    .bind(context)
+    .bind(&ids)
+    .fetch_all(tx)
+    .await?;
+    Ok(recorded.into_iter().collect())
+}
+
+/// Stores the accepted events with their tags, the receipts of the appends accepted under
+/// an identifier, and the commands whose appends were accepted, and moves the context's
+/// position on. The caller announces it once it is committed.
 ///
 /// One statement, because every round trip while the context is locked keeps the appends
 /// waiting for the lock waiting longer. Each event holds its tags, and `dcb_tags` lists them
 /// once more to find events by.
 ///
-/// With `from`, the position is moved on only if it stands at that head in that term and no
-/// stored event violates one of the checks, and nothing is stored otherwise; the statement
-/// then takes the context's lock itself. Returns whether the position was moved on.
+/// With `from`, the position is moved on only if it stands at that head in that term, no
+/// stored event violates one of the checks, and none of the commands has a record, and
+/// nothing is stored otherwise; the statement then takes the context's lock itself. Returns
+/// whether the position was moved on.
+///
+/// A command's row is written by its append or by its answer. Appends to a context follow
+/// one another, so two of one command never both find it without a row; an answer recorded
+/// while the append is under way is the one thing that can come between, and then the row
+/// of the answer stays.
 ///
 /// Each check is a subquery of its own, which `LIMIT` keeps PostgreSQL from turning into a
 /// join: it looks up the check's tag from the marker on in the tags' key, whatever the
@@ -321,7 +354,8 @@ async fn store(
     let nexts: Vec<i64> = decision.issued.iter().map(|(_, appended)| appended.next).collect();
     let moved = sqlx::query(
         "WITH moved AS (UPDATE contexts SET next_token = $12 WHERE name = $1 \
-         AND ($13::bigint IS NULL OR (next_token = $13 AND leader_epoch = $14)) \
+         AND ($13::bigint IS NULL OR (next_token = $13 AND leader_epoch = $14 \
+         AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.context_id = contexts.id AND c.id = ANY($21::text[])))) \
          AND NOT EXISTS (SELECT 1 FROM UNNEST($16::bigint[], $17::bytea[], $18::bytea[]) w (marker, key, value) \
          WHERE EXISTS (SELECT 1 FROM dcb_tags t WHERE t.context_id = contexts.id AND t.key = w.key \
          AND t.value = w.value AND t.sequence >= w.marker LIMIT 1)) \
@@ -333,7 +367,9 @@ async fn store(
          tags AS (INSERT INTO dcb_tags (context_id, sequence, key, value) \
          SELECT moved.id, u.* FROM moved, UNNEST($6::bigint[], $7::bytea[], $8::bytea[]) u), \
          receipts AS (INSERT INTO append_receipts (context, id, first_position, next_position) \
-         SELECT $1, u.* FROM moved, UNNEST($9::text[], $10::bigint[], $11::bigint[]) u) \
+         SELECT $1, u.* FROM moved, UNNEST($9::text[], $10::bigint[], $11::bigint[]) u), \
+         named AS (INSERT INTO commands (context_id, id) \
+         SELECT moved.id, u.id FROM moved, UNNEST($21::text[]) u (id) ON CONFLICT (context_id, id) DO NOTHING) \
          SELECT name, CASE WHEN $15 THEN set_config('synchronous_commit', 'off', true) END FROM moved",
     )
     .bind(context)
@@ -356,6 +392,7 @@ async fn store(
     .bind(&checks.values)
     .bind(&first_tags)
     .bind(&last_tags)
+    .bind(&decision.commands)
     .fetch_optional(connection)
     .await?;
     Ok(moved.is_some())

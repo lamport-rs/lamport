@@ -37,7 +37,7 @@ use std::time::Duration;
 use crate::proto::compat::{
     ACCESS_TOKEN_METADATA_KEY, CLIENT_ID_METADATA_KEY, CONTEXT_METADATA_KEY, ERROR_CODE_METADATA_KEY,
 };
-use crate::proto::{WRITE_ID_MAX_LENGTH, WRITE_ID_METADATA_KEY};
+use crate::proto::{COMMAND_ID_METADATA_KEY, WRITE_ID_MAX_LENGTH, WRITE_ID_METADATA_KEY};
 use hyper_util::rt::TokioIo;
 use lamport_eventstore::{Leaders, Located};
 use lamport_persistence::Error;
@@ -59,8 +59,9 @@ pub(crate) const FORWARDED_BY_KEY: &str = "lamport-forwarded-by";
 const NOT_LEADER_KEY: &str = "lamport-not-leader";
 
 /// Request metadata passed on with a call, besides the keys the client protocol defines:
-/// the bearer form of the access token, and the trace the call belongs to.
-const PASSED_ON: [&str; 3] = ["authorization", "traceparent", "tracestate"];
+/// the bearer form of the access token, the trace the call belongs to, and the command an
+/// append belongs to.
+const PASSED_ON: [&str; 4] = ["authorization", "traceparent", "tracestate", COMMAND_ID_METADATA_KEY];
 
 /// How long a write that found no leader to take it waits for news before it looks at the
 /// registry itself.

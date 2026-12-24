@@ -97,12 +97,26 @@ time gets the kept answer and is not handled again, so a sender that stopped wai
 again and find its answer. A second copy that arrives while the first still runs waits for the
 first one's answer.
 
+The events a handler appends while it handles a command belong to that command. The statement that
+stores them records the command, so events and record are stored together or not at all:
+
+- **Handler stops after its append**: the command sent again is answered with success, without a
+  result, and is not handled again
+- **A second append under the same command**: refused with `ALREADY_EXISTS`, nothing stored
+- **One command, one append**: a handler that appends in several calls has only the first accepted
+
+Lamport learns which command an append belongs to in two ways:
+
+- **Axon Framework 5**: nothing to configure. The framework gives every event the identifier of the
+  message that caused it (metadata `causationId`), and Lamport takes it for the command when that
+  command is being handled on the node
+- **Any other client**: the append names its command in the request metadata `lamport-command-id`
+
 A command that failed is not kept, and runs again when it is sent again. Axon Framework gives every
 send a new identifier, so this covers a sender that repeats a message, not one that builds it anew.
-The handler's events and the kept answer are not written together yet: a handler that stops between
-the two runs again.
 
-Axon Server handles a command each time it is sent. Set the retention to `0` for that.
+Axon Server handles a command each time it is sent. Set the retention to `0` for that: nothing is
+recorded then, by an answer or by an append.
 
 ## Limits
 

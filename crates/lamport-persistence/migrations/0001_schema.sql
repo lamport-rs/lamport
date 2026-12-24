@@ -121,12 +121,18 @@ CREATE TABLE append_receipts (
 );
 CREATE INDEX append_receipts_written_at ON append_receipts (written_at);
 
--- The commands that were answered with success, and what they were answered with.
+-- The commands that are done, and what they were answered with.
 --
 -- A command is named by its identifier. A command sent again under an identifier that has a
 -- row is answered with the row's answer, and is not given to a handler again. Only success
 -- is recorded: a command that failed changed nothing, and sending it again runs it again.
 -- The answer is in the form of the protocol that recorded it.
+--
+-- The append of the events that handling a command made writes the command's row, in the
+-- statement that writes the events, without an answer and without the name; the answer and
+-- the name join the row when the handler answers. An append whose command has a row is
+-- refused, so a command handled twice stores its events once. A row without an answer is a
+-- command whose events are stored and whose handler stopped before it answered.
 --
 -- Rows grow with a context's use, so they are keyed by the context's identifier and refer
 -- to it by no foreign key. The nodes remove a row once it is older than the retention, and
@@ -136,8 +142,8 @@ CREATE INDEX append_receipts_written_at ON append_receipts (written_at);
 CREATE TABLE commands (
     context_id bigint      NOT NULL,
     id         text        NOT NULL,
-    name       text        NOT NULL,
-    answer     bytea       NOT NULL,
+    name       text        NOT NULL DEFAULT '',
+    answer     bytea,
     written_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (context_id, id)
 );

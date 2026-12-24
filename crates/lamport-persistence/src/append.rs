@@ -16,7 +16,7 @@
 //! see [`Batch`]. What it reports as committed goes into the [`Tail`] before the callers are
 //! answered, so that a stream woken by the append reads the events from memory.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -44,6 +44,10 @@ pub(crate) struct Write {
     /// Identifier under which the append is written at most once. If an append with this
     /// identifier was written before, this one is answered with the positions of that one.
     pub(crate) receipt: Option<String>,
+    /// Identifier of the command whose handling made the append, if it is known. The
+    /// command is recorded with the events, and the append is refused if the command has a
+    /// record already: its events were appended before, or it was answered.
+    pub(crate) command: Option<String>,
     /// The marker and the criteria of the consistency condition, if there is one.
     pub(crate) condition: Option<(i64, Vec<Criterion>)>,
     /// The events to append.
@@ -431,6 +435,16 @@ fn condition_of(write: &Write) -> Option<(i64, &[Criterion])> {
     }
 }
 
+/// What the database holds, when a transaction of appends is decided, of the appends and
+/// the commands they name.
+#[derive(Debug, Default)]
+pub(crate) struct Before {
+    /// What became of the appends made before under the identifiers these carry.
+    pub(crate) receipts: HashMap<String, Appended>,
+    /// The commands these name that have a record.
+    pub(crate) commands: HashSet<String>,
+}
+
 /// What became of the appends of one transaction, and what it is to store.
 #[derive(Debug)]
 pub(crate) struct Decision<'a> {
@@ -440,6 +454,8 @@ pub(crate) struct Decision<'a> {
     pub(crate) accepted: Vec<(i64, &'a NewDcbEvent)>,
     /// The identifiers of the appends accepted under one, with the positions they got.
     pub(crate) issued: Vec<(&'a str, Appended)>,
+    /// The identifiers of the commands whose appends were accepted.
+    pub(crate) commands: Vec<&'a str>,
     /// The position the context hands out next once the transaction is committed.
     pub(crate) next: i64,
     /// Whether the transaction stores anything at all.
@@ -448,16 +464,21 @@ pub(crate) struct Decision<'a> {
 
 /// Decides each of `writes`, in order, on a context locked at `locked`.
 ///
-/// `receipts` holds what became of the appends made before under the identifiers these
-/// carry, and `violated_by_stored` whether the stored events violate each one's condition.
-/// What the appends accepted earlier in the same transaction add is checked here.
+/// `before` holds what the database has of the appends and commands these name, and
+/// `violated_by_stored` whether the stored events violate each one's condition. What the
+/// appends accepted earlier in the same transaction add is checked here.
 pub(crate) fn decide<'a>(
     context: &str,
     locked: Locked,
-    mut receipts: HashMap<String, Appended>,
+    before: Before,
     violated_by_stored: &[bool],
     writes: &[&'a Write],
 ) -> Decision<'a> {
+    let Before {
+        mut receipts,
+        commands: mut recorded,
+    } = before;
+    let mut commands: Vec<&str> = Vec::new();
     let mut issued: Vec<(&str, Appended)> = Vec::new();
     let mut accepted: Vec<(i64, &NewDcbEvent)> = Vec::new();
     let mut next = locked.next_token;
@@ -476,6 +497,10 @@ pub(crate) fn decide<'a>(
         }
         if let Some(appended) = write.receipt.as_deref().and_then(|id| receipts.get(id)) {
             outcomes.push(Ok(*appended));
+            continue;
+        }
+        if let Some(id) = write.command.as_deref().filter(|id| recorded.contains(*id)) {
+            outcomes.push(Err(Error::CommandRecorded { id: id.to_owned() }));
             continue;
         }
         let refusal = match &write.condition {
@@ -507,12 +532,18 @@ pub(crate) fn decide<'a>(
             receipts.insert(id.to_owned(), appended);
             issued.push((id, appended));
         }
+        if let Some(id) = write.command.as_deref() {
+            // A command handled twice at once may have both its appends waiting.
+            recorded.insert(id.to_owned());
+            commands.push(id);
+        }
         outcomes.push(Ok(appended));
     }
     Decision {
         outcomes,
         accepted,
         issued,
+        commands,
         next,
         // Nothing was accepted, so there is nothing to commit.
         stores: next != locked.next_token,
@@ -530,11 +561,11 @@ fn violated_by_accepted(accepted: &[(i64, &NewDcbEvent)], marker: i64, criteria:
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
     use super::{
-        Appended, Locked, Queue, QueueGuard, Write, decide, stored_violations, unproven, violated_by_accepted,
+        Appended, Before, Locked, Queue, QueueGuard, Write, decide, stored_violations, unproven, violated_by_accepted,
         with_proven,
     };
     use crate::Error;
@@ -567,8 +598,16 @@ mod tests {
         Write {
             epoch,
             receipt: receipt.map(str::to_owned),
+            command: None,
             condition: condition.map(|marker| (marker, by_tag())),
             events: vec![event(), event()],
+        }
+    }
+
+    fn of_command(id: &str, receipt: Option<&str>) -> Write {
+        Write {
+            command: Some(id.to_owned()),
+            ..write(None, receipt, None)
         }
     }
 
@@ -601,7 +640,7 @@ mod tests {
             write(None, Some("a"), None),
         ];
         let writes: Vec<&Write> = writes.iter().collect();
-        let decision = decide("c", LOCKED, HashMap::new(), &[false; 6], &writes);
+        let decision = decide("c", LOCKED, Before::default(), &[false; 6], &writes);
 
         let outcomes: Vec<String> = decision
             .outcomes
@@ -628,11 +667,49 @@ mod tests {
     }
 
     #[test]
+    fn a_command_appends_once_and_an_append_made_again_under_its_identifier_is_still_answered() {
+        let writes = [
+            of_command("new", None),
+            of_command("recorded", None),
+            of_command("new", None),
+            of_command("recorded", Some("a")),
+            of_command("other", Some("b")),
+        ];
+        let writes: Vec<&Write> = writes.iter().collect();
+        let before = Before {
+            receipts: HashMap::from([("a".to_owned(), Appended { first: 4, next: 6 })]),
+            commands: HashSet::from(["recorded".to_owned()]),
+        };
+        let decision = decide("c", LOCKED, before, &[false; 5], &writes);
+
+        let outcomes: Vec<String> = decision
+            .outcomes
+            .iter()
+            .map(|outcome| match outcome {
+                Ok(appended) => format!("{}..{}", appended.first, appended.next),
+                Err(Error::CommandRecorded { id }) => format!("recorded {id}"),
+                Err(error) => error.to_string(),
+            })
+            .collect();
+        // The second's command has a record, the third's got one from the first, and the
+        // fourth is an append made before, which is answered as then whatever its command.
+        assert_eq!(
+            outcomes,
+            ["10..12", "recorded recorded", "recorded new", "4..6", "12..14"]
+        );
+        assert_eq!(decision.commands, ["new", "other"]);
+        assert_eq!(decision.issued, [("b", Appended { first: 12, next: 14 })]);
+    }
+
+    #[test]
     fn appends_written_before_or_refused_store_nothing() {
         let writes = [write(None, Some("a"), None), write(None, None, Some(0))];
         let writes: Vec<&Write> = writes.iter().collect();
-        let receipts = HashMap::from([("a".to_owned(), Appended { first: 4, next: 6 })]);
-        let decision = decide("c", LOCKED, receipts, &[false, true], &writes);
+        let before = Before {
+            receipts: HashMap::from([("a".to_owned(), Appended { first: 4, next: 6 })]),
+            commands: HashSet::new(),
+        };
+        let decision = decide("c", LOCKED, before, &[false, true], &writes);
 
         assert!(matches!(decision.outcomes[0], Ok(Appended { first: 4, next: 6 })));
         assert!(matches!(decision.outcomes[1], Err(Error::ConditionNotMet)));

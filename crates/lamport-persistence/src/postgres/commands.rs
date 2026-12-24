@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::Result;
 use crate::engine::Commands;
 use crate::postgres::Postgres;
+use crate::{CommandRecord, Result};
 
 #[async_trait]
 impl Commands for Postgres {
-    async fn command_answer(&self, context: &str, id: &str) -> Result<Option<Vec<u8>>> {
-        let answer = sqlx::query_scalar(
+    async fn command(&self, context: &str, id: &str) -> Result<Option<CommandRecord>> {
+        let answer: Option<Option<Vec<u8>>> = sqlx::query_scalar(
             "SELECT answer FROM commands \
              WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND id = $2",
         )
@@ -21,14 +21,15 @@ impl Commands for Postgres {
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(answer)
+        Ok(answer.map(|answer| answer.map_or(CommandRecord::Appended, CommandRecord::Answered)))
     }
 
     async fn record_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<bool> {
         let recorded = sqlx::query(
             "INSERT INTO commands (context_id, id, name, answer) \
              SELECT c.id, $2, $3, $4 FROM contexts c WHERE c.name = $1 \
-             ON CONFLICT (context_id, id) DO NOTHING",
+             ON CONFLICT (context_id, id) DO UPDATE SET name = EXCLUDED.name, answer = EXCLUDED.answer \
+             WHERE commands.answer IS NULL",
         )
         .bind(context)
         .bind(id)

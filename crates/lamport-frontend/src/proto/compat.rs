@@ -12,6 +12,13 @@ pub const ACCESS_TOKEN_METADATA_KEY: &str = "axoniq-access-token";
 /// Request metadata key that carries the client's instance identifier.
 pub const CLIENT_ID_METADATA_KEY: &str = "axoniq-clientid";
 
+/// Metadata key under which Axon Framework 5 names the cause of a message it publishes.
+///
+/// The value is the identifier of the message whose handling published it: for the events
+/// a command handler publishes, the identifier of the command. It is the framework's
+/// default, which an application can change.
+pub const CAUSATION_ID_METADATA_KEY: &str = "causationId";
+
 /// Node name of a single-node deployment of the server existing tooling was written for.
 ///
 /// Context management requests name the node that takes each role.

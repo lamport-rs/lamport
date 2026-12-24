@@ -12,11 +12,16 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::{ContextChannel, Fixture, QUIET, Subscription, Target, subscribe};
+use lamport_frontend::proto::COMMAND_ID_METADATA_KEY;
 use lamport_frontend::proto::grpc::command::command_provider_inbound::Request as Inbound;
 use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as Outbound;
 use lamport_frontend::proto::grpc::command::command_service_client::CommandServiceClient;
 use lamport_frontend::proto::grpc::command::{
     Command, CommandProviderInbound, CommandProviderOutbound, CommandResponse, CommandSubscription,
+};
+use lamport_frontend::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
+use lamport_frontend::proto::grpc::event::dcb::{
+    AppendEventsRequest, AppendEventsResponse, Event as TaggedBody, GetHeadRequest, TaggedEvent,
 };
 use lamport_frontend::proto::grpc::meta_data_value::Data;
 use lamport_frontend::proto::grpc::{
@@ -26,7 +31,8 @@ use lamport_server::Access;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Response, Status};
+use tonic::metadata::MetadataValue;
+use tonic::{Code, Request, Response, Status};
 
 /// How long a server gets to take in a subscription that it was not asked to acknowledge,
 /// or a handler's departure.
@@ -742,4 +748,222 @@ async fn commands_are_handled_as_often_as_they_are_sent_where_none_is_remembered
     let received = handler.command_soon().await.expect("the command is handled again");
     handler.answer(&received).await;
     assert_eq!(answer_of(pending).await, first);
+}
+
+// ---- Commands whose events are appended once --------------------------------------------
+//
+// The append a handler makes while it handles a command belongs to that command, and
+// records it in the transaction that stores the events. Axon Framework 5 says which command
+// that is in every event it publishes, as the event's cause.
+
+/// Appends one event named `name`, caused by the message `cause` as Axon Framework says
+/// it, and naming the command `header` in Lamport's own request metadata if given.
+async fn append(
+    channel: &ContextChannel,
+    name: &str,
+    cause: Option<&str>,
+    header: Option<&str>,
+) -> Result<AppendEventsResponse, Status> {
+    let event = TaggedEvent {
+        event: Some(TaggedBody {
+            identifier: format!("event-{name}"),
+            timestamp: 1_700_000_000_000,
+            name: name.to_owned(),
+            version: "1".to_owned(),
+            payload: name.as_bytes().to_vec(),
+            metadata: cause
+                .map(|cause| ("causationId".to_owned(), cause.to_owned()))
+                .into_iter()
+                .collect(),
+        }),
+        tag: Vec::new(),
+    };
+    let part = AppendEventsRequest {
+        condition: None,
+        event: vec![event],
+    };
+    let mut call = Request::new(tokio_stream::iter(vec![part]));
+    if let Some(command) = header {
+        call.metadata_mut().insert(
+            COMMAND_ID_METADATA_KEY,
+            MetadataValue::try_from(command).expect("a header value"),
+        );
+    }
+    DcbEventStoreClient::new(channel.clone())
+        .append(call)
+        .await
+        .map(Response::into_inner)
+}
+
+/// Returns the number of events the context holds.
+async fn events_stored(channel: &ContextChannel) -> i64 {
+    DcbEventStoreClient::new(channel.clone())
+        .get_head(GetHeadRequest {})
+        .await
+        .expect("the head is read")
+        .into_inner()
+        .sequence
+}
+
+/// Asserts that `response` reports the success of the command `id` without a result: what
+/// a command is answered with whose events are stored and whose handler never answered.
+fn assert_done_without_result(response: &CommandResponse, id: &str) {
+    assert_eq!(response.error_code, "", "{response:?}");
+    assert_eq!(response.request_identifier, id);
+    assert!(response.payload.is_none(), "{response:?}");
+    assert_ne!(response.message_identifier, "");
+}
+
+#[tokio::test]
+async fn a_handler_that_stops_after_its_append_leaves_one_set_of_events_however_often_the_command_is_sent() {
+    let target = Target::start().await;
+    if !target.in_process() {
+        return;
+    }
+    let channel = target.channel().await;
+    let mut handler = handler_of(&channel, "commands.appending").await;
+    let pending = start(&channel, command("c-1", "commands.appending"));
+    let received = handler.command().await;
+    append(&channel, "placed", Some(&received.message_identifier), None)
+        .await
+        .expect("the handler's events are stored");
+
+    // The handler stops before it answers. Its events are stored, so the command is done.
+    handler.hang_up();
+    assert_done_without_result(&answer_of(pending).await, "c-1");
+
+    let mut handler = handler_of(&channel, "commands.appending").await;
+    for _ in 0..2 {
+        let again = start(&channel, command("c-1", "commands.appending"));
+        assert_eq!(handler.command_soon().await, None);
+        assert_done_without_result(&answer_of(again).await, "c-1");
+    }
+    assert_eq!(events_stored(&channel).await, 1);
+}
+
+#[tokio::test]
+async fn a_command_appends_its_events_once_and_its_answer_joins_them() {
+    let target = Target::start().await;
+    if !target.in_process() {
+        return;
+    }
+    let channel = target.channel().await;
+    let mut handler = handler_of(&channel, "commands.once").await;
+    let pending = start(&channel, command("c-1", "commands.once"));
+    let received = handler.command().await;
+    append(&channel, "placed", Some("c-1"), None)
+        .await
+        .expect("the handler's events are stored");
+
+    // Handled a second time, by this handler or another, it stores nothing more.
+    let refused = append(&channel, "placed again", Some("c-1"), None).await.unwrap_err();
+    assert_eq!(refused.code(), Code::AlreadyExists, "{refused:?}");
+    assert_eq!(events_stored(&channel).await, 1);
+
+    handler.answer(&received).await;
+    let first = answer_of(pending).await;
+    assert_eq!(text_of(first.payload.as_ref()), "handler-1");
+    assert_eq!(dispatch(&channel, command("c-1", "commands.once")).await, first);
+    assert_eq!(handler.command_soon().await, None);
+}
+
+#[tokio::test]
+async fn an_append_names_its_command_itself_where_its_events_do_not() {
+    let target = Target::start().await;
+    if !target.in_process() {
+        return;
+    }
+    let channel = target.channel().await;
+
+    append(&channel, "placed", None, Some("c-1"))
+        .await
+        .expect("the events are stored");
+    let refused = append(&channel, "placed again", None, Some("c-1")).await.unwrap_err();
+    assert_eq!(refused.code(), Code::AlreadyExists, "{refused:?}");
+    let unusable = append(&channel, "placed", None, Some("")).await.unwrap_err();
+    assert_eq!(unusable.code(), Code::InvalidArgument, "{unusable:?}");
+
+    // The command is done, whoever sends it and whether or not anyone handles it.
+    assert_done_without_result(&dispatch(&channel, command("c-1", "commands.named")).await, "c-1");
+    assert_eq!(events_stored(&channel).await, 1);
+}
+
+#[tokio::test]
+async fn an_append_records_no_command_where_none_is_remembered() {
+    let (_fixture, channel, mut handler) = remembering_for(Duration::ZERO, "commands.unrecorded").await;
+
+    append(&channel, "placed", None, Some("c-1"))
+        .await
+        .expect("the events are stored");
+    append(&channel, "placed again", None, Some("c-1"))
+        .await
+        .expect("the events are stored again");
+
+    // Nothing says the command is done, so it is handled.
+    let pending = start(&channel, command("c-1", "commands.unrecorded"));
+    let received = handler.command_soon().await.expect("the command is handled");
+    handler.answer(&received).await;
+    assert_eq!(answer_of(pending).await.error_code, "");
+    assert_eq!(events_stored(&channel).await, 2);
+}
+
+#[tokio::test]
+async fn events_caused_by_anything_but_a_command_under_way_are_appended_as_ever() {
+    let target = Target::start().await;
+    if !target.in_process() {
+        return;
+    }
+    let channel = target.channel().await;
+    let mut handler = handler_of(&channel, "commands.elsewhere").await;
+
+    // An event's cause is another event, or a command this node is not running.
+    for name in ["first", "second"] {
+        append(&channel, name, Some("event-17"), None)
+            .await
+            .expect("the events are stored");
+    }
+    assert_eq!(events_stored(&channel).await, 2);
+    let pending = start(&channel, command("event-17", "commands.elsewhere"));
+    let received = handler.command_soon().await.expect("the command is handled");
+    handler.answer(&received).await;
+    assert_eq!(answer_of(pending).await.error_code, "");
+}
+
+/// The node a handler is connected to names its append, and the leader of the context,
+/// which writes it, records the command: on whichever of two nodes the handler is.
+#[tokio::test]
+async fn an_append_sent_on_to_the_leader_still_belongs_to_its_command() {
+    if common::embedded() {
+        // One node is all the development engine serves.
+        return;
+    }
+    let mut fixture = Fixture::start().await;
+    fixture.add_server().await;
+    fixture.context("default").await;
+
+    for server in 0..2 {
+        let channel = fixture.channel_to(server, "default").await;
+        let id = format!("c-{server}");
+        let mut handler = handler_of(&channel, "commands.forwarded").await;
+        let pending = start(&channel, command(&id, "commands.forwarded"));
+        let received = handler.command().await;
+        append(
+            &channel,
+            &format!("placed-{server}"),
+            Some(&received.message_identifier),
+            None,
+        )
+        .await
+        .expect("the handler's events are stored");
+
+        let refused = append(&channel, "placed again", Some(&id), None).await.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            Code::AlreadyExists,
+            "through server {server}: {refused:?}"
+        );
+        handler.hang_up();
+        assert_done_without_result(&answer_of(pending).await, &id);
+    }
+    assert_eq!(events_stored(&fixture.channel("default").await).await, 2);
 }

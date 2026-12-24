@@ -9,8 +9,8 @@ use std::net::Ipv6Addr;
 use std::time::Duration;
 
 use lamport_persistence::{
-    Change, Changes, Criterion, Database, Durability, Error, EventCacheUsage, NewDcbEvent, NewInstruction, Outcome,
-    PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
+    Change, Changes, CommandRecord, Criterion, Database, Durability, Error, EventCacheUsage, NewDcbEvent,
+    NewInstruction, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
@@ -233,7 +233,7 @@ async fn a_deleted_context_is_gone_at_once_and_what_it_stored_is_reclaimed_after
     assert_eq!(store.next_position("c").await.unwrap(), 0);
     assert_eq!(store.streams("c").await.unwrap().len(), 0);
     assert!(store.last_dcb_snapshot("c", b"key").await.unwrap().is_none());
-    assert_eq!(store.command_answer("c", "command").await.unwrap(), None);
+    assert_eq!(store.command("c", "command").await.unwrap(), None);
     assert_eq!(
         store
             .read_dcb_events("c", 0, 10, &by_tag(tag("k", "v")), 10)
@@ -380,29 +380,86 @@ async fn an_append_made_again_under_its_receipt_is_answered_as_the_first_time(su
 async fn a_command_is_recorded_once_and_answered_from_its_record(subject: Subject) {
     let store = subject.store().await;
     assert!(store.create_context("d").await.unwrap());
-    assert_eq!(store.command_answer("c", "id").await.unwrap(), None);
+    assert_eq!(store.command("c", "id").await.unwrap(), None);
 
     // The first answer under an identifier is the one that stays.
     assert!(store.record_command("c", "id", "book", b"first").await.unwrap());
     assert!(!store.record_command("c", "id", "book", b"second").await.unwrap());
     assert_eq!(
-        store.command_answer("c", "id").await.unwrap().as_deref(),
-        Some(&b"first"[..])
+        store.command("c", "id").await.unwrap(),
+        Some(CommandRecord::Answered(b"first".to_vec()))
     );
 
     // An identifier names a command of one context, and nothing is recorded for a context
     // that does not exist.
-    assert_eq!(store.command_answer("d", "id").await.unwrap(), None);
+    assert_eq!(store.command("d", "id").await.unwrap(), None);
     assert!(store.record_command("d", "id", "book", b"elsewhere").await.unwrap());
     assert!(!store.record_command("nowhere", "id", "book", b"lost").await.unwrap());
-    assert_eq!(store.command_answer("nowhere", "id").await.unwrap(), None);
+    assert_eq!(store.command("nowhere", "id").await.unwrap(), None);
 
     // Old records are removed a bounded number at a time.
     assert!(store.record_command("c", "other", "book", b"third").await.unwrap());
     assert_eq!(store.prune_commands(Duration::from_secs(3600), 10).await.unwrap(), 0);
     assert_eq!(store.prune_commands(Duration::ZERO, 2).await.unwrap(), 2);
     assert_eq!(store.prune_commands(Duration::ZERO, 2).await.unwrap(), 1);
-    assert_eq!(store.command_answer("c", "id").await.unwrap(), None);
+    assert_eq!(store.command("c", "id").await.unwrap(), None);
+}
+
+async fn the_events_of_a_command_are_appended_once_and_recorded_with_it(subject: Subject) {
+    let store = subject.store().await;
+    let of = |command: &'static str, receipt: Option<&'static str>, name: &'static str| {
+        let store = store.clone();
+        async move {
+            store
+                .append_dcb_events_of("c", None, receipt, command, None, vec![event(name, &[])])
+                .await
+        }
+    };
+    assert_eq!(store.command("c", "command").await.unwrap(), None);
+
+    // The first append of a command stores its events and records the command with them.
+    let first = of("command", Some("id"), "first").await.unwrap();
+    assert_eq!(
+        store.command("c", "command").await.unwrap(),
+        Some(CommandRecord::Appended)
+    );
+    // A second is refused and stores nothing, whether this node still knows where it left
+    // the context or another append has come between.
+    assert!(matches!(
+        of("command", None, "second").await,
+        Err(Error::CommandRecorded { id }) if id == "command"
+    ));
+    store
+        .append_dcb_events("c", None, None, None, vec![event("other", &[])])
+        .await
+        .unwrap();
+    assert!(matches!(
+        of("command", None, "third").await,
+        Err(Error::CommandRecorded { .. })
+    ));
+    assert_eq!(store.next_position("c").await.unwrap(), 2);
+    // The first, made again under its identifier, is answered as the first time.
+    assert_eq!(of("command", Some("id"), "first").await.unwrap(), first);
+
+    // Of two appends of one command made at the same time, one is stored.
+    let (one, other) = tokio::join!(of("twice", None, "one"), of("twice", None, "other"));
+    assert_eq!(u8::from(one.is_ok()) + u8::from(other.is_ok()), 1, "{one:?} {other:?}");
+    assert_eq!(store.next_position("c").await.unwrap(), 3);
+
+    // The answer joins the record of the events, and a command that was answered without
+    // appending appends no more.
+    assert!(store.record_command("c", "command", "book", b"answer").await.unwrap());
+    assert!(!store.record_command("c", "command", "book", b"another").await.unwrap());
+    assert_eq!(
+        store.command("c", "command").await.unwrap(),
+        Some(CommandRecord::Answered(b"answer".to_vec()))
+    );
+    assert!(store.record_command("c", "answered", "book", b"answer").await.unwrap());
+    assert!(matches!(
+        of("answered", None, "late").await,
+        Err(Error::CommandRecorded { .. })
+    ));
+    assert_eq!(store.next_position("c").await.unwrap(), 3);
 }
 
 async fn events_are_found_by_name_and_tags_and_read_with_their_tags(subject: Subject) {
@@ -1270,6 +1327,7 @@ on_every_engine!(
     concurrent_appends_to_one_context_never_share_a_position,
     an_append_made_again_under_its_receipt_is_answered_as_the_first_time,
     a_command_is_recorded_once_and_answered_from_its_record,
+    the_events_of_a_command_are_appended_once_and_recorded_with_it,
     events_are_found_by_name_and_tags_and_read_with_their_tags,
     an_event_holds_each_of_its_tags_once_in_the_order_given,
     tags_are_added_and_removed_and_listed_newest_first,

@@ -73,3 +73,18 @@ pub const WRITE_ID_METADATA_KEY: &str = "lamport-write-id";
 
 /// Longest value accepted under [`WRITE_ID_METADATA_KEY`], in bytes.
 pub const WRITE_ID_MAX_LENGTH: usize = 128;
+
+/// Request metadata key under which the client that appends events names the command whose
+/// handling made them: the command's message identifier.
+///
+/// This is Lamport's own. The command is recorded in the transaction that stores the
+/// events, and a command appends once: a second append under its identifier is refused,
+/// so a command that is handled twice stores its events once, and the command, sent again,
+/// is answered as done and given to no handler.
+///
+/// An application built on Axon Framework 5 does not need to send it: the events it
+/// publishes while it handles a command say so themselves, and Lamport reads it there.
+pub const COMMAND_ID_METADATA_KEY: &str = "lamport-command-id";
+
+/// Longest value accepted under [`COMMAND_ID_METADATA_KEY`], in bytes.
+pub const COMMAND_ID_MAX_LENGTH: usize = 128;

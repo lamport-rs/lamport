@@ -74,6 +74,16 @@ impl std::error::Error for DatabaseError {
     }
 }
 
+/// What is recorded of a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandRecord {
+    /// The command was answered with success, with this answer.
+    Answered(Vec<u8>),
+    /// The events the command's handling made were appended, and no answer is recorded:
+    /// its handler has not answered yet, or stopped before it did.
+    Appended,
+}
+
 /// Failure of a storage operation.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -90,6 +100,13 @@ pub enum Error {
         marker: i64,
         /// Sequence the next event would have got.
         head: i64,
+    },
+    /// The append belongs to a command that has a record already: its events were appended
+    /// before, or it was answered. Nothing was stored.
+    #[error("the command {id} has a record already, so its events are not appended again")]
+    CommandRecorded {
+        /// Identifier of the command.
+        id: String,
     },
     /// The write was accepted under a term of leadership that has ended. Nothing was stored.
     #[error("the term with epoch {epoch} of the leader of context {context} has ended")]
@@ -509,9 +526,47 @@ impl Store {
         let write = Write {
             epoch,
             receipt: receipt.map(str::to_owned),
+            command: None,
             condition,
             events,
         };
+        self.append(context, write).await
+    }
+
+    /// Appends the tagged events that handling the command `command` made, as
+    /// [`Store::append_dcb_events`] does, and records the command with them, in the same
+    /// transaction.
+    ///
+    /// A command appends once: the append is refused if the command has a record already,
+    /// because its events were appended before or because it was answered. So a command
+    /// that is handled twice stores its events once. An append made again under its
+    /// `receipt` is still answered as the first time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CommandRecorded`] if the command has a record already, and what
+    /// [`Store::append_dcb_events`] returns. A refused append stores nothing.
+    #[tracing::instrument(name = "store.append_command_events", skip_all, fields(context, events = events.len()))]
+    pub async fn append_dcb_events_of(
+        &self,
+        context: &str,
+        epoch: Option<i64>,
+        receipt: Option<&str>,
+        command: &str,
+        condition: Option<(i64, Vec<Criterion>)>,
+        events: Vec<NewDcbEvent>,
+    ) -> Result<DcbAppend> {
+        let write = Write {
+            epoch,
+            receipt: receipt.map(str::to_owned),
+            command: Some(command.to_owned()),
+            condition,
+            events,
+        };
+        self.append(context, write).await
+    }
+
+    async fn append(&self, context: &str, write: Write) -> Result<DcbAppend> {
         let appended = self.engine.append(context, write).await?;
         Ok(DcbAppend {
             first_sequence: appended.first,
@@ -1229,18 +1284,19 @@ impl Store {
         self.engine.prune_append_receipts(age).await
     }
 
-    /// Returns the answer recorded for the command `id` of `context`, if there is one.
+    /// Returns what is recorded of the command `id` of `context`, if anything is.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn command_answer(&self, context: &str, id: &str) -> Result<Option<Vec<u8>>> {
-        self.engine.command_answer(context, id).await
+    pub async fn command(&self, context: &str, id: &str) -> Result<Option<CommandRecord>> {
+        self.engine.command(context, id).await
     }
 
     /// Records `answer` as what the command `id` of `context`, a command named `name`, was
-    /// answered with. Returns `false`, and records nothing, if the command has a record
+    /// answered with. Returns `false`, and records nothing, if the command has an answer
     /// already or the context does not exist: the first answer under an identifier stays.
+    /// A record made by the command's append gets its answer.
     ///
     /// # Errors
     ///

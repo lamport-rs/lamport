@@ -111,7 +111,7 @@ pub fn grpc_routes(
     let name = node.name.clone();
     let store = || Arc::clone(events);
     let routing = Arc::new(route::Routing::new(Arc::clone(leaders), internode));
-    let dcb = || dcb::Dcb::new(store(), Arc::clone(&routing), name.clone());
+    let dcb = || dcb::Dcb::new(store(), Arc::clone(&routing), Arc::clone(commands), name.clone());
     let routes = Routes::new(PlatformServiceServer::new(platform::Platform::new(
         node,
         store(),
@@ -217,6 +217,7 @@ fn status(error: Error) -> Status {
         Error::ConditionNotMet => coded(Status::cancelled(CONSISTENCY_CONDITION_NOT_MET), OTHER_ERROR_CODE),
         Error::UnknownContext(_) => coded(Status::not_found(error.to_string()), OTHER_ERROR_CODE),
         Error::NotLeader { context, .. } => no_leader(context),
+        Error::CommandRecorded { .. } => coded(Status::already_exists(error.to_string()), OTHER_ERROR_CODE),
         Error::UnknownStream(_) | Error::StreamConflict { .. } => {
             coded(Status::cancelled(error.to_string()), OTHER_ERROR_CODE)
         }

@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::proto::compat::OTHER_ERROR_CODE;
+use crate::commands::Commands;
+use crate::proto::compat::{CAUSATION_ID_METADATA_KEY, OTHER_ERROR_CODE};
 use crate::proto::grpc::event::dcb;
 use crate::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
 use crate::proto::grpc::event::dcb::dcb_event_store_server::DcbEventStore;
@@ -11,9 +12,11 @@ use crate::proto::grpc::event::dcb::dcb_snapshot_store_server::DcbSnapshotStore;
 use crate::proto::grpc::event::dcb::snapshotted_dcb_event_store_server::SnapshottedDcbEventStore;
 use crate::proto::grpc::event::dcb::snapshotted_source_events_response::Result as SnapshottedResult;
 use crate::proto::grpc::event::dcb::source_events_response::Result as SourceResult;
+use crate::proto::{COMMAND_ID_MAX_LENGTH, COMMAND_ID_METADATA_KEY};
 use lamport_eventstore::EventStore;
 use lamport_persistence::{Criterion, NewDcbEvent, Store, Stored, Tag};
 use tokio::sync::mpsc;
+use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Extensions, Request, Response, Status, Streaming};
 use tracing::Instrument as _;
 
@@ -29,14 +32,70 @@ use crate::{
 pub(crate) struct Dcb {
     store: Arc<EventStore>,
     routing: Arc<Routing>,
+    /// The commands under way on this node, which the appends of their handlers belong to.
+    commands: Arc<Commands>,
     /// Name of this node, which labels the metrics it records.
     node: String,
 }
 
 impl Dcb {
-    pub(crate) fn new(store: Arc<EventStore>, routing: Arc<Routing>, node: String) -> Self {
-        Self { store, routing, node }
+    pub(crate) fn new(store: Arc<EventStore>, routing: Arc<Routing>, commands: Arc<Commands>, node: String) -> Self {
+        Self {
+            store,
+            routing,
+            commands,
+            node,
+        }
     }
+}
+
+/// Returns `id` as request metadata if it can name a command there.
+///
+/// It can when it is 1 to [`COMMAND_ID_MAX_LENGTH`] visible ASCII characters without a
+/// space: what a header carries unchanged from one node to the next.
+fn nameable(id: &str) -> Option<MetadataValue<tonic::metadata::Ascii>> {
+    let usable = !id.is_empty() && id.len() <= COMMAND_ID_MAX_LENGTH && id.bytes().all(|byte| byte.is_ascii_graphic());
+    MetadataValue::try_from(id).ok().filter(|_| usable)
+}
+
+/// Finds the command whose handling made an append, and names it in `metadata`, which the
+/// append takes its command from, here or on the node the call is sent on to.
+///
+/// The caller may have named the command itself. Otherwise it is the command the first
+/// event names as its cause, as Axon Framework does for what a command handler publishes,
+/// if that is a command `under_way` on this node: the node that gave a command to a
+/// handler is the node the handler appends through.
+///
+/// Returns the command's identifier, if the append belongs to one.
+fn name_command(
+    metadata: &mut MetadataMap,
+    parts: &[dcb::AppendEventsRequest],
+    under_way: impl Fn(&str) -> bool,
+) -> Result<Option<String>, Status> {
+    if let Some(named) = metadata.get(COMMAND_ID_METADATA_KEY) {
+        return match named.to_str() {
+            Ok(id) if nameable(id).is_some() => Ok(Some(id.to_owned())),
+            _ => Err(coded(
+                Status::invalid_argument(format!(
+                    "{COMMAND_ID_METADATA_KEY} must be 1 to {COMMAND_ID_MAX_LENGTH} visible ASCII characters without a space"
+                )),
+                OTHER_ERROR_CODE,
+            )),
+        };
+    }
+    let cause = parts
+        .iter()
+        .flat_map(|part| &part.event)
+        .find_map(|tagged| tagged.event.as_ref())
+        .and_then(|event| event.metadata.get(CAUSATION_ID_METADATA_KEY));
+    let Some((id, value)) = cause.and_then(|id| Some((id, nameable(id)?))) else {
+        return Ok(None);
+    };
+    if !under_way(id) {
+        return Ok(None);
+    }
+    metadata.insert(COMMAND_ID_METADATA_KEY, value);
+    Ok(Some(id.clone()))
 }
 
 fn tag(tag: dcb::Tag) -> Tag {
@@ -167,7 +226,7 @@ impl DcbEventStore for Dcb {
     ) -> Result<Response<dcb::AppendEventsResponse>, Status> {
         let context = context_of(&request);
         let operation = Operation::start(&crate::metrics::APPEND, &self.node, &context);
-        let (metadata, extensions, mut inbound) = request.into_parts();
+        let (mut metadata, extensions, mut inbound) = request.into_parts();
         let mut parts = Vec::new();
         while let Some(part) = inbound.message().await? {
             parts.push(part);
@@ -176,7 +235,14 @@ impl DcbEventStore for Dcb {
             return Err(Status::cancelled("the client cancelled the append"));
         }
         let count = parts.iter().map(|part| part.event.len()).sum::<usize>();
-        let (store, parts, context) = (&self.store, &parts, context.as_str());
+        let command = if self.commands.remembers() {
+            name_command(&mut metadata, &parts, |id| self.commands.under_way(&context, id))?
+        } else {
+            // Nobody would remove the record, and nothing would read it.
+            metadata.remove(COMMAND_ID_METADATA_KEY);
+            None
+        };
+        let (store, parts, context, command) = (&self.store, &parts, context.as_str(), command.as_deref());
         let local = |epoch, receipt: Option<String>| async move {
             let condition = parts
                 .iter()
@@ -199,7 +265,7 @@ impl DcbEventStore for Dcb {
                 })
                 .collect();
             let appended = store
-                .append_dcb_events(context, epoch, receipt.as_deref(), condition, events)
+                .append_dcb_events(context, epoch, receipt.as_deref(), command, condition, events)
                 .await?;
             Ok(dcb::AppendEventsResponse {
                 sequence_of_the_first_event: appended.first_sequence,
@@ -588,5 +654,89 @@ impl SnapshottedDcbEventStore for Dcb {
             Ok(())
         });
         Ok(Response::new(stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use tonic::Code;
+    use tonic::metadata::{MetadataMap, MetadataValue};
+
+    use super::name_command;
+    use crate::proto::grpc::event::dcb::{AppendEventsRequest, Event, TaggedEvent};
+    use crate::proto::{COMMAND_ID_MAX_LENGTH, COMMAND_ID_METADATA_KEY};
+
+    /// An append of two events, the first caused by `cause` if given.
+    fn caused_by(cause: Option<&str>) -> Vec<AppendEventsRequest> {
+        let event = |metadata: HashMap<String, String>| TaggedEvent {
+            event: Some(Event {
+                metadata,
+                ..Event::default()
+            }),
+            tag: Vec::new(),
+        };
+        let first = cause
+            .map(|cause| ("causationId".to_owned(), cause.to_owned()))
+            .into_iter()
+            .collect();
+        vec![AppendEventsRequest {
+            condition: None,
+            event: vec![event(first), event(HashMap::new())],
+        }]
+    }
+
+    fn naming(header: &'static str) -> MetadataMap {
+        let mut metadata = MetadataMap::new();
+        metadata.insert(COMMAND_ID_METADATA_KEY, MetadataValue::from_static(header));
+        metadata
+    }
+
+    #[test]
+    fn an_append_belongs_to_the_command_under_way_that_its_first_event_names_as_its_cause() {
+        let under_way = |id: &str| id == "c-1";
+        let mut metadata = MetadataMap::new();
+
+        let named = name_command(&mut metadata, &caused_by(Some("c-1")), under_way);
+
+        assert_eq!(named.unwrap().as_deref(), Some("c-1"));
+        // The node the call is sent on to reads the command there.
+        assert_eq!(metadata.get(COMMAND_ID_METADATA_KEY).unwrap(), "c-1");
+    }
+
+    #[test]
+    fn an_append_belongs_to_no_command_when_its_cause_is_none_under_way_or_cannot_name_one() {
+        // Everything is under way but one, so that what cannot name a command is refused
+        // for that alone.
+        let under_way = |id: &str| id != "event-1";
+        let long = "c".repeat(COMMAND_ID_MAX_LENGTH + 1);
+        for cause in [
+            None,
+            Some("event-1"),
+            Some(""),
+            Some("c-\u{e9}"),
+            Some("c 1"),
+            Some(long.as_str()),
+        ] {
+            let mut metadata = MetadataMap::new();
+
+            let named = name_command(&mut metadata, &caused_by(cause), under_way);
+
+            assert_eq!(named.unwrap(), None, "{cause:?}");
+            assert!(metadata.is_empty(), "{cause:?}");
+        }
+        assert_eq!(name_command(&mut MetadataMap::new(), &[], under_way).unwrap(), None);
+    }
+
+    #[test]
+    fn an_append_belongs_to_the_command_its_caller_names_whatever_its_events_say() {
+        let nothing_under_way = |_: &str| false;
+
+        let named = name_command(&mut naming("c-2"), &caused_by(Some("c-1")), nothing_under_way);
+        let unusable = name_command(&mut naming(""), &caused_by(None), nothing_under_way);
+
+        assert_eq!(named.unwrap().as_deref(), Some("c-2"));
+        assert_eq!(unusable.unwrap_err().code(), Code::InvalidArgument);
     }
 }

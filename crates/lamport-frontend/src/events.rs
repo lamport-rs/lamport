@@ -574,7 +574,14 @@ impl EventStore for Events {
         let local = |epoch, receipt: Option<String>| async move {
             let tagged = events.iter().map(aggregate::tagged).collect();
             let appended = store
-                .append_dcb_events(context, epoch, receipt.as_deref(), aggregate::condition(events), tagged)
+                .append_dcb_events(
+                    context,
+                    epoch,
+                    receipt.as_deref(),
+                    None,
+                    aggregate::condition(events),
+                    tagged,
+                )
                 .await?;
             Ok(ConfirmationWithConsistencyMarker {
                 success: true,

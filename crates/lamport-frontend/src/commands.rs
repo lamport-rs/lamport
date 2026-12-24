@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use lamport_eventstore::EventStore;
 use lamport_gateway::{Handler, Outcome};
+use lamport_persistence::CommandRecord;
 use prost::Message as _;
 use tokio::sync::{mpsc, watch};
 use tonic::{Request, Response, Status, Streaming};
@@ -103,6 +104,21 @@ impl Commands {
         }
     }
 
+    /// Returns whether this node remembers commands. Where it does not, no append records
+    /// one either.
+    pub(crate) fn remembers(&self) -> bool {
+        !self.settings.retention.is_zero()
+    }
+
+    /// Returns whether the command `id` of `context` is under way on this node: sent to it
+    /// under an identifier, where commands are remembered, and not answered yet.
+    pub(crate) fn under_way(&self, context: &str, id: &str) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&(context.to_owned(), id.to_owned()))
+    }
+
     /// Removes the records of commands that are older than the retention, a bounded number
     /// at a time, until `shutdown` completes.
     ///
@@ -172,6 +188,16 @@ async fn handled(bus: &Bus, node: &str, context: &str, command: Command) -> Comm
     }
 }
 
+/// Builds the answer to the command `id` whose events are stored and whose handler did not
+/// answer: success, without a result.
+fn done_without_result(id: &str) -> CommandResponse {
+    CommandResponse {
+        message_identifier: Uuid::new_v4().to_string(),
+        request_identifier: id.to_owned(),
+        ..CommandResponse::default()
+    }
+}
+
 /// One remembered command under way on this node. It runs apart from the call that sent
 /// the command, so that the answer is recorded whether or not its sender still waits.
 struct Remembered {
@@ -194,11 +220,15 @@ impl Remembered {
 
     /// Returns the recorded answer of `command`, or has it handled and records the answer
     /// if it reports success.
+    ///
+    /// A command whose events are stored is done, whatever became of its handler: it is
+    /// answered with success, without a result, since none was recorded.
     async fn answer(&self, command: Command) -> CommandResponse {
         let (context, id) = &self.key;
         let store = self.events.store();
-        match store.command_answer(context, id).await {
-            Ok(Some(recorded)) => {
+        match store.command(context, id).await {
+            Ok(Some(CommandRecord::Appended)) => return done_without_result(id),
+            Ok(Some(CommandRecord::Answered(recorded))) => {
                 return CommandResponse::decode(recorded.as_slice()).unwrap_or_else(|error| {
                     tracing::error!(name: "commands.record.unreadable", context, error = %error, "a command's recorded answer cannot be read");
                     self.unknown(id, "its recorded answer cannot be read")
@@ -220,6 +250,11 @@ impl Remembered {
             if let Err(error) = recorded {
                 tracing::warn!(name: "commands.record.unwritten", context, error = %error, "cannot record a command's answer");
             }
+        } else if response.error_code == COMMAND_HANDLER_LOST_CODE
+            && matches!(store.command(context, id).await, Ok(Some(CommandRecord::Appended)))
+        {
+            // Its handler stopped after it had appended.
+            return done_without_result(id);
         }
         response
     }

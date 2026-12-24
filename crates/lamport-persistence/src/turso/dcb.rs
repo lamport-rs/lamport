@@ -13,18 +13,18 @@
 //! index of the primary key of `dcb_events`; a query that names an index that does not
 //! exist fails, so the embedded tests catch a change of that name.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
 
-use crate::append::{Appended, Write};
+use crate::append::{Appended, Decision, Write};
 use crate::dcb::{Range, selects_everything};
 use crate::engine::{Contexts as _, Events, Snapshots};
 use ::turso::Connection;
 
 use crate::turso::sql::{self, Rows, Sql};
 use crate::turso::{Db, Turso, Tx, now};
-use crate::{Criterion, DatabaseError, Error, NewDcbEvent, Result, Stored, Tag};
+use crate::{Criterion, DatabaseError, Error, Result, Stored, Tag};
 
 /// Most values bound in one `IN` list.
 const IN_LIST: usize = 500;
@@ -307,15 +307,32 @@ pub(super) async fn written_before(tx: &Tx<'_>, context: &str, writes: &[&Write]
     Ok(written)
 }
 
-/// Stores the accepted events with their tags and the receipts of the appends accepted
-/// under an identifier, and moves the context's position on to `next`.
-pub(super) async fn store(
-    tx: &Tx<'_>,
-    context: &str,
-    accepted: &[(i64, &NewDcbEvent)],
-    issued: &[(&str, Appended)],
-    next: i64,
-) -> Result<()> {
+/// Reads which of the commands that `writes` name have a record.
+pub(super) async fn recorded_commands(tx: &Tx<'_>, context: &str, writes: &[&Write]) -> Result<HashSet<String>> {
+    let ids: Vec<&str> = writes.iter().filter_map(|write| write.command.as_deref()).collect();
+    let mut recorded = HashSet::new();
+    for chunk in ids.chunks(IN_LIST) {
+        let rows = tx
+            .query(
+                Sql::new("SELECT id FROM commands WHERE context = ")
+                    .bind(context)
+                    .push(" AND id IN (")
+                    .bind_all(chunk.iter().copied())
+                    .push(")"),
+            )
+            .await?;
+        for row in rows.iter() {
+            recorded.insert(row.text(0)?);
+        }
+    }
+    Ok(recorded)
+}
+
+/// Stores what `decision` accepted: the events with their tags, the receipts of the appends
+/// accepted under an identifier, and the commands whose appends were accepted. Moves the
+/// context's position on.
+pub(super) async fn store(tx: &Tx<'_>, context: &str, decision: &Decision<'_>) -> Result<()> {
+    let (accepted, issued, next) = (&decision.accepted, &decision.issued, decision.next);
     for (sequence, event) in accepted {
         tx.execute(
             Sql::new("INSERT INTO dcb_events (context, sequence, timestamp, name, body) VALUES (")
@@ -344,6 +361,18 @@ pub(super) async fn store(
                 .bind(appended.first)
                 .push(", ")
                 .bind(appended.next)
+                .push(", ")
+                .bind(written_at)
+                .push(")"),
+        )
+        .await?;
+    }
+    for id in &decision.commands {
+        tx.execute(
+            Sql::new("INSERT INTO commands (context, id, written_at) VALUES (")
+                .bind(context)
+                .push(", ")
+                .bind(*id)
                 .push(", ")
                 .bind(written_at)
                 .push(")"),

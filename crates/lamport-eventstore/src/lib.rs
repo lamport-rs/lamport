@@ -521,24 +521,35 @@ impl EventStore {
     /// the context in the term with `epoch`.
     ///
     /// An append made again under the same `receipt` is not written again; it is answered
-    /// as the first time.
+    /// as the first time. With `command`, the identifier of the command whose handling made
+    /// the events, the command is recorded with them, and the append is refused if the
+    /// command has a record already.
     ///
     /// # Errors
     ///
-    /// Returns the storage layer's error, such as a violated consistency condition, or a
-    /// term that has ended.
+    /// Returns the storage layer's error, such as a violated consistency condition, a term
+    /// that has ended, or a command that has a record already.
     pub async fn append_dcb_events(
         &self,
         context: &str,
         epoch: i64,
         receipt: Option<&str>,
+        command: Option<&str>,
         condition: Option<(i64, Vec<Criterion>)>,
         events: Vec<NewDcbEvent>,
     ) -> Result<DcbAppend> {
-        let appended = self
-            .store
-            .append_dcb_events(context, Some(epoch), receipt, condition, events)
-            .await?;
+        let appended = match command {
+            Some(command) => {
+                self.store
+                    .append_dcb_events_of(context, Some(epoch), receipt, command, condition, events)
+                    .await?
+            }
+            None => {
+                self.store
+                    .append_dcb_events(context, Some(epoch), receipt, condition, events)
+                    .await?
+            }
+        };
         self.changed(context);
         Ok(appended)
     }

@@ -493,14 +493,16 @@ impl Batch for Writer {
             .await
             .map_err(before)?;
         let violated = append::stored_violations(writes, answers);
-        let decision = append::decide(context, locked, receipts, &violated, writes);
+        let held = append::Before {
+            receipts,
+            commands: dcb::recorded_commands(&tx, context, writes).await.map_err(before)?,
+        };
+        let decision = append::decide(context, locked, held, &violated, writes);
         if !decision.stores {
             tx.rollback().await.map_err(before)?;
             return Ok(Written::outcomes(decision.outcomes));
         }
-        dcb::store(&tx, context, &decision.accepted, &decision.issued, decision.next)
-            .await
-            .map_err(before)?;
+        dcb::store(&tx, context, &decision).await.map_err(before)?;
         tx.appended(context, decision.next);
         tx.commit().await.map_err(Failure::Commit)?;
         Ok(Written::stored(locked, decision))

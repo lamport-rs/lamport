@@ -26,7 +26,7 @@ use crate::processors::{
 };
 use crate::streams::{Assignment, SegmentStatus, StreamDefinition};
 use crate::tail::Tail;
-use crate::{ContextSummary, EventCacheUsage, NodeRecord, Reclaimed, Result, Stored};
+use crate::{CommandRecord, ContextSummary, EventCacheUsage, NodeRecord, Reclaimed, Result, Stored};
 
 /// A database engine: every concern of the store, and where it reads events from.
 pub(crate) trait Engine:
@@ -233,7 +233,7 @@ pub(crate) trait Cluster {
 /// with.
 #[async_trait]
 pub(crate) trait Commands {
-    async fn command_answer(&self, context: &str, id: &str) -> Result<Option<Vec<u8>>>;
+    async fn command(&self, context: &str, id: &str) -> Result<Option<CommandRecord>>;
     async fn record_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<bool>;
     async fn prune_commands(&self, age: Duration, rows: i64) -> Result<u64>;
 }

@@ -225,6 +225,7 @@ mod tests {
         Write {
             epoch: None,
             receipt: None,
+            command: None,
             condition: Some((marker, criteria)),
             events: Vec::new(),
         }
