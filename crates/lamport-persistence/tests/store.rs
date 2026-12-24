@@ -208,6 +208,7 @@ async fn a_deleted_context_is_gone_at_once_and_what_it_stored_is_reclaimed_after
         .await
         .unwrap();
     store.add_dcb_snapshot("c", None, b"key", 0, false, b"s").await.unwrap();
+    assert!(store.record_command("c", "command", "book", b"answer").await.unwrap());
     store
         .create_stream(
             "c",
@@ -232,6 +233,7 @@ async fn a_deleted_context_is_gone_at_once_and_what_it_stored_is_reclaimed_after
     assert_eq!(store.next_position("c").await.unwrap(), 0);
     assert_eq!(store.streams("c").await.unwrap().len(), 0);
     assert!(store.last_dcb_snapshot("c", b"key").await.unwrap().is_none());
+    assert_eq!(store.command_answer("c", "command").await.unwrap(), None);
     assert_eq!(
         store
             .read_dcb_events("c", 0, 10, &by_tag(tag("k", "v")), 10)
@@ -373,6 +375,34 @@ async fn an_append_made_again_under_its_receipt_is_answered_as_the_first_time(su
     assert_eq!(first, again);
     assert_eq!(store.next_position("c").await.unwrap(), 2);
     assert_eq!(store.prune_append_receipts(Duration::ZERO).await.unwrap(), 1);
+}
+
+async fn a_command_is_recorded_once_and_answered_from_its_record(subject: Subject) {
+    let store = subject.store().await;
+    assert!(store.create_context("d").await.unwrap());
+    assert_eq!(store.command_answer("c", "id").await.unwrap(), None);
+
+    // The first answer under an identifier is the one that stays.
+    assert!(store.record_command("c", "id", "book", b"first").await.unwrap());
+    assert!(!store.record_command("c", "id", "book", b"second").await.unwrap());
+    assert_eq!(
+        store.command_answer("c", "id").await.unwrap().as_deref(),
+        Some(&b"first"[..])
+    );
+
+    // An identifier names a command of one context, and nothing is recorded for a context
+    // that does not exist.
+    assert_eq!(store.command_answer("d", "id").await.unwrap(), None);
+    assert!(store.record_command("d", "id", "book", b"elsewhere").await.unwrap());
+    assert!(!store.record_command("nowhere", "id", "book", b"lost").await.unwrap());
+    assert_eq!(store.command_answer("nowhere", "id").await.unwrap(), None);
+
+    // Old records are removed a bounded number at a time.
+    assert!(store.record_command("c", "other", "book", b"third").await.unwrap());
+    assert_eq!(store.prune_commands(Duration::from_secs(3600), 10).await.unwrap(), 0);
+    assert_eq!(store.prune_commands(Duration::ZERO, 2).await.unwrap(), 2);
+    assert_eq!(store.prune_commands(Duration::ZERO, 2).await.unwrap(), 1);
+    assert_eq!(store.command_answer("c", "id").await.unwrap(), None);
 }
 
 async fn events_are_found_by_name_and_tags_and_read_with_their_tags(subject: Subject) {
@@ -1239,6 +1269,7 @@ on_every_engine!(
     appends_get_gap_free_positions_and_keep_their_conditions,
     concurrent_appends_to_one_context_never_share_a_position,
     an_append_made_again_under_its_receipt_is_answered_as_the_first_time,
+    a_command_is_recorded_once_and_answered_from_its_record,
     events_are_found_by_name_and_tags_and_read_with_their_tags,
     an_event_holds_each_of_its_tags_once_in_the_order_given,
     tags_are_added_and_removed_and_listed_newest_first,

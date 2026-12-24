@@ -24,8 +24,8 @@ use lamport_frontend::proto::compat::{CONTEXT_METADATA_KEY, SINGLE_NODE_NAME};
 use lamport_frontend::proto::grpc::SerializedObject;
 use lamport_frontend::proto::grpc::event::Event;
 use lamport_server::{
-    Access, ClientSettings, Config, Database, Durability, LeaderSettings, ProcessorSettings, ReclaimSettings, Running,
-    SsoSettings, Tls,
+    Access, ClientSettings, CommandSettings, Config, Database, Durability, LeaderSettings, ProcessorSettings,
+    ReclaimSettings, Running, SsoSettings, Tls,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::bollard::Docker;
@@ -110,6 +110,8 @@ pub struct Fixture {
     prefix: String,
     /// How the servers started from now on spread clients over the nodes.
     clients: ClientSettings,
+    /// How the servers started from now on remember answered commands.
+    commands: CommandSettings,
     /// The replica of the database the servers started from now on read streams from.
     replica: Option<Replica>,
     /// Where the servers started from now on open their leader sessions, if not at the
@@ -183,6 +185,7 @@ impl Fixture {
                 auto_balancing: false,
                 ..ClientSettings::default()
             },
+            commands: CommandSettings::default(),
             replica: None,
             session_url: None,
             servers: Vec::new(),
@@ -209,6 +212,11 @@ impl Fixture {
             auto_balancing: true,
             balancing_rate: rate,
         };
+    }
+
+    /// Has the servers started from now on keep the answer of a command for `retention`.
+    pub fn remember_commands_for(&mut self, retention: Duration) {
+        self.commands = CommandSettings { retention };
     }
 
     /// Has the servers started from now on open their leader sessions at `url`, where a test
@@ -346,6 +354,7 @@ impl Fixture {
             },
             leaders,
             clients: self.clients,
+            commands: self.commands,
             append_durability: append_durability(),
             reclaim: RECLAIM,
             shutdown_delay: Duration::ZERO,

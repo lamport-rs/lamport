@@ -7,6 +7,7 @@
 //! are a set the process holds.
 
 mod cluster;
+mod commands;
 mod dcb;
 mod leadership;
 mod processors;
@@ -363,6 +364,7 @@ impl Contexts for Turso {
             "dcb_events",
             "dcb_snapshots",
             "append_receipts",
+            "commands",
             "persistent_streams",
             "persistent_stream_connections",
             "persistent_stream_segments",

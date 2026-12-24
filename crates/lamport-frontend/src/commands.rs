@@ -5,12 +5,25 @@
 //! handler's instructions into calls on the bus, and what the bus made of a command into
 //! the answer Axon Server's clients know for it. A command that could not be handled is
 //! answered, with an error code, and never refused: senders tell the two apart.
+//!
+//! A command is named by its message identifier, and one that was answered with success is
+//! remembered under it: the answer is recorded, and the command, sent again, is answered
+//! from the record and not handled again. One sent again while it still runs on this node
+//! waits for the answer of the first. A command that failed changed nothing, so nothing is
+//! recorded and sending it again runs it again. The records are rows of the database, which
+//! every node reads, and are removed once they are older than the retention.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use lamport_eventstore::EventStore;
 use lamport_gateway::{Handler, Outcome};
-use tokio::sync::mpsc;
+use prost::Message as _;
+use tokio::sync::{mpsc, watch};
 use tonic::{Request, Response, Status, Streaming};
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::proto::compat::{
@@ -28,19 +41,207 @@ use crate::{ReplyStream, context_of, reply_channel};
 /// This node's command bus, for the commands and answers of Axon Server's protocol.
 pub(crate) type Bus = lamport_gateway::Commands<Command, CommandResponse>;
 
-/// The command service of one node.
-pub(crate) struct Commands {
+/// Most command records a node removes in one statement.
+const PRUNE_BATCH_ROWS: i64 = 5_000;
+
+/// Pause after each such statement, which sets the pace the database takes a removal at.
+const PRUNE_PAUSE: Duration = Duration::from_millis(20);
+
+/// How often a node looks for command records to remove, at most.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long a node waits after a failure to remove command records before it tries again.
+const PRUNE_AFTER_FAILURE: Duration = Duration::from_secs(5);
+
+/// How commands are remembered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandSettings {
+    /// How long the answer of a command is kept at least, for the command to be answered
+    /// with when it is sent again. With zero, commands are not remembered: each is handled
+    /// as often as it is sent.
+    pub retention: Duration,
+}
+
+impl Default for CommandSettings {
+    fn default() -> Self {
+        Self {
+            retention: Duration::from_hours(24),
+        }
+    }
+}
+
+/// A command as it is remembered: its context and its message identifier.
+type Key = (String, String);
+
+/// The remembered commands that are under way on this node, each with where its answer
+/// will be.
+type Running = Mutex<HashMap<Key, watch::Receiver<Option<CommandResponse>>>>;
+
+/// The commands of one node: the bus its handlers are connected to, and the record of the
+/// commands that were answered.
+#[derive(Debug)]
+pub struct Commands {
     bus: Arc<Bus>,
     /// The name of this node, which the answers it makes itself say they come from.
     node: Arc<str>,
+    events: Arc<EventStore>,
+    settings: CommandSettings,
+    running: Arc<Running>,
 }
 
 impl Commands {
-    pub(crate) fn new(bus: Arc<Bus>, node: &str) -> Self {
+    /// Creates the command bus of the node `node`, which remembers answered commands in the
+    /// database of `events` as `settings` says.
+    #[must_use]
+    pub fn new(events: Arc<EventStore>, node: &str, settings: CommandSettings) -> Self {
         Self {
-            bus,
+            bus: Arc::new(Bus::new()),
             node: Arc::from(node),
+            events,
+            settings,
+            running: Arc::default(),
         }
+    }
+
+    /// Removes the records of commands that are older than the retention, a bounded number
+    /// at a time, until `shutdown` completes.
+    ///
+    /// Every node does this. Nodes that look at the same time remove different records.
+    pub async fn run(&self, shutdown: impl Future<Output = ()>) {
+        let retention = self.settings.retention;
+        if retention.is_zero() {
+            return shutdown.await;
+        }
+        tokio::pin!(shutdown);
+        loop {
+            let rest = loop {
+                match self.events.store().prune_commands(retention, PRUNE_BATCH_ROWS).await {
+                    Ok(removed) if removed < PRUNE_BATCH_ROWS.unsigned_abs() => {
+                        break PRUNE_INTERVAL.min(retention / 2);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(name: "commands.records.unpruned", error = %error, "cannot remove old command records");
+                        break PRUNE_AFTER_FAILURE;
+                    }
+                }
+                tokio::select! {
+                    () = &mut shutdown => return,
+                    () = tokio::time::sleep(PRUNE_PAUSE) => {}
+                }
+            };
+            tokio::select! {
+                () = &mut shutdown => return,
+                () = tokio::time::sleep(rest) => {}
+            }
+        }
+    }
+}
+
+/// Gives `command` to a handler of its name on `bus` and returns the handler's answer, or
+/// the answer clients know for a command that no handler answered.
+async fn handled(bus: &Bus, node: &str, context: &str, command: Command) -> CommandResponse {
+    let (id, name) = (command.message_identifier.clone(), command.name.clone());
+    let routed = lamport_gateway::Command {
+        id: id.clone(),
+        name: name.clone(),
+        routing_key: routing_key(&command),
+        priority: priority(&command),
+        body: command,
+    };
+    match bus.dispatch(context, routed).await {
+        Outcome::Answered(response) => response,
+        Outcome::NoHandler => failed(
+            id,
+            NO_HANDLER_FOR_COMMAND_CODE,
+            format!("{NO_HANDLER_FOR_COMMAND_START}{name}"),
+            node,
+        ),
+        Outcome::HandlerLost { client } => failed(
+            id,
+            COMMAND_HANDLER_LOST_CODE,
+            format!("{} disconnected before it answered the command {name}", named(&client)),
+            node,
+        ),
+        Outcome::Overloaded { client } => failed(
+            id,
+            COMMAND_DISPATCH_ERROR_CODE,
+            format!("too many commands wait for {}", named(&client)),
+            node,
+        ),
+    }
+}
+
+/// One remembered command under way on this node. It runs apart from the call that sent
+/// the command, so that the answer is recorded whether or not its sender still waits.
+struct Remembered {
+    bus: Arc<Bus>,
+    node: Arc<str>,
+    events: Arc<EventStore>,
+    running: Arc<Running>,
+    key: Key,
+}
+
+impl Remembered {
+    /// Answers `command` and tells whoever waits for it.
+    async fn run(self, command: Command, done: watch::Sender<Option<CommandResponse>>) {
+        let response = self.answer(command).await;
+        // Under way no longer, now that its record is written: whoever sends the command
+        // from here on finds the record.
+        drop(self);
+        let _nobody_waits = done.send(Some(response));
+    }
+
+    /// Returns the recorded answer of `command`, or has it handled and records the answer
+    /// if it reports success.
+    async fn answer(&self, command: Command) -> CommandResponse {
+        let (context, id) = &self.key;
+        let store = self.events.store();
+        match store.command_answer(context, id).await {
+            Ok(Some(recorded)) => {
+                return CommandResponse::decode(recorded.as_slice()).unwrap_or_else(|error| {
+                    tracing::error!(name: "commands.record.unreadable", context, error = %error, "a command's recorded answer cannot be read");
+                    self.unknown(id, "its recorded answer cannot be read")
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // Handling it now could handle it a second time.
+                tracing::warn!(name: "commands.record.unread", context, error = %error, "cannot tell whether a command was answered before");
+                return self.unknown(id, "the database does not say whether it was answered before");
+            }
+        }
+        let name = command.name.clone();
+        let response = handled(&self.bus, &self.node, context, command).await;
+        if response.error_code.is_empty() {
+            let recorded = store
+                .record_command(context, id, &name, &response.encode_to_vec())
+                .await;
+            if let Err(error) = recorded {
+                tracing::warn!(name: "commands.record.unwritten", context, error = %error, "cannot record a command's answer");
+            }
+        }
+        response
+    }
+
+    /// Builds the answer to the command `id` when it cannot be told whether it was answered
+    /// before, for the `reason` given.
+    fn unknown(&self, id: &str, reason: &str) -> CommandResponse {
+        failed(
+            id.to_owned(),
+            COMMAND_DISPATCH_ERROR_CODE,
+            format!("the command was not given to a handler: {reason}"),
+            &self.node,
+        )
+    }
+}
+
+impl Drop for Remembered {
+    fn drop(&mut self) {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 
@@ -130,43 +331,56 @@ impl CommandService for Commands {
         Ok(Response::new(stream))
     }
 
-    /// Gives a command to a handler of its name and returns the handler's answer.
+    /// Gives a command to a handler of its name and returns the handler's answer, or the
+    /// answer recorded for the command if it was answered with success before.
     ///
     /// A command nobody handles, one whose handler left, and one whose handler has too many
-    /// waiting are answered with an error code.
+    /// waiting are answered with an error code. So is one of which the database does not
+    /// say whether it was answered before.
     async fn dispatch(&self, request: Request<Command>) -> Result<Response<CommandResponse>, Status> {
         let context = context_of(&request);
         let command = request.into_inner();
-        let (id, name) = (command.message_identifier.clone(), command.name.clone());
-        let routed = lamport_gateway::Command {
-            id: id.clone(),
-            name: name.clone(),
-            routing_key: routing_key(&command),
-            priority: priority(&command),
-            body: command,
+        if self.settings.retention.is_zero() || command.message_identifier.is_empty() {
+            let response = handled(&self.bus, &self.node, &context, command).await;
+            return Ok(Response::new(response));
+        }
+        let id = command.message_identifier.clone();
+        let key = (context, id.clone());
+        let mut answer = match self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key.clone())
+        {
+            Entry::Occupied(running) => running.get().clone(),
+            Entry::Vacant(free) => {
+                let (done, answer) = watch::channel(None);
+                free.insert(answer.clone());
+                let remembered = Remembered {
+                    bus: Arc::clone(&self.bus),
+                    node: Arc::clone(&self.node),
+                    events: Arc::clone(&self.events),
+                    running: Arc::clone(&self.running),
+                    key,
+                };
+                // The task ends when the command is answered, which it is at the latest
+                // when its handler's stream ends, as it does when the node stops.
+                tokio::spawn(remembered.run(command, done).in_current_span());
+                answer
+            }
         };
-        let response = match self.bus.dispatch(&context, routed).await {
-            Outcome::Answered(response) => response,
-            Outcome::NoHandler => failed(
-                id,
-                NO_HANDLER_FOR_COMMAND_CODE,
-                format!("{NO_HANDLER_FOR_COMMAND_START}{name}"),
-                &self.node,
-            ),
-            Outcome::HandlerLost { client } => failed(
-                id,
-                COMMAND_HANDLER_LOST_CODE,
-                format!("{} disconnected before it answered the command {name}", named(&client)),
-                &self.node,
-            ),
-            Outcome::Overloaded { client } => failed(
+        let response = match answer.wait_for(Option::is_some).await {
+            Ok(answered) => answered.clone(),
+            Err(_) => None,
+        };
+        Ok(Response::new(response.unwrap_or_else(|| {
+            failed(
                 id,
                 COMMAND_DISPATCH_ERROR_CODE,
-                format!("too many commands wait for {}", named(&client)),
+                "the command was given up before it was answered".to_owned(),
                 &self.node,
-            ),
-        };
-        Ok(Response::new(response))
+            )
+        })))
     }
 }
 

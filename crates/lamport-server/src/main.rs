@@ -57,6 +57,7 @@
 //! | `LAMPORT_RECLAIM_BATCH_ROWS` | Most rows of a deleted context's events, tags, and snapshots the node removes in one transaction. A deleted context is gone at once; what it stored is removed afterwards, by every node, a batch at a time | 5000 |
 //! | `LAMPORT_RECLAIM_PAUSE_MS` | Pause after each such transaction, which sets the pace at which the write-ahead log and a replica take a removal | 20 |
 //! | `LAMPORT_RECLAIM_INTERVAL_MS` | How often the node looks for deleted contexts to reclaim, besides when it hears that one was deleted | 10000 |
+//! | `LAMPORT_COMMAND_RETENTION_MS` | How long the answer of a command is kept at least. A command that was answered with success and is sent again under its identifier within that time is answered as the first time and not handled again. With `0`, commands are not remembered: each is handled as often as it is sent | 86400000 |
 //! | `LAMPORT_AUTO_BALANCE_DELAY_MS` | How long after its instances changed a processor with a load balancing strategy is rebalanced | 15000 |
 //!
 //! The other standard `OTEL_*` variables apply as well, such as `OTEL_EXPORTER_OTLP_PROTOCOL`
@@ -72,7 +73,8 @@ use std::time::Duration;
 use lamport_server::security::jwt::JwtSettings;
 use lamport_server::security::tls::{ClientTls, KeyPairFiles, ServerTls};
 use lamport_server::{
-    Access, ClientSettings, Config, Database, Durability, LeaderSettings, ProcessorSettings, ReclaimSettings, Tls,
+    Access, ClientSettings, CommandSettings, Config, Database, Durability, LeaderSettings, ProcessorSettings,
+    ReclaimSettings, Tls,
 };
 use lamport_telemetry::Identity;
 
@@ -147,6 +149,13 @@ fn clients() -> Result<ClientSettings, Box<dyn Error>> {
             Err(_) => defaults.auto_balancing,
         },
         balancing_rate: milliseconds("LAMPORT_BALANCING_RATE_MS", defaults.balancing_rate)?,
+    })
+}
+
+/// Reads how the node remembers answered commands from the environment.
+fn commands() -> Result<CommandSettings, Box<dyn Error>> {
+    Ok(CommandSettings {
+        retention: milliseconds("LAMPORT_COMMAND_RETENTION_MS", CommandSettings::default().retention)?,
     })
 }
 
@@ -445,6 +454,7 @@ fn node() -> Result<Config, Box<dyn Error>> {
         processors: processors()?,
         leaders: leaders()?,
         clients: clients()?,
+        commands: commands()?,
         append_durability: append_durability()?,
         reclaim: reclaim()?,
         shutdown_delay: milliseconds("LAMPORT_SHUTDOWN_DELAY_MS", Duration::ZERO)?,
@@ -484,6 +494,7 @@ fn development(file: Option<PathBuf>) -> Result<Config, Box<dyn Error>> {
             auto_balancing: false,
             ..ClientSettings::default()
         },
+        commands: commands()?,
         append_durability: append_durability()?,
         reclaim: reclaim()?,
         shutdown_delay: milliseconds("LAMPORT_SHUTDOWN_DELAY_MS", Duration::ZERO)?,

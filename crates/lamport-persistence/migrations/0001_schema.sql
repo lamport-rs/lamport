@@ -121,6 +121,28 @@ CREATE TABLE append_receipts (
 );
 CREATE INDEX append_receipts_written_at ON append_receipts (written_at);
 
+-- The commands that were answered with success, and what they were answered with.
+--
+-- A command is named by its identifier. A command sent again under an identifier that has a
+-- row is answered with the row's answer, and is not given to a handler again. Only success
+-- is recorded: a command that failed changed nothing, and sending it again runs it again.
+-- The answer is in the form of the protocol that recorded it.
+--
+-- Rows grow with a context's use, so they are keyed by the context's identifier and refer
+-- to it by no foreign key. The nodes remove a row once it is older than the retention, and
+-- that is also what removes the rows of a deleted context: nothing finds them before, as
+-- every statement looks the context up by its name. The table is logged: a row has to
+-- survive whatever made the command be sent again.
+CREATE TABLE commands (
+    context_id bigint      NOT NULL,
+    id         text        NOT NULL,
+    name       text        NOT NULL,
+    answer     bytea       NOT NULL,
+    written_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (context_id, id)
+);
+CREATE INDEX commands_written_at ON commands (written_at);
+
 -- ---- The cluster ------------------------------------------------------------------------
 
 -- Nodes that serve this database. A node refreshes its row while it runs.

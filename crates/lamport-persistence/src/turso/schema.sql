@@ -69,6 +69,15 @@ CREATE TABLE append_receipts (
     PRIMARY KEY (context, id)
 );
 
+CREATE TABLE commands (
+    context    TEXT NOT NULL,
+    id         TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    answer     BLOB NOT NULL,
+    written_at REAL NOT NULL,
+    PRIMARY KEY (context, id)
+);
+
 CREATE TABLE persistent_streams (
     context           TEXT    NOT NULL,
     stream_id         TEXT    NOT NULL,

@@ -7,6 +7,7 @@
 
 mod append;
 mod cluster;
+mod commands;
 mod dcb;
 mod leadership;
 mod processors;

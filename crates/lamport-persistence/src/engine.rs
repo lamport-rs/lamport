@@ -30,7 +30,19 @@ use crate::{ContextSummary, EventCacheUsage, NodeRecord, Reclaimed, Result, Stor
 
 /// A database engine: every concern of the store, and where it reads events from.
 pub(crate) trait Engine:
-    Contexts + Events + Snapshots + Streams + Platform + Cluster + Leadership + Health + Debug + Send + Sync + 'static
+    Contexts
+    + Events
+    + Snapshots
+    + Streams
+    + Platform
+    + Cluster
+    + Leadership
+    + Commands
+    + Health
+    + Debug
+    + Send
+    + Sync
+    + 'static
 {
     /// Returns this engine with appends confirmed as `durability` says.
     fn with_durability(&self, durability: Durability) -> Arc<dyn Engine>;
@@ -215,6 +227,15 @@ pub(crate) trait Cluster {
     async fn register_node(&self, name: &str, host_name: &str, grpc_port: i32, http_port: i32) -> Result<()>;
     async fn remove_node(&self, name: &str) -> Result<()>;
     async fn nodes(&self) -> Result<Vec<NodeRecord>>;
+}
+
+/// The records of the commands that were answered: what a command sent again is answered
+/// with.
+#[async_trait]
+pub(crate) trait Commands {
+    async fn command_answer(&self, context: &str, id: &str) -> Result<Option<Vec<u8>>>;
+    async fn record_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<bool>;
+    async fn prune_commands(&self, age: Duration, rows: i64) -> Result<u64>;
 }
 
 /// The leadership of replication groups: the registry, the sessions that hold the locks,

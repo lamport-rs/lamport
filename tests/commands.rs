@@ -11,7 +11,7 @@ use lamport_tests as common;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use common::{ContextChannel, QUIET, Subscription, Target, subscribe};
+use common::{ContextChannel, Fixture, QUIET, Subscription, Target, subscribe};
 use lamport_frontend::proto::grpc::command::command_provider_inbound::Request as Inbound;
 use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as Outbound;
 use lamport_frontend::proto::grpc::command::command_service_client::CommandServiceClient;
@@ -22,6 +22,7 @@ use lamport_frontend::proto::grpc::meta_data_value::Data;
 use lamport_frontend::proto::grpc::{
     ErrorMessage, FlowControl, InstructionAck, MetaDataValue, ProcessingInstruction, ProcessingKey, SerializedObject,
 };
+use lamport_server::Access;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
@@ -572,4 +573,173 @@ async fn a_handler_that_unsubscribes_still_answers_the_commands_it_holds() {
         assert_eq!(response.error_code, "", "{response:?}");
     }
     handler.hang_up();
+}
+
+// ---- Commands that are remembered -------------------------------------------------------
+//
+// What follows is Lamport's own: Axon Server runs a command as often as it is sent. A
+// command that was answered with success is not handled again when it is sent again under
+// its identifier; it is answered as the first time.
+
+/// A handler of `name` on `channel` that takes ten commands.
+async fn handler_of(channel: &ContextChannel, name: &str) -> Handler {
+    let mut handler = Handler::connect(channel.clone(), "handler-1");
+    handler.permit(10).await;
+    handler.subscribe(name).await;
+    handler
+}
+
+#[tokio::test]
+async fn a_command_sent_again_is_answered_as_the_first_time_and_not_handled_again() {
+    let target = Target::start().await;
+    if !target.in_process() {
+        return;
+    }
+    let channel = target.channel().await;
+    let mut handler = handler_of(&channel, "commands.remembered").await;
+    let pending = start(&channel, command("c-1", "commands.remembered"));
+    let received = handler.command().await;
+    handler.answer(&received).await;
+    let first = answer_of(pending).await;
+
+    let again = start(&channel, command("c-1", "commands.remembered"));
+    assert_eq!(handler.command_soon().await, None);
+    assert_eq!(answer_of(again).await, first);
+    assert_eq!(text_of(first.payload.as_ref()), "handler-1");
+
+    // The answer is the record's, so it needs no handler, and another command does.
+    handler.hang_up();
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(dispatch(&channel, command("c-1", "commands.remembered")).await, first);
+    let other = dispatch(&channel, command("c-2", "commands.remembered")).await;
+    assert_no_handler(&other, "c-2", "commands.remembered");
+}
+
+#[tokio::test]
+async fn a_command_that_failed_is_handled_again_when_it_is_sent_again() {
+    let target = Target::start().await;
+    if !target.in_process() {
+        return;
+    }
+    let channel = target.channel().await;
+
+    // Nobody handles it, its handler refuses it, its handler leaves: each time it changed
+    // nothing, and the next time it is run.
+    let unhandled = dispatch(&channel, command("c-1", "commands.retried")).await;
+    assert_no_handler(&unhandled, "c-1", "commands.retried");
+    let mut handler = handler_of(&channel, "commands.retried").await;
+    let pending = start(&channel, command("c-1", "commands.retried"));
+    handler.command().await;
+    handler
+        .respond(CommandResponse {
+            message_identifier: "refusal-1".to_owned(),
+            error_code: EXECUTION_ERROR.to_owned(),
+            request_identifier: "c-1".to_owned(),
+            ..CommandResponse::default()
+        })
+        .await;
+    assert_eq!(answer_of(pending).await.error_code, EXECUTION_ERROR);
+    let pending = start(&channel, command("c-1", "commands.retried"));
+    handler.command().await;
+    handler.hang_up();
+    assert_eq!(answer_of(pending).await.error_code, HANDLER_LOST);
+
+    let mut handler = handler_of(&channel, "commands.retried").await;
+    let pending = start(&channel, command("c-1", "commands.retried"));
+    let received = handler.command().await;
+    handler.answer(&received).await;
+    let succeeded = answer_of(pending).await;
+    assert_eq!(succeeded.error_code, "");
+
+    let again = start(&channel, command("c-1", "commands.retried"));
+    assert_eq!(handler.command_soon().await, None);
+    assert_eq!(answer_of(again).await, succeeded);
+}
+
+#[tokio::test]
+async fn a_command_sent_again_while_it_runs_waits_for_the_same_answer() {
+    let target = Target::start().await;
+    if !target.in_process() {
+        return;
+    }
+    let channel = target.channel().await;
+    let mut handler = handler_of(&channel, "commands.joined").await;
+    let first = start(&channel, command("c-1", "commands.joined"));
+    let received = handler.command().await;
+
+    let second = start(&channel, command("c-1", "commands.joined"));
+    assert_eq!(handler.command_soon().await, None);
+    handler.answer(&received).await;
+
+    let first = answer_of(first).await;
+    assert_eq!(first.error_code, "");
+    assert_eq!(answer_of(second).await, first);
+}
+
+#[tokio::test]
+async fn the_answer_a_sender_did_not_wait_for_is_there_when_it_sends_the_command_again() {
+    let target = Target::start().await;
+    if !target.in_process() {
+        return;
+    }
+    let channel = target.channel().await;
+    let mut handler = handler_of(&channel, "commands.abandoned").await;
+    let impatient = start(&channel, command("c-1", "commands.abandoned"));
+    let received = handler.command().await;
+    impatient.abort();
+    tokio::time::sleep(SETTLE).await;
+
+    handler.answer(&received).await;
+    let again = start(&channel, command("c-1", "commands.abandoned"));
+
+    assert_eq!(handler.command_soon().await, None);
+    let answer = answer_of(again).await;
+    assert_eq!(answer.message_identifier, "answer-to-c-1");
+    assert_eq!(text_of(answer.payload.as_ref()), "handler-1");
+}
+
+/// Starts a server that keeps the answer of a command for `retention`, with a handler of
+/// `name` connected to it.
+async fn remembering_for(retention: Duration, name: &str) -> (Fixture, ContextChannel, Handler) {
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    fixture.remember_commands_for(retention);
+    fixture.add_server().await;
+    let channel = fixture.context("default").await;
+    let handler = handler_of(&channel, name).await;
+    (fixture, channel, handler)
+}
+
+/// Dispatches the command `id` named `name`, has `handler` answer it, and returns the answer.
+async fn handled_by(handler: &mut Handler, channel: &ContextChannel, id: &str, name: &str) -> CommandResponse {
+    let pending = start(channel, command(id, name));
+    let received = handler.command().await;
+    handler.answer(&received).await;
+    answer_of(pending).await
+}
+
+#[tokio::test]
+async fn a_command_is_handled_again_once_its_answer_is_older_than_the_retention() {
+    let retention = Duration::from_millis(200);
+    let (_fixture, channel, mut handler) = remembering_for(retention, "commands.forgotten").await;
+    let first = handled_by(&mut handler, &channel, "c-1", "commands.forgotten").await;
+    assert_eq!(dispatch(&channel, command("c-1", "commands.forgotten")).await, first);
+
+    // The node looks for old records twice in a retention.
+    tokio::time::sleep(retention * 4).await;
+
+    let pending = start(&channel, command("c-1", "commands.forgotten"));
+    let received = handler.command_soon().await.expect("the command is handled again");
+    handler.answer(&received).await;
+    assert_eq!(answer_of(pending).await, first);
+}
+
+#[tokio::test]
+async fn commands_are_handled_as_often_as_they_are_sent_where_none_is_remembered() {
+    let (_fixture, channel, mut handler) = remembering_for(Duration::ZERO, "commands.repeated").await;
+    let first = handled_by(&mut handler, &channel, "c-1", "commands.repeated").await;
+
+    let pending = start(&channel, command("c-1", "commands.repeated"));
+    let received = handler.command_soon().await.expect("the command is handled again");
+    handler.answer(&received).await;
+    assert_eq!(answer_of(pending).await, first);
 }

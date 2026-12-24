@@ -74,6 +74,9 @@ node on its own database.
 LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 cargo test -p lamport-tests --test commands
 ```
 
+The tests under "Commands that are remembered" are Lamport's own, and return at once against Axon
+Server, which handles a command each time it is sent.
+
 The connector's `CommandChannelIntegrationTest` is not rewritten here scenario for scenario: most
 of it tests how the connector itself reconnects. It runs unchanged in the connector harness, and
 the tests here name the scenarios a server takes part in.

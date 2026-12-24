@@ -6,7 +6,9 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use lamport_server::{Access, ClientSettings, Config, Database, Durability, LeaderSettings, ProcessorSettings, Tls};
+use lamport_server::{
+    Access, ClientSettings, CommandSettings, Config, Database, Durability, LeaderSettings, ProcessorSettings, Tls,
+};
 use serde_json::Value;
 use tonic::transport::Channel;
 use tonic_health::pb::HealthCheckRequest;
@@ -36,6 +38,7 @@ fn config() -> Config {
         processors: ProcessorSettings::default(),
         leaders: LeaderSettings::default(),
         clients: ClientSettings::default(),
+        commands: CommandSettings::default(),
         append_durability: Durability::Flushed,
         reclaim: lamport_server::ReclaimSettings::default(),
         shutdown_delay: SHUTDOWN_DELAY,

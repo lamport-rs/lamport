@@ -89,10 +89,26 @@ EventSourcingConfigurer.create()
 
 Without the second, the first query fails with `UNIMPLEMENTED`.
 
+### Commands sent twice
+
+A command is named by its message identifier. Once a handler has answered it with success, Lamport
+keeps the answer for 24 hours (`LAMPORT_COMMAND_RETENTION_MS`). The same command sent again in that
+time gets the kept answer and is not handled again, so a sender that stopped waiting can send it
+again and find its answer. A second copy that arrives while the first still runs waits for the
+first one's answer.
+
+A command that failed is not kept, and runs again when it is sent again. Axon Framework gives every
+send a new identifier, so this covers a sender that repeats a message, not one that builds it anew.
+The handler's events and the kept answer are not written together yet: a handler that stops between
+the two runs again.
+
+Axon Server handles a command each time it is sent. Set the retention to `0` for that.
+
 ## Limits
 
 - **Upgrades**: none before the first beta
-- **Commands**: one node only, where sender and handler are both connected
+- **Commands**: one node only, where sender and handler are both connected. Answers are kept in
+  the database, which every node reads
 - **Queries**: not supported yet
 - **Event scheduling**: not supported
 - **Contexts**: DCB only

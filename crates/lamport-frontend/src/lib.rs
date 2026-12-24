@@ -60,6 +60,7 @@ use tonic::transport::ClientTlsConfig;
 use tonic::{Request, Status};
 
 pub use crate::clients::{ClientSettings, Clients};
+pub use crate::commands::{CommandSettings, Commands};
 pub use crate::control::{Control, ProcessorSettings};
 pub use crate::http::{http_router, metrics_router};
 pub use lamport_eventstore::{LeaderSettings, Node};
@@ -78,8 +79,8 @@ const REPLY_BUFFER: usize = 64;
 /// Builds the gRPC services for the platform channel, every event-side service, event
 /// processor administration, and commands.
 ///
-/// Commands go through a command bus this node keeps in memory: a command reaches the
-/// handlers connected to this node, and no others.
+/// Commands go through `commands`, the command bus this node keeps in memory: a command
+/// reaches the handlers connected to this node, and no others.
 ///
 /// The event scheduler services are not among them: Lamport does not schedule events, and
 /// a call to one is answered as unimplemented. So is a call to any other administration
@@ -93,11 +94,16 @@ const REPLY_BUFFER: usize = 64;
 /// leader speak TLS with `internode`, if given, which they must where the other nodes'
 /// gRPC services do.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument for each part of the node the services are built over"
+)]
 pub fn grpc_routes(
     events: &Arc<EventStore>,
     control: &Arc<Control>,
     leaders: &Arc<Leaders>,
     clients: &Arc<Clients>,
+    commands: &Arc<Commands>,
     node: Node,
     access: lamport_security::authentication::Authentication,
     internode: Option<ClientTlsConfig>,
@@ -128,10 +134,7 @@ pub fn grpc_routes(
     .add_service(DcbEventStoreServer::new(dcb()))
     .add_service(DcbSnapshotStoreServer::new(dcb()))
     .add_service(SnapshottedDcbEventStoreServer::new(dcb()))
-    .add_service(CommandServiceServer::new(commands::Commands::new(
-        Arc::new(commands::Bus::new()),
-        &name,
-    )));
+    .add_service(CommandServiceServer::from_arc(Arc::clone(commands)));
     // Layers run outermost last: a call is observed first, so that a call access control
     // turns away is still traced and counted. Innermost, how the call's body ends is noted,
     // so that an append the client cancelled is not written.

@@ -23,8 +23,8 @@ use std::time::Duration;
 pub use lamport_eventstore::ReclaimSettings;
 use lamport_eventstore::health::Health;
 use lamport_eventstore::{EventStore, Leaders};
-pub use lamport_frontend::{ClientSettings, LeaderSettings, ProcessorSettings};
-use lamport_frontend::{Clients, Control, Node, grpc_routes, http_router, metrics_router};
+pub use lamport_frontend::{ClientSettings, CommandSettings, LeaderSettings, ProcessorSettings};
+use lamport_frontend::{Clients, Commands, Control, Node, grpc_routes, http_router, metrics_router};
 use lamport_persistence::Store;
 pub use lamport_persistence::{Database, Durability};
 pub use lamport_security as security;
@@ -99,6 +99,8 @@ pub struct Config {
     pub leaders: LeaderSettings,
     /// How the node spreads clients over the nodes.
     pub clients: ClientSettings,
+    /// How the node remembers the commands that were answered.
+    pub commands: CommandSettings,
     /// When an append of events is confirmed.
     pub append_durability: Durability,
     /// How the node removes what deleted contexts stored.
@@ -233,6 +235,7 @@ struct Background {
     reclaim: ReclaimSettings,
     control: Arc<Control>,
     clients: Arc<Clients>,
+    commands: Arc<Commands>,
     leaders: Arc<Leaders>,
     /// The identity provider's keys, if calls are authorized by its tokens.
     keys: Option<Arc<KeyProvider>>,
@@ -246,6 +249,7 @@ impl Background {
             reclaim,
             control,
             clients,
+            commands,
             leaders,
             keys,
         } = self;
@@ -262,6 +266,11 @@ impl Background {
         let done = stopped(draining.clone());
         tasks.spawn(async move {
             clients.run(done).await;
+            Ok(())
+        });
+        let done = stopped(draining.clone());
+        tasks.spawn(async move {
+            commands.run(done).await;
             Ok(())
         });
         let done = stopped(draining.clone());
@@ -322,6 +331,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         config.leaders,
     ));
     let clients = Arc::new(Clients::new(Arc::clone(&events), node.clone(), config.clients));
+    let commands = Arc::new(Commands::new(Arc::clone(&events), &node.name, config.commands));
     let health = Arc::new(Health::new(Arc::clone(&events), Arc::clone(&leaders)));
     let (reporter, health_service) = tonic_health::server::health_reporter();
     // Until the first check, the node does not serve.
@@ -335,6 +345,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         &control,
         &leaders,
         &clients,
+        &commands,
         node.clone(),
         config.access.clone(),
         internode_tls,
@@ -357,6 +368,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         reclaim: config.reclaim,
         control,
         clients,
+        commands,
         leaders,
         keys,
     };

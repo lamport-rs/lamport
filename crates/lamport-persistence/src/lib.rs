@@ -377,6 +377,8 @@ impl Store {
     /// persistent streams, processor strategies, append receipts) is gone with it. What it
     /// stored (events, tags, snapshots) is removed afterwards, a batch at a time, by
     /// [`Store::reclaim`], so that deleting a large context is not one long transaction.
+    /// The records of its commands are found no more, and go when they are old enough for
+    /// [`Store::prune_commands`].
     ///
     /// # Errors
     ///
@@ -1225,6 +1227,36 @@ impl Store {
     /// Returns an error if the database fails.
     pub async fn prune_append_receipts(&self, age: Duration) -> Result<u64> {
         self.engine.prune_append_receipts(age).await
+    }
+
+    /// Returns the answer recorded for the command `id` of `context`, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn command_answer(&self, context: &str, id: &str) -> Result<Option<Vec<u8>>> {
+        self.engine.command_answer(context, id).await
+    }
+
+    /// Records `answer` as what the command `id` of `context`, a command named `name`, was
+    /// answered with. Returns `false`, and records nothing, if the command has a record
+    /// already or the context does not exist: the first answer under an identifier stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn record_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<bool> {
+        self.engine.record_command(context, id, name, answer).await
+    }
+
+    /// Removes at most `rows` of the command records that are older than `age`, oldest
+    /// first, and returns how many it removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn prune_commands(&self, age: Duration, rows: i64) -> Result<u64> {
+        self.engine.prune_commands(age, rows).await
     }
 
     /// Opens the session `node` takes its group locks on.
