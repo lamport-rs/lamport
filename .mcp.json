@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "rustrover": {
+      "type": "http",
+      "url": "http://127.0.0.1:64522/stream"
+    }
+  }
+}

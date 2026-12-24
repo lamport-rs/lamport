@@ -1,0 +1,63 @@
+# The connector's acceptance tests
+
+The event integration tests of the Java connector for Axon Server
+(`AxonIQ/axonserver-connector-java`), run unmodified against one server image: Lamport's,
+or Axon Server's own to compare.
+
+```bash
+tests/connector-acceptance/server/build.sh                        # builds lamport:connector-test
+tests/connector-acceptance/run.sh                                 # Lamport
+tests/connector-acceptance/run.sh axoniq/axonserver:2026.1.6      # Axon Server, one node
+CONNECTOR_TESTS=DcbEndToEndTest tests/connector-acceptance/run.sh # one test class
+```
+
+The tests are `EventHandlingIntegrationTest`, `DcbEndToEndTest`, `DcbSnapshotChannelTest`, and
+`ETChannelTest`. They need Docker, a JDK, and Maven on the host. The connector's own fixture
+starts the image with Testcontainers, waits on `/actuator/health` on port 8024, initializes the
+`default` context over HTTP, and reaches gRPC on port 8124 through a Toxiproxy container.
+
+The connector is the submodule `axonserver-connector-java`, pinned to its `2026.1.0` release.
+The repository records only which commit to use; the code stays AxonIQ's. That release is
+under the Apache License 2.0; later releases of the connector are under the Axoniq Terms of
+Service, so check the licence before moving the submodule past `2026.1.0`. Clone with `--recursive`, or run `git submodule update --init`; `run.sh` does that
+itself when the submodule is missing. Maven builds in the submodule's `target/`, which
+`.gitmodules` tells git to ignore. To test another release, check out its tag in the submodule
+and stage the submodule. Reports (Surefire's XML and text, and the console log) go to
+`target/connector-acceptance/results/<image>/`.
+
+Both servers run as a single node. Lamport's multi-node behavior is covered by its own Rust
+tests (`tests/cluster.rs`, `tests/leaders.rs`, and others), not by this suite.
+
+Lamport's image (`server/`) runs PostgreSQL and Lamport in one container, because the
+fixture starts exactly one. Its entrypoint maps the fixture's `AXONIQ_AXONSERVER_*` settings
+onto Lamport's own. The fixture pulls an image older than a day again, so rebuild Lamport's
+image if it is older than that.
+
+Lamport reports its own version at `/actuator/info`. The connector runs its two scheduled
+event tests only against servers that report an Axon Server version. Lamport does not
+schedule events, so those two tests are skipped against it.
+
+## Results
+
+Connector 2026.1.0, each server as one node. Axon Server was run on 2026-12-16, Lamport on
+2026-12-20 with PostgreSQL 18.7:
+
+| Test class | Axon Server 2026.1.6 | Lamport |
+| --- | --- | --- |
+| `DcbEndToEndTest` | 29 passed, 4 skipped | 29 passed, 4 skipped |
+| `DcbSnapshotChannelTest` | 15 skipped | 15 skipped |
+| `EventHandlingIntegrationTest` | 14 passed | 6 passed, 6 failed, 2 skipped |
+| `ETChannelTest` | 4 passed | 4 failed |
+
+The connector runs `EventHandlingIntegrationTest` and `ETChannelTest` on a classic context. 
+Lamport has DCB contexts only, so it answers them the way Axon Server answers on a DCB context:
+
+- **Transformations** (all of `ETChannelTest`): a DCB context refuses them.
+- **Aggregate sequence numbers** (`testCancelAggregateStream`): an aggregate event is numbered
+  by its global sequence, so the connector's numbering from 0 is refused after the first event.
+- **Query columns** (the four `testQuery*`): a row's payload is in the column `data`.
+- **Token at an instant** (`testCreateTokenAt`): the last event at or before the instant.
+- **Scheduling** (two scenarios): skipped, because Lamport does not schedule events.
+
+`DcbSnapshotChannelTest` checks the classic snapshot channel before it starts, and skips every
+test on both servers. Lamport's Rust tests cover its scenarios (`tests/dcb_snapshot_channel.rs`).

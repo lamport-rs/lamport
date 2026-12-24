@@ -1,0 +1,592 @@
+//! The DCB services: tagged events selected by criteria, and snapshots keyed by an opaque key.
+
+use std::sync::Arc;
+
+use crate::proto::compat::OTHER_ERROR_CODE;
+use crate::proto::grpc::event::dcb;
+use crate::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
+use crate::proto::grpc::event::dcb::dcb_event_store_server::DcbEventStore;
+use crate::proto::grpc::event::dcb::dcb_snapshot_store_client::DcbSnapshotStoreClient;
+use crate::proto::grpc::event::dcb::dcb_snapshot_store_server::DcbSnapshotStore;
+use crate::proto::grpc::event::dcb::snapshotted_dcb_event_store_server::SnapshottedDcbEventStore;
+use crate::proto::grpc::event::dcb::snapshotted_source_events_response::Result as SnapshottedResult;
+use crate::proto::grpc::event::dcb::source_events_response::Result as SourceResult;
+use lamport_eventstore::EventStore;
+use lamport_persistence::{Criterion, NewDcbEvent, Store, Stored, Tag};
+use tokio::sync::mpsc;
+use tonic::{Extensions, Request, Response, Status, Streaming};
+use tracing::Instrument as _;
+
+use crate::metrics::{Delivery, Operation, delivered};
+use crate::record::{event_body, shown_event, shown_snapshot as shown, snapshot_body, stored_event, stored_snapshot};
+use crate::route::Routing;
+use crate::{
+    READ_BATCH, REPLY_BUFFER, ReplyStream, after_first_reply, coded, context_of, reply_all, reply_channel, status,
+};
+
+/// Serves the DCB event store, its snapshot store, and snapshot-aware sourcing.
+#[derive(Debug)]
+pub(crate) struct Dcb {
+    store: Arc<EventStore>,
+    routing: Arc<Routing>,
+    /// Name of this node, which labels the metrics it records.
+    node: String,
+}
+
+impl Dcb {
+    pub(crate) fn new(store: Arc<EventStore>, routing: Arc<Routing>, node: String) -> Self {
+        Self { store, routing, node }
+    }
+}
+
+fn tag(tag: dcb::Tag) -> Tag {
+    Tag {
+        key: tag.key,
+        value: tag.value,
+    }
+}
+
+fn tags(tags: Vec<dcb::Tag>) -> Vec<Tag> {
+    tags.into_iter().map(tag).collect()
+}
+
+fn criteria(criteria: Vec<dcb::Criterion>) -> Vec<Criterion> {
+    criteria
+        .into_iter()
+        .map(|criterion| {
+            let selection = criterion.tags_and_names.unwrap_or_default();
+            Criterion {
+                names: selection.name,
+                tags: tags(selection.tag),
+            }
+        })
+        .collect()
+}
+
+fn sequenced(stored: &Stored) -> Result<dcb::SequencedEvent, Status> {
+    Ok(dcb::SequencedEvent {
+        sequence: stored.position,
+        event: Some(shown_event(stored_event(&stored.body)?)),
+    })
+}
+
+/// Shows a snapshot key in a status message: quoted, as text where it is text, with other
+/// bytes escaped, and cut short when long.
+fn key_text(key: &[u8]) -> String {
+    /// Bytes shown in full; a longer key shows fewer and an ellipsis.
+    const SHOWN: usize = 64;
+    let shown = key.get(..SHOWN).unwrap_or(key);
+    let mut text = format!("{:?}", String::from_utf8_lossy(shown));
+    if key.len() > SHOWN {
+        text.push_str("...");
+    }
+    text
+}
+
+/// Decodes a stored snapshot as the tagged API shows it.
+fn shown_snapshot(body: &[u8]) -> Result<dcb::Snapshot, Status> {
+    Ok(shown(stored_snapshot(body)?))
+}
+
+/// Sends the events in `from..head` that match `criteria`, in order, as `reads` shows them.
+///
+/// Returns how many were sent, or `None` when the client has gone away.
+async fn send_range<T: Send>(
+    reads: &Store,
+    context: &str,
+    mut from: i64,
+    head: i64,
+    criteria: &[Criterion],
+    replies: &mpsc::Sender<Result<T, Status>>,
+    wrap: fn(dcb::SequencedEvent) -> T,
+) -> Result<Option<usize>, Status> {
+    let mut sent = 0;
+    loop {
+        let batch = reads
+            .read_dcb_events(context, from, head, criteria, READ_BATCH)
+            .await
+            .map_err(status)?;
+        let Some(last) = batch.last() else {
+            return Ok(Some(sent));
+        };
+        from = last.position + 1;
+        // A batch short of the limit holds every match up to the head.
+        let complete = i64::try_from(batch.len()).unwrap_or(i64::MAX) < READ_BATCH;
+        for stored in &batch {
+            if replies.send(Ok(wrap(sequenced(stored)?))).await.is_err() {
+                return Ok(None);
+            }
+            sent += 1;
+        }
+        if complete {
+            return Ok(Some(sent));
+        }
+    }
+}
+
+/// Counts `events` events that a source on `node` returned from `context`.
+fn sourced(node: &str, context: &str, events: usize) {
+    delivered(
+        node,
+        context,
+        Delivery::Source,
+        u64::try_from(events).unwrap_or(u64::MAX),
+    );
+}
+
+/// Spawns `work`, measured as `operation`, and forwards its failure, if any, to the client
+/// as the end of the stream.
+fn spawn_stream<T, F>(replies: mpsc::Sender<Result<T, Status>>, operation: Operation, work: F)
+where
+    T: Send + 'static,
+    F: Future<Output = Result<(), Status>> + Send + 'static,
+{
+    let task = async move {
+        let outcome = work.await;
+        operation.finish(&outcome, 1);
+        if let Err(error) = outcome {
+            let _ignored = replies.send(Err(error)).await;
+        }
+    };
+    tokio::spawn(task.in_current_span());
+}
+
+#[tonic::async_trait]
+impl DcbEventStore for Dcb {
+    type SourceStream = ReplyStream<dcb::SourceEventsResponse>;
+    type StreamStream = ReplyStream<dcb::StreamEventsResponse>;
+
+    /// Appends the events of every request in the call as one transaction.
+    ///
+    /// The condition of the first request that carries one applies to the whole transaction.
+    ///
+    /// The leader of the context writes the append; on another node the call is sent on to it.
+    async fn append(
+        &self,
+        request: Request<Streaming<dcb::AppendEventsRequest>>,
+    ) -> Result<Response<dcb::AppendEventsResponse>, Status> {
+        let context = context_of(&request);
+        let operation = Operation::start(&crate::metrics::APPEND, &self.node, &context);
+        let (metadata, extensions, mut inbound) = request.into_parts();
+        let mut parts = Vec::new();
+        while let Some(part) = inbound.message().await? {
+            parts.push(part);
+        }
+        if crate::cancel::failed(&extensions) {
+            return Err(Status::cancelled("the client cancelled the append"));
+        }
+        let count = parts.iter().map(|part| part.event.len()).sum::<usize>();
+        let (store, parts, context) = (&self.store, &parts, context.as_str());
+        let local = |epoch, receipt: Option<String>| async move {
+            let condition = parts
+                .iter()
+                .find_map(|part| part.condition.clone())
+                .map(|condition| (condition.consistency_marker, criteria(condition.criterion)));
+            let events = parts
+                .iter()
+                .flat_map(|part| &part.event)
+                .map(|tagged| {
+                    let (event, name, timestamp) = match &tagged.event {
+                        Some(event) => (event_body(event), event.name.clone(), event.timestamp),
+                        None => (Vec::new(), String::new(), 0),
+                    };
+                    NewDcbEvent {
+                        timestamp,
+                        name,
+                        tags: tags(tagged.tag.clone()),
+                        body: event,
+                    }
+                })
+                .collect();
+            let appended = store
+                .append_dcb_events(context, epoch, receipt.as_deref(), condition, events)
+                .await?;
+            Ok(dcb::AppendEventsResponse {
+                sequence_of_the_first_event: appended.first_sequence,
+                transaction_size: i32::try_from(count).unwrap_or(i32::MAX),
+                consistency_marker: appended.head,
+            })
+        };
+        let remote = |leader, metadata| async move {
+            let call = Request::from_parts(metadata, Extensions::default(), tokio_stream::iter(parts.clone()));
+            let reply = DcbEventStoreClient::new(leader).append(call).await?;
+            Ok(reply.into_inner())
+        };
+        let (appended, written) = self.routing.write(context, &metadata, local, remote).await;
+        operation.settle(&appended, written, count);
+        Ok(Response::new(appended?))
+    }
+
+    /// Replies with the matching events up to the current head, then a consistency marker.
+    ///
+    /// The marker is the head observed when the call started, or the requested start if
+    /// that lies beyond it.
+    async fn source(&self, request: Request<dcb::SourceEventsRequest>) -> Result<Response<Self::SourceStream>, Status> {
+        let context = context_of(&request);
+        let request = request.into_inner();
+        let operation = Operation::start(&crate::metrics::SOURCE, &self.node, &context);
+        let criteria = criteria(request.criterion);
+        let wrap = |event| dcb::SourceEventsResponse {
+            result: Some(SourceResult::Event(event)),
+        };
+        // The head comes with the first batch, which is all there is for most sources.
+        let first = self
+            .store
+            .store()
+            .read_dcb_head_and_events(&context, request.from_sequence, &criteria, READ_BATCH, false)
+            .await
+            .map_err(status)
+            .and_then(|(head, first)| {
+                let replies = first
+                    .iter()
+                    .map(|stored| sequenced(stored).map(wrap))
+                    .collect::<Result<Vec<_>, Status>>()?;
+                Ok((head, first.last().map(|stored| stored.position + 1), replies))
+            });
+        let (head, after_last, mut replies) = match first {
+            Ok(first) => first,
+            Err(failure) => {
+                operation.failed(&failure);
+                return Err(failure);
+            }
+        };
+        let marker = dcb::SourceEventsResponse {
+            result: Some(SourceResult::ConsistencyMarker(head.max(request.from_sequence))),
+        };
+        sourced(&self.node, &context, replies.len());
+        if i64::try_from(replies.len()).unwrap_or(i64::MAX) < READ_BATCH {
+            // Everything there is: the reply is complete before it is sent, and goes out as
+            // one, with no task or channel between the database and the client.
+            replies.push(marker);
+            operation.finish(&Ok(()), 1);
+            return Ok(Response::new(reply_all(replies)));
+        }
+        // More than a batch: the rest is read and sent while the first batch goes out.
+        let store = Arc::clone(&self.store);
+        let (sender, stream) = reply_channel();
+        let forwarding = sender.clone();
+        let rest_from = after_last.unwrap_or(request.from_sequence);
+        let node = self.node.clone();
+        spawn_stream(forwarding, operation, async move {
+            for reply in replies {
+                if sender.send(Ok(reply)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            if let Some(sent) = send_range(store.store(), &context, rest_from, head, &criteria, &sender, wrap).await? {
+                sourced(&node, &context, sent);
+                let _ignored = sender.send(Ok(marker)).await;
+            }
+            Ok(())
+        });
+        Ok(Response::new(stream))
+    }
+
+    /// Replies with the matching events from the requested sequence onward, forever. The
+    /// call replies with nothing until there is a first event to send.
+    async fn stream(&self, request: Request<dcb::StreamEventsRequest>) -> Result<Response<Self::StreamStream>, Status> {
+        let context = context_of(&request);
+        let request = request.into_inner();
+        let store = Arc::clone(&self.store);
+        let (replies, receiver) = mpsc::channel(REPLY_BUFFER);
+        let sender = replies.clone();
+        let node = self.node.clone();
+        let operation = Operation::start(&crate::metrics::STREAM, &self.node, &context);
+        spawn_stream(replies, operation, async move {
+            let criteria = criteria(request.criterion);
+            // A stream reads from the replica, if there is one.
+            let reads = store.reads(false);
+            let mut changes = store.watch_reads(&context, false);
+            let mut position = request.from_sequence;
+            loop {
+                // The head comes with the events below it, from one source, so the next round
+                // starts exactly where this one ended, whether or not the events in between
+                // matched the criteria. A batch that fills its limit may have more after it,
+                // which the next read takes up from its last event: a later head from another
+                // source never makes the stream skip, and an earlier one never takes it back.
+                let (head, batch) = reads
+                    .read_dcb_head_and_events(&context, position, &criteria, READ_BATCH, false)
+                    .await
+                    .map_err(status)?;
+                let full = i64::try_from(batch.len()).unwrap_or(i64::MAX) >= READ_BATCH;
+                let last = batch.last().map(|stored| stored.position);
+                for stored in &batch {
+                    let reply = dcb::StreamEventsResponse {
+                        event: Some(sequenced(stored)?),
+                    };
+                    if sender.send(Ok(reply)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                delivered(
+                    &node,
+                    &context,
+                    Delivery::Tagged,
+                    u64::try_from(batch.len()).unwrap_or(0),
+                );
+                if let (true, Some(last)) = (full, last) {
+                    position = last + 1;
+                    continue;
+                }
+                position = position.max(head);
+                tokio::select! {
+                    wake = changes.changed() => if wake.is_err() { return Ok(()) },
+                    () = sender.closed() => return Ok(()),
+                }
+            }
+        });
+        Ok(Response::new(after_first_reply(receiver).await?))
+    }
+
+    /// Replies with the sequence the next appended event will get.
+    async fn get_head(&self, request: Request<dcb::GetHeadRequest>) -> Result<Response<dcb::GetHeadResponse>, Status> {
+        let context = context_of(&request);
+        let sequence = self.store.reads(false).next_position(&context).await.map_err(status)?;
+        Ok(Response::new(dcb::GetHeadResponse { sequence }))
+    }
+
+    /// Replies with the sequence of the oldest event, which is always 0.
+    async fn get_tail(&self, _request: Request<dcb::GetTailRequest>) -> Result<Response<dcb::GetTailResponse>, Status> {
+        Ok(Response::new(dcb::GetTailResponse { sequence: 0 }))
+    }
+
+    async fn get_sequence_at(
+        &self,
+        request: Request<dcb::GetSequenceAtRequest>,
+    ) -> Result<Response<dcb::GetSequenceAtResponse>, Status> {
+        let context = context_of(&request);
+        let sequence = self
+            .store
+            .reads(false)
+            .dcb_sequence_at(&context, request.get_ref().timestamp)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(dcb::GetSequenceAtResponse { sequence }))
+    }
+
+    /// The leader of the context adds the tags; on another node the call is sent on to it.
+    async fn add_tags(&self, request: Request<dcb::AddTagsRequest>) -> Result<Response<dcb::AddTagsResponse>, Status> {
+        let context = context_of(&request);
+        let (metadata, _, request) = request.into_parts();
+        let (store, request, context) = (&self.store, &request, context.as_str());
+        let local = |epoch, _| async move {
+            store
+                .store()
+                .add_dcb_tags(context, Some(epoch), request.sequence, &tags(request.tag.clone()))
+                .await?;
+            Ok(dcb::AddTagsResponse {})
+        };
+        let remote = |leader, metadata| async move {
+            let call = Request::from_parts(metadata, Extensions::default(), request.clone());
+            Ok(DcbEventStoreClient::new(leader).add_tags(call).await?.into_inner())
+        };
+        let (added, _) = self.routing.write(context, &metadata, local, remote).await;
+        Ok(Response::new(added?))
+    }
+
+    /// The leader of the context removes the tags; on another node the call is sent on to it.
+    async fn remove_tags(
+        &self,
+        request: Request<dcb::RemoveTagsRequest>,
+    ) -> Result<Response<dcb::RemoveTagsResponse>, Status> {
+        let context = context_of(&request);
+        let (metadata, _, request) = request.into_parts();
+        let (store, request, context) = (&self.store, &request, context.as_str());
+        let local = |epoch, _| async move {
+            store
+                .store()
+                .remove_dcb_tags(context, Some(epoch), request.sequence, &tags(request.tag.clone()))
+                .await?;
+            Ok(dcb::RemoveTagsResponse {})
+        };
+        let remote = |leader, metadata| async move {
+            let call = Request::from_parts(metadata, Extensions::default(), request.clone());
+            Ok(DcbEventStoreClient::new(leader).remove_tags(call).await?.into_inner())
+        };
+        let (removed, _) = self.routing.write(context, &metadata, local, remote).await;
+        Ok(Response::new(removed?))
+    }
+
+    async fn get_tags(&self, request: Request<dcb::GetTagsRequest>) -> Result<Response<dcb::GetTagsResponse>, Status> {
+        let context = context_of(&request);
+        let stored = self
+            .store
+            .reads(false)
+            .dcb_tags(&context, request.get_ref().sequence)
+            .await
+            .map_err(status)?;
+        let tag = stored
+            .into_iter()
+            .map(|tag| dcb::Tag {
+                key: tag.key,
+                value: tag.value,
+            })
+            .collect();
+        Ok(Response::new(dcb::GetTagsResponse { tag }))
+    }
+}
+
+#[tonic::async_trait]
+impl DcbSnapshotStore for Dcb {
+    type ListStream = ReplyStream<dcb::ListSnapshotsResponse>;
+
+    /// The leader of the context stores the snapshot; on another node the call is sent on
+    /// to it.
+    async fn add(
+        &self,
+        request: Request<dcb::AddSnapshotRequest>,
+    ) -> Result<Response<dcb::AddSnapshotResponse>, Status> {
+        let context = context_of(&request);
+        let (metadata, _, request) = request.into_parts();
+        let (store, request, context) = (&self.store, &request, context.as_str());
+        let local = |epoch, _| async move {
+            let body = snapshot_body(request.snapshot.as_ref().unwrap_or(&dcb::Snapshot::default()));
+            store
+                .store()
+                .add_dcb_snapshot(
+                    context,
+                    Some(epoch),
+                    &request.key,
+                    request.sequence,
+                    request.prune,
+                    &body,
+                )
+                .await?;
+            Ok(dcb::AddSnapshotResponse {})
+        };
+        let remote = |leader, metadata| async move {
+            let call = Request::from_parts(metadata, Extensions::default(), request.clone());
+            Ok(DcbSnapshotStoreClient::new(leader).add(call).await?.into_inner())
+        };
+        let (added, _) = self.routing.write(context, &metadata, local, remote).await;
+        Ok(Response::new(added?))
+    }
+
+    /// Removes the snapshots of the key whose sequence is below the requested bound.
+    ///
+    /// The leader of the context removes them; on another node the call is sent on to it.
+    async fn delete(
+        &self,
+        request: Request<dcb::DeleteSnapshotsRequest>,
+    ) -> Result<Response<dcb::DeleteSnapshotsResponse>, Status> {
+        let context = context_of(&request);
+        let (metadata, _, request) = request.into_parts();
+        let (store, request, context) = (&self.store, &request, context.as_str());
+        let local = |epoch, _| async move {
+            store
+                .store()
+                .delete_dcb_snapshots(context, Some(epoch), &request.key, request.to_sequence)
+                .await?;
+            Ok(dcb::DeleteSnapshotsResponse {})
+        };
+        let remote = |leader, metadata| async move {
+            let call = Request::from_parts(metadata, Extensions::default(), request.clone());
+            Ok(DcbSnapshotStoreClient::new(leader).delete(call).await?.into_inner())
+        };
+        let (removed, _) = self.routing.write(context, &metadata, local, remote).await;
+        Ok(Response::new(removed?))
+    }
+
+    /// Replies with the snapshots of the key in the requested range, newest first.
+    ///
+    /// The range includes its lower bound and excludes its upper bound, and must not be empty.
+    async fn list(&self, request: Request<dcb::ListSnapshotsRequest>) -> Result<Response<Self::ListStream>, Status> {
+        let context = context_of(&request);
+        let request = request.into_inner();
+        if request.from_sequence >= request.to_sequence {
+            return Err(Status::cancelled("fromSequence must be smaller than toSequence"));
+        }
+        let stored = self
+            .store
+            .store()
+            .dcb_snapshots(&context, &request.key, request.from_sequence, request.to_sequence)
+            .await
+            .map_err(status)?;
+        let replies = stored
+            .iter()
+            .map(|stored| {
+                Ok(dcb::ListSnapshotsResponse {
+                    key: request.key.clone(),
+                    sequence: stored.position,
+                    snapshot: Some(shown_snapshot(&stored.body)?),
+                })
+            })
+            .collect::<Result<_, Status>>()?;
+        Ok(Response::new(reply_all(replies)))
+    }
+
+    async fn get_last(
+        &self,
+        request: Request<dcb::GetLastSnapshotRequest>,
+    ) -> Result<Response<dcb::GetLastSnapshotResponse>, Status> {
+        let context = context_of(&request);
+        let key = request.into_inner().key;
+        let Some(stored) = self
+            .store
+            .store()
+            .last_dcb_snapshot(&context, &key)
+            .await
+            .map_err(status)?
+        else {
+            let message = format!("no snapshot under the key {} in the context {context}", key_text(&key));
+            return Err(coded(Status::not_found(message), OTHER_ERROR_CODE));
+        };
+        Ok(Response::new(dcb::GetLastSnapshotResponse {
+            key,
+            sequence: stored.position,
+            snapshot: Some(shown_snapshot(&stored.body)?),
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl SnapshottedDcbEventStore for Dcb {
+    type SourceStream = ReplyStream<dcb::SnapshottedSourceEventsResponse>;
+
+    /// Replies like a plain source call, but starts from the newest snapshot of the key.
+    ///
+    /// When a snapshot exists it is sent first and only events after its sequence follow.
+    async fn source(
+        &self,
+        request: Request<dcb::SnapshottedSourceRequest>,
+    ) -> Result<Response<Self::SourceStream>, Status> {
+        let context = context_of(&request);
+        let request = request.into_inner();
+        let store = Arc::clone(&self.store);
+        let (replies, stream) = reply_channel();
+        let sender = replies.clone();
+        let operation = Operation::start(&crate::metrics::SOURCE, &self.node, &context);
+        let node = self.node.clone();
+        spawn_stream(replies, operation, async move {
+            let criteria = criteria(request.criterion);
+            let head = store.store().next_position(&context).await.map_err(status)?;
+            let mut from = 0;
+            if let Some(stored) = store
+                .store()
+                .last_dcb_snapshot(&context, &request.snapshot_key)
+                .await
+                .map_err(status)?
+            {
+                from = stored.position + 1;
+                let reply = dcb::SnapshottedSourceEventsResponse {
+                    result: Some(SnapshottedResult::Snapshot(shown_snapshot(&stored.body)?)),
+                };
+                if sender.send(Ok(reply)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            let wrap = |event| dcb::SnapshottedSourceEventsResponse {
+                result: Some(SnapshottedResult::Event(event)),
+            };
+            if let Some(sent) = send_range(store.store(), &context, from, head, &criteria, &sender, wrap).await? {
+                sourced(&node, &context, sent);
+                let reply = dcb::SnapshottedSourceEventsResponse {
+                    result: Some(SnapshottedResult::ConsistencyMarker(head)),
+                };
+                let _ignored = sender.send(Ok(reply)).await;
+            }
+            Ok(())
+        });
+        Ok(Response::new(stream))
+    }
+}

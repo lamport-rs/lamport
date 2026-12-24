@@ -1,0 +1,29 @@
+Lamport
+Copyright 2026 The Lamport authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository includes the following material from others.
+
+Axon Server API protocol definitions
+  crates/lamport-frontend/proto/admin.proto, common.proto, control.proto,
+  dcb.proto, event.proto, persistent-streams.proto
+  From release 2026.1.0 of https://github.com/AxonIQ/axon-server-api
+  (io.axoniq:axon-server-api:2026.1.0), by AxonIQ B.V., licensed under the Apache
+  License, Version 2.0. The text is unchanged; line endings were converted to LF.
+
+Axon Server Connector for Java
+  tests/connector-acceptance/axonserver-connector-java, a git submodule at release 2026.1.0
+  of https://github.com/AxonIQ/axonserver-connector-java, by AxonIQ B.V., licensed under the
+  Apache License, Version 2.0. Used only to run its tests; it is not part of any build of
+  Lamport.
+
+Pragmatic Rust Guidelines
+  .claude/skills/ms-rust, development tooling only, based on Microsoft's Pragmatic Rust
+  Guidelines (https://microsoft.github.io/rust-guidelines).
+
+Trademarks
+  AxonIQ is a registered trademark of AxonIQ B.V., and Axon Server and Axon Framework are
+  products of AxonIQ B.V. Lamport is an independent project. It is not
+  affiliated with, sponsored by, or endorsed by AxonIQ B.V. These names are used only to
+  say which clients and protocol Lamport is compatible with.

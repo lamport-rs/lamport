@@ -1,0 +1,690 @@
+//! Appends, committed together.
+//!
+//! Every append is written while its context is locked, so appends to one context run one
+//! after another and each pays for its own commit. Under concurrent writers that caps a
+//! context at the number of commits the database can make one at a time. Here the appends
+//! that arrive while the context is busy wait in a queue, and whoever is writing takes all
+//! of them along in its next transaction: one lock, one insert, one commit for the lot.
+//!
+//! Each append still succeeds or fails on its own terms. One with an unmet condition, or
+//! one accepted by a leader whose term has ended, is left out of the transaction and the
+//! others go ahead. So is one that was written before: an append may carry an identifier,
+//! and is then written once however often it arrives. The queue lives in this process; the
+//! context lock still orders the appends of several nodes.
+//!
+//! What is decided here is the same for every engine. An engine only writes a transaction:
+//! see [`Batch`]. What it reports as committed goes into the [`Tail`] before the callers are
+//! answered, so that a stream woken by the append reads the events from memory.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use async_trait::async_trait;
+use tokio::sync::oneshot;
+
+use crate::dcb::{Criterion, NewDcbEvent};
+use crate::tail::Tail;
+use crate::{DatabaseError, Error, Result};
+
+/// Most appends committed in one transaction.
+const MAX_WRITES: usize = 256;
+
+/// Events after which a transaction takes no further appends. One append may exceed it.
+const MAX_EVENTS: usize = 4096;
+
+/// What one caller wants appended: tagged events, unless events matching the condition
+/// exist at or after its marker.
+#[derive(Debug)]
+pub(crate) struct Write {
+    /// Epoch of the term of leadership the append was accepted under. The append is refused
+    /// if the context is in another term by the time it is written. `None` writes whoever
+    /// leads.
+    pub(crate) epoch: Option<i64>,
+    /// Identifier under which the append is written at most once. If an append with this
+    /// identifier was written before, this one is answered with the positions of that one.
+    pub(crate) receipt: Option<String>,
+    /// The marker and the criteria of the consistency condition, if there is one.
+    pub(crate) condition: Option<(i64, Vec<Criterion>)>,
+    /// The events to append.
+    pub(crate) events: Vec<NewDcbEvent>,
+}
+
+/// The positions an append was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Appended {
+    /// Position of the first event appended.
+    pub(crate) first: i64,
+    /// Position the context hands out next.
+    pub(crate) next: i64,
+}
+
+/// When an append is confirmed.
+///
+/// How an engine keeps to it is the engine's, and is described in this crate's README. An
+/// engine in this process applies the setting to every write, not only to appends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// Once its commit is on disk, and on every standby the database waits for. An append
+    /// that was confirmed survives any crash.
+    #[default]
+    Flushed,
+    /// Once its commit is in the database's log, before the log is on disk, which the
+    /// database sees to on its own within a fraction of a second. A crash of the database
+    /// can lose the appends of that last fraction of a second, and only those: what remains
+    /// is consistent, positions stay gap-free, and no later append survives an earlier one
+    /// that was lost. This is when Axon Server confirms an append.
+    Deferred,
+}
+
+/// The position of a context, read while it is locked against other appends.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Locked {
+    /// Position the next event appended to the context gets.
+    pub(crate) next_token: i64,
+    /// Epoch of the context's current term of leadership.
+    pub(crate) leader_epoch: i64,
+}
+
+/// Why a transaction of several appends came to nothing.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// The database failed before the commit was attempted, so nothing was stored.
+    BeforeCommit(Error),
+    /// The commit failed, which leaves it unknown whether the appends were stored.
+    Commit(Error),
+}
+
+/// What a transaction of appends stored, once it is committed.
+#[derive(Debug)]
+pub(crate) struct Committed<'a> {
+    /// The position and term the appends were decided at.
+    pub(crate) at: Locked,
+    /// The events stored, with their positions, in order.
+    pub(crate) accepted: Vec<(i64, &'a NewDcbEvent)>,
+    /// The position the context hands out next.
+    pub(crate) next: i64,
+}
+
+/// What became of a transaction of appends.
+#[derive(Debug)]
+pub(crate) struct Written<'a> {
+    /// The outcome of each append, in order.
+    pub(crate) outcomes: Vec<Result<Appended>>,
+    /// What the transaction stored, if it stored anything: not the appends answered as
+    /// written before, nor those refused.
+    pub(crate) committed: Option<Committed<'a>>,
+}
+
+impl<'a> Written<'a> {
+    /// The outcomes of `decision`, decided at `at`, once what it stores is committed.
+    pub(crate) fn stored(at: Locked, decision: Decision<'a>) -> Self {
+        Self {
+            committed: decision.stores.then_some(Committed {
+                at,
+                accepted: decision.accepted,
+                next: decision.next,
+            }),
+            outcomes: decision.outcomes,
+        }
+    }
+
+    /// Outcomes that stored nothing.
+    pub(crate) fn outcomes(outcomes: Vec<Result<Appended>>) -> Self {
+        Self {
+            outcomes,
+            committed: None,
+        }
+    }
+}
+
+/// What an engine does for appends: write several to one context in one transaction.
+#[async_trait]
+pub(crate) trait Batch: fmt::Debug + Send + Sync + 'static {
+    /// Whether the engine runs in this process, so that an append reaches it without a
+    /// round trip in which a cancelled caller would be let go.
+    const IN_PROCESS: bool = false;
+
+    /// Writes `writes` to `context` in one transaction, in order, and returns each one's
+    /// outcome, as [`decide`] has it, with what it committed.
+    async fn write_together<'a>(
+        &self,
+        context: &str,
+        writes: &[&'a Write],
+    ) -> std::result::Result<Written<'a>, Failure>;
+}
+
+#[derive(Debug)]
+struct Job {
+    write: Write,
+    reply: oneshot::Sender<Result<Appended>>,
+}
+
+/// The appends waiting for one context. It exists only while something is draining it.
+#[derive(Debug, Default)]
+struct Queue {
+    waiting: VecDeque<Job>,
+}
+
+/// The queues of appends, one per context being written to, and the engine that writes them.
+#[derive(Debug)]
+pub(crate) struct Appends<B> {
+    queues: Arc<Mutex<HashMap<String, Queue>>>,
+    batch: Arc<B>,
+    /// Where what is committed goes.
+    tail: Arc<Tail>,
+}
+
+impl<B> Clone for Appends<B> {
+    fn clone(&self) -> Self {
+        Self {
+            queues: Arc::clone(&self.queues),
+            batch: Arc::clone(&self.batch),
+            tail: Arc::clone(&self.tail),
+        }
+    }
+}
+
+impl<B: Batch> Appends<B> {
+    /// Returns empty queues whose appends `batch` writes, and whose events, once committed,
+    /// go into `tail`.
+    pub(crate) fn new(batch: B, tail: Arc<Tail>) -> Self {
+        Self {
+            queues: Arc::default(),
+            batch: Arc::new(batch),
+            tail,
+        }
+    }
+
+    /// Appends `write` to `context`, in a transaction shared with the appends waiting with it.
+    pub(crate) async fn submit(&self, context: &str, write: Write) -> Result<Appended> {
+        // Once queued, an append is written whether or not its caller still waits. A caller
+        // that was cancelled a moment ago is let go here first, as it would be at the first
+        // round trip to a database, which an engine in this process does not make. An engine
+        // across the network has that round trip anyway, and every append would pay for the
+        // yield: a twentieth of what a context takes when its writers keep it busy.
+        if B::IN_PROCESS {
+            tokio::task::yield_now().await;
+        }
+        let (reply, outcome) = oneshot::channel();
+        let job = Job { write, reply };
+        let idle = {
+            let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(queue) = queues.get_mut(context) {
+                queue.waiting.push_back(job);
+                false
+            } else {
+                let queue = Queue {
+                    waiting: VecDeque::from([job]),
+                };
+                queues.insert(context.to_owned(), queue);
+                true
+            }
+        };
+        if idle {
+            // The task ends as soon as the queue is empty, and callers hold nothing but the
+            // reply, so it needs no shutdown signal: a caller that goes away is not answered,
+            // and a process that stops drops the queue.
+            let drain = Drain {
+                appends: self.clone(),
+                context: context.to_owned(),
+            };
+            tokio::spawn(drain.run());
+        }
+        // The sender is dropped unanswered only if the draining task died.
+        outcome.await.unwrap_or_else(|_| {
+            Err(Error::Database(DatabaseError::message(
+                "the task writing the appends ended",
+            )))
+        })
+    }
+}
+
+/// The task that writes what is queued for one context, until nothing is.
+struct Drain<B> {
+    appends: Appends<B>,
+    context: String,
+}
+
+impl<B: Batch> Drain<B> {
+    async fn run(self) {
+        let mut queue = QueueGuard {
+            queues: Arc::clone(&self.appends.queues),
+            context: self.context.clone(),
+            emptied: false,
+        };
+        while let Some(jobs) = self.take() {
+            let writes: Vec<&Write> = jobs.iter().map(|job| &job.write).collect();
+            let writing = self.appends.tail.writing(&self.context);
+            let Together {
+                outcomes,
+                committed,
+                uncertain,
+            } = write_each_or_together(&*self.appends.batch, &self.context, &writes).await;
+            // In the tail before anyone is answered, and so before anyone is woken.
+            writing.finish(&committed, uncertain);
+            drop(committed);
+            drop(writes);
+            for (job, outcome) in jobs.into_iter().zip(outcomes) {
+                // A caller that stopped waiting has no use for the outcome.
+                let _ignored = job.reply.send(outcome);
+            }
+        }
+        queue.emptied = true;
+    }
+
+    /// Takes the next appends to write together, or removes the queue if none is waiting.
+    fn take(&self) -> Option<Vec<Job>> {
+        let mut queues = self.appends.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        let queue = queues.get_mut(&self.context)?;
+        let mut jobs = Vec::new();
+        let mut events = 0;
+        while jobs.len() < MAX_WRITES && events < MAX_EVENTS {
+            let Some(job) = queue.waiting.pop_front() else { break };
+            events += job.write.events.len();
+            jobs.push(job);
+        }
+        if jobs.is_empty() {
+            queues.remove(&self.context);
+            return None;
+        }
+        Some(jobs)
+    }
+}
+
+/// Removes a context's queue if the task draining it ends before the queue is empty, which
+/// only a panic or a stopping runtime brings about. The callers still waiting are told the
+/// write failed, and the next append starts a new task; left in place, the queue would
+/// never be drained again.
+struct QueueGuard {
+    queues: Arc<Mutex<HashMap<String, Queue>>>,
+    context: String,
+    /// Set once the task has found the queue empty and removed it. From then on a queue
+    /// under this name belongs to a newer task and must be left alone.
+    emptied: bool,
+}
+
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        if !self.emptied {
+            self.queues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.context);
+        }
+    }
+}
+
+/// What became of the appends written together, or one by one.
+struct Together<'a> {
+    /// The outcome of each append, in order.
+    outcomes: Vec<Result<Appended>>,
+    /// What was committed, in the order it was.
+    committed: Vec<Committed<'a>>,
+    /// Whether a commit failed, which may have stored appends or not.
+    uncertain: bool,
+}
+
+/// Writes `writes` in one transaction, or one by one if that transaction cannot be built.
+///
+/// A database error before the commit may be due to a single append, such as text the
+/// database does not accept. Nothing was stored, so each append is tried again alone and
+/// only the one at fault fails.
+async fn write_each_or_together<'a, B: Batch>(batch: &B, context: &str, writes: &[&'a Write]) -> Together<'a> {
+    match batch.write_together(context, writes).await {
+        Ok(written) => Together {
+            outcomes: written.outcomes,
+            committed: written.committed.into_iter().collect(),
+            uncertain: false,
+        },
+        Err(Failure::BeforeCommit(error)) if writes.len() > 1 => {
+            tracing::warn!(
+                name: "store.append.split",
+                context,
+                writes = writes.len(),
+                error = %error,
+                "a shared append transaction failed; retrying its appends one by one"
+            );
+            let mut together = Together {
+                outcomes: Vec::with_capacity(writes.len()),
+                committed: Vec::new(),
+                uncertain: false,
+            };
+            for write in writes {
+                let alone = match batch.write_together(context, std::slice::from_ref(write)).await {
+                    Ok(mut written) => {
+                        together.committed.extend(written.committed);
+                        written
+                            .outcomes
+                            .pop()
+                            .unwrap_or_else(|| Err(Error::Database(DatabaseError::message("an append got no outcome"))))
+                    }
+                    Err(Failure::BeforeCommit(error)) => Err(error),
+                    Err(Failure::Commit(error)) => {
+                        together.uncertain = true;
+                        Err(error)
+                    }
+                };
+                together.outcomes.push(alone);
+            }
+            together
+        }
+        Err(failure) => {
+            let uncertain = matches!(failure, Failure::Commit(_));
+            let (Failure::BeforeCommit(error) | Failure::Commit(error)) = failure;
+            let shared = Arc::new(error);
+            Together {
+                outcomes: writes
+                    .iter()
+                    .map(|_| Err(Error::SharedTransaction(Arc::clone(&shared))))
+                    .collect(),
+                committed: Vec::new(),
+                uncertain,
+            }
+        }
+    }
+}
+
+/// The conditions of `writes` that ask for anything, in order, to be checked against the
+/// stored events.
+pub(crate) fn conditions<'a>(writes: &[&'a Write]) -> Vec<(i64, &'a [Criterion])> {
+    writes.iter().filter_map(|write| condition_of(write)).collect()
+}
+
+/// Tells, for each of `writes`, whether events already stored violate its condition, from
+/// the answers given for [`conditions`]. An append without a condition violates none.
+pub(crate) fn stored_violations(writes: &[&Write], answers: Vec<bool>) -> Vec<bool> {
+    let mut violated = answers.into_iter();
+    // A condition the database gave no answer for is taken as violated, which stores nothing.
+    writes
+        .iter()
+        .map(|write| condition_of(write).is_some() && violated.next().unwrap_or(true))
+        .collect()
+}
+
+/// The appends of `writes` whose conditions are not `proven` to be met, in order.
+pub(crate) fn unproven<'a>(writes: &[&'a Write], proven: &[bool]) -> Vec<&'a Write> {
+    writes
+        .iter()
+        .zip(proven)
+        .filter(|(_, proven)| !**proven)
+        .map(|(write, _)| *write)
+        .collect()
+}
+
+/// Tells, for each append, whether stored events violate its condition, from whether its
+/// condition was `proven` to be met and, for those that were not, in order, `violated`.
+pub(crate) fn with_proven(proven: &[bool], violated: Vec<bool>) -> Vec<bool> {
+    let mut violated = violated.into_iter();
+    // An append neither proven nor answered for is taken as violated, which stores nothing.
+    proven
+        .iter()
+        .map(|proven| !proven && violated.next().unwrap_or(true))
+        .collect()
+}
+
+/// The condition of `write`, if it has one that asks for anything.
+fn condition_of(write: &Write) -> Option<(i64, &[Criterion])> {
+    match &write.condition {
+        Some((marker, criteria)) if !criteria.is_empty() => Some((*marker, criteria.as_slice())),
+        _ => None,
+    }
+}
+
+/// What became of the appends of one transaction, and what it is to store.
+#[derive(Debug)]
+pub(crate) struct Decision<'a> {
+    /// The outcome of each append, in order.
+    pub(crate) outcomes: Vec<Result<Appended>>,
+    /// The events accepted, with the positions they get.
+    pub(crate) accepted: Vec<(i64, &'a NewDcbEvent)>,
+    /// The identifiers of the appends accepted under one, with the positions they got.
+    pub(crate) issued: Vec<(&'a str, Appended)>,
+    /// The position the context hands out next once the transaction is committed.
+    pub(crate) next: i64,
+    /// Whether the transaction stores anything at all.
+    pub(crate) stores: bool,
+}
+
+/// Decides each of `writes`, in order, on a context locked at `locked`.
+///
+/// `receipts` holds what became of the appends made before under the identifiers these
+/// carry, and `violated_by_stored` whether the stored events violate each one's condition.
+/// What the appends accepted earlier in the same transaction add is checked here.
+pub(crate) fn decide<'a>(
+    context: &str,
+    locked: Locked,
+    mut receipts: HashMap<String, Appended>,
+    violated_by_stored: &[bool],
+    writes: &[&'a Write],
+) -> Decision<'a> {
+    let mut issued: Vec<(&str, Appended)> = Vec::new();
+    let mut accepted: Vec<(i64, &NewDcbEvent)> = Vec::new();
+    let mut next = locked.next_token;
+    let mut outcomes = Vec::with_capacity(writes.len());
+    for (write, violated_by_stored) in writes.iter().zip(violated_by_stored) {
+        let first = next;
+        if let Some(epoch) = write.epoch.filter(|epoch| *epoch != locked.leader_epoch) {
+            // The epoch was read with the lock that orders appends, and a change of leader
+            // writes the row it was read from: no later term can have begun, and none can
+            // begin before this transaction ends.
+            outcomes.push(Err(Error::NotLeader {
+                context: context.to_owned(),
+                epoch,
+            }));
+            continue;
+        }
+        if let Some(appended) = write.receipt.as_deref().and_then(|id| receipts.get(id)) {
+            outcomes.push(Ok(*appended));
+            continue;
+        }
+        let refusal = match &write.condition {
+            Some((marker, criteria)) if !criteria.is_empty() => {
+                if *marker > next {
+                    Some(Error::MarkerAhead {
+                        marker: *marker,
+                        head: next,
+                    })
+                } else if *violated_by_stored || violated_by_accepted(&accepted, *marker, criteria) {
+                    Some(Error::ConditionNotMet)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            outcomes.push(Err(refusal));
+            continue;
+        }
+        for event in &write.events {
+            accepted.push((next, event));
+            next += 1;
+        }
+        let appended = Appended { first, next };
+        if let Some(id) = write.receipt.as_deref() {
+            // The same append may be waiting twice, sent again while the first was queued.
+            receipts.insert(id.to_owned(), appended);
+            issued.push((id, appended));
+        }
+        outcomes.push(Ok(appended));
+    }
+    Decision {
+        outcomes,
+        accepted,
+        issued,
+        next,
+        // Nothing was accepted, so there is nothing to commit.
+        stores: next != locked.next_token,
+    }
+}
+
+/// Whether a tagged event accepted earlier in this transaction, at or after `marker`,
+/// matches one of `criteria`. Those events are not in the database yet.
+fn violated_by_accepted(accepted: &[(i64, &NewDcbEvent)], marker: i64, criteria: &[Criterion]) -> bool {
+    accepted
+        .iter()
+        .filter(|(sequence, _)| *sequence >= marker)
+        .any(|(_, event)| criteria.iter().any(|criterion| criterion.matches(event)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::{
+        Appended, Locked, Queue, QueueGuard, Write, decide, stored_violations, unproven, violated_by_accepted,
+        with_proven,
+    };
+    use crate::Error;
+    use crate::dcb::{Criterion, NewDcbEvent, Tag};
+
+    fn tag() -> Tag {
+        Tag {
+            key: b"k".to_vec(),
+            value: b"v".to_vec(),
+        }
+    }
+
+    fn event() -> NewDcbEvent {
+        NewDcbEvent {
+            timestamp: 0,
+            name: "n".to_owned(),
+            tags: vec![tag()],
+            body: Vec::new(),
+        }
+    }
+
+    fn by_tag() -> Vec<Criterion> {
+        vec![Criterion {
+            names: Vec::new(),
+            tags: vec![tag()],
+        }]
+    }
+
+    fn write(epoch: Option<i64>, receipt: Option<&str>, condition: Option<i64>) -> Write {
+        Write {
+            epoch,
+            receipt: receipt.map(str::to_owned),
+            condition: condition.map(|marker| (marker, by_tag())),
+            events: vec![event(), event()],
+        }
+    }
+
+    const LOCKED: Locked = Locked {
+        next_token: 10,
+        leader_epoch: 3,
+    };
+
+    #[test]
+    fn a_condition_sees_the_tagged_events_accepted_before_it() {
+        let accepted = event();
+        let by_other_name = [Criterion {
+            names: vec!["other".to_owned()],
+            tags: Vec::new(),
+        }];
+
+        assert!(violated_by_accepted(&[(7, &accepted)], 7, &by_tag()));
+        assert!(!violated_by_accepted(&[(7, &accepted)], 8, &by_tag()));
+        assert!(!violated_by_accepted(&[(7, &accepted)], 0, &by_other_name));
+    }
+
+    #[test]
+    fn appends_are_decided_one_after_another_on_their_own_terms() {
+        let writes = [
+            write(Some(3), Some("a"), None),
+            write(Some(2), None, None),
+            write(None, None, Some(10)),
+            write(None, None, Some(12)),
+            write(None, None, Some(15)),
+            write(None, Some("a"), None),
+        ];
+        let writes: Vec<&Write> = writes.iter().collect();
+        let decision = decide("c", LOCKED, HashMap::new(), &[false; 6], &writes);
+
+        let outcomes: Vec<String> = decision
+            .outcomes
+            .iter()
+            .map(|outcome| match outcome {
+                Ok(appended) => format!("{}..{}", appended.first, appended.next),
+                Err(Error::NotLeader { epoch, .. }) => format!("not leader {epoch}"),
+                Err(Error::ConditionNotMet) => "condition".to_owned(),
+                Err(Error::MarkerAhead { marker, head }) => format!("ahead {marker} {head}"),
+                Err(error) => error.to_string(),
+            })
+            .collect();
+        // The third sees the events the first accepted, the fourth asks only after them,
+        // the fifth's marker is beyond the head the fourth left, and the last is the first
+        // again, under its identifier.
+        assert_eq!(
+            outcomes,
+            ["10..12", "not leader 2", "condition", "12..14", "ahead 15 14", "10..12"]
+        );
+        assert_eq!(decision.next, 14);
+        assert_eq!(decision.accepted.len(), 4);
+        assert_eq!(decision.issued, [("a", Appended { first: 10, next: 12 })]);
+        assert!(decision.stores);
+    }
+
+    #[test]
+    fn appends_written_before_or_refused_store_nothing() {
+        let writes = [write(None, Some("a"), None), write(None, None, Some(0))];
+        let writes: Vec<&Write> = writes.iter().collect();
+        let receipts = HashMap::from([("a".to_owned(), Appended { first: 4, next: 6 })]);
+        let decision = decide("c", LOCKED, receipts, &[false, true], &writes);
+
+        assert!(matches!(decision.outcomes[0], Ok(Appended { first: 4, next: 6 })));
+        assert!(matches!(decision.outcomes[1], Err(Error::ConditionNotMet)));
+        assert!(!decision.stores);
+    }
+
+    #[test]
+    fn a_condition_left_unanswered_counts_as_violated() {
+        let writes = [
+            write(None, None, Some(0)),
+            write(None, None, None),
+            write(None, None, Some(0)),
+        ];
+        let writes: Vec<&Write> = writes.iter().collect();
+        assert_eq!(stored_violations(&writes, vec![false]), [false, false, true]);
+    }
+
+    #[test]
+    fn appends_proven_to_meet_their_conditions_are_not_asked_about() {
+        let writes = [
+            write(None, None, Some(0)),
+            write(None, None, Some(0)),
+            write(None, None, Some(0)),
+        ];
+        let writes: Vec<&Write> = writes.iter().collect();
+        let proven = [true, false, true];
+        assert_eq!(unproven(&writes, &proven).len(), 1);
+        assert_eq!(with_proven(&proven, vec![true]), [false, true, false]);
+        assert_eq!(with_proven(&proven, Vec::new()), [false, true, false]);
+    }
+
+    fn queued(queues: &QueueGuard) -> bool {
+        queues.queues.lock().unwrap().contains_key("c")
+    }
+
+    #[test]
+    fn a_task_that_emptied_its_queue_leaves_the_next_tasks_queue_alone() {
+        let queues = Arc::default();
+        let guard = |emptied| QueueGuard {
+            queues: Arc::clone(&queues),
+            context: "c".to_owned(),
+            emptied,
+        };
+
+        // A newer task's queue appears between the old task emptying its own and ending.
+        let finished = guard(true);
+        queues.lock().unwrap().insert("c".to_owned(), Queue::default());
+        drop(finished);
+        assert!(queued(&guard(true)));
+
+        // A task that dies with its queue in place takes the queue with it.
+        drop(guard(false));
+        assert!(!queued(&guard(true)));
+    }
+}

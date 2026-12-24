@@ -1,0 +1,907 @@
+//! This node's part in the leadership of contexts.
+//!
+//! One node at a time leads a context: it is the node that appends to it, and the others
+//! send it the appends they receive. Contexts are not led one by one but by the replication
+//! group: the leader of a group leads every context in it, in one term. [`Leaders`] does
+//! two things for a node. It stands for election to every group nobody leads, on a database
+//! session of its own ([`Leaders::run`]). And it knows the leader of each context
+//! ([`Leaders::locate`]), from a cache it keeps current through the announcements the
+//! database relays, a periodic look at the registry, and a look whenever someone found the
+//! cache wrong.
+//!
+//! What is known here may be out of date; that is harmless. An append carries the epoch of
+//! the term this node believes it is in, and the database refuses it if that term has
+//! ended.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use lamport_persistence::{ContextLeader, LeaderSession, Result};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, MissedTickBehavior};
+
+use crate::EventStore;
+
+/// Seconds without a refreshed registration after which a node no longer counts as serving.
+/// A little more than two of the heartbeats that refresh it.
+const NODE_LIVE_SECONDS: i64 = 5;
+
+/// Election intervals a node lets pass between two groups it hands over to even out who
+/// leads what, so that a cluster that is changing settles before more is moved.
+const SHED_EVERY: u32 = 5;
+
+/// How long the record of an append that was sent on between nodes is kept. Far longer than
+/// an append can be on its way.
+const RECEIPT_RETENTION: Duration = Duration::from_secs(600);
+
+/// How often a node removes the records older than that.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Requests the elector takes one at a time; a handful is all that can be outstanding.
+const REQUEST_BUFFER: usize = 16;
+
+/// How a node takes part in the leadership of contexts.
+#[derive(Debug, Clone)]
+pub struct LeaderSettings {
+    /// How often the node looks at the registry and stands for the replication groups it
+    /// does not lead. A leader that dies is replaced within this time; one that steps down,
+    /// or a new group, sooner, because those are announced.
+    pub election_interval: Duration,
+    /// How long an append waits for its context to get a leader that accepts it before it
+    /// is refused.
+    pub leader_wait: Duration,
+    /// How long the leader session may go unanswered, in either direction, before it is
+    /// given up. A session that does not answer cannot be told from one that is gone: the
+    /// node stops leading through it after this time, and the database releases the locks
+    /// of a node that vanished after this time. Whole seconds; at least one.
+    pub session_timeout: Duration,
+    /// Whether the node hands replication groups over to nodes that lead fewer, so that the
+    /// leaders of the groups are spread over the nodes.
+    pub balance: bool,
+}
+
+impl Default for LeaderSettings {
+    fn default() -> Self {
+        Self {
+            election_interval: Duration::from_secs(1),
+            leader_wait: Duration::from_secs(3),
+            session_timeout: Duration::from_secs(5),
+            balance: true,
+        }
+    }
+}
+
+/// Where the leader of a context is, as far as this node knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Located {
+    /// This node leads the context, in the term with this epoch.
+    Here {
+        /// Epoch of the term.
+        epoch: i64,
+    },
+    /// Another node leads the context.
+    There {
+        /// Name of the leader.
+        node: String,
+        /// URL of the leader's gRPC services.
+        endpoint: String,
+        /// Epoch of the leader's term.
+        epoch: i64,
+    },
+    /// The context has no leader at the moment.
+    Vacant {
+        /// Epoch of the term that ended, or 0 if the context never had a leader.
+        epoch: i64,
+    },
+    /// The context does not exist.
+    Unknown,
+}
+
+impl Located {
+    /// Returns the epoch of the term this was said about, or 0 if there is none.
+    #[must_use]
+    pub fn epoch(&self) -> i64 {
+        match self {
+            Self::Here { epoch } | Self::There { epoch, .. } | Self::Vacant { epoch } => *epoch,
+            Self::Unknown => 0,
+        }
+    }
+}
+
+/// What the registry said about a replication group when this node last heard of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Term {
+    epoch: i64,
+    node: Option<String>,
+    endpoint: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// The replication group of each context.
+    groups: HashMap<String, String>,
+    /// The term of each group that has a context.
+    known: HashMap<String, Term>,
+    /// The groups this node leads, with the epoch of its term.
+    held: HashMap<String, i64>,
+    /// Nodes that were seen to be replaced as leader of a group they had not given up,
+    /// until the elector takes note of them.
+    replaced: Vec<String>,
+}
+
+#[derive(Debug)]
+enum Request {
+    /// Give up the leadership of a group. Answered with whether this node had it.
+    StepDown(String, oneshot::Sender<bool>),
+    /// Look at everything now: something was found to be out of date.
+    Reconcile,
+}
+
+/// This node's view of, and part in, the leadership of contexts.
+#[derive(Debug)]
+pub struct Leaders {
+    events: Arc<EventStore>,
+    node: String,
+    endpoint: String,
+    settings: LeaderSettings,
+    state: Mutex<State>,
+    /// Counts the changes of `state`, for those waiting for a context to get a leader.
+    changed: watch::Sender<u64>,
+    requests: mpsc::Sender<Request>,
+    /// The receiving end of `requests`, until [`Leaders::run`] takes it.
+    inbox: Mutex<Option<mpsc::Receiver<Request>>>,
+    elections: AtomicU64,
+    losses: AtomicU64,
+    handovers: AtomicU64,
+    /// Whether this node holds a leader session that answers.
+    session_open: AtomicBool,
+}
+
+impl Leaders {
+    /// Creates the leadership of the node named `node`, whose gRPC services the other nodes
+    /// reach at `endpoint`.
+    ///
+    /// The node leads nothing until [`Leaders::run`] is running.
+    #[must_use]
+    pub fn new(events: Arc<EventStore>, node: String, endpoint: String, settings: LeaderSettings) -> Self {
+        let (requests, inbox) = mpsc::channel(REQUEST_BUFFER);
+        Self {
+            events,
+            node,
+            endpoint,
+            settings,
+            state: Mutex::new(State::default()),
+            changed: watch::channel(0).0,
+            requests,
+            inbox: Mutex::new(Some(inbox)),
+            elections: AtomicU64::new(0),
+            losses: AtomicU64::new(0),
+            handovers: AtomicU64::new(0),
+            session_open: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns whether this node holds a leader session that answered when it was last
+    /// asked. Without one the node leads nothing, and stands for nothing.
+    #[must_use]
+    pub fn session_open(&self) -> bool {
+        self.session_open.load(Ordering::Relaxed)
+    }
+
+    /// Returns the name of this node.
+    #[must_use]
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    /// Returns how this node takes part in the leadership of contexts.
+    #[must_use]
+    pub fn settings(&self) -> &LeaderSettings {
+        &self.settings
+    }
+
+    /// Returns how many terms as leader this node has begun since it started.
+    #[must_use]
+    pub fn elections(&self) -> u64 {
+        self.elections.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many terms as leader this node lost, rather than gave up, since it started.
+    #[must_use]
+    pub fn losses(&self) -> u64 {
+        self.losses.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many replication groups this node handed over to nodes that led fewer
+    /// since it started.
+    #[must_use]
+    pub fn handovers(&self) -> u64 {
+        self.handovers.load(Ordering::Relaxed)
+    }
+
+    /// Returns the number of contexts this node leads.
+    #[must_use]
+    pub fn led(&self) -> usize {
+        let state = self.state();
+        state
+            .groups
+            .values()
+            .filter(|group| state.held.contains_key(*group))
+            .count()
+    }
+
+    /// Returns the number of replication groups this node leads.
+    #[must_use]
+    pub fn groups_led(&self) -> usize {
+        self.state().held.len()
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn announce(&self) {
+        self.changed.send_modify(|count| *count += 1);
+    }
+
+    /// Returns where the leader of `context` is according to the cache, if it is in there.
+    fn cached(&self, context: &str) -> Option<Located> {
+        let state = self.state();
+        let group = state.groups.get(context)?;
+        self.located(&state, group)
+    }
+
+    /// Returns where the leader of the replication group `group` is according to the cache,
+    /// if it is in there.
+    fn group(&self, group: &str) -> Option<Located> {
+        self.located(&self.state(), group)
+    }
+
+    fn located(&self, state: &State, group: &str) -> Option<Located> {
+        if let Some(epoch) = state.held.get(group) {
+            return Some(Located::Here { epoch: *epoch });
+        }
+        let known = state.known.get(group)?;
+        Some(match (&known.node, &known.endpoint) {
+            // Registered under this node's name but not held: the term of an earlier run of
+            // this node, or one this node has just lost. Nobody leads.
+            (Some(node), Some(endpoint)) if *node != self.node => Located::There {
+                node: node.clone(),
+                endpoint: endpoint.clone(),
+                epoch: known.epoch,
+            },
+            _ => Located::Vacant { epoch: known.epoch },
+        })
+    }
+
+    /// Returns where the leader of `context` is.
+    ///
+    /// The answer comes from the cache; the registry is read for a context that is not in
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the registry has to be read and the database fails.
+    pub async fn locate(&self, context: &str) -> Result<Located> {
+        match self.cached(context) {
+            Some(located) => Ok(located),
+            None => self.refresh(context).await,
+        }
+    }
+
+    /// Reads the registry for `context` and returns where its leader is.
+    ///
+    /// This is what to do when the cache turned out wrong: the leader it named refused an
+    /// append, or could not be reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn refresh(&self, context: &str) -> Result<Located> {
+        match self.events.store().context_leader(context).await? {
+            Some(registered) => self.learn(registered),
+            None => self.forget(context),
+        }
+        Ok(self.cached(context).unwrap_or(Located::Unknown))
+    }
+
+    /// Waits until the leadership of `context` is no longer what `seen` says, for at most
+    /// `wait`.
+    pub async fn changed_within(&self, context: &str, seen: &Located, wait: Duration) {
+        let mut changed = self.changed.subscribe();
+        let different = async {
+            while self.cached(context).as_ref() == Some(seen) {
+                if changed.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        let _timed_out = tokio::time::timeout(wait, different).await;
+    }
+
+    /// Takes in what the registry says about a context, which is what it says about the
+    /// context's replication group.
+    fn learn(&self, registered: ContextLeader) {
+        let ContextLeader {
+            context,
+            group,
+            epoch,
+            node,
+            endpoint,
+        } = registered;
+        let mut state = self.state();
+        // News of an earlier term than the one already known, or than the one this node
+        // has since begun, arrived late.
+        let latest = state
+            .known
+            .get(&group)
+            .map(|known| known.epoch)
+            .max(state.held.get(&group).copied());
+        if latest.is_some_and(|latest| latest > epoch) {
+            if state.groups.get(&context) != Some(&group) {
+                state.groups.insert(context, group);
+                drop(state);
+                self.announce();
+            }
+            return;
+        }
+        if state.held.get(&group).is_some_and(|held| *held != epoch) {
+            // Another term began while this node believed it was leading: it lost the lock
+            // without noticing, which only a lost session explains.
+            state.held.remove(&group);
+            self.losses.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                name: "leaders.superseded",
+                group,
+                node = self.node,
+                epoch,
+                "lost the leadership of {{group}}: its term with epoch {{epoch}} began elsewhere",
+            );
+            let _full_means_one_is_coming = self.requests.try_send(Request::Reconcile);
+        }
+        // A leader that is followed by another without a vacancy in between did not give the
+        // group up: it lost its session, and may well be gone altogether.
+        if let Some(before) = state.known.get(&group).and_then(|known| known.node.clone())
+            && node.as_ref().is_some_and(|after| *after != before)
+            && before != self.node
+        {
+            state.replaced.push(before);
+        }
+        state.known.insert(group.clone(), Term { epoch, node, endpoint });
+        state.groups.insert(context, group);
+        drop(state);
+        self.announce();
+    }
+
+    /// Drops a context that no longer exists, and its replication group if that was the
+    /// group's last context.
+    fn forget(&self, context: &str) {
+        let mut state = self.state();
+        let Some(group) = state.groups.remove(context) else {
+            return;
+        };
+        if !state.groups.values().any(|other| *other == group) {
+            state.known.remove(&group);
+            state.held.remove(&group);
+        }
+        drop(state);
+        self.announce();
+    }
+
+    /// Records that this node's term with `epoch` as leader of `context` has ended, as the
+    /// database said when it refused an append of that term. The term was that of the
+    /// context's replication group, so it has ended for every context of the group.
+    pub fn renounce(&self, context: &str, epoch: i64) {
+        let mut state = self.state();
+        let Some(group) = state.groups.get(context).cloned() else {
+            return;
+        };
+        if state.held.get(&group) != Some(&epoch) {
+            return;
+        }
+        state.held.remove(&group);
+        drop(state);
+        self.losses.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            name: "leaders.fenced",
+            context,
+            group,
+            node = self.node,
+            epoch,
+            "lost the leadership of {{group}}: a write to {{context}} of the term with epoch {{epoch}} was refused",
+        );
+        self.announce();
+        let _full_means_one_is_coming = self.requests.try_send(Request::Reconcile);
+    }
+
+    /// Gives up the leadership of the replication group `group`, and with it that of every
+    /// context in it, so that another node takes it, and returns whether this node had it.
+    ///
+    /// This node does not stand for the group again for two election intervals. If no
+    /// other node takes it by then, this node does.
+    pub async fn step_down(&self, group: &str) -> bool {
+        let (answer, answered) = oneshot::channel();
+        if self
+            .requests
+            .send(Request::StepDown(group.to_owned(), answer))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        // Unanswered if the elector is not running, in which case this node leads nothing.
+        answered.await.unwrap_or(false)
+    }
+
+    /// Stands for election until `shutdown` completes, then gives up what this node leads.
+    ///
+    /// Runs once per [`Leaders`]; a second call returns at once.
+    pub async fn run(&self, shutdown: impl Future<Output = ()>) {
+        let Some(mut inbox) = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+            return;
+        };
+        let mut elector = Elector {
+            leaders: self,
+            session: None,
+            paused: HashMap::new(),
+            vacant: HashMap::new(),
+            serving: Vec::new(),
+            gone: HashMap::new(),
+            shed_at: None,
+            pruned_at: Instant::now(),
+        };
+        let mut announcements = self.events.context_changes();
+        let mut tick = tokio::time::interval(self.settings.election_interval);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => break,
+                Some(request) = inbox.recv() => match request {
+                    Request::StepDown(group, answer) => {
+                        // Nobody waiting for the answer is not a failure.
+                        let _ignored = answer.send(elector.step_down(&group).await);
+                    }
+                    Request::Reconcile => elector.reconcile().await,
+                },
+                announced = announcements.recv() => match announced {
+                    Ok(name) if !name.is_empty() => elector.observe(&name).await,
+                    Ok(_) | Err(RecvError::Lagged(_)) => elector.reconcile().await,
+                    Err(RecvError::Closed) => break,
+                },
+                _ = tick.tick() => elector.reconcile().await,
+            }
+        }
+        elector.close().await;
+    }
+}
+
+/// The task that owns the leader session. Its end, however it comes about, ends every term
+/// of this node: nothing would notice the session going away any more.
+struct Elector<'a> {
+    leaders: &'a Leaders,
+    session: Option<LeaderSession>,
+    /// Groups this node stepped down from, and until when it does not stand for them.
+    paused: HashMap<String, Instant>,
+    /// Groups seen without a leader, and since when.
+    vacant: HashMap<String, Instant>,
+    /// Names of the nodes that were serving at the last look, this one included.
+    serving: Vec<String>,
+    /// Nodes found to have left a group they were registered as leading with its lock free,
+    /// and when: they are gone, whatever their registration says, until they refresh it.
+    gone: HashMap<String, Instant>,
+    /// When this node last handed a group over to even out who leads what.
+    shed_at: Option<Instant>,
+    /// When this node last removed old records of appends sent on between nodes.
+    pruned_at: Instant,
+}
+
+impl Drop for Elector<'_> {
+    fn drop(&mut self) {
+        self.leaders.state().held.clear();
+        self.leaders.announce();
+    }
+}
+
+/// Why an operation on the leader session came to nothing.
+#[derive(Debug, thiserror::Error)]
+enum SessionFailure {
+    /// The session did not answer in time.
+    #[error("the session did not answer in time")]
+    Unanswered,
+    /// The database failed the operation.
+    #[error(transparent)]
+    Storage(#[from] lamport_persistence::Error),
+}
+
+/// Bounds an operation on the leader session by `limit`.
+async fn bounded<T>(
+    limit: Duration,
+    operation: impl Future<Output = Result<T>>,
+) -> std::result::Result<T, SessionFailure> {
+    match tokio::time::timeout(limit, operation).await {
+        Ok(outcome) => Ok(outcome?),
+        Err(_) => Err(SessionFailure::Unanswered),
+    }
+}
+
+impl Elector<'_> {
+    /// How long one operation on the leader session may take.
+    fn limit(&self) -> Duration {
+        self.leaders.settings.session_timeout
+    }
+
+    /// Gives up the session after a failure, and with it every term of this node.
+    fn lost(&mut self, error: &SessionFailure) {
+        self.session = None;
+        self.leaders.session_open.store(false, Ordering::Relaxed);
+        let ended = {
+            let mut state = self.leaders.state();
+            let ended = state.held.len();
+            state.held.clear();
+            ended
+        };
+        self.leaders
+            .losses
+            .fetch_add(u64::try_from(ended).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.leaders.announce();
+        tracing::warn!(
+            name: "leaders.session.lost",
+            node = self.leaders.node,
+            groups = ended,
+            error = %error,
+            "lost the leader session, and with it the leadership of {{groups}} replication groups",
+        );
+    }
+
+    /// Makes sure there is a session, and that it answers. Returns whether there is one.
+    async fn connected(&mut self) -> bool {
+        let limit = self.limit();
+        if let Some(session) = self.session.as_mut()
+            && let Err(error) = bounded(limit, session.check()).await
+        {
+            self.lost(&error);
+        }
+        if self.session.is_none() {
+            let leaders = self.leaders;
+            let opened = bounded(limit, leaders.events.store().leader_session(&leaders.node, limit)).await;
+            match opened {
+                Ok(session) => self.session = Some(session),
+                Err(error) => {
+                    tracing::warn!(
+                        name: "leaders.session.unavailable",
+                        node = leaders.node,
+                        error = %error,
+                        "cannot open the leader session",
+                    );
+                }
+            }
+        }
+        let open = self.session.is_some();
+        self.leaders.session_open.store(open, Ordering::Relaxed);
+        open
+    }
+
+    /// Returns how many groups a node leads when the groups are spread evenly over the
+    /// nodes that are serving, or no bound if this node does not even them out.
+    fn share(&self) -> usize {
+        if !self.leaders.settings.balance {
+            return usize::MAX;
+        }
+        let groups = self.leaders.state().known.len();
+        groups.div_ceil(self.serving.len().max(1))
+    }
+
+    /// Tries to become the leader of `group`.
+    async fn stand(&mut self, group: &str) {
+        let now = Instant::now();
+        if self.paused.get(group).is_some_and(|until| *until > now) {
+            return;
+        }
+        self.paused.remove(group);
+        let leaders = self.leaders;
+        if matches!(leaders.group(group), Some(Located::Vacant { .. })) {
+            // A node that leads its share already leaves a group that was given up to the
+            // nodes that lead fewer, and takes it only if none of them did.
+            let since = *self.vacant.entry(group.to_owned()).or_insert(now);
+            let full = leaders.groups_led() >= self.share();
+            if full && now.duration_since(since) < leaders.settings.election_interval {
+                return;
+            }
+        }
+        let limit = self.limit();
+        let Some(session) = self.session.as_mut() else { return };
+        match bounded(limit, session.try_lead(group, &leaders.endpoint)).await {
+            Ok(Some(epoch)) => {
+                let term = Term {
+                    epoch,
+                    node: Some(leaders.node.clone()),
+                    endpoint: Some(leaders.endpoint.clone()),
+                };
+                let mut state = leaders.state();
+                state.held.insert(group.to_owned(), epoch);
+                state.known.insert(group.to_owned(), term);
+                drop(state);
+                self.vacant.remove(group);
+                leaders.elections.fetch_add(1, Ordering::Relaxed);
+                leaders.announce();
+                tracing::info!(
+                    name: "leaders.elected",
+                    group,
+                    node = leaders.node,
+                    epoch,
+                    "leading {{group}} in the term with epoch {{epoch}}",
+                );
+            }
+            Ok(None) => {}
+            Err(error) => self.lost(&error),
+        }
+    }
+
+    /// Releases the locks of the groups this node no longer leads according to `state`.
+    async fn release_ended(&mut self) {
+        let limit = self.limit();
+        for group in self.ended() {
+            let Some(session) = self.session.as_mut() else { return };
+            if let Err(error) = bounded(limit, session.release(&group)).await {
+                self.lost(&error);
+            }
+        }
+    }
+
+    /// Returns the groups whose lock the session holds although this node no longer leads
+    /// them: groups that are gone, or that another node leads, which also means the session
+    /// is not what it was.
+    fn ended(&self) -> Vec<String> {
+        let Some(session) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        let state = self.leaders.state();
+        session
+            .led()
+            .filter(|group| !state.held.contains_key(*group))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Looks at what an announcement named: a context that was created or deleted, or a
+    /// replication group whose leader changed.
+    async fn observe(&mut self, name: &str) {
+        let leaders = self.leaders;
+        let registry = match leaders.events.store().leaders_named(name).await {
+            Ok(registry) => registry,
+            Err(error) => {
+                tracing::warn!(name: "leaders.registry.unreadable", name, error = %error, "cannot read the leader registry");
+                return;
+            }
+        };
+        if !registry.iter().any(|registered| registered.context == name) {
+            leaders.forget(name);
+        }
+        let groups: BTreeSet<String> = registry.iter().map(|registered| registered.group.clone()).collect();
+        for registered in registry {
+            leaders.learn(registered);
+        }
+        let (vacant, led): (Vec<String>, Vec<String>) = groups
+            .into_iter()
+            .partition(|group| matches!(leaders.group(group), Some(Located::Vacant { .. })));
+        for group in led {
+            self.vacant.remove(&group);
+        }
+        if (vacant.is_empty() && self.ended().is_empty()) || !self.connected().await {
+            return;
+        }
+        self.release_ended().await;
+        for group in vacant {
+            self.stand(&group).await;
+        }
+    }
+
+    /// Looks at everything: brings the cache in line with the registry and stands for every
+    /// group nobody leads.
+    async fn reconcile(&mut self) {
+        let connected = self.connected().await;
+        let leaders = self.leaders;
+        let registry = match leaders.events.store().context_leaders().await {
+            Ok(registry) => registry,
+            Err(error) => {
+                tracing::warn!(name: "leaders.registry.unreadable", error = %error, "cannot read the leader registry");
+                return;
+            }
+        };
+        let gone: Vec<String> = {
+            let state = leaders.state();
+            state
+                .groups
+                .keys()
+                .filter(|known| !registry.iter().any(|registered| registered.context == **known))
+                .cloned()
+                .collect()
+        };
+        for context in gone {
+            leaders.forget(&context);
+        }
+        // The node each group is registered to: one entry per group, however many contexts.
+        let mut registered: HashMap<String, Option<String>> = HashMap::new();
+        for context in registry {
+            registered.insert(context.group.clone(), context.node.clone());
+            leaders.learn(context);
+        }
+        self.vacant
+            .retain(|group, _| matches!(leaders.group(group), Some(Located::Vacant { .. })));
+        self.prune().await;
+        if !connected {
+            return;
+        }
+        self.release_ended().await;
+
+        // Only the groups whose lock is free are worth standing for, and one look at the
+        // locks tells which those are, however many groups there are.
+        let limit = self.limit();
+        let unled: Vec<String> = {
+            let state = leaders.state();
+            let mut unled: Vec<String> = registered
+                .keys()
+                .filter(|group| !state.held.contains_key(*group))
+                .cloned()
+                .collect();
+            unled.sort_unstable();
+            unled
+        };
+        let Some(session) = self.session.as_mut() else { return };
+        let free: Vec<String> = match bounded(limit, session.free(&unled)).await {
+            Ok(free) => free.into_iter().map(str::to_owned).collect(),
+            Err(error) => {
+                self.lost(&error);
+                return;
+            }
+        };
+        // A free lock on a group that is registered to a node means that node's session
+        // ended without the node giving the group up: the node is gone, or cut off. So does
+        // a node that was replaced without having given the group up.
+        let now = Instant::now();
+        for node in std::mem::take(&mut leaders.state().replaced) {
+            self.gone.insert(node, now);
+        }
+        for group in &free {
+            if let Some(Some(node)) = registered.get(group)
+                && *node != leaders.node
+            {
+                self.gone.insert(node.clone(), now);
+            }
+        }
+        for group in free {
+            self.stand(&group).await;
+        }
+        if leaders.settings.balance {
+            self.even_out(&registered).await;
+        }
+    }
+
+    /// Hands one group over if this node leads more than its share and a node that is
+    /// serving leads so few that it is better off there.
+    ///
+    /// Nobody decides for the cluster who leads what. Each node gives up what it has too
+    /// much of, the nodes that lead less than their share take what was given up at once,
+    /// and the others leave it to them for an election interval. `registered` is the node
+    /// each group is registered to.
+    async fn even_out(&mut self, registered: &HashMap<String, Option<String>>) {
+        let leaders = self.leaders;
+        match leaders.events.store().nodes().await {
+            Ok(nodes) => {
+                // A node found gone counts again once it has refreshed its registration
+                // since. Until its registration is stale, that is the only sign of it.
+                self.gone.retain(|name, at| {
+                    nodes.iter().any(|node| {
+                        node.name == *name
+                            && i64::try_from(at.elapsed().as_secs()).unwrap_or(i64::MAX) <= node.seconds_since_seen
+                    })
+                });
+                self.serving = nodes
+                    .into_iter()
+                    .filter(|node| {
+                        node.name == leaders.node
+                            || (node.seconds_since_seen < NODE_LIVE_SECONDS && !self.gone.contains_key(&node.name))
+                    })
+                    .map(|node| node.name)
+                    .collect();
+            }
+            Err(error) => {
+                tracing::warn!(name: "leaders.nodes.unreadable", error = %error, "cannot read the node registry");
+                return;
+            }
+        }
+        let pause = leaders.settings.election_interval * SHED_EVERY;
+        if self.shed_at.is_some_and(|at| at.elapsed() < pause) {
+            return;
+        }
+        let led_by = |node: &str| {
+            registered
+                .values()
+                .filter(|leader| leader.as_deref() == Some(node))
+                .count()
+        };
+        let mine = leaders.groups_led();
+        // Moving one group helps only if it leaves the other node with fewer than this one.
+        let better_off = self
+            .serving
+            .iter()
+            .any(|node| *node != leaders.node && led_by(node) + 1 < mine);
+        if mine <= self.share() || !better_off {
+            return;
+        }
+        let Some(group) = leaders.state().held.keys().max().cloned() else {
+            return;
+        };
+        self.shed_at = Some(Instant::now());
+        if self.step_down(&group).await {
+            leaders.handovers.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                name: "leaders.handed_over",
+                group,
+                node = leaders.node,
+                led = mine,
+                "leading {{led}} replication groups, more than this node's share; gave up {{group}}",
+            );
+        }
+    }
+
+    /// Removes the old records of appends sent on between nodes, once in a while.
+    async fn prune(&mut self) {
+        if self.pruned_at.elapsed() < PRUNE_INTERVAL {
+            return;
+        }
+        self.pruned_at = Instant::now();
+        if let Err(error) = self
+            .leaders
+            .events
+            .store()
+            .prune_append_receipts(RECEIPT_RETENTION)
+            .await
+        {
+            tracing::warn!(name: "leaders.receipts.unpruned", error = %error, "cannot remove old append receipts");
+        }
+    }
+
+    /// Gives up the leadership of `group` and stays out of its next election.
+    async fn step_down(&mut self, group: &str) -> bool {
+        let leaders = self.leaders;
+        if leaders.state().held.remove(group).is_none() {
+            return false;
+        }
+        leaders.announce();
+        self.paused.insert(
+            group.to_owned(),
+            Instant::now() + leaders.settings.election_interval * 2,
+        );
+        let limit = self.limit();
+        if let Some(session) = self.session.as_mut()
+            && let Err(error) = bounded(limit, session.resign(group)).await
+        {
+            self.lost(&error);
+        }
+        tracing::info!(name: "leaders.stepped_down", group, node = leaders.node, "stepped down as leader of {{group}}");
+        true
+    }
+
+    /// Gives up everything this node leads and closes the session.
+    async fn close(mut self) {
+        self.leaders.state().held.clear();
+        self.leaders.announce();
+        let limit = self.limit();
+        if let Some(session) = self.session.take()
+            && let Err(error) = bounded(limit, session.close()).await
+        {
+            tracing::warn!(
+                name: "leaders.session.close_failed",
+                node = self.leaders.node,
+                error = %error,
+                "cannot give up the leader session cleanly; its locks end with its connection",
+            );
+        }
+    }
+}

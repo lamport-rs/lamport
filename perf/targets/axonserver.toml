@@ -1,0 +1,17 @@
+# Axon Server, single node, as started by `perf/compose.yaml`.
+name = "axonserver"
+description = "axoniq/axonserver:2026.1.6, single node, dev mode, default settings"
+grpc = ["http://localhost:8124"]
+http = "http://localhost:8024"
+health = "/actuator/health"
+version = { path = "/actuator/info", pointer = "/app/version" }
+node = "axonserver"
+# The free edition allows one context besides the administrative one, so scenarios reuse it.
+context = "default"
+initialize = true
+
+# The target's own view of its resource use, read from Prometheus after each scenario.
+[resources]
+"process CPU (cores, avg)" = "avg_over_time(process_cpu_usage{job=\"target\"}[$window]) * avg_over_time(system_cpu_count{job=\"target\"}[$window])"
+"heap used (MiB, max)" = "max_over_time((sum(jvm_memory_used_bytes{job=\"target\", area=\"heap\"}))[$window:]) / 1048576"
+"GC pause (ms/s, avg)" = "sum(rate(jvm_gc_pause_seconds_sum{job=\"target\"}[$window])) * 1000"

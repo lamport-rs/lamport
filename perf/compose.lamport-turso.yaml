@@ -1,0 +1,33 @@
+# Target: Lamport as a development server, one node, its data in a Turso database in a file.
+#
+#   docker build -f docker/Dockerfile --target server -t lamport:server .
+#   docker compose -f perf/compose.yaml -f perf/compose.lamport-turso.yaml up -d
+#
+# Use with perf/targets/lamport-turso.toml.
+#
+# A development server is one process with its database inside it, so it gets alone what
+# the axonserver target gets alone: four cores and 4 GB. The database file is on the Docker
+# volume turso-data, which perf/run.sh removes with the target, so every scenario starts
+# with an empty database.
+#
+# The Turso engine is for development, not production: it serves one node and runs one
+# statement at a time on one connection. This target measures what a development server
+# does, not what Lamport does in a deployment.
+
+services:
+  target:
+    image: ${PERF_LAMPORT_IMAGE:-lamport:server}
+    command: ["start-dev", "--db-file", "/data/lamport.db"]
+    environment:
+      LAMPORT_NODE_NAME: lamport
+      # flushed or deferred; see perf/README.md.
+      LAMPORT_APPEND_DURABILITY: ${PERF_LAMPORT_DURABILITY:-flushed}
+    volumes:
+      - turso-data:/data
+    ports: ["9024:9024", "8124:8124"]
+    cpuset: ${PERF_TARGET_CPUSET:-0-3}
+    cpus: ${PERF_TARGET_CPUS:-4}
+    mem_limit: ${PERF_TARGET_MEMORY:-4g}
+
+volumes:
+  turso-data:

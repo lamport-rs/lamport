@@ -1,0 +1,30 @@
+# Scrapes the server under test and the load generator. One second resolution, because
+# scenarios last tens of seconds.
+#
+# To keep results beyond this machine, add a `remote_write` block pointing at long-term
+# storage such as Mimir; nothing else in the stack needs to change.
+global:
+  scrape_interval: 1s
+  scrape_timeout: 1s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # Axon Server serves its metrics at /actuator/prometheus on 8024, Lamport at /metrics on
+  # 9124; whichever is up is scraped.
+  - job_name: target
+    static_configs:
+      - targets: ["target:8024"]
+        labels:
+          __metrics_path__: /actuator/prometheus
+      - targets: ["target:9124"]
+        labels:
+          __metrics_path__: /metrics
+
+  # Present only when the target has a database of its own (perf/compose.lamport.yaml).
+  - job_name: database
+    static_configs:
+      - targets: ["database-exporter:9187"]
+
+  - job_name: loadtest
+    static_configs:
+      - targets: ["host.docker.internal:9464"]

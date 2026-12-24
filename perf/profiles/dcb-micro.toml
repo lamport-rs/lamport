@@ -1,0 +1,70 @@
+# The tagged read and the conditional append, each on its own and at a fixed length of
+# history, for comparing targets and for checking a change to either without running the
+# baseline.
+#
+# The baseline's tagged-append scenario starts from an empty context, so an entity's history
+# grows with the cycles the target manages, and a faster target reads more per cycle. Here
+# every entity is given its history first. The read-only scenarios leave it as it is. The
+# cycle at a fixed rate adds the same number of events on every target, so its latency
+# compares; the closed-loop cycle starts every target from the same 50 events.
+name = "dcb-micro"
+warmup_seconds = 30
+measure_seconds = 30
+
+# ---- The read alone: histories keep their length ---------------------------------------
+
+[[scenario]]
+name = "source-10-events"
+kind = "tagged-append"
+steps = "source"
+writers = 16
+entities = 5000
+history = 10
+payload_bytes = 512
+
+[[scenario]]
+name = "source-50-events"
+kind = "tagged-append"
+steps = "source"
+writers = 16
+entities = 5000
+history = 50
+payload_bytes = 512
+
+[[scenario]]
+name = "source-200-events"
+kind = "tagged-append"
+steps = "source"
+writers = 16
+entities = 1000
+history = 200
+payload_bytes = 512
+
+# ---- The conditional append alone ------------------------------------------------------
+
+[[scenario]]
+name = "conditional-append"
+kind = "tagged-append"
+steps = "append"
+writers = 16
+entities = 5000
+payload_bytes = 512
+
+# ---- The cycle: read, then append ------------------------------------------------------
+
+[[scenario]]
+name = "cycle-at-1500-per-second"
+kind = "tagged-append"
+writers = 16
+rate = 1500.0
+entities = 5000
+history = 50
+payload_bytes = 512
+
+[[scenario]]
+name = "cycle-16-writers"
+kind = "tagged-append"
+writers = 16
+entities = 5000
+history = 50
+payload_bytes = 512

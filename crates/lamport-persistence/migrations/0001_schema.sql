@@ -1,0 +1,249 @@
+-- The schema of the PostgreSQL engine.
+--
+-- Plain SQL on stock PostgreSQL: no extension, no parameter, no privilege beyond owning the
+-- schema, so that it runs on Amazon RDS for PostgreSQL as an ordinary master user. The
+-- schema is created once, here; Lamport changes no table at run time.
+
+-- ---- Contexts and their leaders ---------------------------------------------------------
+
+-- A replication group is a set of contexts with one leader, one term, and one lock: a node
+-- that leads the group leads every context in it, so an election, a registration, and an
+-- announcement cover all of them at once. A context is created in the group it names, or in
+-- a group of its own name, and a group exists for as long as a context belongs to it.
+--
+-- Who leads is decided by a session-level advisory lock, one per group, which the leader
+-- holds on a connection of its own for as long as it leads; the lock is gone the moment that
+-- connection is. The lock says who may lead; this row says who does, and is the registry
+-- where the other nodes find the leader. A row without a node is a group whose leader
+-- stepped down and has not been replaced yet; epoch 0 is a group that never had a leader.
+CREATE TABLE replication_groups (
+    name       text PRIMARY KEY,
+    epoch      bigint      NOT NULL DEFAULT 0,
+    node_id    text,
+    endpoint   text,
+    elected_at timestamptz NOT NULL DEFAULT now(),
+    CHECK ((node_id IS NULL) = (endpoint IS NULL))
+);
+
+-- Every change of leader takes the next value. Values are never reused, not even by a group
+-- that is deleted and created again, so an epoch names one term of one leader.
+CREATE SEQUENCE replication_group_epochs;
+
+-- A context is an isolated event store. Appends lock its row, so positions are gap-free and
+-- become visible in order.
+--
+-- A context is known to clients by its name and to the rows it stores by its identifier,
+-- which it keeps for as long as it exists and which no other context ever gets. Deleting a
+-- context frees its name at once, in a short transaction that also removes the little that
+-- refers to it by name; the row stays, without a name, until what the context stored has
+-- been removed a batch at a time (Store::reclaim), and then goes. A context of the same
+-- name created in between is another context, with another identifier, and starts empty.
+CREATE TABLE contexts (
+    id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    -- The name clients know the context by; none once it is deleted.
+    name              text UNIQUE,
+    -- Position the next event appended gets.
+    next_token        bigint NOT NULL DEFAULT 0,
+    -- The fencing token: the epoch of the term of the context's group. It lives on the row
+    -- every write locks, so a write reads it in the statement that takes the lock, and a
+    -- change of leader, which writes it to every context of the group, waits for the writes
+    -- in flight and is seen by every later one. A new context takes it from its group.
+    leader_epoch      bigint NOT NULL DEFAULT 0,
+    -- The group the context is led with; none once it is deleted.
+    replication_group text REFERENCES replication_groups (name),
+    -- The name a deleted context had, and when it was deleted.
+    former_name       text,
+    deleted_at        timestamptz,
+    CHECK ((name IS NULL) = (deleted_at IS NOT NULL)),
+    CHECK (name IS NULL OR replication_group IS NOT NULL)
+);
+CREATE INDEX contexts_replication_group ON contexts (replication_group);
+
+-- ---- Events, tags, and snapshots -------------------------------------------------------
+
+-- Every context is a DCB context: tagged events, and snapshots under a key.
+--
+-- These grow with a context, and are keyed by its identifier. They refer to it by no
+-- foreign key: a key would be checked for every row written, and would remove them all in
+-- the transaction that deletes the context. The store writes them only while the context
+-- exists, under its row's lock or a share of it, and the reclaimer removes them after.
+CREATE TABLE dcb_events (
+    context_id bigint  NOT NULL,
+    sequence   bigint  NOT NULL,
+    timestamp  bigint  NOT NULL,
+    name       text    NOT NULL,
+    body       bytea   NOT NULL,
+    -- The event's tags, in the order they were given or added, so that a read of events
+    -- returns them from the rows it reads anyway.
+    tag_keys   bytea[] NOT NULL DEFAULT '{}',
+    tag_values bytea[] NOT NULL DEFAULT '{}',
+    PRIMARY KEY (context_id, sequence)
+);
+CREATE INDEX dcb_events_name ON dcb_events (context_id, name, sequence);
+CREATE INDEX dcb_events_timestamp ON dcb_events (context_id, timestamp, sequence);
+
+-- Finds events by tag, which its primary key does; the event holds its tags itself. The
+-- store writes it in the statement that writes the event or changes its tags.
+CREATE TABLE dcb_tags (
+    context_id bigint NOT NULL,
+    sequence   bigint NOT NULL,
+    key        bytea  NOT NULL,
+    value      bytea  NOT NULL,
+    PRIMARY KEY (context_id, key, value, sequence)
+);
+
+CREATE TABLE dcb_snapshots (
+    context_id bigint NOT NULL,
+    key        bytea  NOT NULL,
+    sequence   bigint NOT NULL,
+    body       bytea  NOT NULL,
+    PRIMARY KEY (context_id, key, sequence)
+);
+
+-- What follows refers to a context by name and is small: it goes in the transaction that
+-- deletes the context.
+
+-- What became of the appends one node sent on to another, or a client named.
+--
+-- An append that may be sent again carries an identifier. The leader stores it with the
+-- positions the append got, in the transaction that writes the events; an append sent again
+-- under the same identifier gets the positions of the first time instead of a second copy of
+-- the events. Rows are needed for as long as an append may be sent again, which is seconds;
+-- the nodes remove them after some minutes. The table is logged: a row has to survive
+-- whatever made the append be sent again, a failover of the database included.
+CREATE TABLE append_receipts (
+    context        text        NOT NULL REFERENCES contexts (name) ON DELETE CASCADE,
+    id             text        NOT NULL,
+    first_position bigint      NOT NULL,
+    next_position  bigint      NOT NULL,
+    written_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (context, id)
+);
+CREATE INDEX append_receipts_written_at ON append_receipts (written_at);
+
+-- ---- The cluster ------------------------------------------------------------------------
+
+-- Nodes that serve this database. A node refreshes its row while it runs.
+CREATE TABLE nodes (
+    name      text PRIMARY KEY,
+    host_name text        NOT NULL,
+    grpc_port integer     NOT NULL,
+    http_port integer     NOT NULL,
+    seen_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- ---- Persistent streams -----------------------------------------------------------------
+
+-- A named subscription whose progress the server tracks per segment.
+CREATE TABLE persistent_streams (
+    context           text    NOT NULL REFERENCES contexts (name) ON DELETE CASCADE,
+    stream_id         text    NOT NULL,
+    name              text    NOT NULL,
+    segments          integer NOT NULL,
+    policy            text    NOT NULL,
+    policy_parameters text[]  NOT NULL,
+    filter            text    NOT NULL,
+    PRIMARY KEY (context, stream_id)
+);
+
+-- A client connection to a stream, on any node. A connection that stops refreshing seen_at
+-- is considered gone and its segments are handed to the others.
+CREATE TABLE persistent_stream_connections (
+    id        text PRIMARY KEY,
+    context   text NOT NULL,
+    stream_id text NOT NULL,
+    client_id text NOT NULL,
+    seen_at   timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (context, stream_id) REFERENCES persistent_streams (context, stream_id) ON DELETE CASCADE
+);
+CREATE INDEX persistent_stream_connections_stream ON persistent_stream_connections (context, stream_id);
+
+CREATE TABLE persistent_stream_segments (
+    context      text    NOT NULL,
+    stream_id    text    NOT NULL,
+    segment      integer NOT NULL,
+    -- Position of the last event the consumer confirmed, or -1 if none.
+    position     bigint  NOT NULL,
+    -- Events up to this position were delivered before a reset and count as replays.
+    replay_until bigint  NOT NULL DEFAULT -1,
+    -- Connection that currently consumes the segment, if any.
+    owner        text REFERENCES persistent_stream_connections (id) ON DELETE SET NULL,
+    error        text    NOT NULL DEFAULT '',
+    -- Incremented whenever the position is moved by a reset, so a connection that keeps the
+    -- segment across the reset can tell it must start over.
+    epoch        bigint  NOT NULL DEFAULT 0,
+    PRIMARY KEY (context, stream_id, segment),
+    FOREIGN KEY (context, stream_id) REFERENCES persistent_streams (context, stream_id) ON DELETE CASCADE
+);
+
+-- ---- Event processors --------------------------------------------------------------------
+
+-- What clients report about their event processors over the platform channel, and the
+-- instructions for them, are UNLOGGED: each row is rewritten every couple of seconds by the
+-- connection that owns it, or lives for seconds, and is worthless once that connection ends.
+-- UNLOGGED is stock PostgreSQL. On Amazon RDS the contents are lost on crash recovery and on
+-- failover, and are absent from read replicas; connections write their rows again within
+-- one refresh.
+
+-- A client's platform connection that has said who it is, on any node. A connection that
+-- stops refreshing seen_at is considered gone.
+CREATE UNLOGGED TABLE platform_clients (
+    -- Generated by the server, one per platform connection.
+    id        text PRIMARY KEY,
+    -- Not a reference to contexts: a client may connect under any context name.
+    context   text NOT NULL,
+    client_id text NOT NULL,
+    component text NOT NULL,
+    version   text NOT NULL,
+    -- The node holding the connection.
+    node      text NOT NULL,
+    seen_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- One event processor as one connection last reported it.
+CREATE UNLOGGED TABLE processor_instances (
+    stream_id   text NOT NULL REFERENCES platform_clients (id) ON DELETE CASCADE,
+    processor   text NOT NULL,
+    token_store text NOT NULL,
+    -- The status as the client sent it, opaque to the database.
+    info        bytea NOT NULL,
+    reported_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (stream_id, processor)
+) WITH (fillfactor = 70);
+
+-- An instruction for the client of one platform connection, written by the node that was
+-- asked for it and delivered by the node that holds the connection. The node that asked
+-- removes its rows when it stops waiting.
+CREATE UNLOGGED TABLE processor_instructions (
+    id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    -- What the client's answer names. Shared by the rows of one request; empty if the client
+    -- is not to answer.
+    instruction_id text NOT NULL,
+    stream_id      text NOT NULL REFERENCES platform_clients (id) ON DELETE CASCADE,
+    -- The instruction as it is sent, opaque to the database.
+    body           bytea NOT NULL,
+    -- Whether someone waits for the client's answer.
+    awaited        boolean NOT NULL,
+    sent           boolean NOT NULL DEFAULT false,
+    -- The client's answer, once it gave one.
+    outcome        text CHECK (outcome IN ('success', 'accepted', 'failure')),
+    error_code     text NOT NULL DEFAULT '',
+    error_message  text NOT NULL DEFAULT '',
+    created_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX processor_instructions_stream ON processor_instructions (stream_id);
+CREATE INDEX processor_instructions_instruction ON processor_instructions (instruction_id);
+
+-- The load balancing strategy an event processor is rebalanced with on its own. Unlike what
+-- clients report, this is a setting and is kept: an ordinary table.
+CREATE TABLE processor_balancing (
+    context        text NOT NULL REFERENCES contexts (name) ON DELETE CASCADE,
+    processor      text NOT NULL,
+    token_store    text NOT NULL,
+    strategy       text NOT NULL,
+    -- When the processor is to be rebalanced, set when its instances change and cleared by
+    -- the node that takes the run.
+    balance_due_at timestamptz,
+    PRIMARY KEY (context, processor, token_store)
+);
+CREATE INDEX processor_balancing_due ON processor_balancing (balance_due_at) WHERE balance_due_at IS NOT NULL;

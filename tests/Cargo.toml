@@ -1,0 +1,126 @@
+[package]
+name = "lamport-tests"
+description = "Integration tests for Lamport: the client-observable behavior, scenario by scenario."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["event-sourcing", "testing"]
+categories = ["development-tools::testing"]
+autotests = false
+
+# The fixture every test starts from.
+[lib]
+path = "support/lib.rs"
+
+[dependencies]
+base64 = { workspace = true }
+jsonwebtoken = { workspace = true, features = ["rust_crypto", "use_pem"] }
+rcgen = { workspace = true }
+reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
+serde_json = { workspace = true }
+testcontainers-modules = { workspace = true, features = ["postgres"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { workspace = true }
+tonic = { workspace = true, features = ["tls-ring", "transport"] }
+tonic-health = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+
+# local deps
+lamport-frontend = { path = "../crates/lamport-frontend" }
+lamport-server = { path = "../crates/lamport-server" }
+lamport-ui = { path = "../crates/lamport-ui" }
+
+[dev-dependencies]
+axum = { workspace = true, features = ["form", "http1", "query", "tokio"] }
+sha2 = { workspace = true }
+lamport-persistence = { path = "../crates/lamport-persistence" }
+prost = { workspace = true }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
+
+# ---- The scenarios of the client connector's integration tests, one to one ----------------
+
+[[test]]
+name = "event_handling"
+path = "event_handling.rs"
+
+[[test]]
+name = "dcb_end_to_end"
+path = "dcb_end_to_end.rs"
+
+[[test]]
+name = "dcb_snapshot_channel"
+path = "dcb_snapshot_channel.rs"
+
+[[test]]
+name = "event_transformation"
+path = "event_transformation.rs"
+
+[[test]]
+name = "scenarios"
+path = "scenarios.rs"
+
+# ---- What Lamport does beyond those scenarios ---------------------------------------------
+
+[[test]]
+name = "access"
+path = "access.rs"
+
+[[test]]
+name = "aggregate_api"
+path = "aggregate_api.rs"
+
+[[test]]
+name = "clients"
+path = "clients.rs"
+
+[[test]]
+name = "cluster"
+path = "cluster.rs"
+
+[[test]]
+name = "http"
+path = "http.rs"
+
+[[test]]
+name = "health"
+path = "health.rs"
+
+[[test]]
+name = "leaders"
+path = "leaders.rs"
+
+[[test]]
+name = "metrics"
+path = "metrics.rs"
+
+[[test]]
+name = "processors"
+path = "processors.rs"
+
+[[test]]
+name = "streams"
+path = "streams.rs"
+
+[[test]]
+name = "tagged_store"
+path = "tagged_store.rs"
+
+[[test]]
+name = "tls"
+path = "tls.rs"
+
+[[test]]
+name = "ui"
+path = "ui.rs"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "replica"
+path = "replica.rs"
+

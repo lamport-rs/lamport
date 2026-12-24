@@ -1,0 +1,41 @@
+# Cargo build output
+/target/
+**/target/
+
+# rustfmt backup files
+**/*.rs.bk
+
+# MSVC debug info
+*.pdb
+
+# Profiling and coverage output
+*.profraw
+*.profdata
+perf.data*
+flamegraph.svg
+
+# Mutation testing output
+**/mutants.out*/
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Editors and OS
+.idea/
+.openidea/
+.vscode/
+*.swp
+*~
+.DS_Store
+
+# Performance campaigns: their state, and the worktrees they measure (see perf/campaign.sh)
+/perf/baselines/campaigns/
+
+# Axon Server's results: its terms forbid sharing them, so they stay out of the repository
+/perf/baselines/axonserver-*
+/perf/baselines/**/axonserver*/
+
+# Claude Code local settings
+.claude/settings.local.json

@@ -1,0 +1,163 @@
+//! Reading streams of events from a replica of the database: a stream follows the replica
+//! and misses nothing, and a reader that must see everything written reads the database.
+
+use std::time::Duration;
+
+use lamport_tests as common;
+
+use common::{EVENTUALLY, Fixture, QUIET, event, payload, subscribe};
+use lamport_frontend::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
+use lamport_frontend::proto::grpc::event::dcb::{
+    AppendEventsRequest, Event as TaggedBody, GetHeadRequest, StreamEventsRequest, TaggedEvent,
+};
+use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
+use lamport_frontend::proto::grpc::event::{GetAggregateEventsRequest, GetEventsRequest, GetLastTokenRequest};
+use tokio_stream::StreamExt as _;
+
+fn tracking(force_read_from_leader: bool) -> impl tokio_stream::Stream<Item = GetEventsRequest> {
+    let request = GetEventsRequest {
+        tracking_token: 0,
+        number_of_permits: 1_000,
+        force_read_from_leader,
+        ..GetEventsRequest::default()
+    };
+    tokio_stream::iter(vec![request]).chain(tokio_stream::pending())
+}
+
+fn tagged(name: &str) -> TaggedEvent {
+    TaggedEvent {
+        event: Some(TaggedBody {
+            identifier: name.to_owned(),
+            name: name.to_owned(),
+            ..TaggedBody::default()
+        }),
+        tag: Vec::new(),
+    }
+}
+
+async fn with_replica() -> Fixture {
+    let mut fixture = Fixture::without_servers("node", lamport_server::Access::open()).await;
+    fixture.add_replica().await;
+    fixture.add_server().await;
+    fixture
+}
+
+#[tokio::test]
+async fn a_stream_follows_the_replica_and_a_forced_one_the_database() {
+    let fixture = with_replica().await;
+    let channel = fixture.context("orders").await;
+    let mut events = EventStoreClient::new(channel.clone());
+    events
+        .append_event(tokio_stream::iter(vec![event("first", 1)]))
+        .await
+        .unwrap();
+
+    let mut from_replica = {
+        let mut events = events.clone();
+        subscribe(async move { events.list_events(tracking(false)).await })
+    };
+    let mut from_leader = {
+        let mut events = events.clone();
+        subscribe(async move { events.list_events(tracking(true)).await })
+    };
+    assert_eq!(payload(from_replica.next().await.event.as_ref().unwrap()), "first");
+    assert_eq!(payload(from_leader.next().await.event.as_ref().unwrap()), "first");
+
+    // While the replica stands still, what is appended reaches only the reader that asked
+    // for the leader's events.
+    fixture.pause_replica().await;
+    events
+        .append_event(tokio_stream::iter(vec![event("second", 2)]))
+        .await
+        .unwrap();
+    assert_eq!(payload(from_leader.next().await.event.as_ref().unwrap()), "second");
+    from_replica.assert_quiet().await;
+
+    // What decides an append is read from the database: the aggregate's events and the
+    // last token are all there.
+    let last = events
+        .get_last_token(GetLastTokenRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(last.token, 1);
+
+    // Once the replica follows again its stream gets the event, without another append to
+    // wake it.
+    fixture.resume_replica().await;
+    assert_eq!(payload(from_replica.next().await.event.as_ref().unwrap()), "second");
+}
+
+#[tokio::test]
+async fn a_tagged_stream_that_starts_while_the_replica_is_behind_misses_nothing() {
+    let fixture = with_replica().await;
+    let channel = fixture.context("orders").await;
+    let mut store = DcbEventStoreClient::new(channel);
+    let append = |name: &'static str| AppendEventsRequest {
+        event: vec![tagged(name)],
+        condition: None,
+    };
+    store.append(tokio_stream::iter(vec![append("first")])).await.unwrap();
+    // The replica shows the first event before it stands still.
+    let deadline = tokio::time::Instant::now() + EVENTUALLY;
+    while fixture
+        .in_replica("SELECT next_token FROM contexts WHERE name = 'orders'")
+        .await
+        != "1"
+    {
+        assert!(tokio::time::Instant::now() < deadline, "the replica does not follow");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    fixture.pause_replica().await;
+    store.append(tokio_stream::iter(vec![append("second")])).await.unwrap();
+    // The head is the replica's, as a stream's events are.
+    let head = store.get_head(GetHeadRequest {}).await.unwrap().into_inner();
+    assert_eq!(head.sequence, 1);
+
+    let mut stream = {
+        let mut store = store.clone();
+        subscribe(async move {
+            store
+                .stream(StreamEventsRequest {
+                    from_sequence: 0,
+                    criterion: Vec::new(),
+                })
+                .await
+        })
+    };
+    let first = stream.next().await.event.unwrap();
+    assert_eq!(first.event.unwrap().name, "first");
+    tokio::time::sleep(QUIET).await;
+
+    fixture.resume_replica().await;
+    let second = stream.next().await.event.unwrap();
+    assert_eq!(second.sequence, 1);
+    assert_eq!(second.event.unwrap().name, "second");
+}
+
+#[tokio::test]
+async fn an_aggregate_is_read_from_the_database() {
+    let fixture = with_replica().await;
+    let channel = fixture.context("orders").await;
+    let mut events = EventStoreClient::new(channel);
+    fixture.pause_replica().await;
+    events
+        .append_event(tokio_stream::iter(vec![common::domain_event("placed", "order-1", 0)]))
+        .await
+        .unwrap();
+
+    let read: Vec<_> = events
+        .list_aggregate_events(GetAggregateEventsRequest {
+            aggregate_id: "order-1".to_owned(),
+            ..GetAggregateEventsRequest::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .collect()
+        .await;
+    assert_eq!(read.len(), 1);
+    assert_eq!(payload(read[0].as_ref().unwrap()), "placed");
+    fixture.resume_replica().await;
+}

@@ -1,0 +1,42 @@
+# A few seconds per scenario: checks that the stack works end to end. Its numbers mean nothing.
+name = "smoke"
+warmup_seconds = 1
+measure_seconds = 3
+
+[[scenario]]
+name = "append"
+kind = "append"
+writers = 4
+batch = 10
+payload_bytes = 256
+
+[[scenario]]
+name = "event-sourcing"
+kind = "event-sourcing"
+writers = 4
+aggregates = 50
+history = 5
+payload_bytes = 256
+
+[[scenario]]
+name = "catch-up"
+kind = "catch-up"
+events = 5000
+subscribers = 2
+permits = 1000
+payload_bytes = 256
+
+[[scenario]]
+name = "live-stream"
+kind = "live-stream"
+writers = 2
+rate = 100.0
+subscribers = 2
+payload_bytes = 256
+
+[[scenario]]
+name = "tagged-append"
+kind = "tagged-append"
+writers = 4
+entities = 100
+payload_bytes = 256

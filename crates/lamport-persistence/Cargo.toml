@@ -1,0 +1,28 @@
+[package]
+name = "lamport-persistence"
+description = "Storage for Lamport: contexts, events, snapshots, streams, and event processors, in PostgreSQL or, for development, in Turso."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["event-sourcing", "postgresql", "sqlite"]
+categories = ["database"]
+
+[dependencies]
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros", "tls-rustls-ring-native-roots"] }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing = { workspace = true }
+turso = { workspace = true }
+
+[dev-dependencies]
+testcontainers-modules = { workspace = true, features = ["postgres"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

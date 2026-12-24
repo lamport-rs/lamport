@@ -1,0 +1,28 @@
+[package]
+name = "lamport-telemetry"
+description = "Telemetry for Lamport: the metrics recorder, Prometheus rendering, and OpenTelemetry export."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["event-sourcing", "opentelemetry", "metrics"]
+categories = ["development-tools::debugging"]
+
+[dependencies]
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+metrics-util = { workspace = true, features = ["layers"] }
+opentelemetry = { workspace = true }
+opentelemetry-appender-tracing = { workspace = true }
+opentelemetry-otlp = { workspace = true, features = ["grpc-tonic", "http-proto", "reqwest-client", "logs", "metrics", "trace"] }
+opentelemetry_sdk = { workspace = true, features = ["rt-tokio", "logs", "metrics", "trace"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["ansi", "fmt", "registry"] }
+
+[lints]
+workspace = true

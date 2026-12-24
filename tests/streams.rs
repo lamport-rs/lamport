@@ -1,0 +1,686 @@
+//! Persistent streams against PostgreSQL, on one node and across nodes.
+
+use lamport_tests as common;
+
+use common::{ContextChannel, Fixture, assert_ends, assert_quiet, domain_event, drain, event, next};
+use lamport_frontend::proto::grpc::event::Event;
+use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
+use lamport_frontend::proto::grpc::streams::persistent_stream_service_client::PersistentStreamServiceClient;
+use lamport_frontend::proto::grpc::streams::reset_stream_configuration::Type as ResetTo;
+use lamport_frontend::proto::grpc::streams::stream_request::Request as Action;
+use lamport_frontend::proto::grpc::streams::stream_signal::Type as Signal;
+use lamport_frontend::proto::grpc::streams::{
+    CreateResult, CreateStreamRequest, DeleteStreamRequest, InitializationProperties, ListStreamsRequest, Open,
+    ProgressAcknowledgement, Requests, ResetStreamConfiguration, ResetStreamRequest, SegmentError, SequencingPolicy,
+    StreamRequest, StreamSignal, StreamStatus, UpdateStreamRequest,
+};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Code, Streaming};
+
+type Client = PersistentStreamServiceClient<ContextChannel>;
+
+const PER_AGGREGATE: &str = "SequentialPerAggregatePolicy";
+
+fn properties(segments: i32, policy: &str, position: i64) -> InitializationProperties {
+    InitializationProperties {
+        segments,
+        initial_position: position,
+        sequencing_policy: Some(SequencingPolicy {
+            policy_name: policy.to_owned(),
+            parameter: Vec::new(),
+        }),
+        filter: String::new(),
+        stream_name: "projection".to_owned(),
+    }
+}
+
+async fn create(
+    client: &mut Client,
+    id: &str,
+    properties: InitializationProperties,
+) -> Result<CreateResult, tonic::Status> {
+    let request = CreateStreamRequest {
+        stream_id: id.to_owned(),
+        initialization_properties: Some(properties),
+    };
+    client
+        .create_stream(request)
+        .await
+        .map(|response| response.into_inner().result())
+}
+
+async fn status(client: &mut Client, id: &str) -> StreamStatus {
+    let listed = drain(&mut client.list_streams(ListStreamsRequest {}).await.unwrap().into_inner()).await;
+    listed
+        .into_iter()
+        .find(|status| status.stream_id == id)
+        .expect("the stream is listed")
+}
+
+/// A connection to a persistent stream as a client drives it.
+struct Connection {
+    signals: Streaming<StreamSignal>,
+    requests: Option<mpsc::Sender<StreamRequest>>,
+}
+
+impl Connection {
+    async fn open(
+        client: &mut Client,
+        stream_id: &str,
+        client_id: &str,
+        create: Option<InitializationProperties>,
+    ) -> Self {
+        let (requests, inbound) = mpsc::channel(64);
+        let open = Open {
+            stream_id: stream_id.to_owned(),
+            client_id: client_id.to_owned(),
+            initialization_properties: create,
+        };
+        requests
+            .send(StreamRequest {
+                request: Some(Action::Open(open)),
+            })
+            .await
+            .unwrap();
+        let signals = client
+            .open_stream(ReceiverStream::new(inbound))
+            .await
+            .expect("the call opens")
+            .into_inner();
+        Self {
+            signals,
+            requests: Some(requests),
+        }
+    }
+
+    async fn send(&self, action: Action) {
+        let requests = self.requests.as_ref().expect("the connection has not hung up");
+        requests
+            .send(StreamRequest { request: Some(action) })
+            .await
+            .expect("the request is queued");
+    }
+
+    /// Ends the client's side of the call, as a client that is done with the stream does.
+    fn hang_up(&mut self) {
+        self.requests = None;
+    }
+
+    /// Waits for `count` segments to open, grants each `permits`, and returns their numbers.
+    async fn opened(&mut self, count: usize, permits: i32) -> Vec<i32> {
+        let mut segments = Vec::new();
+        while segments.len() < count {
+            let signal = next(&mut self.signals).await;
+            assert!(
+                matches!(signal.r#type, Some(Signal::Open(_))),
+                "expected a segment to open, got {signal:?}"
+            );
+            self.send(Action::Requests(Requests {
+                segment: signal.segment,
+                requests: permits,
+            }))
+            .await;
+            segments.push(signal.segment);
+        }
+        segments.sort_unstable();
+        segments
+    }
+
+    /// Reads `count` events as `(segment, token, payload, replay)`.
+    async fn events(&mut self, count: usize) -> Vec<(i32, i64, String, bool)> {
+        let mut events = Vec::new();
+        while events.len() < count {
+            let signal = next(&mut self.signals).await;
+            let Some(Signal::Event(delivered)) = signal.r#type else {
+                panic!("expected an event, got {signal:?}")
+            };
+            let stored = delivered.event.expect("an event signal carries the event");
+            events.push((
+                signal.segment,
+                stored.token,
+                common::payload(stored.event.as_ref().unwrap()),
+                delivered.replay,
+            ));
+        }
+        events
+    }
+
+    /// Reads `count` close signals and returns the segments they name.
+    async fn closed(&mut self, count: usize) -> Vec<i32> {
+        let mut segments = Vec::new();
+        while segments.len() < count {
+            let signal = next(&mut self.signals).await;
+            assert_eq!(signal.r#type, Some(Signal::Closed(true)), "expected a segment to close");
+            segments.push(signal.segment);
+        }
+        segments.sort_unstable();
+        segments
+    }
+
+    async fn confirm(&self, segment: i32, position: i64) {
+        self.send(Action::AcknowledgeProgress(ProgressAcknowledgement {
+            segment,
+            position,
+        }))
+        .await;
+    }
+}
+
+/// Appends events of three aggregates, interleaved, and returns their payloads in token order.
+async fn append_orders(fixture: &Fixture, context: &str, rounds: i64) -> Vec<String> {
+    let mut store = EventStoreClient::new(fixture.channel(context).await);
+    let mut events: Vec<Event> = Vec::new();
+    for round in 0..rounds {
+        for aggregate in ["a", "b", "c"] {
+            events.push(domain_event(
+                &format!("{aggregate}{round}"),
+                &format!("order-{aggregate}"),
+                round,
+            ));
+        }
+    }
+    let payloads = events.iter().map(common::payload).collect();
+    store.append_event(tokio_stream::iter(events)).await.unwrap();
+    payloads
+}
+
+#[tokio::test]
+async fn streams_are_created_once_and_start_where_asked() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 2).await;
+
+    assert_eq!(
+        create(&mut client, "tail", properties(2, PER_AGGREGATE, 0))
+            .await
+            .unwrap(),
+        CreateResult::Created
+    );
+    assert_eq!(
+        create(&mut client, "tail", properties(2, PER_AGGREGATE, 0))
+            .await
+            .unwrap(),
+        CreateResult::AlreadyExists
+    );
+    assert_eq!(
+        create(&mut client, "head", properties(1, "SequentialPolicy", -99))
+            .await
+            .unwrap(),
+        CreateResult::Created
+    );
+    assert_eq!(
+        create(&mut client, "third", properties(1, "FullConcurrencyPolicy", 3))
+            .await
+            .unwrap(),
+        CreateResult::Created
+    );
+
+    let conflict = create(&mut client, "tail", properties(2, "SequentialPolicy", 0))
+        .await
+        .expect_err("the policy differs");
+    assert_eq!(conflict.code(), Code::Cancelled);
+    assert!(
+        conflict
+            .message()
+            .contains("has the sequencing policy SequentialPerAggregatePolicy"),
+        "{}",
+        conflict.message()
+    );
+    let unknown = create(&mut client, "odd", properties(1, "NoSuchPolicy", 0))
+        .await
+        .expect_err("the policy is unknown");
+    assert!(
+        unknown
+            .message()
+            .starts_with("the sequencing policy NoSuchPolicy is not one of"),
+        "{}",
+        unknown.message()
+    );
+    let mut bad_filter = properties(1, PER_AGGREGATE, 0);
+    bad_filter.filter = "nonsense = 1".to_owned();
+    assert_eq!(
+        create(&mut client, "bad", bad_filter)
+            .await
+            .expect_err("the filter is invalid")
+            .code(),
+        Code::InvalidArgument
+    );
+
+    let positions = |status: StreamStatus| {
+        status
+            .segments
+            .iter()
+            .map(|segment| segment.position)
+            .collect::<Vec<_>>()
+    };
+    let tail = status(&mut client, "tail").await;
+    assert_eq!(
+        (
+            tail.stream_name.as_str(),
+            tail.sequencing_policy.as_ref().unwrap().policy_name.as_str()
+        ),
+        ("projection", PER_AGGREGATE)
+    );
+    assert_eq!(positions(tail), [-1, -1]);
+    assert_eq!(positions(status(&mut client, "head").await), [5]);
+    assert_eq!(positions(status(&mut client, "third").await), [2]);
+}
+
+#[tokio::test]
+async fn a_connection_receives_each_aggregate_in_order_and_resumes_after_what_it_confirmed() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let appended = append_orders(&fixture, "orders", 4).await;
+
+    let mut connection = Connection::open(
+        &mut client,
+        "projection",
+        "worker-1",
+        Some(properties(3, PER_AGGREGATE, 0)),
+    )
+    .await;
+    assert_eq!(connection.opened(3, 100).await, [0, 1, 2]);
+    let delivered = connection.events(12).await;
+
+    let mut tokens: Vec<i64> = delivered.iter().map(|(_, token, _, _)| *token).collect();
+    tokens.sort_unstable();
+    assert_eq!(
+        tokens,
+        (0..12).collect::<Vec<_>>(),
+        "every event is delivered exactly once"
+    );
+    assert!(
+        delivered
+            .iter()
+            .all(|(_, token, payload, replay)| *payload == appended[usize::try_from(*token).unwrap()] && !replay)
+    );
+    for aggregate in ["a", "b", "c"] {
+        let of_aggregate: Vec<&(i32, i64, String, bool)> = delivered
+            .iter()
+            .filter(|(_, _, payload, _)| payload.starts_with(aggregate))
+            .collect();
+        assert!(
+            of_aggregate.iter().all(|(segment, ..)| *segment == of_aggregate[0].0),
+            "an aggregate stays in one segment"
+        );
+        assert!(
+            of_aggregate.is_sorted_by_key(|(_, token, ..)| *token),
+            "an aggregate's events arrive in order"
+        );
+    }
+    assert_quiet(&mut connection.signals).await;
+
+    // Confirm everything in one segment and nothing in the others, then reconnect.
+    let segment = delivered[0].0;
+    let last = delivered
+        .iter()
+        .rfind(|(delivered_in, ..)| *delivered_in == segment)
+        .expect("the segment has events")
+        .1;
+    connection.confirm(segment, last).await;
+    connection
+        .send(Action::Error(SegmentError {
+            segment: (segment + 1) % 3,
+            error: "handler failed".to_owned(),
+        }))
+        .await;
+    let listed = loop {
+        let listed = status(&mut client, "projection").await;
+        if listed.segments.iter().any(|status| !status.error.is_empty()) {
+            break listed;
+        }
+    };
+    let confirmed = &listed.segments[usize::try_from(segment).unwrap()];
+    assert_eq!((confirmed.position, confirmed.client_id.as_str()), (last, "worker-1"));
+    assert_eq!(
+        listed.segments[usize::try_from((segment + 1) % 3).unwrap()].error,
+        "handler failed"
+    );
+
+    connection.hang_up();
+    assert_eq!(connection.closed(3).await, [0, 1, 2]);
+    assert_ends(&mut connection.signals).await;
+
+    let mut again = Connection::open(&mut client, "projection", "worker-1", None).await;
+    again.opened(3, 100).await;
+    let expected = delivered
+        .iter()
+        .filter(|(delivered_in, ..)| *delivered_in != segment)
+        .count();
+    let redelivered = again.events(expected).await;
+    assert!(
+        redelivered
+            .iter()
+            .all(|(redelivered_in, ..)| *redelivered_in != segment),
+        "a confirmed segment is not sent again"
+    );
+    assert_quiet(&mut again.signals).await;
+
+    let mut store = EventStoreClient::new(fixture.channel("orders").await);
+    store
+        // An aggregate's next event is expected at the head: 12 events are stored.
+        .append_event(tokio_stream::iter(vec![domain_event("a4", "order-a", 12)]))
+        .await
+        .unwrap();
+    assert_eq!(again.events(1).await[0].2, "a4");
+}
+
+#[tokio::test]
+async fn a_segment_is_sent_only_what_it_has_permits_for() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 3).await;
+
+    let mut connection =
+        Connection::open(&mut client, "one", "worker", Some(properties(1, "SequentialPolicy", 0))).await;
+    connection.opened(1, 2).await;
+    assert_eq!(
+        connection
+            .events(2)
+            .await
+            .iter()
+            .map(|(_, token, ..)| *token)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert_quiet(&mut connection.signals).await;
+    connection
+        .send(Action::Requests(Requests {
+            segment: 0,
+            requests: 3,
+        }))
+        .await;
+    assert_eq!(
+        connection
+            .events(3)
+            .await
+            .iter()
+            .map(|(_, token, ..)| *token)
+            .collect::<Vec<_>>(),
+        [2, 3, 4]
+    );
+    assert_quiet(&mut connection.signals).await;
+}
+
+#[tokio::test]
+async fn connections_share_the_segments_even_across_nodes() {
+    let mut fixture = Fixture::start().await;
+    let other = fixture.add_server().await;
+    fixture.context("orders").await;
+    let mut here = PersistentStreamServiceClient::new(fixture.channel_to(0, "orders").await);
+    let mut there = PersistentStreamServiceClient::new(fixture.channel_to(other, "orders").await);
+    create(&mut here, "shared", properties(4, PER_AGGREGATE, 0))
+        .await
+        .unwrap();
+
+    let mut first = Connection::open(&mut here, "shared", "worker-1", None).await;
+    assert_eq!(first.opened(4, 0).await, [0, 1, 2, 3]);
+
+    let mut second = Connection::open(&mut there, "shared", "worker-2", None).await;
+    let released = first.closed(2).await;
+    let mut taken = second.opened(2, 0).await;
+    taken.sort_unstable();
+    assert_eq!(
+        taken, released,
+        "the second connection takes exactly what the first gave up"
+    );
+
+    let listed = status(&mut here, "shared").await;
+    let mut clients: Vec<&str> = listed
+        .segments
+        .iter()
+        .map(|segment| segment.client_id.as_str())
+        .collect();
+    clients.sort_unstable();
+    assert_eq!(clients, ["worker-1", "worker-1", "worker-2", "worker-2"]);
+
+    second.hang_up();
+    second.closed(2).await;
+    assert_ends(&mut second.signals).await;
+    let mut regained = first.opened(2, 0).await;
+    regained.sort_unstable();
+    assert_eq!(
+        regained, released,
+        "the first connection takes the segments back when the second leaves"
+    );
+}
+
+#[tokio::test]
+async fn a_reset_reopens_segments_and_marks_what_was_confirmed_as_replay() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 2).await;
+
+    let mut connection = Connection::open(
+        &mut client,
+        "replayed",
+        "worker",
+        Some(properties(1, "SequentialPolicy", 0)),
+    )
+    .await;
+    connection.opened(1, 100).await;
+    connection.events(6).await;
+    connection.confirm(0, 3).await;
+    while status(&mut client, "replayed").await.segments[0].position != 3 {}
+
+    let reset = |to| ResetStreamRequest {
+        stream_id: "replayed".to_owned(),
+        options: Some(ResetStreamConfiguration { r#type: Some(to) }),
+    };
+    assert_ends(
+        &mut client
+            .reset_stream(reset(ResetTo::Tail(())))
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await;
+    assert_eq!(connection.closed(1).await, [0]);
+    connection.opened(1, 100).await;
+    let replayed = connection.events(6).await;
+    assert_eq!(
+        replayed
+            .iter()
+            .map(|(_, token, _, replay)| (*token, *replay))
+            .collect::<Vec<_>>(),
+        [(0, true), (1, true), (2, true), (3, true), (4, false), (5, false)]
+    );
+
+    assert_ends(
+        &mut client
+            .reset_stream(reset(ResetTo::Position(4)))
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await;
+    connection.closed(1).await;
+    connection.opened(1, 100).await;
+    assert_eq!(
+        connection
+            .events(2)
+            .await
+            .iter()
+            .map(|(_, token, ..)| *token)
+            .collect::<Vec<_>>(),
+        [4, 5]
+    );
+
+    assert_ends(
+        &mut client
+            .reset_stream(reset(ResetTo::Head(())))
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await;
+    connection.closed(1).await;
+    connection.opened(1, 100).await;
+    assert_quiet(&mut connection.signals).await;
+    assert_eq!(status(&mut client, "replayed").await.segments[0].position, 5);
+
+    let unknown = ResetStreamRequest {
+        stream_id: "nope".to_owned(),
+        options: None,
+    };
+    let rejected = client
+        .reset_stream(unknown)
+        .await
+        .expect_err("the stream does not exist");
+    assert_eq!(
+        (rejected.code(), rejected.message()),
+        (Code::Cancelled, "no persistent stream orders/nope")
+    );
+}
+
+#[tokio::test]
+async fn a_filter_limits_what_a_stream_delivers() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 3).await;
+
+    // An event's aggregate sequence number is its global sequence: b0, b1, b2 are at 1, 4, 7.
+    let mut filtered = properties(1, PER_AGGREGATE, 0);
+    filtered.filter = r#"aggregateIdentifier = "order-b" and aggregateSequenceNumber >= 4"#.to_owned();
+    let mut connection = Connection::open(&mut client, "only-b", "worker", Some(filtered)).await;
+    connection.opened(1, 100).await;
+    assert_eq!(
+        connection
+            .events(2)
+            .await
+            .iter()
+            .map(|(_, _, payload, _)| payload.clone())
+            .collect::<Vec<_>>(),
+        ["b1", "b2"]
+    );
+    assert_quiet(&mut connection.signals).await;
+    assert_eq!(
+        status(&mut client, "only-b").await.filter,
+        r#"aggregateIdentifier = "order-b" and aggregateSequenceNumber >= 4"#
+    );
+}
+
+#[tokio::test]
+async fn the_sequencing_policy_decides_how_events_spread_over_segments() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut client = PersistentStreamServiceClient::new(channel.clone());
+    let mut store = EventStoreClient::new(channel);
+    let events: Vec<Event> = (0..40).map(|index| event(&format!("e{index}"), index)).collect();
+    store.append_event(tokio_stream::iter(events)).await.unwrap();
+
+    let mut sequential = Connection::open(
+        &mut client,
+        "sequential",
+        "worker",
+        Some(properties(4, "SequentialPolicy", 0)),
+    )
+    .await;
+    sequential.opened(4, 100).await;
+    let delivered = sequential.events(40).await;
+    assert!(
+        delivered.iter().all(|(segment, ..)| *segment == delivered[0].0),
+        "one key means one segment"
+    );
+    assert!(delivered.is_sorted_by_key(|(_, token, ..)| *token));
+
+    let mut concurrent = Connection::open(
+        &mut client,
+        "concurrent",
+        "worker",
+        Some(properties(4, "FullConcurrencyPolicy", 0)),
+    )
+    .await;
+    concurrent.opened(4, 100).await;
+    let delivered = concurrent.events(40).await;
+    let mut used: Vec<i32> = delivered.iter().map(|(segment, ..)| *segment).collect();
+    used.sort_unstable();
+    used.dedup();
+    assert!(used.len() > 1, "independent events spread over the segments");
+}
+
+#[tokio::test]
+async fn updating_and_deleting_a_stream_reaches_its_connections() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 2).await;
+
+    let mut connection =
+        Connection::open(&mut client, "managed", "worker", Some(properties(2, PER_AGGREGATE, 0))).await;
+    connection.opened(2, 100).await;
+    let delivered = connection.events(6).await;
+    for (segment, token, ..) in &delivered {
+        connection.confirm(*segment, *token).await;
+    }
+    while status(&mut client, "managed")
+        .await
+        .segments
+        .iter()
+        .map(|segment| segment.position)
+        .max()
+        != Some(5)
+    {}
+
+    let update = UpdateStreamRequest {
+        stream_id: "managed".to_owned(),
+        segments: 3,
+        stream_name: "renamed".to_owned(),
+    };
+    assert_ends(&mut client.update_stream(update).await.unwrap().into_inner()).await;
+    assert_eq!(connection.closed(2).await, [0, 1]);
+    assert_eq!(connection.opened(3, 100).await, [0, 1, 2]);
+    let listed = status(&mut client, "managed").await;
+    assert_eq!((listed.stream_name.as_str(), listed.segments.len()), ("renamed", 3));
+
+    let missing = UpdateStreamRequest {
+        stream_id: "nope".to_owned(),
+        segments: 2,
+        stream_name: String::new(),
+    };
+    assert_eq!(
+        client
+            .update_stream(missing)
+            .await
+            .expect_err("the stream does not exist")
+            .code(),
+        Code::Cancelled
+    );
+
+    assert_ends(
+        &mut client
+            .delete_stream(DeleteStreamRequest {
+                stream_id: "managed".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await;
+    // The connection ends once it has noticed; whatever it still had queued comes first.
+    let _remaining = drain(&mut connection.signals).await;
+    assert_eq!(
+        drain(&mut client.list_streams(ListStreamsRequest {}).await.unwrap().into_inner()).await,
+        [] as [lamport_frontend::proto::grpc::streams::StreamStatus; 0]
+    );
+    assert_ends(
+        &mut client
+            .delete_stream(DeleteStreamRequest {
+                stream_id: "managed".to_owned(),
+            })
+            .await
+            .unwrap()
+            .into_inner(),
+    )
+    .await;
+
+    let mut unknown = Connection::open(&mut client, "managed", "worker", None).await;
+    let rejected = tokio_stream::StreamExt::next(&mut unknown.signals)
+        .await
+        .unwrap()
+        .expect_err("the stream is gone");
+    assert_eq!(
+        (rejected.code(), rejected.message()),
+        (Code::Cancelled, "no persistent stream orders/managed")
+    );
+}

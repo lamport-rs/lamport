@@ -1,0 +1,28 @@
+[package]
+name = "lamport-eventstore"
+description = "The Lamport event store: storage plus notification of open streams when a context changes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["event-sourcing"]
+categories = ["database"]
+
+[dependencies]
+prost = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tracing = { workspace = true }
+
+# local deps
+lamport-persistence = { path = "../lamport-persistence" }
+
+[build-dependencies]
+protoc-bin-vendored = { workspace = true }
+tonic-prost-build = { workspace = true }
+
+[lints]
+workspace = true

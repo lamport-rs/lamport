@@ -1,0 +1,450 @@
+//! Appends on PostgreSQL: one transaction for the appends waiting together, with every
+//! statement that holds the context's row lock kept to as few round trips as possible.
+//!
+//! One node leads a context and makes its writes, so it knows where the context's positions
+//! stand and in which term, from its own last append. While it does, a transaction of
+//! appends is one statement on its own: it moves the position on from where this node left
+//! it, in the term it knew, and stores the events only if it did. The statement takes the
+//! same row lock an append takes, so it orders appends the same way. Whenever the position
+//! or the term turned out to be other than this node knew, the appends are written the long
+//! way, under a lock taken first, which reads them anew.
+//!
+//! An append is announced to whoever listens (`pg_notify`) once it is committed, by a task of
+//! its own that announces the appends to every context since its last announcement in one
+//! statement, each with the position they left the context at. Announcing in the transaction
+//! would hold the context's lock through the work the database does for a notification at
+//! commit, and make every append wait for it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use async_trait::async_trait;
+use sqlx::Row as _;
+use sqlx::postgres::PgPool;
+use tokio::sync::Notify;
+
+use crate::Error;
+use crate::append::{self, Batch, Decision, Durability, Failure, Locked, Write, Written};
+use crate::known::Known;
+use crate::postgres::cluster::APPENDED_CHANNEL;
+use crate::postgres::dcb::conditions_violated;
+use crate::postgres::lock_context_for;
+
+/// Writes appends to PostgreSQL, confirmed as `durability` says.
+#[derive(Debug)]
+pub(crate) struct Writer {
+    pool: PgPool,
+    durability: Durability,
+    /// Where each context's positions stand, as this node's last append to it left them, and
+    /// what it knows of the events from there back.
+    known: Arc<Known>,
+    /// The contexts appended to since they were last announced.
+    announcer: Announcer,
+}
+
+impl Writer {
+    pub(crate) fn new(pool: PgPool, durability: Durability, known: Arc<Known>) -> Self {
+        Self {
+            announcer: Announcer::new(pool.clone()),
+            pool,
+            durability,
+            known,
+        }
+    }
+
+    /// Writes `writes` from `head`, as this node left the context, in one statement on its
+    /// own.
+    ///
+    /// Returns `None`, having stored nothing, when the context is no longer where this node
+    /// left it, or when an append would be refused for a reason that a head this node does
+    /// not know may have caused: then the appends must be written under the lock.
+    async fn write_from<'a>(
+        &self,
+        context: &str,
+        head: Locked,
+        writes: &[&'a Write],
+    ) -> std::result::Result<Option<Written<'a>>, Failure> {
+        let before = |error: sqlx::Error| Failure::BeforeCommit(error.into());
+        let mut connection = self.pool.acquire().await.map_err(before)?;
+        // Conditions this node knows to be met from the events it wrote are asked about no
+        // further: the statement that stores finds the position where this node left it, or
+        // stores nothing. Of the rest, conditions of one tag each, as an aggregate's are, are
+        // checked by that statement itself, which then stores nothing if one is violated: the
+        // appends are taken to meet them, and written under the lock if they turn out not to.
+        // Other conditions are read before that statement: if it finds the position where this
+        // node left it, nothing was appended since, and the read saw every stored event.
+        let proven = self.known.proven(context, head, writes);
+        let unproven = append::unproven(writes, &proven);
+        let checks = single_tag_conditions(&unproven);
+        let violated = if checks.is_some() {
+            vec![false; writes.len()]
+        } else {
+            let answers = conditions_violated(&mut connection, context, &append::conditions(&unproven))
+                .await
+                .map_err(before)?;
+            append::with_proven(&proven, append::stored_violations(&unproven, answers))
+        };
+        let decision = append::decide(context, head, HashMap::new(), &violated, writes);
+        let unsure = decision
+            .outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, Err(Error::NotLeader { .. } | Error::MarkerAhead { .. })));
+        if unsure {
+            return Ok(None);
+        }
+        if !decision.stores {
+            // Every append was refused for events that are stored, whatever the position.
+            return Ok(Some(Written::outcomes(decision.outcomes)));
+        }
+        let moved = store(
+            &mut connection,
+            context,
+            &decision,
+            Some((head, checks.unwrap_or_default())),
+            self.durability,
+        )
+        .await
+        .map_err(|error| match error {
+            // The database refused the statement, which stores nothing.
+            sqlx::Error::Database(_) => Failure::BeforeCommit(error.into()),
+            // The statement may have been carried out before the connection broke.
+            other => Failure::Commit(other.into()),
+        })?;
+        if !moved {
+            return Ok(None);
+        }
+        self.known.appended(context, head, &decision.accepted, decision.next);
+        Ok(Some(Written::stored(head, decision)))
+    }
+
+    /// Writes `writes` to `context` in a transaction that locks the context first.
+    async fn write_locked<'a>(&self, context: &str, writes: &[&'a Write]) -> std::result::Result<Written<'a>, Failure> {
+        let before = Failure::BeforeCommit;
+        let mut tx = self.pool.begin().await.map_err(|error| before(error.into()))?;
+        let locked = match lock_context_for(&mut tx, context, self.durability).await {
+            Ok(locked) => locked,
+            Err(error @ Error::Database(_)) => return Err(before(error)),
+            Err(_) => {
+                return Ok(Written::outcomes(
+                    writes
+                        .iter()
+                        .map(|_| Err(Error::UnknownContext(context.to_owned())))
+                        .collect(),
+                ));
+            }
+        };
+
+        // What became of the appends that were made before under the identifiers these
+        // carry. Read under the lock: an append still on its way when this one was sent has
+        // either been written by now, or will find this one written.
+        let receipts = written_before(&mut tx, context, writes)
+            .await
+            .map_err(|error| before(error.into()))?;
+        // What is stored does not change while the context is locked, so whether the stored
+        // events violate a condition can be asked for all appends at once, up front, of those
+        // this node does not know to be met.
+        let proven = self.known.proven(context, locked, writes);
+        let unproven = append::unproven(writes, &proven);
+        let answers = conditions_violated(&mut tx, context, &append::conditions(&unproven))
+            .await
+            .map_err(|error| before(error.into()))?;
+        let violated = append::with_proven(&proven, append::stored_violations(&unproven, answers));
+        let decision = append::decide(context, locked, receipts, &violated, writes);
+        if !decision.stores {
+            self.known.found(context, locked);
+            return Ok(Written::outcomes(decision.outcomes));
+        }
+        store(&mut tx, context, &decision, None, self.durability)
+            .await
+            .map_err(|error| before(error.into()))?;
+        tx.commit().await.map_err(|error| Failure::Commit(error.into()))?;
+        self.known.appended(context, locked, &decision.accepted, decision.next);
+        Ok(Written::stored(locked, decision))
+    }
+}
+
+#[async_trait]
+impl Batch for Writer {
+    /// From where this node left the context in one statement if it can, otherwise under a
+    /// lock.
+    #[tracing::instrument(name = "store.append_together", skip_all, fields(context, writes = writes.len()))]
+    async fn write_together<'a>(
+        &self,
+        context: &str,
+        writes: &[&'a Write],
+    ) -> std::result::Result<Written<'a>, Failure> {
+        let mut outcome = None;
+        // An identifier asks for appends made before, which only the lock makes safe to read.
+        if writes.iter().all(|write| write.receipt.is_none())
+            && let Some(head) = self.known.head(context)
+        {
+            match self.write_from(context, head, writes).await {
+                Ok(Some(outcomes)) => outcome = Some(Ok(outcomes)),
+                Ok(None) => {}
+                Err(failure) => outcome = Some(Err(failure)),
+            }
+        }
+        let outcome = match outcome {
+            Some(outcome) => outcome,
+            None => self.write_locked(context, writes).await,
+        };
+        match &outcome {
+            Ok(written) => {
+                // Appends answered as written before are announced again, in case the first
+                // time was not: they leave the context no further than it is.
+                let head = written.outcomes.iter().flatten().map(|appended| appended.next).max();
+                if let Some(head) = head {
+                    self.announcer.announce(context, Some(head));
+                }
+            }
+            // A commit that failed may have stored, so the appends are announced in case, as
+            // far as they may have gone.
+            Err(Failure::Commit(_)) => {
+                self.known.forget(context);
+                self.announcer.announce(context, None);
+            }
+            Err(Failure::BeforeCommit(_)) => self.known.forget(context),
+        }
+        outcome
+    }
+}
+
+/// Conditions that the statement storing appends checks itself: no event at or after a
+/// marker carries the tag of the same row.
+#[derive(Debug, Default)]
+struct Checks<'w> {
+    markers: Vec<i64>,
+    keys: Vec<&'w [u8]>,
+    values: Vec<&'w [u8]>,
+}
+
+/// The conditions of `writes` as [`Checks`], if every criterion of every condition asks for
+/// exactly one tag and nothing else.
+fn single_tag_conditions<'w>(writes: &[&'w Write]) -> Option<Checks<'w>> {
+    let mut checks = Checks::default();
+    for (marker, criteria) in append::conditions(writes) {
+        for criterion in criteria {
+            let [tag] = criterion.tags.as_slice() else { return None };
+            if !criterion.names.is_empty() {
+                return None;
+            }
+            checks.markers.push(marker);
+            checks.keys.push(&tag.key);
+            checks.values.push(&tag.value);
+        }
+    }
+    Some(checks)
+}
+
+/// Reads the positions of the appends that were written before under the identifiers that
+/// `writes` carry. Costs nothing for appends without identifiers, which is most of them.
+async fn written_before(
+    tx: &mut sqlx::PgConnection,
+    context: &str,
+    writes: &[&Write],
+) -> sqlx::Result<HashMap<String, append::Appended>> {
+    let ids: Vec<&str> = writes.iter().filter_map(|write| write.receipt.as_deref()).collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, first_position, next_position FROM append_receipts WHERE context = $1 AND id = ANY($2)",
+    )
+    .bind(context)
+    .bind(&ids)
+    .fetch_all(tx)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let appended = append::Appended {
+                first: row.try_get(1)?,
+                next: row.try_get(2)?,
+            };
+            Ok((row.try_get(0)?, appended))
+        })
+        .collect()
+}
+
+/// Stores the accepted events with their tags and the receipts of the appends accepted
+/// under an identifier, and moves the context's position on. The caller announces it once
+/// it is committed.
+///
+/// One statement, because every round trip while the context is locked keeps the appends
+/// waiting for the lock waiting longer. Each event holds its tags, and `dcb_tags` lists them
+/// once more to find events by.
+///
+/// With `from`, the position is moved on only if it stands at that head in that term and no
+/// stored event violates one of the checks, and nothing is stored otherwise; the statement
+/// then takes the context's lock itself. Returns whether the position was moved on.
+///
+/// Each check is a subquery of its own, which `LIMIT` keeps PostgreSQL from turning into a
+/// join: it looks up the check's tag from the marker on in the tags' key, whatever the
+/// planner believes of the table's size. The statement is planned once for all executions,
+/// at a moment the table may still be empty; a join planned then reads every tag of the
+/// context once the context has many.
+async fn store(
+    connection: &mut sqlx::PgConnection,
+    context: &str,
+    decision: &Decision<'_>,
+    from: Option<(Locked, Checks<'_>)>,
+    durability: Durability,
+) -> sqlx::Result<bool> {
+    let (head, checks) = match from {
+        Some((head, checks)) => (Some(head), checks),
+        None => (None, Checks::default()),
+    };
+    let (mut sequences, mut timestamps, mut names, mut bodies) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut tag_sequences, mut tag_keys, mut tag_values) = (Vec::new(), Vec::new(), Vec::new());
+    // Where each event's tags are in the arrays of all tags, from first to last, counted from
+    // one as PostgreSQL counts the elements of an array. An event without tags has the last
+    // before the first.
+    let (mut first_tags, mut last_tags) = (Vec::new(), Vec::new());
+    for (sequence, event) in &decision.accepted {
+        sequences.push(*sequence);
+        timestamps.push(event.timestamp);
+        names.push(event.name.as_str());
+        bodies.push(event.body.as_slice());
+        first_tags.push(array_index(tag_keys.len() + 1));
+        for (index, tag) in event.tags.iter().enumerate() {
+            // A tag given twice is held once, where it was first given.
+            if event.tags[..index].contains(tag) {
+                continue;
+            }
+            tag_sequences.push(*sequence);
+            tag_keys.push(tag.key.as_slice());
+            tag_values.push(tag.value.as_slice());
+        }
+        last_tags.push(array_index(tag_keys.len()));
+    }
+    let ids: Vec<&str> = decision.issued.iter().map(|(id, _)| *id).collect();
+    let firsts: Vec<i64> = decision.issued.iter().map(|(_, appended)| appended.first).collect();
+    let nexts: Vec<i64> = decision.issued.iter().map(|(_, appended)| appended.next).collect();
+    let moved = sqlx::query(
+        "WITH moved AS (UPDATE contexts SET next_token = $12 WHERE name = $1 \
+         AND ($13::bigint IS NULL OR (next_token = $13 AND leader_epoch = $14)) \
+         AND NOT EXISTS (SELECT 1 FROM UNNEST($16::bigint[], $17::bytea[], $18::bytea[]) w (marker, key, value) \
+         WHERE EXISTS (SELECT 1 FROM dcb_tags t WHERE t.context_id = contexts.id AND t.key = w.key \
+         AND t.value = w.value AND t.sequence >= w.marker LIMIT 1)) \
+         RETURNING id, name), \
+         events AS (INSERT INTO dcb_events (context_id, sequence, timestamp, name, body, tag_keys, tag_values) \
+         SELECT moved.id, u.sequence, u.timestamp, u.name, u.body, ($7::bytea[])[u.first:u.last], \
+         ($8::bytea[])[u.first:u.last] FROM moved, UNNEST($2::bigint[], $3::bigint[], $4::text[], $5::bytea[], \
+         $19::int[], $20::int[]) u (sequence, timestamp, name, body, first, last)), \
+         tags AS (INSERT INTO dcb_tags (context_id, sequence, key, value) \
+         SELECT moved.id, u.* FROM moved, UNNEST($6::bigint[], $7::bytea[], $8::bytea[]) u), \
+         receipts AS (INSERT INTO append_receipts (context, id, first_position, next_position) \
+         SELECT $1, u.* FROM moved, UNNEST($9::text[], $10::bigint[], $11::bigint[]) u) \
+         SELECT name, CASE WHEN $15 THEN set_config('synchronous_commit', 'off', true) END FROM moved",
+    )
+    .bind(context)
+    .bind(&sequences)
+    .bind(&timestamps)
+    .bind(&names)
+    .bind(&bodies)
+    .bind(&tag_sequences)
+    .bind(&tag_keys)
+    .bind(&tag_values)
+    .bind(&ids)
+    .bind(&firsts)
+    .bind(&nexts)
+    .bind(decision.next)
+    .bind(head.map(|head| head.next_token))
+    .bind(head.map(|head| head.leader_epoch))
+    .bind(durability == Durability::Deferred)
+    .bind(&checks.markers)
+    .bind(&checks.keys)
+    .bind(&checks.values)
+    .bind(&first_tags)
+    .bind(&last_tags)
+    .fetch_optional(connection)
+    .await?;
+    Ok(moved.is_some())
+}
+
+/// Converts the index of an element of an array, counted from one, to the integer PostgreSQL
+/// indexes arrays with. A statement holds far fewer elements than that integer can count.
+fn array_index(index: usize) -> i32 {
+    i32::try_from(index).unwrap_or(i32::MAX)
+}
+
+/// Announces the contexts that were appended to, after the appends are committed.
+#[derive(Debug)]
+struct Announcer {
+    pool: PgPool,
+    /// The contexts to announce next, with the position the appends left each at, or
+    /// `None` where that is not known.
+    due: Arc<Mutex<BTreeMap<String, Option<i64>>>>,
+    /// Woken when a context is due.
+    wake: Arc<Notify>,
+    /// Set once the announcing task runs.
+    started: OnceLock<()>,
+}
+
+/// How often an announcement is tried before the contexts in it are left to the next one.
+const ANNOUNCE_ATTEMPTS: usize = 3;
+
+impl Announcer {
+    fn new(pool: PgPool) -> Self {
+        Self {
+            pool,
+            due: Arc::default(),
+            wake: Arc::default(),
+            started: OnceLock::new(),
+        }
+    }
+
+    /// Has `context` announced, as appended to as far as `head`, as soon as the announcing
+    /// task gets to it, and starts that task unless it runs. A `head` of `None` says the
+    /// appends may have gone anywhere.
+    ///
+    /// The task runs for as long as the process does; holding nothing but the pool, it needs
+    /// no shutdown signal.
+    fn announce(&self, context: &str, head: Option<i64>) {
+        self.started.get_or_init(|| {
+            let (due, wake, pool) = (Arc::clone(&self.due), Arc::clone(&self.wake), self.pool.clone());
+            tokio::spawn(async move {
+                loop {
+                    wake.notified().await;
+                    let (contexts, heads): (Vec<String>, Vec<Option<i64>>) =
+                        std::mem::take(&mut *due.lock().unwrap_or_else(PoisonError::into_inner))
+                            .into_iter()
+                            .unzip();
+                    if contexts.is_empty() {
+                        continue;
+                    }
+                    for attempt in 1..=ANNOUNCE_ATTEMPTS {
+                        let sent = sqlx::query(
+                            "SELECT pg_notify($1, COALESCE(u.head::text, '') || ':' || u.context) \
+                             FROM UNNEST($2::text[], $3::bigint[]) AS u (context, head)",
+                        )
+                        .bind(APPENDED_CHANNEL)
+                        .bind(&contexts)
+                        .bind(&heads)
+                        .execute(&pool)
+                        .await;
+                        match sent {
+                            Ok(_) => break,
+                            Err(error) => tracing::warn!(
+                                name: "store.append.announce_failed",
+                                contexts = contexts.len(),
+                                attempt,
+                                error = %error,
+                                "could not announce appends"
+                            ),
+                        }
+                    }
+                }
+            });
+        });
+        let mut due = self.due.lock().unwrap_or_else(PoisonError::into_inner);
+        match due.get_mut(context) {
+            // Unknown stays unknown; otherwise the furthest is announced.
+            Some(due) => *due = due.zip(head).map(|(due, head)| due.max(head)),
+            None => {
+                due.insert(context.to_owned(), head);
+            }
+        }
+        drop(due);
+        self.wake.notify_one();
+    }
+}

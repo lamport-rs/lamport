@@ -1,0 +1,80 @@
+# A three-node Lamport cluster on one PostgreSQL.
+#
+#   docker build -f docker/Dockerfile --target server -t lamport:server .
+#   docker compose -f docker/cluster/compose.yaml up
+#
+# The web UI runs as its own service on http://localhost:8080 (build it with --target ui
+# -t lamport:ui); each node also serves it on its HTTP port.
+#
+# Every node serves every context. Clients may connect to any node, or to all of them
+# through a load balancer; a stream on one node follows events appended on another.
+#
+# One node at a time leads a context and makes its writes; the others send theirs on to
+# it. They reach it under its service name (LAMPORT_INTERNAL_HOST_NAME), while clients on
+# the host reach every node as localhost. The nodes spread the leaders among themselves;
+# http://localhost:8080/#/contexts shows who leads what.
+#
+# The nodes also spread the clients of an application among themselves: a client that asks
+# one node where to connect may be sent to another. It is sent to that node's host name and
+# gRPC port, so every node listens on the port it is published at.
+
+x-node: &node
+  image: lamport:server
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:18.7
+    environment:
+      POSTGRES_USER: lamport
+      POSTGRES_PASSWORD: lamport
+      POSTGRES_DB: lamport
+    healthcheck:
+      test: ["CMD", "pg_isready", "--username", "lamport", "--dbname", "lamport"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    volumes:
+      - lamport-data:/var/lib/postgresql
+
+  node-1:
+    <<: *node
+    environment: &environment
+      LAMPORT_DATABASE_URL: postgres://lamport:lamport@postgres:5432/lamport
+      LAMPORT_NODE_NAME: node-1
+      LAMPORT_HOST_NAME: localhost
+      LAMPORT_INTERNAL_HOST_NAME: node-1
+    ports: ["9024:9024", "8124:8124"]
+
+  node-2:
+    <<: *node
+    environment:
+      <<: *environment
+      LAMPORT_NODE_NAME: node-2
+      LAMPORT_INTERNAL_HOST_NAME: node-2
+      LAMPORT_HTTP_PORT: "9025"
+      LAMPORT_GRPC_PORT: "8125"
+    ports: ["9025:9025", "8125:8125"]
+
+  node-3:
+    <<: *node
+    environment:
+      <<: *environment
+      LAMPORT_NODE_NAME: node-3
+      LAMPORT_INTERNAL_HOST_NAME: node-3
+      LAMPORT_HTTP_PORT: "9026"
+      LAMPORT_GRPC_PORT: "8126"
+    ports: ["9026:9026", "8126:8126"]
+
+  ui:
+    image: lamport:ui
+    depends_on: [node-1, node-2, node-3]
+    environment:
+      # Every node serves the API; the UI turns to the next when one cannot be reached.
+      LAMPORT_UI_UPSTREAM: http://node-1:9024,http://node-2:9025,http://node-3:9026
+    ports: ["8080:8080"]
+
+volumes:
+  lamport-data:

@@ -1,0 +1,1679 @@
+//! The store's contract, held against every engine.
+//!
+//! Each test is written once, against the database it is given, and run on each engine by
+//! [`on_every_engine!`]: on Turso in memory, and on PostgreSQL in a container of its own,
+//! which needs Docker. One engine's half runs alone with a filter, `turso::` or
+//! `postgres::`. What only one engine does is tested at the end, under that engine's name.
+
+use std::net::Ipv6Addr;
+use std::time::Duration;
+
+use lamport_persistence::{
+    Change, Changes, Criterion, Database, Durability, Error, EventCacheUsage, NewDcbEvent, NewInstruction, Outcome,
+    PlatformClient, ProcessorReport, Reclaimed, Store, StreamDefinition, Tag,
+};
+use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
+use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt as _};
+
+/// The database a test runs against, on one engine, and nobody else's.
+struct Subject {
+    database: Database,
+    /// The container PostgreSQL runs in, which is removed when the test ends.
+    _container: Option<ContainerAsync<Postgres>>,
+}
+
+impl Subject {
+    /// A Turso database in memory.
+    fn turso() -> Self {
+        Self {
+            database: Database::Embedded { path: None },
+            _container: None,
+        }
+    }
+
+    /// A PostgreSQL database in a container of its own.
+    async fn postgres() -> Self {
+        let container = Postgres::default()
+            .with_tag("18.7")
+            .start()
+            .await
+            .expect("PostgreSQL starts");
+        Self {
+            database: Database::Postgres {
+                url: format!(
+                    "postgres://postgres:postgres@{}/postgres",
+                    mapped_address(&container).await
+                ),
+                replica_url: None,
+                session_url: None,
+                connections: None,
+                event_cache: None,
+            },
+            _container: Some(container),
+        }
+    }
+
+    /// Opens a store on the database.
+    ///
+    /// An in-memory database is the store's own, so a Turso subject is opened once per test.
+    async fn open(&self) -> Store {
+        Store::open(&self.database).await.expect("the store opens")
+    }
+
+    /// Opens a store on the database and creates the context `c` in it.
+    async fn store(&self) -> Store {
+        let store = self.open().await;
+        assert!(store.create_context("c").await.unwrap());
+        store
+    }
+}
+
+/// Returns the address PostgreSQL's port is reached at from here.
+///
+/// The container runtime occasionally reports a started container before its port mapping
+/// is visible, so the lookup is retried briefly.
+async fn mapped_address(container: &ContainerAsync<Postgres>) -> String {
+    for attempt in 0..50 {
+        if let Ok(mapped) = container.get_host_port_ipv6(5432).await {
+            let connecting = tokio::net::TcpStream::connect((Ipv6Addr::LOCALHOST, mapped));
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(1), connecting).await,
+                Ok(Ok(_))
+            ) {
+                return format!("[::1]:{mapped}");
+            }
+        }
+        if attempt >= 20
+            && let Ok(mapped) = container.get_host_port_ipv4(5432).await
+        {
+            return format!("127.0.0.1:{mapped}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the port of PostgreSQL is not mapped");
+}
+
+/// Runs each of the named tests on every engine, as `turso::<test>` and `postgres::<test>`.
+macro_rules! on_every_engine {
+    ($($test:ident),* $(,)?) => {
+        mod turso {
+            $(
+                #[tokio::test]
+                async fn $test() {
+                    super::$test(super::Subject::turso()).await;
+                }
+            )*
+        }
+
+        mod postgres {
+            $(
+                #[tokio::test]
+                async fn $test() {
+                    super::$test(super::Subject::postgres().await).await;
+                }
+            )*
+        }
+    };
+}
+
+fn tag(key: &str, value: &str) -> Tag {
+    Tag {
+        key: key.as_bytes().to_vec(),
+        value: value.as_bytes().to_vec(),
+    }
+}
+
+fn event(name: &str, tags: &[Tag]) -> NewDcbEvent {
+    NewDcbEvent {
+        timestamp: 1000,
+        name: name.to_owned(),
+        tags: tags.to_vec(),
+        body: name.as_bytes().to_vec(),
+    }
+}
+
+fn by_tag(tag: Tag) -> Vec<Criterion> {
+    vec![Criterion {
+        names: Vec::new(),
+        tags: vec![tag],
+    }]
+}
+
+async fn next_change(changes: &mut Changes) -> Change {
+    tokio::time::timeout(Duration::from_secs(5), changes.next())
+        .await
+        .expect("a change is announced")
+}
+
+async fn contexts_are_created_once_and_deleted_with_what_they_hold(subject: Subject) {
+    let store = subject.store().await;
+    assert!(!store.create_context("c").await.unwrap());
+    assert!(store.create_context_in("d", "group").await.unwrap());
+    store
+        .append_dcb_events("c", None, None, None, vec![event("a", &[tag("k", "v")])])
+        .await
+        .unwrap();
+    store.add_dcb_snapshot("c", None, b"key", 0, false, b"s").await.unwrap();
+
+    let summaries = store.context_summaries().await.unwrap();
+    let summary: Vec<_> = summaries
+        .iter()
+        .map(|summary| {
+            (
+                summary.name.as_str(),
+                summary.group.as_str(),
+                summary.events,
+                summary.snapshots,
+            )
+        })
+        .collect();
+    assert_eq!(summary, [("c", "c", 1, 1), ("d", "group", 0, 0)]);
+
+    assert!(store.delete_context("c").await.unwrap());
+    assert!(!store.delete_context("c").await.unwrap());
+    assert!(store.create_context("c").await.unwrap());
+    assert_eq!(store.next_position("c").await.unwrap(), 0);
+    assert_eq!(store.read_dcb_events("c", 0, 10, &[], 10).await.unwrap().len(), 0);
+    assert!(store.last_dcb_snapshot("c", b"key").await.unwrap().is_none());
+    // Nothing is left of the old context's tags to find the new context's events by.
+    store
+        .append_dcb_events("c", None, None, None, vec![event("a", &[])])
+        .await
+        .unwrap();
+    let by_old_tag = store.read_dcb_events("c", 0, 10, &by_tag(tag("k", "v")), 10).await;
+    assert_eq!(by_old_tag.unwrap().len(), 0);
+    assert_eq!(store.contexts().await.unwrap(), ["c", "d"]);
+    assert!(matches!(store.next_position("e").await, Err(Error::UnknownContext(_))));
+}
+
+/// Reclaims until nothing is left, and returns the steps it took.
+async fn reclaim_all(store: &Store, rows: i64) -> Vec<Reclaimed> {
+    let mut steps = Vec::new();
+    loop {
+        let step = store.reclaim(rows).await.unwrap();
+        if step == Reclaimed::Nothing {
+            return steps;
+        }
+        steps.push(step);
+        assert!(steps.len() < 1000, "reclaiming does not end");
+    }
+}
+
+async fn a_deleted_context_is_gone_at_once_and_what_it_stored_is_reclaimed_after(subject: Subject) {
+    let store = subject.store().await;
+    let events = (0..7).map(|index| event("a", &[tag("k", "v"), tag("n", &index.to_string())]));
+    store
+        .append_dcb_events("c", None, Some("receipt"), None, events.collect())
+        .await
+        .unwrap();
+    store.add_dcb_snapshot("c", None, b"key", 0, false, b"s").await.unwrap();
+    store
+        .create_stream(
+            "c",
+            &StreamDefinition {
+                stream_id: "s".to_owned(),
+                name: "s".to_owned(),
+                segments: 1,
+                policy: "SequentialPolicy".to_owned(),
+                policy_parameters: Vec::new(),
+                filter: String::new(),
+            },
+            0,
+        )
+        .await
+        .unwrap();
+
+    assert!(store.delete_context("c").await.unwrap());
+    // Gone at once: unknown, and its name free for a context that starts empty.
+    assert!(matches!(store.next_position("c").await, Err(Error::UnknownContext(_))));
+    assert_eq!(store.contexts().await.unwrap(), Vec::<String>::new());
+    assert!(store.create_context("c").await.unwrap());
+    assert_eq!(store.next_position("c").await.unwrap(), 0);
+    assert_eq!(store.streams("c").await.unwrap().len(), 0);
+    assert!(store.last_dcb_snapshot("c", b"key").await.unwrap().is_none());
+    assert_eq!(
+        store
+            .read_dcb_events("c", 0, 10, &by_tag(tag("k", "v")), 10)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    store
+        .append_dcb_events("c", None, None, None, vec![event("b", &[tag("k", "v")])])
+        .await
+        .unwrap();
+
+    // Reclaiming what the old context stored leaves the new one as it is.
+    reclaim_all(&store, 3).await;
+    assert_eq!(store.next_position("c").await.unwrap(), 1);
+    let read = store
+        .read_dcb_events_tagged("c", 0, 10, &by_tag(tag("k", "v")), 10)
+        .await
+        .unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].tags, Some(vec![tag("k", "v")]));
+    assert_eq!(store.reclaim(3).await.unwrap(), Reclaimed::Nothing);
+}
+
+async fn appends_get_gap_free_positions_and_keep_their_conditions(subject: Subject) {
+    let store = subject.store().await;
+    let first = store
+        .append_dcb_events(
+            "c",
+            None,
+            None,
+            None,
+            vec![event("a", &[tag("k", "1")]), event("b", &[])],
+        )
+        .await
+        .unwrap();
+    assert_eq!((first.first_sequence, first.head), (0, 2));
+
+    // An event tagged k=1 exists at 0, so a condition from 0 on fails and one from 1 on holds.
+    let refused = store
+        .append_dcb_events("c", None, None, Some((0, by_tag(tag("k", "1")))), vec![event("c", &[])])
+        .await;
+    assert!(matches!(refused, Err(Error::ConditionNotMet)));
+    let accepted = store
+        .append_dcb_events("c", None, None, Some((1, by_tag(tag("k", "1")))), vec![event("c", &[])])
+        .await
+        .unwrap();
+    assert_eq!(accepted.first_sequence, 2);
+    let ahead = store
+        .append_dcb_events("c", None, None, Some((9, by_tag(tag("k", "1")))), vec![event("d", &[])])
+        .await;
+    assert!(matches!(ahead, Err(Error::MarkerAhead { marker: 9, head: 3 })));
+    assert!(matches!(
+        store
+            .append_dcb_events("x", None, None, None, vec![event("a", &[])])
+            .await,
+        Err(Error::UnknownContext(_))
+    ));
+    assert_eq!(store.next_position("c").await.unwrap(), 3);
+}
+
+async fn concurrent_appends_to_one_context_never_share_a_position(subject: Subject) {
+    let store = subject.store().await;
+    let appends = (0..32).map(|index| {
+        let store = store.clone();
+        tokio::spawn(async move {
+            store
+                .append_dcb_events("c", None, None, None, vec![event(&format!("e{index}"), &[]); 3])
+                .await
+                .unwrap()
+        })
+    });
+    let mut firsts = Vec::new();
+    for append in appends {
+        firsts.push(append.await.unwrap().first_sequence);
+    }
+    firsts.sort_unstable();
+    assert_eq!(firsts, (0..32).map(|index| index * 3).collect::<Vec<_>>());
+    assert_eq!(store.next_position("c").await.unwrap(), 96);
+}
+
+/// Concurrent appends that each require their tag to be unused: whichever transactions they
+/// share or run in side by side, exactly one per tag is accepted, and positions stay
+/// gap-free.
+async fn concurrent_conditional_appends_accept_exactly_one_per_tag(subject: Subject) {
+    let store = subject.store().await;
+    let rounds = 6;
+    for round in 0..rounds {
+        let head = store.next_position("c").await.unwrap();
+        let appends = (0..48).map(|index| {
+            let store = store.clone();
+            // Four tags, twelve appends each.
+            let entity = tag("entity", &format!("{round}-{}", index % 4));
+            tokio::spawn(async move {
+                store
+                    .append_dcb_events(
+                        "c",
+                        None,
+                        None,
+                        Some((head, by_tag(entity.clone()))),
+                        vec![event(&format!("e{index}"), &[entity])],
+                    )
+                    .await
+            })
+        });
+        let mut accepted = Vec::new();
+        for append in appends {
+            match append.await.unwrap() {
+                Ok(appended) => accepted.push(appended.first_sequence),
+                Err(Error::ConditionNotMet) => {}
+                Err(other) => panic!("unexpected {other}"),
+            }
+        }
+        accepted.sort_unstable();
+        assert_eq!(accepted, (head..head + 4).collect::<Vec<_>>(), "round {round}");
+        for index in 0..4 {
+            let entity = tag("entity", &format!("{round}-{index}"));
+            let found = store
+                .read_dcb_events("c", 0, i64::MAX, &by_tag(entity), 100)
+                .await
+                .unwrap();
+            assert_eq!(found.len(), 1, "round {round}, tag {index}");
+        }
+    }
+    assert_eq!(store.next_position("c").await.unwrap(), 4 * rounds);
+}
+
+async fn an_append_made_again_under_its_receipt_is_answered_as_the_first_time(subject: Subject) {
+    let store = subject.store().await;
+    let first = store
+        .append_dcb_events("c", None, Some("id"), None, vec![event("a", &[]), event("b", &[])])
+        .await
+        .unwrap();
+    let again = store
+        .append_dcb_events("c", None, Some("id"), None, vec![event("a", &[]), event("b", &[])])
+        .await
+        .unwrap();
+    assert_eq!(first, again);
+    assert_eq!(store.next_position("c").await.unwrap(), 2);
+    assert_eq!(store.prune_append_receipts(Duration::ZERO).await.unwrap(), 1);
+}
+
+async fn events_are_found_by_name_and_tags_and_read_with_their_tags(subject: Subject) {
+    let store = subject.store().await;
+    store
+        .append_dcb_events(
+            "c",
+            None,
+            None,
+            None,
+            vec![
+                event("a", &[tag("k", "1"), tag("l", "1")]),
+                event("b", &[tag("k", "1")]),
+                event("a", &[tag("k", "2")]),
+                event("c", &[]),
+            ],
+        )
+        .await
+        .unwrap();
+    let positions =
+        |stored: Vec<lamport_persistence::Stored>| stored.iter().map(|event| event.position).collect::<Vec<_>>();
+    let criterion = |names: &[&str], tags: Vec<Tag>| Criterion {
+        names: names.iter().map(|name| (*name).to_owned()).collect(),
+        tags,
+    };
+
+    let all = store.read_dcb_events("c", 0, 4, &[], 10).await.unwrap();
+    assert_eq!(positions(all), [0, 1, 2, 3]);
+    let tagged = store
+        .read_dcb_events("c", 0, 4, &[criterion(&[], vec![tag("k", "1")])], 10)
+        .await
+        .unwrap();
+    assert_eq!(positions(tagged), [0, 1]);
+    let both_tags = criterion(&[], vec![tag("k", "1"), tag("l", "1")]);
+    let named = criterion(&["c"], Vec::new());
+    let united = store
+        .read_dcb_events("c", 0, 4, &[both_tags, named.clone()], 10)
+        .await
+        .unwrap();
+    assert_eq!(positions(united), [0, 3]);
+    let limited = store
+        .read_dcb_events("c", 1, 4, &[criterion(&["a", "b"], Vec::new())], 1)
+        .await
+        .unwrap();
+    assert_eq!(positions(limited), [1]);
+    let named_and_tagged = store
+        .read_dcb_events("c", 0, 4, &[criterion(&["a"], vec![tag("k", "2")])], 10)
+        .await
+        .unwrap();
+    assert_eq!(positions(named_and_tagged), [2]);
+
+    // A read by criteria comes with the tags. A read of every event comes with them where
+    // the engine holds them in the events' rows, and leaves them to a query of their own
+    // where it would have to look them up.
+    let with_tags = store
+        .read_dcb_events_tagged("c", 0, 2, &[criterion(&[], vec![tag("k", "1")])], 10)
+        .await
+        .unwrap();
+    assert_eq!(with_tags[0].tags, Some(vec![tag("k", "1"), tag("l", "1")]));
+    assert_eq!(with_tags[0].body, b"a");
+    let everything = store.read_dcb_events_tagged("c", 0, 2, &[], 10).await.unwrap();
+    let in_rows = matches!(subject.database, Database::Postgres { .. });
+    let tags = in_rows.then(|| vec![tag("k", "1"), tag("l", "1")]);
+    assert_eq!(everything[0].tags, tags);
+    let newest = store.read_dcb_newest("c", 4, 2).await.unwrap();
+    assert_eq!(positions(newest), [3, 2]);
+    let (head, from_head) = store
+        .read_dcb_head_and_events("c", 1, &[criterion(&[], vec![tag("k", "1")])], 10, true)
+        .await
+        .unwrap();
+    assert_eq!((head, positions(from_head)), (4, vec![1]));
+    assert_eq!(
+        store.dcb_tags_of("c", &[1, 0]).await.unwrap(),
+        [(0, tag("k", "1")), (0, tag("l", "1")), (1, tag("k", "1"))]
+    );
+}
+
+async fn events_matching_criteria_are_read_newest_first(subject: Subject) {
+    let store = subject.store().await;
+    store
+        .append_dcb_events(
+            "c",
+            None,
+            None,
+            None,
+            vec![
+                event("a", &[tag("k", "1")]),
+                event("b", &[tag("k", "2")]),
+                event("a", &[tag("k", "1")]),
+                event("c", &[tag("k", "1")]),
+                event("a", &[]),
+            ],
+        )
+        .await
+        .unwrap();
+    let positions =
+        |stored: &[lamport_persistence::Stored]| stored.iter().map(|event| event.position).collect::<Vec<_>>();
+    let tagged = store
+        .read_dcb_events_backward("c", 5, &by_tag(tag("k", "1")), 10, true)
+        .await
+        .unwrap();
+    assert_eq!(positions(&tagged), [3, 2, 0]);
+    assert_eq!(tagged[0].tags, Some(vec![tag("k", "1")]));
+    let below = store
+        .read_dcb_events_backward("c", 3, &by_tag(tag("k", "1")), 1, false)
+        .await
+        .unwrap();
+    assert_eq!(positions(&below), [2]);
+    let named = Criterion {
+        names: vec!["a".to_owned()],
+        tags: Vec::new(),
+    };
+    let united = store
+        .read_dcb_events_backward("c", 5, &[named, by_tag(tag("k", "2")).remove(0)], 3, false)
+        .await
+        .unwrap();
+    assert_eq!(positions(&united), [4, 2, 1]);
+    let everything = store.read_dcb_events_backward("c", 4, &[], 2, true).await.unwrap();
+    assert_eq!(positions(&everything), [3, 2]);
+    assert_eq!(everything[1].tags, Some(vec![tag("k", "1")]));
+}
+
+async fn an_event_holds_each_of_its_tags_once_in_the_order_given(subject: Subject) {
+    let store = subject.store().await;
+    let tags = [tag("k", "1"), tag("l", "1"), tag("k", "1")];
+    store
+        .append_dcb_events("c", None, None, None, vec![event("a", &tags)])
+        .await
+        .unwrap();
+
+    let read = store
+        .read_dcb_events_tagged("c", 0, 1, &by_tag(tag("l", "1")), 10)
+        .await
+        .unwrap();
+    assert_eq!(read[0].tags, Some(vec![tag("k", "1"), tag("l", "1")]));
+    assert_eq!(
+        store.dcb_tags_of("c", &[0]).await.unwrap(),
+        [(0, tag("k", "1")), (0, tag("l", "1"))]
+    );
+    assert_eq!(store.dcb_tags("c", 0).await.unwrap(), [tag("l", "1"), tag("k", "1")]);
+}
+
+async fn tags_are_added_and_removed_and_listed_newest_first(subject: Subject) {
+    let store = subject.store().await;
+    store
+        .append_dcb_events("c", None, None, None, vec![event("a", &[tag("k", "1")])])
+        .await
+        .unwrap();
+    store
+        .add_dcb_tags("c", None, 0, &[tag("m", "1"), tag("k", "1")])
+        .await
+        .unwrap();
+    assert_eq!(store.dcb_tags("c", 0).await.unwrap(), [tag("m", "1"), tag("k", "1")]);
+    store
+        .remove_dcb_tags("c", None, 0, &[tag("k", "1"), tag("x", "x")])
+        .await
+        .unwrap();
+    assert_eq!(store.dcb_tags("c", 0).await.unwrap(), [tag("m", "1")]);
+    store.add_dcb_tags("c", None, 7, &[tag("k", "1")]).await.unwrap_err();
+    assert!(matches!(
+        store.add_dcb_tags("x", None, 0, &[tag("k", "1")]).await,
+        Err(Error::UnknownContext(_))
+    ));
+}
+
+/// Conditions are decided alike whether the node that appends knows the events since their
+/// marker or has to ask: by tag, by name, by both, and by a tag added to a stored event.
+async fn conditions_hold_on_what_was_appended_and_tagged_since(subject: Subject) {
+    let store = subject.store().await;
+    let append = |condition: Option<(i64, Vec<Criterion>)>, name: &'static str, tags: Vec<Tag>| {
+        let store = &store;
+        async move {
+            store
+                .append_dcb_events("c", None, None, condition, vec![event(name, &tags)])
+                .await
+        }
+    };
+    let named = |names: &[&str], tags: Vec<Tag>| {
+        vec![Criterion {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            tags,
+        }]
+    };
+    // 0: a, k=1. 1: b, k=2. The node knows both from here on.
+    append(None, "a", vec![tag("k", "1")]).await.unwrap();
+    append(None, "b", vec![tag("k", "2")]).await.unwrap();
+
+    // 2: met, as k=1 was last written at 0.
+    append(Some((1, by_tag(tag("k", "1")))), "c", vec![tag("k", "3")])
+        .await
+        .unwrap();
+    assert!(matches!(
+        append(Some((1, by_tag(tag("k", "2")))), "c", Vec::new()).await,
+        Err(Error::ConditionNotMet)
+    ));
+    // By name: b was written at 1.
+    assert!(matches!(
+        append(Some((1, named(&["b"], Vec::new()))), "d", Vec::new()).await,
+        Err(Error::ConditionNotMet)
+    ));
+    // 3: met, as b was written, and k=3, but no b with k=3.
+    append(Some((1, named(&["b"], vec![tag("k", "3")]))), "d", Vec::new())
+        .await
+        .unwrap();
+    // A tag added to the event at 2 counts from 2.
+    let by_new_tag = by_tag(tag("x", "1"));
+    store.add_dcb_tags("c", None, 2, &[tag("x", "1")]).await.unwrap();
+    assert!(matches!(
+        append(Some((2, by_new_tag.clone())), "e", Vec::new()).await,
+        Err(Error::ConditionNotMet)
+    ));
+    // 4: met, from after it.
+    append(Some((3, by_new_tag)), "e", Vec::new()).await.unwrap();
+    // A marker before every event, with tags of two events but no one event carrying both.
+    append(
+        Some((0, named(&[], vec![tag("k", "1"), tag("k", "2")]))),
+        "f",
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn the_database_answers_a_ping(subject: Subject) {
+    let store = subject.open().await;
+    store.ping().await.expect("the database answers");
+    assert!(store.ping_replica().await.is_none(), "there is no replica to ping");
+}
+
+async fn the_sequence_at_a_time_is_the_last_event_not_after_it(subject: Subject) {
+    let store = subject.store().await;
+    let at = |timestamp| NewDcbEvent {
+        timestamp,
+        ..event("a", &[])
+    };
+    store
+        .append_dcb_events("c", None, None, None, vec![at(10), at(20), at(30)])
+        .await
+        .unwrap();
+    assert_eq!(store.dcb_sequence_at("c", 5).await.unwrap(), 0);
+    assert_eq!(store.dcb_sequence_at("c", 25).await.unwrap(), 1);
+    assert_eq!(store.dcb_sequence_at("c", 30).await.unwrap(), 3);
+}
+
+async fn snapshots_are_replaced_pruned_and_listed(subject: Subject) {
+    let store = subject.store().await;
+    for sequence in [1, 2, 3] {
+        store
+            .add_dcb_snapshot("c", None, b"a", sequence, false, format!("a{sequence}").as_bytes())
+            .await
+            .unwrap();
+    }
+    store.add_dcb_snapshot("c", None, b"b", 1, false, b"b1").await.unwrap();
+    store.add_dcb_snapshot("c", None, b"a", 3, false, b"a3'").await.unwrap();
+    assert_eq!(store.last_dcb_snapshot("c", b"a").await.unwrap().unwrap().body, b"a3'");
+    let listed: Vec<i64> = store
+        .dcb_snapshots("c", b"a", 2, 4)
+        .await
+        .unwrap()
+        .iter()
+        .map(|snapshot| snapshot.position)
+        .collect();
+    assert_eq!(listed, [3, 2]);
+
+    let all = store.all_dcb_snapshots("c", None, 10).await.unwrap();
+    let keys: Vec<(Vec<u8>, i64)> = all
+        .iter()
+        .map(|(key, snapshot)| (key.clone(), snapshot.position))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (b"b".to_vec(), 1),
+            (b"a".to_vec(), 3),
+            (b"a".to_vec(), 2),
+            (b"a".to_vec(), 1)
+        ]
+    );
+    let after = store.all_dcb_snapshots("c", Some((b"a", 3)), 10).await.unwrap();
+    assert_eq!(after.len(), 2);
+
+    store.add_dcb_snapshot("c", None, b"a", 4, true, b"a4").await.unwrap();
+    assert_eq!(store.dcb_snapshots("c", b"a", 0, 10).await.unwrap().len(), 1);
+    store.delete_dcb_snapshots("c", None, b"b", 2).await.unwrap();
+    assert!(store.last_dcb_snapshot("c", b"b").await.unwrap().is_none());
+}
+
+async fn a_leader_writes_in_its_term_and_is_fenced_out_of_the_next(subject: Subject) {
+    let store = subject.store().await;
+    let mut session = store.leader_session("node", Duration::from_secs(5)).await.unwrap();
+    let groups = ["c".to_owned(), "gone".to_owned()];
+    assert_eq!(session.free(&groups).await.unwrap(), ["c", "gone"]);
+    let epoch = session.try_lead("c", "http://node").await.unwrap().unwrap();
+    assert!(session.leads("c"));
+    assert_eq!(session.try_lead("c", "http://node").await.unwrap(), None);
+    assert_eq!(session.try_lead("gone", "http://node").await.unwrap(), None);
+    assert_eq!(session.free(&groups).await.unwrap(), ["gone"]);
+
+    let mut other = store.leader_session("other", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(other.try_lead("c", "http://other").await.unwrap(), None);
+
+    let leader = store.context_leader("c").await.unwrap().unwrap();
+    assert_eq!((leader.epoch, leader.node.as_deref()), (epoch, Some("node")));
+    store
+        .append_dcb_events("c", Some(epoch), None, None, vec![event("a", &[])])
+        .await
+        .unwrap();
+    store
+        .add_dcb_snapshot("c", Some(epoch), b"k", 0, false, b"s")
+        .await
+        .unwrap();
+
+    session.resign("c").await.unwrap();
+    let vacant = store.context_leader("c").await.unwrap().unwrap();
+    assert!(vacant.epoch > epoch && vacant.node.is_none());
+    assert!(matches!(
+        store
+            .append_dcb_events("c", Some(epoch), None, None, vec![event("b", &[])])
+            .await,
+        Err(Error::NotLeader { .. })
+    ));
+    assert!(matches!(
+        store.add_dcb_snapshot("c", Some(epoch), b"k", 1, false, b"s").await,
+        Err(Error::NotLeader { .. })
+    ));
+
+    let next = other.try_lead("c", "http://other").await.unwrap().unwrap();
+    assert!(next > vacant.epoch);
+    drop(other);
+    assert_eq!(session.free(&groups).await.unwrap(), ["c", "gone"]);
+    session.close().await.unwrap();
+}
+
+async fn changes_are_announced_when_they_are_committed(subject: Subject) {
+    let store = subject.open().await;
+    let mut changes = store.changes().await.unwrap();
+    store.create_context("c").await.unwrap();
+    assert_eq!(next_change(&mut changes).await, Change::Created("c".to_owned()));
+    store
+        .append_dcb_events("c", None, None, None, vec![event("a", &[])])
+        .await
+        .unwrap();
+    assert_eq!(next_change(&mut changes).await, Change::Appended("c".to_owned()));
+    // A refused append changes nothing, and says nothing.
+    let _refused = store
+        .append_dcb_events(
+            "c",
+            None,
+            None,
+            Some((0, Vec::from([Criterion::default()]))),
+            vec![event("b", &[])],
+        )
+        .await;
+    store.delete_context("c").await.unwrap();
+    assert_eq!(next_change(&mut changes).await, Change::Deleted("c".to_owned()));
+}
+
+async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject) {
+    let store = subject.store().await;
+    let definition = StreamDefinition {
+        stream_id: "s".to_owned(),
+        name: "stream".to_owned(),
+        segments: 3,
+        policy: "p".to_owned(),
+        policy_parameters: vec!["x".to_owned()],
+        filter: String::new(),
+    };
+    assert!(store.create_stream("c", &definition, -1).await.unwrap());
+    assert!(!store.create_stream("c", &definition, -1).await.unwrap());
+    let other_policy = StreamDefinition {
+        policy: "q".to_owned(),
+        ..definition.clone()
+    };
+    assert!(matches!(
+        store.create_stream("c", &other_policy, -1).await,
+        Err(Error::StreamConflict { .. })
+    ));
+    assert_eq!(store.stream("c", "s").await.unwrap(), Some(definition));
+
+    store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
+    let alone = store.rebalance_stream("c", "s", "one").await.unwrap().unwrap();
+    assert_eq!(alone.held.len(), 3);
+    store.connect_to_stream("c", "s", "two", "client-2").await.unwrap();
+    let given_up = store.rebalance_stream("c", "s", "one").await.unwrap().unwrap();
+    assert_eq!(
+        given_up.held.iter().map(|claimed| claimed.segment).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    let taken = store.rebalance_stream("c", "s", "two").await.unwrap().unwrap();
+    assert_eq!(
+        taken.held.iter().map(|claimed| claimed.segment).collect::<Vec<_>>(),
+        [2]
+    );
+
+    store.confirm_stream_position("c", "s", "two", 2, 41).await.unwrap();
+    store.report_stream_error("c", "s", "two", 2, "broken").await.unwrap();
+    let (_, statuses) = store.streams("c").await.unwrap().remove(0);
+    assert_eq!(statuses[2].position, 41);
+    assert_eq!(
+        (statuses[2].client_id.as_str(), statuses[2].error.as_str()),
+        ("client-2", "broken")
+    );
+
+    // A reset takes every segment from its owner; they are shared out again in order.
+    store.reset_stream("c", "s", 7).await.unwrap();
+    store.rebalance_stream("c", "s", "one").await.unwrap();
+    let reset = store.rebalance_stream("c", "s", "two").await.unwrap().unwrap();
+    assert_eq!(reset.held[0].segment, 2);
+    assert_eq!(reset.held[0].position, 7);
+    assert_eq!(reset.held[0].replay_until, 41);
+    assert_eq!(reset.held[0].epoch, 1);
+
+    store.update_stream("c", "s", Some(2), Some("renamed")).await.unwrap();
+    let (definition, statuses) = store.streams("c").await.unwrap().remove(0);
+    assert_eq!(
+        (definition.name.as_str(), definition.segments, statuses.len()),
+        ("renamed", 2, 2)
+    );
+
+    store.disconnect_from_stream("c", "s", "two").await.unwrap();
+    assert!(store.rebalance_stream("c", "s", "two").await.unwrap().is_none());
+    store.delete_stream("c", "s").await.unwrap();
+    assert!(store.rebalance_stream("c", "s", "one").await.unwrap().is_none());
+    assert!(matches!(
+        store.update_stream("c", "s", None, None).await,
+        Err(Error::UnknownStream(_))
+    ));
+}
+
+async fn instructions_reach_their_connection_and_answers_come_back(subject: Subject) {
+    let store = subject.store().await;
+    let mut changes = store.changes().await.unwrap();
+    let client = PlatformClient {
+        id: "conn",
+        context: "c",
+        client_id: "client",
+        component: "app",
+        version: "1",
+        node: "node",
+    };
+    store.register_platform_client(&client).await.unwrap();
+    let report = ProcessorReport {
+        processor: "p",
+        token_store: "t",
+        info: b"status",
+    };
+    let refreshed = store.report_processors("conn", &[report]).await.unwrap();
+    assert!(refreshed.registered && !refreshed.instructions_waiting);
+    let instances = store.processor_instances(Some("c")).await.unwrap();
+    assert_eq!(
+        (instances.len(), instances[0].info.as_slice()),
+        (1, b"status".as_slice())
+    );
+
+    let instruction = |id: &str, awaited| NewInstruction {
+        instruction_id: id.to_owned(),
+        stream_id: "conn".to_owned(),
+        body: id.as_bytes().to_vec(),
+        awaited,
+    };
+    store
+        .send_instructions(&[instruction("i", true), instruction("j", false)])
+        .await
+        .unwrap();
+    assert_eq!(next_change(&mut changes).await, Change::Instruction("conn".to_owned()));
+    assert!(store.report_processors("conn", &[]).await.unwrap().instructions_waiting);
+    let taken = store.take_instructions("conn").await.unwrap();
+    assert_eq!(
+        taken
+            .iter()
+            .map(|taken| taken.instruction_id.as_str())
+            .collect::<Vec<_>>(),
+        ["i", "j"]
+    );
+    assert_eq!(store.take_instructions("conn").await.unwrap().len(), 0);
+
+    assert_eq!(
+        store.instruction_outcomes("i").await.unwrap(),
+        [("conn".to_owned(), None)]
+    );
+    let failure = Outcome::Failure {
+        code: "code".to_owned(),
+        message: "message".to_owned(),
+    };
+    store.record_instruction_outcome("i", "conn", &failure).await.unwrap();
+    store
+        .record_instruction_outcome("i", "conn", &Outcome::Success)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_change(&mut changes).await,
+        Change::InstructionResult("i".to_owned())
+    );
+    assert_eq!(
+        store.instruction_outcomes("i").await.unwrap(),
+        [("conn".to_owned(), Some(failure))]
+    );
+    store.forget_instruction("i").await.unwrap();
+    assert_eq!(store.instruction_outcomes("i").await.unwrap().len(), 0);
+
+    store.register_node("node", "localhost", 8124, 9024).await.unwrap();
+    let load = store.client_load("c", "app").await.unwrap();
+    assert_eq!((load.len(), load[0].clients), (1, 1));
+    assert_eq!(store.application_loads("node").await.unwrap()[0].clients, 1);
+    assert_eq!(
+        store.client_of("node", "c", "app").await.unwrap().as_deref(),
+        Some("conn")
+    );
+
+    store
+        .set_balancing_strategy("c", "p", "t", "threadNumber")
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.set_balancing_strategy("x", "p", "t", "threadNumber").await,
+        Err(Error::UnknownContext(_))
+    ));
+    store.send_instructions(&[instruction("k", true)]).await.unwrap();
+    store.remove_platform_client("conn", 0.0).await.unwrap();
+    let due = store.claim_due_balances().await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(store.claim_due_balances().await.unwrap().len(), 0);
+    assert_eq!(store.processor_instances(None).await.unwrap().len(), 0);
+    assert!(!store.report_processors("conn", &[]).await.unwrap().registered);
+    assert_eq!(store.balancing_strategies(None).await.unwrap().len(), 1);
+}
+
+/// Tags are read by the sequences of their events, whether those lie close together, as a
+/// stream reads them, or far apart, as an aggregate's do.
+async fn the_tags_of_events_far_apart_and_close_together_are_read(subject: Subject) {
+    let store = subject.store().await;
+    let events = (0..60)
+        .map(|index| match index {
+            0 | 30 | 59 => event("tagged", &[tag("k", &index.to_string()), tag("aggregate", "a")]),
+            _ => event("plain", &[]),
+        })
+        .collect();
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+
+    assert_eq!(
+        store.dcb_tags_of("c", &[59, 0]).await.unwrap(),
+        [
+            (0, tag("k", "0")),
+            (0, tag("aggregate", "a")),
+            (59, tag("k", "59")),
+            (59, tag("aggregate", "a"))
+        ]
+    );
+    assert_eq!(
+        store.dcb_tags_of("c", &[29, 30, 31]).await.unwrap(),
+        [(30, tag("k", "30")), (30, tag("aggregate", "a"))]
+    );
+    let aggregate = [Criterion {
+        names: Vec::new(),
+        tags: vec![tag("aggregate", "a")],
+    }];
+    let read = store.read_dcb_events_tagged("c", 0, 60, &aggregate, 10).await.unwrap();
+    assert_eq!(read.iter().map(|event| event.position).collect::<Vec<_>>(), [0, 30, 59]);
+    assert_eq!(read[1].tags, Some(vec![tag("k", "30"), tag("aggregate", "a")]));
+    assert_eq!(read[1].body, b"tagged");
+}
+
+/// With appends confirmed before they are flushed, the store works as it does otherwise.
+async fn a_store_that_does_not_wait_for_the_disk_stores_and_reads_as_ever(subject: Subject) {
+    let store = subject.open().await.with_durability(Durability::Deferred);
+    assert!(store.create_context("c").await.unwrap());
+    for round in 0..3 {
+        let appended = store
+            .append_dcb_events("c", None, None, None, vec![event("a", &[tag("k", "v")])])
+            .await
+            .unwrap();
+        assert_eq!(appended.first_sequence, round);
+    }
+    assert_eq!(store.next_position("c").await.unwrap(), 3);
+    assert_eq!(store.dcb_tags("c", 2).await.unwrap(), [tag("k", "v")]);
+}
+
+async fn events_matching_either_of_two_tag_pairs_are_read_page_by_page(subject: Subject) {
+    let store = subject.store().await;
+    let (first, second) = ([tag("a", "1"), tag("b", "1")], [tag("c", "1"), tag("d", "1")]);
+    let events: Vec<NewDcbEvent> = (0..200)
+        .map(|index| event("e", if index % 2 == 0 { &first } else { &second }))
+        .collect();
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    let criteria = [
+        Criterion {
+            names: Vec::new(),
+            tags: first.to_vec(),
+        },
+        Criterion {
+            names: Vec::new(),
+            tags: second.to_vec(),
+        },
+    ];
+    let mut read = Vec::new();
+    let mut from = 0;
+    loop {
+        let page = store.read_dcb_events("c", from, 200, &criteria, 32).await.unwrap();
+        let Some(last) = page.last() else { break };
+        from = last.position + 1;
+        read.extend(page.iter().map(|event| event.position));
+    }
+    assert_eq!(read, (0..200).collect::<Vec<_>>());
+}
+/// Every read that streams following the head make, of the events of `c` up to `end` and a
+/// little past it, written out to be compared.
+async fn every_read(store: &Store, end: i64) -> Vec<String> {
+    let criteria = [
+        Vec::new(),
+        by_tag(tag("k", "1")),
+        vec![Criterion {
+            names: vec!["a".to_owned(), "c".to_owned()],
+            tags: Vec::new(),
+        }],
+        vec![
+            Criterion {
+                names: vec!["b".to_owned()],
+                tags: vec![tag("k", "1"), tag("x", "1")],
+            },
+            Criterion {
+                names: Vec::new(),
+                tags: vec![tag("j", "1")],
+            },
+        ],
+        vec![Criterion::default(), by_tag(tag("k", "2")).remove(0)],
+    ];
+    let mut reads = Vec::new();
+    for from in 0..=end + 1 {
+        for criteria in &criteria {
+            for limit in [1, 2, 100] {
+                for before in [from, end - 1, end, i64::MAX] {
+                    let plain = store.read_dcb_events("c", from, before, criteria, limit).await;
+                    let tagged = store.read_dcb_events_tagged("c", from, before, criteria, limit).await;
+                    reads.push(format!("{from} {before} {criteria:?} {limit}: {plain:?} {tagged:?}"));
+                }
+                for tags in [false, true] {
+                    let read = store.read_dcb_head_and_events("c", from, criteria, limit, tags).await;
+                    reads.push(format!("{from} head {criteria:?} {limit} {tags}: {read:?}"));
+                    let newest = store.read_dcb_events_backward("c", from, criteria, limit, tags).await;
+                    reads.push(format!("{from} newest {criteria:?} {limit} {tags}: {newest:?}"));
+                }
+            }
+        }
+        let sequences: Vec<i64> = (from..=end).collect();
+        reads.push(format!("{from} tags: {:?}", store.dcb_tags_of("c", &sequences).await));
+    }
+    reads
+}
+
+/// Reads `every_read` from the memory of `store`, which must hold `held` of the events of
+/// `c`, and again from the database once the subscription that lets it hold them is closed,
+/// and tells whether they are the same.
+async fn reads_from_memory_and_database(store: &Store, changes: Changes, held: std::ops::Range<i64>, end: i64) {
+    assert_eq!(store.in_memory("c"), Some(held));
+    let from_memory = every_read(store, end).await;
+    drop(changes);
+    assert_eq!(store.in_memory("c"), None);
+    let from_database = every_read(store, end).await;
+    for (memory, database) in from_memory.iter().zip(&from_database) {
+        assert_eq!(memory, database);
+    }
+    assert_eq!(from_memory.len(), from_database.len());
+}
+
+async fn the_events_appended_last_are_read_from_memory_as_from_the_database(subject: Subject) {
+    let store = subject.store().await;
+    let changes = store.changes().await.unwrap();
+    // Before anything is appended, the ring starts at the first append.
+    store
+        .append_dcb_events(
+            "c",
+            None,
+            None,
+            None,
+            vec![
+                event("a", &[tag("k", "1"), tag("k", "1"), tag("j", "1")]),
+                event("b", &[tag("k", "1"), tag("x", "1")]),
+            ],
+        )
+        .await
+        .unwrap();
+    // Appends that arrive together share a transaction, a refused one among them.
+    let (first, refused, last) = tokio::join!(
+        store.append_dcb_events("c", None, None, None, vec![event("c", &[tag("k", "2")])]),
+        store.append_dcb_events("c", None, None, Some((0, by_tag(tag("j", "1")))), vec![event("x", &[])]),
+        store.append_dcb_events(
+            "c",
+            None,
+            None,
+            None,
+            vec![event("a", &[]), event("b", &[tag("k", "1")])]
+        ),
+    );
+    first.unwrap();
+    last.unwrap();
+    assert!(matches!(refused, Err(Error::ConditionNotMet)));
+    // Made again under its receipt, an append is answered from the receipt, not stored.
+    store
+        .append_dcb_events("c", None, Some("r"), None, vec![event("c", &[tag("j", "1")])])
+        .await
+        .unwrap();
+    store
+        .append_dcb_events("c", None, Some("r"), None, vec![event("c", &[tag("j", "1")])])
+        .await
+        .unwrap();
+    reads_from_memory_and_database(&store, changes, 0..6, 6).await;
+
+    // A tag changed on a stored event: memory forgets it and what lies before it.
+    let changes = store.changes().await.unwrap();
+    store
+        .append_dcb_events(
+            "c",
+            None,
+            None,
+            None,
+            vec![
+                event("a", &[tag("k", "1")]),
+                event("b", &[tag("j", "1")]),
+                event("c", &[]),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.in_memory("c"), Some(6..9));
+    store
+        .add_dcb_tags("c", None, 6, &[tag("x", "1"), tag("k", "2")])
+        .await
+        .unwrap();
+    assert_eq!(store.in_memory("c"), Some(7..9));
+    store.remove_dcb_tags("c", None, 7, &[tag("j", "1")]).await.unwrap();
+    store
+        .append_dcb_events("c", None, None, None, vec![event("b", &[tag("k", "1"), tag("x", "1")])])
+        .await
+        .unwrap();
+    reads_from_memory_and_database(&store, changes, 8..10, 10).await;
+
+    // A new term starts memory again, from the term's first append.
+    let mut changes = store.changes().await.unwrap();
+    store
+        .append_dcb_events("c", None, None, None, vec![event("a", &[tag("k", "1")])])
+        .await
+        .unwrap();
+    assert_eq!(store.in_memory("c"), Some(10..11));
+    let mut session = store.leader_session("node", Duration::from_secs(5)).await.unwrap();
+    let epoch = session.try_lead("c", "http://node").await.unwrap().unwrap();
+    loop {
+        if let Change::Leader(_) = next_change(&mut changes).await {
+            break;
+        }
+    }
+    assert_eq!(store.in_memory("c"), None);
+    store
+        .append_dcb_events("c", Some(epoch), None, None, vec![event("c", &[tag("j", "1")])])
+        .await
+        .unwrap();
+    store
+        .append_dcb_events("c", Some(epoch), None, None, vec![event("b", &[tag("k", "1")])])
+        .await
+        .unwrap();
+    reads_from_memory_and_database(&store, changes, 11..13, 13).await;
+    session.close().await.unwrap();
+}
+
+/// Reads the events of `c` that carry `tag` from `from`, at most `limit` of them, without
+/// their tags, as a source does: the head, and each event's position and body.
+async fn sourced(store: &Store, tag: Tag, from: i64, limit: i64) -> (i64, Vec<(i64, String)>) {
+    let (head, events) = store
+        .read_dcb_head_and_events("c", from, &by_tag(tag), limit, false)
+        .await
+        .unwrap();
+    let events = events
+        .into_iter()
+        .map(|stored| {
+            assert_eq!(stored.tags, None);
+            (stored.position, String::from_utf8(stored.body).unwrap())
+        })
+        .collect();
+    (head, events)
+}
+
+fn bodies(events: &[(i64, &str)]) -> Vec<(i64, String)> {
+    events
+        .iter()
+        .map(|(position, body)| (*position, (*body).to_owned()))
+        .collect()
+}
+
+/// Reads the same tagged events of `c` again and again while events are appended and tags
+/// are added and removed in between, and checks each read against what the database holds.
+async fn read_again_while_the_context_changes(store: &Store) {
+    let k = || tag("k", "1");
+    let events = vec![event("a", &[k()]), event("b", &[tag("k", "2")]), event("c", &[k()])];
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    assert_eq!(sourced(store, k(), 0, 10).await, (3, bodies(&[(0, "a"), (2, "c")])));
+    assert_eq!(sourced(store, k(), 0, 10).await, (3, bodies(&[(0, "a"), (2, "c")])));
+
+    let events = vec![event("d", &[k()]), event("e", &[tag("k", "2")])];
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    let with_d = bodies(&[(0, "a"), (2, "c"), (3, "d")]);
+    assert_eq!(sourced(store, k(), 0, 10).await, (5, with_d));
+
+    // An event read before under other criteria is given the tag, and one loses it.
+    store.add_dcb_tags("c", None, 1, &[k()]).await.unwrap();
+    let with_b = bodies(&[(0, "a"), (1, "b"), (2, "c"), (3, "d")]);
+    assert_eq!(sourced(store, k(), 0, 10).await, (5, with_b));
+    store.remove_dcb_tags("c", None, 2, &[k()]).await.unwrap();
+    let without_c = bodies(&[(0, "a"), (1, "b"), (3, "d")]);
+    assert_eq!(sourced(store, k(), 0, 10).await, (5, without_c.clone()));
+
+    // From a later position, and cut off by the limit.
+    assert_eq!(sourced(store, k(), 2, 10).await, (5, bodies(&[(3, "d")])));
+    assert_eq!(sourced(store, k(), 0, 2).await, (5, bodies(&[(0, "a"), (1, "b")])));
+    assert_eq!(sourced(store, k(), 0, 10).await, (5, without_c));
+}
+
+/// A read of tagged events returns what the database holds at that moment, however often
+/// the same criteria were read before and whatever was appended and tagged since. On
+/// PostgreSQL the bodies read before come from the node's memory.
+async fn tagged_events_read_again_are_those_the_database_holds_now(subject: Subject) {
+    let store = subject.store().await;
+    read_again_while_the_context_changes(&store).await;
+
+    let usage = store.event_cache_usage();
+    if matches!(subject.database, Database::Postgres { .. }) {
+        // Three bodies came with a first read of theirs, one was read by its position when
+        // its event was given the tag, and every other body was in memory.
+        assert_eq!((usage.held, usage.read, usage.missed), (16, 3, 1));
+        assert!(usage.bytes > 0);
+    } else {
+        assert_eq!(usage, EventCacheUsage::default());
+    }
+}
+
+/// A context made anew under the name of a deleted one is read without anything the node
+/// kept of the old one.
+async fn a_context_made_anew_is_read_without_what_was_kept_of_the_old_one(subject: Subject) {
+    let store = subject.store().await;
+    let k = || tag("k", "1");
+    let events = vec![event("a", &[k()]), event("b", &[k()])];
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    assert_eq!(sourced(&store, k(), 0, 10).await, (2, bodies(&[(0, "a"), (1, "b")])));
+
+    assert!(store.delete_context("c").await.unwrap());
+    assert!(matches!(
+        store.read_dcb_head_and_events("c", 0, &by_tag(k()), 10, false).await,
+        Err(Error::UnknownContext(_))
+    ));
+    assert!(store.create_context("c").await.unwrap());
+    assert_eq!(sourced(&store, k(), 0, 10).await, (0, Vec::new()));
+    store
+        .append_dcb_events("c", None, None, None, vec![event("x", &[k()])])
+        .await
+        .unwrap();
+    assert_eq!(sourced(&store, k(), 0, 10).await, (1, bodies(&[(0, "x")])));
+    assert_eq!(sourced(&store, k(), 0, 10).await, (1, bodies(&[(0, "x")])));
+}
+
+on_every_engine!(
+    events_matching_criteria_are_read_newest_first,
+    the_database_answers_a_ping,
+    contexts_are_created_once_and_deleted_with_what_they_hold,
+    a_deleted_context_is_gone_at_once_and_what_it_stored_is_reclaimed_after,
+    concurrent_conditional_appends_accept_exactly_one_per_tag,
+    appends_get_gap_free_positions_and_keep_their_conditions,
+    concurrent_appends_to_one_context_never_share_a_position,
+    an_append_made_again_under_its_receipt_is_answered_as_the_first_time,
+    events_are_found_by_name_and_tags_and_read_with_their_tags,
+    an_event_holds_each_of_its_tags_once_in_the_order_given,
+    tags_are_added_and_removed_and_listed_newest_first,
+    the_sequence_at_a_time_is_the_last_event_not_after_it,
+    snapshots_are_replaced_pruned_and_listed,
+    a_leader_writes_in_its_term_and_is_fenced_out_of_the_next,
+    changes_are_announced_when_they_are_committed,
+    the_segments_of_a_stream_are_shared_by_its_connections,
+    instructions_reach_their_connection_and_answers_come_back,
+    the_tags_of_events_far_apart_and_close_together_are_read,
+    a_store_that_does_not_wait_for_the_disk_stores_and_reads_as_ever,
+    events_matching_either_of_two_tag_pairs_are_read_page_by_page,
+    conditions_hold_on_what_was_appended_and_tagged_since,
+    the_events_appended_last_are_read_from_memory_as_from_the_database,
+    tagged_events_read_again_are_those_the_database_holds_now,
+    a_context_made_anew_is_read_without_what_was_kept_of_the_old_one,
+);
+
+// ---- What only Turso does ----------------------------------------------------------------
+
+#[tokio::test]
+async fn turso_a_database_in_a_file_outlives_its_store() {
+    let path = std::env::temp_dir().join(format!("lamport-embedded-{}.db", std::process::id()));
+    let _ignored = std::fs::remove_file(&path);
+    {
+        let store = Store::embedded(Some(&path)).await.unwrap();
+        store.create_context("c").await.unwrap();
+        store
+            .append_dcb_events("c", None, None, None, vec![event("a", &[tag("k", "v")])])
+            .await
+            .unwrap();
+    };
+    let store = Store::embedded(Some(&path)).await.unwrap();
+    assert_eq!(store.next_position("c").await.unwrap(), 1);
+    // The file is this store's while it is open: a second one would be a second node.
+    Store::embedded(Some(&path)).await.unwrap_err();
+    let by_tag = Criterion {
+        names: Vec::new(),
+        tags: vec![tag("k", "v")],
+    };
+    let read = store.read_dcb_events_tagged("c", 0, 1, &[by_tag], 1).await.unwrap();
+    assert_eq!(read[0].tags, Some(vec![tag("k", "v")]));
+    drop(store);
+    for suffix in ["", "-wal", "-shm", ".lock"] {
+        let _ignored = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+// ---- What only PostgreSQL does -----------------------------------------------------------
+
+/// The data is the database's, not the store's: another store on the same database finds it.
+#[tokio::test]
+async fn postgres_a_database_outlives_its_store() {
+    let subject = Subject::postgres().await;
+    let first = subject.store().await;
+    first
+        .append_dcb_events("c", None, None, None, vec![event("a", &[tag("k", "v")])])
+        .await
+        .unwrap();
+    drop(first);
+    let store = subject.open().await;
+    assert_eq!(store.next_position("c").await.unwrap(), 1);
+    assert_eq!(store.dcb_tags("c", 0).await.unwrap(), [tag("k", "v")]);
+}
+
+/// Counts the rows of the context with identifier `id` in each of the tables that grow with
+/// a context, and whether its row is still there.
+async fn rows_of(subject: &Subject, id: i64) -> (i64, i64, i64, bool) {
+    let Database::Postgres { url, .. } = &subject.database else {
+        unreachable!("a PostgreSQL subject")
+    };
+    let pool = sqlx::PgPool::connect(url).await.unwrap();
+    let count = |table: &str| format!("SELECT COUNT(*) FROM {table} WHERE context_id = $1");
+    let mut counts = Vec::new();
+    for table in ["dcb_events", "dcb_tags", "dcb_snapshots"] {
+        counts.push(
+            sqlx::query_scalar::<_, i64>(&count(table))
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        );
+    }
+    let exists = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM contexts WHERE id = $1)")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    (counts[0], counts[1], counts[2], exists)
+}
+
+/// Deleting a context removes nothing it stored; reclaiming removes it a bounded batch at a
+/// time, and the context's row last.
+#[tokio::test]
+async fn postgres_what_a_deleted_context_stored_is_removed_in_batches() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    let events = (0..7).map(|index| event("a", &[tag("k", &index.to_string())]));
+    store
+        .append_dcb_events("c", None, None, None, events.collect())
+        .await
+        .unwrap();
+    store.add_dcb_snapshot("c", None, b"key", 0, false, b"s").await.unwrap();
+    // The first context a database holds is the first identifier.
+    assert_eq!(rows_of(&subject, 1).await, (7, 7, 1, true));
+
+    assert!(store.delete_context("c").await.unwrap());
+    assert_eq!(rows_of(&subject, 1).await, (7, 7, 1, true));
+
+    let steps = reclaim_all(&store, 3).await;
+    // Seven tags and seven events three at a time, one snapshot, and then the context.
+    let rows: Vec<u64> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Reclaimed::Rows(rows) => Some(*rows),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows, [3, 3, 1, 3, 3, 1, 1]);
+    assert_eq!(steps.last(), Some(&Reclaimed::Context));
+    assert_eq!(rows_of(&subject, 1).await, (0, 0, 0, false));
+}
+
+/// The leader session connects where the database says, which may be elsewhere than the
+/// rest of the store: here nowhere, so that the store works and the session does not.
+#[tokio::test]
+async fn postgres_a_leader_session_connects_to_its_own_url() {
+    let subject = Subject::postgres().await;
+    let Database::Postgres { url, .. } = &subject.database else {
+        unreachable!("a PostgreSQL subject")
+    };
+    let elsewhere = Database::Postgres {
+        url: url.clone(),
+        replica_url: None,
+        session_url: Some("postgres://postgres:postgres@127.0.0.1:1/postgres".to_owned()),
+        connections: None,
+        event_cache: None,
+    };
+    let store = Store::open(&elsewhere).await.unwrap();
+    assert!(store.create_context("c").await.unwrap());
+    store.leader_session("node", Duration::from_secs(1)).await.unwrap_err();
+
+    let not_a_url = Database::Postgres {
+        url: url.clone(),
+        replica_url: None,
+        session_url: Some("not a url".to_owned()),
+        connections: None,
+        event_cache: None,
+    };
+    Store::open(&not_a_url).await.unwrap_err();
+}
+
+/// What a node holds in memory of the events it appended last is no longer read past its end
+/// once it hears that another node appended beyond it, and it reads that node's events from
+/// the database; a read inside it still comes from memory.
+#[tokio::test]
+async fn postgres_a_node_that_hears_of_another_nodes_append_reads_it_from_the_database() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    let other = subject.open().await;
+    let mut changes = store.changes().await.unwrap();
+    store
+        .append_dcb_events("c", None, None, None, vec![event("a", &[]), event("b", &[])])
+        .await
+        .unwrap();
+    // Until this node hears of it, the other node's append is not there for it to read, as
+    // it was not when it last looked.
+    other
+        .append_dcb_events("c", None, None, None, vec![event("c", &[])])
+        .await
+        .unwrap();
+    assert_eq!(store.in_memory("c"), Some(0..2));
+    loop {
+        // This node's own appends are announced too; they change nothing.
+        assert_eq!(store.in_memory("c"), Some(0..2));
+        assert_eq!(next_change(&mut changes).await, Change::Appended("c".to_owned()));
+        if store.in_memory("c").is_none() {
+            break;
+        }
+    }
+    let read = store.read_dcb_events_tagged("c", 2, i64::MAX, &[], 10).await.unwrap();
+    assert_eq!(read.iter().map(|stored| stored.position).collect::<Vec<_>>(), [2]);
+    assert_eq!(
+        store.read_dcb_head_and_events("c", 0, &[], 10, false).await.unwrap().0,
+        3
+    );
+    // This node's next append starts memory again where it is.
+    store
+        .append_dcb_events("c", None, None, None, vec![event("d", &[])])
+        .await
+        .unwrap();
+    assert_eq!(store.in_memory("c"), Some(3..4));
+}
+
+/// Opens a store on the PostgreSQL database of `subject` that keeps up to `event_cache`
+/// bytes of the bodies it reads.
+async fn store_keeping(subject: &Subject, event_cache: usize) -> Store {
+    let Database::Postgres { url, .. } = &subject.database else {
+        unreachable!("a PostgreSQL subject")
+    };
+    let store = Store::open(&Database::Postgres {
+        url: url.clone(),
+        replica_url: None,
+        session_url: None,
+        connections: None,
+        event_cache: Some(event_cache),
+    })
+    .await
+    .unwrap();
+    assert!(store.create_context("c").await.unwrap());
+    store
+}
+
+/// With the memory for bodies set to nothing, every read gets its bodies from the database.
+#[tokio::test]
+async fn postgres_a_node_told_to_keep_no_bodies_reads_them_all_from_the_database() {
+    let subject = Subject::postgres().await;
+    let store = store_keeping(&subject, 0).await;
+    read_again_while_the_context_changes(&store).await;
+    assert_eq!(store.event_cache_usage(), EventCacheUsage::default());
+}
+
+/// With memory for a history of two events and no more, reads return what they return with
+/// plenty: a history is kept whole or forgotten whole.
+#[tokio::test]
+async fn postgres_reads_are_the_same_with_too_little_memory_for_what_they_return() {
+    let subject = Subject::postgres().await;
+    // The memory is divided over sixteen parts; each holds one history of two short bodies.
+    let budget = 16 * 250;
+    let store = store_keeping(&subject, budget).await;
+    read_again_while_the_context_changes(&store).await;
+
+    let usage = store.event_cache_usage();
+    assert!(usage.held > 0, "the history of two events was read from memory");
+    assert!(usage.held < 16, "the longer histories were not");
+    assert_eq!(
+        usage.missed, 0,
+        "a history that is not kept is read whole, in one statement"
+    );
+    assert!(usage.bytes <= u64::try_from(budget).unwrap());
+}
+
+/// What another node appends, tags, and untags shows in the next read here, also of
+/// criteria this node read before and holds the bodies of.
+#[tokio::test]
+async fn postgres_a_read_shows_what_another_node_appended_and_tagged_since() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    let other = subject.open().await;
+    let k = || tag("k", "1");
+    let events = vec![event("a", &[k()]), event("b", &[]), event("c", &[k()])];
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    assert_eq!(sourced(&store, k(), 0, 10).await, (3, bodies(&[(0, "a"), (2, "c")])));
+
+    other
+        .append_dcb_events("c", None, None, None, vec![event("d", &[k()])])
+        .await
+        .unwrap();
+    other.add_dcb_tags("c", None, 1, &[k()]).await.unwrap();
+    other.remove_dcb_tags("c", None, 0, &[k()]).await.unwrap();
+    assert_eq!(
+        sourced(&store, k(), 0, 10).await,
+        (4, bodies(&[(1, "b"), (2, "c"), (3, "d")]))
+    );
+}
+
+/// How many events [`rows_read_under_a_plan_made_on_empty_tables`] stores.
+const MANY: i64 = 20_000;
+
+/// How many of the [`MANY`] events carry the tag, and the name, that its reads ask for.
+const MATCHES: i64 = 50;
+
+/// A way of reading events by criteria.
+#[derive(Debug, Clone, Copy)]
+enum Reading {
+    WithHead,
+    Range,
+    Backward,
+}
+
+/// Reads the events that match `criteria` on a connection that first did so often enough,
+/// while the tables were empty, to have kept its plan, and returns how many rows of events
+/// and tags the database read for it.
+///
+/// Uses a database of its own, `name`, on the server at `server`, whose statistics of the
+/// tables are never refreshed: refreshing them has PostgreSQL plan the statement anew.
+async fn rows_read_under_a_plan_made_on_empty_tables(
+    server: &str,
+    name: &str,
+    reading: Reading,
+    criteria: &[Criterion],
+    event_cache: Option<usize>,
+) -> i64 {
+    let admin = sqlx::PgPool::connect(&format!("{server}/postgres")).await.unwrap();
+    sqlx::raw_sql(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let url = format!("{server}/{name}");
+    let store = Store::open(&Database::Postgres {
+        url: url.clone(),
+        replica_url: None,
+        session_url: None,
+        // One, so that every read finds the plans of those before it.
+        connections: Some(1),
+        event_cache,
+    })
+    .await
+    .unwrap();
+    assert!(store.create_context("c").await.unwrap());
+    let database = sqlx::PgPool::connect(&url).await.unwrap();
+    for table in ["dcb_events", "dcb_tags"] {
+        sqlx::raw_sql(&format!("ALTER TABLE {table} SET (autovacuum_enabled = off)"))
+            .execute(&database)
+            .await
+            .unwrap();
+    }
+    let read = async || match reading {
+        Reading::WithHead => {
+            store
+                .read_dcb_head_and_events("c", 0, criteria, 100, false)
+                .await
+                .unwrap()
+                .1
+        }
+        Reading::Range => store.read_dcb_events("c", 0, MANY, criteria, 100).await.unwrap(),
+        Reading::Backward => store
+            .read_dcb_events_backward("c", MANY, criteria, 100, false)
+            .await
+            .unwrap(),
+    };
+
+    // PostgreSQL plans a statement for the values at hand five times before it may keep one
+    // plan for all.
+    for _ in 0..8 {
+        assert_eq!(read().await, []);
+    }
+    let every = MANY / MATCHES;
+    sqlx::raw_sql(&format!(
+        "INSERT INTO dcb_events (context_id, sequence, timestamp, name, body) \
+         SELECT 1, g, g, CASE g % {every} WHEN 7 THEN 'wanted' ELSE 'other' END, 'body' \
+         FROM generate_series(0, {MANY} - 1) g; \
+         INSERT INTO dcb_tags (context_id, sequence, key, value) \
+         SELECT 1, g, 'entity', convert_to((g % {every})::text, 'UTF8') FROM generate_series(0, {MANY} - 1) g; \
+         INSERT INTO dcb_tags (context_id, sequence, key, value) \
+         SELECT 1, g, 'kind', 'all' FROM generate_series(0, {MANY} - 1) g; \
+         UPDATE contexts SET next_token = {MANY} WHERE id = 1"
+    ))
+    .execute(&database)
+    .await
+    .unwrap();
+    assert_eq!(i64::try_from(read().await.len()).unwrap(), MATCHES);
+
+    // A connection reports what it read when it closes, at the latest.
+    drop(store);
+    for _ in 0..100 {
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT SUM(COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0))::bigint \
+             FROM pg_stat_user_tables WHERE relname IN ('dcb_events', 'dcb_tags')",
+        )
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        if rows >= MATCHES {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the connection never reported what it read");
+}
+
+/// A read by criteria looks up the events it returns by their keys, and never reads the
+/// context once per match, also when PostgreSQL made the plan it keeps for the statement while
+/// the tables were still empty, when reading all of a context looked as cheap.
+#[tokio::test]
+async fn postgres_reads_by_criteria_look_events_up_by_key_however_empty_the_tables_were() {
+    let subject = Subject::postgres().await;
+    let Database::Postgres { url, .. } = &subject.database else {
+        unreachable!("a PostgreSQL subject")
+    };
+    let server = url.strip_suffix("/postgres").unwrap();
+    let criterion = |names: &[&str], tags: &[Tag]| Criterion {
+        names: names.iter().map(|&name| name.to_owned()).collect(),
+        tags: tags.to_vec(),
+    };
+    let (entity, kind) = (tag("entity", "7"), tag("kind", "all"));
+    let one_tag = vec![criterion(&[], std::slice::from_ref(&entity))];
+    let shapes = [
+        ("with_head", Reading::WithHead, one_tag.clone()),
+        ("in_a_range", Reading::Range, one_tag.clone()),
+        ("backward", Reading::Backward, one_tag.clone()),
+        (
+            "two_tags",
+            Reading::WithHead,
+            vec![criterion(&[], &[entity.clone(), kind])],
+        ),
+        (
+            "tag_and_name",
+            Reading::WithHead,
+            vec![criterion(&["wanted"], &[entity])],
+        ),
+        ("name", Reading::WithHead, vec![criterion(&["wanted"], &[])]),
+        (
+            "two_criteria",
+            Reading::WithHead,
+            vec![one_tag[0].clone(), criterion(&["wanted"], &[])],
+        ),
+    ];
+    // A read with the head is another statement while the node keeps the bodies it read,
+    // so those shapes are read both ways.
+    let uncached = shapes
+        .iter()
+        .filter(|(_, reading, _)| matches!(reading, Reading::WithHead))
+        .map(|(name, reading, criteria)| (format!("{name}_uncached"), *reading, criteria.clone(), Some(0)));
+    let shapes: Vec<_> = shapes
+        .iter()
+        .map(|(name, reading, criteria)| ((*name).to_owned(), *reading, criteria.clone(), None))
+        .chain(uncached)
+        .collect();
+    let mut scans = Vec::new();
+    for (name, reading, criteria, event_cache) in shapes {
+        let rows = rows_read_under_a_plan_made_on_empty_tables(server, &name, reading, &criteria, event_cache).await;
+        // Each match is looked up a few times at most: in the tags, by name, and as an event.
+        // The matches of names alone may be found by walking the context, but only once.
+        let walked = if criteria.iter().any(|one| one.tags.is_empty()) {
+            MANY
+        } else {
+            0
+        };
+        if rows > walked + MATCHES * 5 {
+            scans.push((name, rows));
+        }
+    }
+    assert!(
+        scans.is_empty(),
+        "read far more rows than the {MATCHES} that match: {scans:?}"
+    );
+}

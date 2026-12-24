@@ -1,0 +1,607 @@
+//! Persistent streams: event streams whose progress the server keeps per segment.
+//!
+//! A stream divides events over a fixed number of segments, by a key its sequencing policy
+//! derives from each event, so that events sharing a key stay in order. The connections to
+//! a stream, on whichever node, share its segments; each connection is sent the events of
+//! the segments it holds and confirms how far it has processed them.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::proto::compat::OTHER_ERROR_CODE;
+use crate::proto::grpc::event::{Event, EventWithToken};
+use crate::proto::grpc::meta_data_value::Data as MetaData;
+use crate::proto::grpc::streams::persistent_stream_service_server::PersistentStreamService;
+use crate::proto::grpc::streams::reset_stream_configuration::Type as ResetTo;
+use crate::proto::grpc::streams::stream_request::Request as Inbound;
+use crate::proto::grpc::streams::stream_signal::Type as Signal;
+use crate::proto::grpc::streams::{
+    CreateResult, CreateStreamRequest, CreateStreamResponse, DeleteStreamRequest, InitializationProperties,
+    ListStreamsRequest, OpenSegment, PersistentStreamEvent, ResetStreamRequest, SegmentPosition, SequencingPolicy,
+    StreamRequest, StreamSignal, StreamStatus, UpdateStreamRequest,
+};
+use lamport_eventstore::EventStore;
+use lamport_persistence::{Claimed, Error, StreamDefinition};
+use tokio::sync::mpsc;
+use tonic::{Request, Response, Status, Streaming};
+use uuid::Uuid;
+
+use crate::aggregate::Numbering;
+use crate::events::load;
+use crate::expression::{DELIVERED_EVENT, Delivered, Expression};
+use crate::metrics::{Delivery, Open, delivered};
+use crate::{READ_BATCH, ReplyStream, coded, context_of, reply_all, reply_channel, status};
+
+/// Initial position that means "start after the newest event".
+const HEAD_POSITION: i64 = -99;
+
+/// Position a client confirms to say it has finished with a segment the server closed.
+const SEGMENT_DONE_MARKER: i64 = -45;
+
+/// How often a connection refreshes itself and rechecks its share of the segments.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Sequencing policies, by the names clients use for them.
+const POLICIES: [&str; 5] = [
+    "SequentialPerAggregatePolicy",
+    "FullConcurrencyPolicy",
+    "PropertySequencingPolicy",
+    "MetaDataSequencingPolicy",
+    "SequentialPolicy",
+];
+
+/// Serves persistent streams.
+#[derive(Debug)]
+pub(crate) struct Streams {
+    store: Arc<EventStore>,
+    /// Name of this node, which labels the metrics it records.
+    node: String,
+}
+
+impl Streams {
+    pub(crate) fn new(store: Arc<EventStore>, node: String) -> Self {
+        Self { store, node }
+    }
+}
+
+fn cancelled(message: impl Into<String>) -> Status {
+    coded(Status::cancelled(message), OTHER_ERROR_CODE)
+}
+
+/// Maps a storage error to a status, giving stream errors the wording clients expect.
+fn stream_status(context: &str, stream_id: &str, error: Error) -> Status {
+    match error {
+        Error::UnknownStream(key) => cancelled(format!("no persistent stream {key}")),
+        Error::StreamConflict { expected_policy } => cancelled(format!(
+            "the persistent stream {context}/{stream_id} has the sequencing policy {expected_policy}; \
+             open it with that policy"
+        )),
+        other => status(other),
+    }
+}
+
+/// Creates the stream described by `properties` unless it exists. Returns whether it was created.
+async fn create(
+    store: &EventStore,
+    context: &str,
+    stream_id: &str,
+    properties: InitializationProperties,
+) -> Result<bool, Status> {
+    let policy = properties.sequencing_policy.unwrap_or_default();
+    if !POLICIES.contains(&policy.policy_name.as_str()) {
+        return Err(cancelled(format!(
+            "the sequencing policy {} is not one of: {}",
+            policy.policy_name,
+            POLICIES.join(", ")
+        )));
+    }
+    Expression::parse(&properties.filter, DELIVERED_EVENT).map_err(Status::invalid_argument)?;
+    let definition = StreamDefinition {
+        stream_id: stream_id.to_owned(),
+        name: properties.stream_name,
+        segments: properties.segments.max(1),
+        policy: policy.policy_name,
+        policy_parameters: policy.parameter,
+        filter: properties.filter,
+    };
+    // The stored position is the last confirmed token, so a stream that starts at token
+    // `n` is stored as having confirmed `n - 1`.
+    let position = if properties.initial_position == HEAD_POSITION {
+        store.store().next_position(context).await.map_err(status)? - 1
+    } else {
+        properties.initial_position.max(0) - 1
+    };
+    store
+        .store()
+        .create_stream(context, &definition, position)
+        .await
+        .map_err(|error| stream_status(context, stream_id, error))
+}
+
+/// FNV-1a, a stable hash: the segment of a key must not change between nodes or releases.
+fn stable_hash(key: &[u8]) -> u64 {
+    key.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Returns the key whose events must stay in order under the stream's sequencing policy.
+fn sequencing_key(definition: &StreamDefinition, event: &Event) -> Vec<u8> {
+    let per_aggregate = || {
+        if event.aggregate_identifier.is_empty() {
+            &event.message_identifier
+        } else {
+            &event.aggregate_identifier
+        }
+        .clone()
+        .into_bytes()
+    };
+    match definition.policy.as_str() {
+        "SequentialPolicy" => Vec::new(),
+        "FullConcurrencyPolicy" => event.message_identifier.clone().into_bytes(),
+        "MetaDataSequencingPolicy" => {
+            let mut key = Vec::new();
+            for name in &definition.policy_parameters {
+                match event.meta_data.get(name).and_then(|value| value.data.as_ref()) {
+                    Some(MetaData::TextValue(text)) => key.extend_from_slice(text.as_bytes()),
+                    Some(MetaData::NumberValue(number)) => key.extend_from_slice(&number.to_be_bytes()),
+                    Some(MetaData::BooleanValue(boolean)) => key.push(u8::from(*boolean)),
+                    Some(MetaData::DoubleValue(double)) => key.extend_from_slice(&double.to_be_bytes()),
+                    Some(MetaData::BytesValue(bytes)) => key.extend_from_slice(&bytes.data),
+                    None => {}
+                }
+                key.push(0);
+            }
+            if key.iter().all(|byte| *byte == 0) {
+                per_aggregate()
+            } else {
+                key
+            }
+        }
+        "PropertySequencingPolicy" => property_key(definition, event).unwrap_or_else(per_aggregate),
+        _ => per_aggregate(),
+    }
+}
+
+/// Reads the sequencing property from a JSON payload.
+///
+/// The policy's parameters name, in order, the serialization format, the payload type the
+/// property belongs to, and the property. Only JSON payloads of that type are inspected;
+/// anything else falls back to sequencing per aggregate.
+fn property_key(definition: &StreamDefinition, event: &Event) -> Option<Vec<u8>> {
+    let [format, payload_type, property, ..] = definition.policy_parameters.as_slice() else {
+        return None;
+    };
+    let payload = event.payload.as_ref()?;
+    if !format.eq_ignore_ascii_case("JSON") || payload.r#type != *payload_type {
+        return None;
+    }
+    let document: serde_json::Value = serde_json::from_slice(&payload.data).ok()?;
+    let value = property.split('.').try_fold(&document, |value, name| value.get(name))?;
+    Some(value.to_string().into_bytes())
+}
+
+/// A segment this connection holds, and how far it has been sent.
+struct Held {
+    /// Token the next read starts at.
+    next: i64,
+    /// Events the client has asked for and not yet been sent.
+    permits: i64,
+    /// Events up to this token are replays of an earlier delivery.
+    replay_until: i64,
+    /// Whether every stored event has been considered, so reading can wait for a change.
+    caught_up: bool,
+    /// Reset count of the segment when it was claimed.
+    epoch: i64,
+}
+
+/// One client connection to a persistent stream.
+struct Connection {
+    store: Arc<EventStore>,
+    node: String,
+    context: String,
+    id: String,
+    definition: StreamDefinition,
+    filter: Expression,
+    held: BTreeMap<i32, Held>,
+    replies: mpsc::Sender<Result<StreamSignal, Status>>,
+}
+
+impl Connection {
+    async fn signal(&self, segment: i32, signal: Signal) -> bool {
+        self.replies
+            .send(Ok(StreamSignal {
+                segment,
+                r#type: Some(signal),
+            }))
+            .await
+            .is_ok()
+    }
+
+    /// Recomputes this connection's segments and tells the client what changed.
+    ///
+    /// Returns `false` when the stream is gone or the client has gone away.
+    async fn rebalance(&mut self) -> Result<bool, Status> {
+        let stream_id = self.definition.stream_id.clone();
+        let Some(definition) = self
+            .store
+            .store()
+            .stream(&self.context, &stream_id)
+            .await
+            .map_err(status)?
+        else {
+            return Ok(false);
+        };
+        let assignment = self
+            .store
+            .store()
+            .rebalance_stream(&self.context, &stream_id, &self.id)
+            .await
+            .map_err(status)?;
+        let Some(assignment) = assignment else { return Ok(false) };
+
+        // A redefined stream distributes events differently, so everything held is stale.
+        let redefined = definition.segments != self.definition.segments;
+        self.definition = definition;
+        let lost: Vec<i32> = self
+            .held
+            .iter()
+            .filter(|(segment, held)| {
+                redefined
+                    || !assignment
+                        .held
+                        .iter()
+                        .any(|claimed| claimed.segment == **segment && claimed.epoch == held.epoch)
+            })
+            .map(|(segment, _)| *segment)
+            .collect();
+        for segment in lost {
+            self.held.remove(&segment);
+            if !self.signal(segment, Signal::Closed(true)).await {
+                return Ok(false);
+            }
+        }
+        for Claimed {
+            segment,
+            position,
+            replay_until,
+            epoch,
+        } in assignment.held
+        {
+            if self.held.contains_key(&segment) {
+                continue;
+            }
+            self.held.insert(
+                segment,
+                Held {
+                    next: position + 1,
+                    permits: 0,
+                    replay_until,
+                    caught_up: false,
+                    epoch,
+                },
+            );
+            if !self.signal(segment, Signal::Open(OpenSegment {})).await {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Sends each held segment as many of its events as it has permits for.
+    ///
+    /// Returns `false` when the client has gone away.
+    async fn deliver(&mut self) -> Result<bool, Status> {
+        let segments = u64::try_from(self.definition.segments.max(1)).unwrap_or(1);
+        let numbers: Vec<i32> = self.held.keys().copied().collect();
+        for number in numbers {
+            while let Some(held) = self.held.get(&number) {
+                if held.permits <= 0 || held.caught_up {
+                    break;
+                }
+                let batch = self
+                    .store
+                    .reads(false)
+                    .read_dcb_events_tagged(&self.context, held.next, i64::MAX, &[], READ_BATCH)
+                    .await
+                    .map_err(status)?;
+                let exhausted = i64::try_from(batch.len()).unwrap_or(i64::MAX) < READ_BATCH;
+                let mut out_of_permits = false;
+                for loaded in load(self.store.reads(false), &self.context, batch).await? {
+                    let position = loaded.sequence;
+                    let event = loaded.classic(Numbering::Zero);
+                    let segment = stable_hash(&sequencing_key(&self.definition, &event)) % segments;
+                    let mine = i32::try_from(segment).is_ok_and(|segment| segment == number)
+                        && self.filter.matches(&Delivered {
+                            token: position,
+                            event: &event,
+                        });
+                    let Some(held) = self.held.get_mut(&number) else { break };
+                    if !mine {
+                        held.next = position + 1;
+                        continue;
+                    }
+                    if held.permits <= 0 {
+                        out_of_permits = true;
+                        break;
+                    }
+                    held.permits -= 1;
+                    held.next = position + 1;
+                    delivered(&self.node, &self.context, Delivery::Persistent, 1);
+                    let replay = position <= held.replay_until;
+                    let event = EventWithToken {
+                        token: position,
+                        event: Some(event),
+                    };
+                    if !self
+                        .signal(
+                            number,
+                            Signal::Event(PersistentStreamEvent {
+                                event: Some(event),
+                                replay,
+                            }),
+                        )
+                        .await
+                    {
+                        return Ok(false);
+                    }
+                }
+                if let Some(held) = self.held.get_mut(&number) {
+                    held.caught_up = exhausted && !out_of_permits;
+                    if out_of_permits {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Serves the connection until the client leaves or the stream is deleted.
+    async fn serve(&mut self, mut inbound: Streaming<StreamRequest>) -> Result<(), Status> {
+        let stream_id = self.definition.stream_id.clone();
+        let mut events = self.store.watch_reads(&self.context, false);
+        let mut stream = self.store.watch_stream(&self.context, &stream_id);
+        let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
+        loop {
+            if !self.deliver().await? {
+                return Ok(());
+            }
+            tokio::select! {
+                message = inbound.message() => match message {
+                    Ok(Some(request)) => self.handle(request.request).await?,
+                    Ok(None) | Err(_) => return Ok(()),
+                },
+                appended = events.changed() => {
+                    if appended.is_err() {
+                        return Ok(());
+                    }
+                    for held in self.held.values_mut() {
+                        held.caught_up = false;
+                    }
+                }
+                _ = stream.changed() => if !self.rebalance().await? { return Ok(()) },
+                _ = refresh.tick() => if !self.rebalance().await? { return Ok(()) },
+                () = self.replies.closed() => return Ok(()),
+            }
+        }
+    }
+
+    async fn handle(&mut self, request: Option<Inbound>) -> Result<(), Status> {
+        let stream_id = &self.definition.stream_id;
+        match request {
+            Some(Inbound::Requests(requests)) => {
+                if let Some(held) = self.held.get_mut(&requests.segment) {
+                    held.permits += i64::from(requests.requests);
+                }
+            }
+            Some(Inbound::AcknowledgeProgress(progress)) if progress.position != SEGMENT_DONE_MARKER => {
+                self.store
+                    .store()
+                    .confirm_stream_position(&self.context, stream_id, &self.id, progress.segment, progress.position)
+                    .await
+                    .map_err(status)?;
+            }
+            Some(Inbound::Error(error)) => {
+                self.store
+                    .store()
+                    .report_stream_error(&self.context, stream_id, &self.id, error.segment, &error.error)
+                    .await
+                    .map_err(status)?;
+            }
+            Some(Inbound::AcknowledgeProgress(_) | Inbound::Open(_)) | None => {}
+        }
+        Ok(())
+    }
+}
+
+/// Runs one connection from its opening request to its cleanup.
+async fn run_connection(
+    store: Arc<EventStore>,
+    node: String,
+    context: String,
+    mut inbound: Streaming<StreamRequest>,
+    replies: mpsc::Sender<Result<StreamSignal, Status>>,
+) -> Result<(), Status> {
+    let Ok(Some(StreamRequest {
+        request: Some(Inbound::Open(open)),
+    })) = inbound.message().await
+    else {
+        return Err(Status::invalid_argument(
+            "the first request on a persistent stream must open it",
+        ));
+    };
+    if let Some(properties) = open.initialization_properties {
+        create(&store, &context, &open.stream_id, properties).await?;
+    }
+    let definition = store
+        .store()
+        .stream(&context, &open.stream_id)
+        .await
+        .map_err(status)?
+        .ok_or_else(|| cancelled(format!("no persistent stream {context}/{}", open.stream_id)))?;
+    let filter = Expression::parse(&definition.filter, DELIVERED_EVENT).map_err(Status::invalid_argument)?;
+
+    let id = Uuid::new_v4().to_string();
+    store
+        .store()
+        .connect_to_stream(&context, &open.stream_id, &id, &open.client_id)
+        .await
+        .map_err(|error| stream_status(&context, &open.stream_id, error))?;
+    let _open = Open::stream_connection(&node, &context);
+    let mut connection = Connection {
+        store: Arc::clone(&store),
+        node,
+        context,
+        id,
+        definition,
+        filter,
+        held: BTreeMap::new(),
+        replies,
+    };
+
+    let served = match connection.rebalance().await {
+        Ok(true) => connection.serve(inbound).await,
+        Ok(false) => Ok(()),
+        Err(error) => Err(error),
+    };
+    for segment in connection.held.keys() {
+        let _ignored = connection.signal(*segment, Signal::Closed(true)).await;
+    }
+    let stream_id = &connection.definition.stream_id;
+    if let Err(error) = store
+        .store()
+        .disconnect_from_stream(&connection.context, stream_id, &connection.id)
+        .await
+    {
+        tracing::warn!(name: "streams.disconnect.failed", error = %error, "cannot remove a stream connection");
+    }
+    served
+}
+
+#[tonic::async_trait]
+impl PersistentStreamService for Streams {
+    type DeleteStreamStream = ReplyStream<()>;
+    type ListStreamsStream = ReplyStream<StreamStatus>;
+    type OpenStreamStream = ReplyStream<StreamSignal>;
+    type ResetStreamStream = ReplyStream<()>;
+    type UpdateStreamStream = ReplyStream<()>;
+
+    async fn create_stream(
+        &self,
+        request: Request<CreateStreamRequest>,
+    ) -> Result<Response<CreateStreamResponse>, Status> {
+        let context = context_of(&request);
+        let request = request.into_inner();
+        let properties = request.initialization_properties.unwrap_or_default();
+        let created = create(&self.store, &context, &request.stream_id, properties).await?;
+        let result = if created {
+            CreateResult::Created
+        } else {
+            CreateResult::AlreadyExists
+        };
+        Ok(Response::new(CreateStreamResponse { result: result.into() }))
+    }
+
+    /// Opens a connection to a stream, creating the stream first if properties are given.
+    async fn open_stream(
+        &self,
+        request: Request<Streaming<StreamRequest>>,
+    ) -> Result<Response<Self::OpenStreamStream>, Status> {
+        let context = context_of(&request);
+        let (replies, stream) = reply_channel();
+        let store = Arc::clone(&self.store);
+        let node = self.node.clone();
+        tokio::spawn(async move {
+            if let Err(error) = run_connection(store, node, context, request.into_inner(), replies.clone()).await {
+                let _ignored = replies.send(Err(error)).await;
+            }
+        });
+        Ok(Response::new(stream))
+    }
+
+    async fn delete_stream(
+        &self,
+        request: Request<DeleteStreamRequest>,
+    ) -> Result<Response<Self::DeleteStreamStream>, Status> {
+        let context = context_of(&request);
+        self.store
+            .store()
+            .delete_stream(&context, &request.get_ref().stream_id)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(reply_all(Vec::new())))
+    }
+
+    /// Changes the name of a stream and, if a positive number is given, its segment count.
+    async fn update_stream(
+        &self,
+        request: Request<UpdateStreamRequest>,
+    ) -> Result<Response<Self::UpdateStreamStream>, Status> {
+        let context = context_of(&request);
+        let request = request.into_inner();
+        let segments = (request.segments > 0).then_some(request.segments);
+        let name = (!request.stream_name.is_empty()).then_some(request.stream_name.as_str());
+        self.store
+            .store()
+            .update_stream(&context, &request.stream_id, segments, name)
+            .await
+            .map_err(|error| stream_status(&context, &request.stream_id, error))?;
+        Ok(Response::new(reply_all(Vec::new())))
+    }
+
+    async fn list_streams(
+        &self,
+        request: Request<ListStreamsRequest>,
+    ) -> Result<Response<Self::ListStreamsStream>, Status> {
+        let context = context_of(&request);
+        let streams = self.store.store().streams(&context).await.map_err(status)?;
+        let statuses = streams
+            .into_iter()
+            .map(|(definition, segments)| StreamStatus {
+                stream_id: definition.stream_id,
+                stream_name: definition.name,
+                sequencing_policy: Some(SequencingPolicy {
+                    policy_name: definition.policy,
+                    parameter: definition.policy_parameters,
+                }),
+                filter: definition.filter,
+                segments: segments
+                    .into_iter()
+                    .map(|segment| SegmentPosition {
+                        segment: segment.segment,
+                        position: segment.position,
+                        client_id: segment.client_id,
+                        error: segment.error,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(Response::new(reply_all(statuses)))
+    }
+
+    /// Moves a stream to the head, the tail, a time, or a position, and reassigns its segments.
+    ///
+    /// Connected clients see their segments closed and reopened at the new position; events
+    /// they had already confirmed arrive again marked as replays.
+    async fn reset_stream(
+        &self,
+        request: Request<ResetStreamRequest>,
+    ) -> Result<Response<Self::ResetStreamStream>, Status> {
+        let context = context_of(&request);
+        let request = request.into_inner();
+        let store = self.store.store();
+        let start = match request.options.and_then(|options| options.r#type) {
+            Some(ResetTo::Head(())) => store.next_position(&context).await.map_err(status)?,
+            Some(ResetTo::Datetime(instant)) => store.dcb_sequence_at(&context, instant).await.map_err(status)?,
+            Some(ResetTo::Position(position)) => position.max(0),
+            Some(ResetTo::Tail(())) | None => 0,
+        };
+        store
+            .reset_stream(&context, &request.stream_id, start - 1)
+            .await
+            .map_err(|error| stream_status(&context, &request.stream_id, error))?;
+        Ok(Response::new(reply_all(Vec::new())))
+    }
+}

@@ -1,0 +1,149 @@
+# Publishes a release when a version tag is pushed: one image for Intel and ARM Linux on the GitHub
+# Container Registry, and a GitHub release with the version's section of CHANGELOG.md.
+#
+# A push to a release branch does the same without publishing, so that a release is tried out
+# before it is tagged.
+name: Release
+
+on:
+  push:
+    branches: ["release/**"]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Not a name that ci.yml's expression can give, "Release-<ref>", in any letter case: the checks
+# called below would then wait for this run to end, and this run for them.
+concurrency:
+  group: publish-${{ github.ref }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the version, and check the tag and the changelog against it
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+          if ! grep -qF "## [$version] - " CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    # One name per architecture, as the jobs of a matrix share their outputs.
+    outputs:
+      amd64: ${{ steps.push.outputs.amd64 }}
+      arm64: ${{ steps.push.outputs.arm64 }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: |
+          docker buildx create --use
+          cat >build.sh <<'SCRIPT'
+          docker buildx build -f docker/Dockerfile --target server --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            "$@" .
+          SCRIPT
+          bash build.sh --load --tag candidate
+      - name: Start it, on PostgreSQL and as a development server
+        run: |
+          docker network create try
+          docker run -d --name database --network try -e POSTGRES_PASSWORD=try postgres:18.7
+          docker run -d --name lamport --network try --restart on-failure -p 9024:9024 \
+            -e LAMPORT_DATABASE_URL=postgres://postgres:try@database:5432/postgres candidate
+          docker run -d --name dev -p 9025:9024 candidate start-dev
+          for port in 9024 9025; do
+            curl -sSf --retry 30 --retry-delay 1 --retry-all-errors "http://localhost:$port/health" |
+              jq -e --arg version "$VERSION" '.status == "SERVING" and .version == $version'
+          done
+      - name: Show the logs
+        if: failure()
+        run: for name in database lamport dev; do docker logs "$name" || true; done
+      # Without a tag, so that nobody can pull the version before every check has passed.
+      - name: Push the image by its digest
+        id: push
+        if: github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          bash build.sh --metadata-file pushed.json \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true"
+          echo "$ARCH=$(jq -r '."containerimage.digest"' pushed.json)" >>"$GITHUB_OUTPUT"
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [version, checks, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag the image with the version
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AMD64: ${{ needs.image.outputs.amd64 }}
+          ARM64: ${{ needs.image.outputs.arm64 }}
+        run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$AMD64" "$IMAGE@$ARM64"
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The version's section of the changelog, without its heading.
+          awk -v heading="## [$VERSION] - " '
+            index($0, heading) == 1 { inside = 1; next }
+            inside && /^(## |\[)/ { exit }
+            inside { print }
+          ' CHANGELOG.md >notes.md
+          prerelease=()
+          [[ $VERSION != *-* ]] || prerelease=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$VERSION" \
+            --notes-file notes.md "${prerelease[@]}"

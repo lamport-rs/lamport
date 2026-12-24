@@ -1,0 +1,51 @@
+[package]
+name = "lamport-server"
+description = "The Lamport server binary: configuration, assembly, and graceful shutdown."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["event-sourcing"]
+categories = ["database"]
+
+[[bin]]
+name = "lamport"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "http2", "json", "tokio"] }
+mimalloc = { workspace = true }
+rustls = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tonic = { workspace = true, features = ["tls-ring", "tls-webpki-roots", "transport"] }
+tonic-health = { workspace = true }
+tracing = { workspace = true }
+
+# local deps
+lamport-ui = { path = "../lamport-ui", optional = true }
+lamport-eventstore = { path = "../lamport-eventstore" }
+lamport-frontend = { path = "../lamport-frontend" }
+lamport-persistence = { path = "../lamport-persistence" }
+lamport-security = { path = "../lamport-security" }
+lamport-telemetry = { path = "../lamport-telemetry" }
+
+[features]
+default = ["ui"]
+# Serve the web UI from the server's HTTP port, so one process is all a deployment needs.
+ui = ["dep:lamport-ui"]
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["json"] }
+testcontainers-modules = { workspace = true, features = ["postgres"] }
+tokio-stream = { workspace = true }
+
+# local deps
+lamport-tests = { path = "../../tests" }
+
+[lints]
+workspace = true

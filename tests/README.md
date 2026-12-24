@@ -1,0 +1,122 @@
+# lamport-tests
+
+The integration tests of Lamport: everything a client can observe, tested through the gRPC
+services and the HTTP endpoints of a running server.
+
+```bash
+cargo test -p lamport-tests            # needs Docker, for PostgreSQL
+```
+
+## The connector's scenarios
+
+Four files stand for the event integration tests of the client connector, scenario for
+scenario. Each test names the scenario it stands for in its documentation, as
+``Connector scenario: `Class#method` ``, and `scenarios.rs` fails if a scenario has no test, has
+two, or does not exist.
+
+| File | Connector test class | Scenarios |
+| --- | --- | ---: |
+| `event_handling.rs` | `EventHandlingIntegrationTest` | 14 |
+| `dcb_end_to_end.rs` | `DcbEndToEndTest` | 33 |
+| `dcb_snapshot_channel.rs` | `DcbSnapshotChannelTest` | 15 |
+| `event_transformation.rs` | `ETChannelTest` | 4 |
+
+The connector drives a server through its client API. These tests make the calls the
+connector makes, including its translation of tokens, so no Java is needed to run them. The
+connector's own tests run against Lamport's image too, on one node, with
+`tests/connector-acceptance/run.sh` (see its README).
+
+Lamport has only DCB contexts, so every scenario is held to what Axon Server does on
+a DCB context. For most scenarios that is what the connector asserts. Where it is not, the
+test's documentation says how and why:
+
+- **Aggregate sequence numbers** (`testCancelAggregateStream`). An aggregate event is numbered
+  by its global sequence, so the connector's numbering from 0 is refused after the first event.
+- **Query columns** (the four `testQuery*` scenarios). A row's payload is in the column `data`,
+  and a query over snapshots ends with the stored rows even when it is asked to stay live.
+- **Token at an instant** (`testCreateTokenAt`). It is the last event at or before the instant.
+- **Transformations** (all of `ETChannelTest`). A DCB context refuses them.
+- **Scheduling** (two scenarios of `EventHandlingIntegrationTest` and the four the connector
+  itself disables in `DcbEndToEndTest`). Lamport does not schedule events; the tests assert
+  the refusal.
+
+### Checking the scenarios against Axon Server
+
+The scenarios run against Lamport started in the test process. To run them against a server
+that is already running, name it:
+
+```bash
+LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 \
+  cargo test -p lamport-tests --test event_handling --test dcb_end_to_end \
+  --test dcb_snapshot_channel --test event_transformation
+```
+
+The value is the gRPC URL and the HTTP URL. The tests then take turns on that server's
+`default` context, purging it before each scenario as the connector's tests do. This is how
+the expectations above were established: the same tests pass against Axon Server
+with a DCB context. The scheduling tests do nothing in this mode.
+
+### On the Turso engine
+
+`LAMPORT_TEST_ENGINE=turso` runs each fixture's server on the Turso engine of a development
+server, in memory, with no container. The connector scenarios must pass there as on
+PostgreSQL. So do the other tests of one server; a test that starts a second server, or
+reaches into PostgreSQL itself (`Fixture::database_url`, `Fixture::in_database`,
+`Fixture::require_postgres`), fails at once saying so, because a development server is one
+node on its own database.
+
+## Everything else
+
+The other files cover what Lamport does beyond those scenarios: the aggregate API in depth
+(`aggregate_api.rs`), the tagged store (`tagged_store.rs`), persistent streams, clustering,
+the leadership of contexts (`leaders.rs`),
+access control by shared tokens and by the roles in tokens of an identity provider
+(`access.rs`, with `support/identity.rs`, which signs tokens and publishes its key), TLS and
+mutual TLS on the listeners and between nodes (`tls.rs`, with the certificates of
+`support/pki.rs`), metrics, the HTTP endpoints, the API behind the web UI and its sign-in with an identity provider
+(`ui.rs`, against a fake provider), and event processor
+administration (`processors.rs`).
+
+`processors.rs` plays applications over the platform channel: a scripted client reports
+event processors and answers the server's instructions as the test tells it to. The
+connector has tests for this too (its control channel and admin channel tests); they are
+not among the scenarios above, and the instructions and statuses `processors.rs` asserts
+were checked against Axon Server with the probe's `processors` scenario. Which segments
+the `threadNumber` strategy moves, which segment a split or a merge picks, and the wording
+of error messages are Lamport's own, and are not checked against it. The fixture's servers wait two
+seconds for an instruction to be answered and rebalance one second after a change, so that
+no test waits the ten and fifteen seconds a server waits by default.
+
+`leaders.rs` has two parts. The first runs one to three servers and watches them as a client
+and an operator do: one leader per context, different leaders for different contexts, one
+leader and one term for the contexts that share a replication group,
+events, snapshots, and tags sent on by the node that does not lead, and what happens when a
+leader stops, dies (`Fixture::crash`), loses its database session (the test ends it with
+`pg_terminate_backend`), cannot reach it (a `Proxy` that stalls), steps down, or has its
+term ended behind its back. It also cuts the connection between two nodes under load (a
+`Proxy` between them) to show that appends are sent again and written once, and lets three
+nodes even out who leads what. The second part uses the storage layer directly, on a
+database without servers (`Fixture::without_servers`), because that is where a change of
+leader can be placed exactly: writes of a term that has ended, appends made again under
+their identifier, and which locks are free.
+
+Two of these tests reach past the servers into the machinery around them. One takes the
+database container off its network (`Fixture::isolate_database`), so that what the database
+sends vanishes, to show that the database itself ends the session of a node that vanished;
+it connects to the container's own address (`Fixture::direct_database_url`), because the
+container runtime closes connections through a mapped port politely. The others play a
+client that calls the leader itself while the leader dies or stops, or whose answer is lost
+(a `Proxy` that mutes), and repeats its calls under the names it gave its appends.
+
+Axon Server has no leaders in the edition these tests can run against, so none of
+this is checked against it. The fixture's servers stand for election every 250 milliseconds
+instead of every second, and keep what they lead instead of evening it out, so that a test
+decides who leads what; `Fixture::add_server_with` starts one that does otherwise.
+
+`support/lib.rs` is the fixture. `Fixture` is PostgreSQL in a container with one or more
+servers in the test process; `Target` is what the connector scenarios run against;
+`subscribe` reads a server stream in the background, which a test needs because a stream of
+events sends nothing, not even response headers, before its first event.
+
+One integration test lives elsewhere: `crates/lamport-server/tests/telemetry.rs` runs the
+`lamport` binary, which Cargo only hands to the tests of the crate that builds it.

@@ -1,0 +1,79 @@
+// What Lamport stores as the body of a tagged event and of a keyed snapshot.
+//
+// The storage layer keeps bodies as opaque bytes; this file says what they hold. Every
+// frontend writes bodies in this form and reads them back from it, whatever protocol its
+// clients speak, so that each sees what the others wrote.
+//
+// Stored rows are never rewritten. Change these messages only in ways old bodies still
+// decode under: add a field under a new number, never renumber, retype, or reuse one.
+syntax = "proto3";
+
+package lamport.store.v1;
+
+// The body of a tagged event. Its position and tags are stored beside it, not in it.
+message Event {
+  // The identifier the writer gave the event.
+  string identifier = 1;
+
+  // When the event was written, in milliseconds since the Unix epoch.
+  int64 timestamp = 2;
+
+  // The name of the event: what kind of event it is.
+  string name = 3;
+
+  // The version of the event's payload.
+  string version = 4;
+
+  // The payload, as the writer serialized it.
+  bytes payload = 5;
+
+  // Metadata the writer attached.
+  map<string, string> metadata = 6;
+
+  // Metadata the writer attached as one opaque value, for protocols whose events carry
+  // their metadata as bytes rather than as named entries.
+  bytes opaque_metadata = 7;
+
+  // Metadata the writer attached as values of another type than text, each under a key
+  // that `metadata` does not have. A protocol whose metadata is all text shows them as text.
+  map<string, Value> typed_metadata = 8;
+}
+
+// The body of a keyed snapshot. Its key and position are stored beside it, not in it.
+message Snapshot {
+  // The name of the snapshot: what kind of state it holds.
+  string name = 1;
+
+  // The version of the snapshot's payload.
+  string version = 2;
+
+  // The payload, as the writer serialized it.
+  bytes payload = 3;
+
+  // When the snapshot was taken, in milliseconds since the Unix epoch.
+  int64 timestamp = 4;
+
+  // Metadata the writer attached.
+  map<string, string> metadata = 5;
+
+  // Metadata the writer attached as values of another type than text, each under a key
+  // that `metadata` does not have. A protocol whose metadata is all text shows them as text.
+  map<string, Value> typed_metadata = 6;
+}
+
+// A metadata value of another type than text, kept as the writer gave it.
+message Value {
+  oneof kind {
+    // A whole number.
+    sint64 integer = 1;
+
+    // True or false.
+    bool boolean = 2;
+
+    // A floating-point number.
+    double real = 3;
+
+    // Bytes the writer's protocol gives a meaning to.
+    bytes binary = 4;
+  }
+}

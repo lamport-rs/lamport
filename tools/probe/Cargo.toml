@@ -1,0 +1,23 @@
+[package]
+name = "lamport-probe"
+description = "Characterization probe: drives the event-side client protocol and prints every response."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["event-sourcing", "grpc"]
+categories = ["development-tools::testing"]
+
+[dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { workspace = true }
+tonic = { workspace = true, features = ["transport"] }
+
+# local deps
+lamport-frontend = { path = "../../crates/lamport-frontend" }
+
+[lints]
+workspace = true

@@ -1,0 +1,511 @@
+//! The PostgreSQL engine: the database of every deployment and every cluster.
+//!
+//! Every append locks the context row first, so sequences are gap-free and become visible
+//! in order. Nodes learn of each other's writes through notifications, and decide who leads
+//! a replication group by advisory locks; see the crate's README for what the database must
+//! offer.
+
+mod append;
+mod cluster;
+mod dcb;
+mod leadership;
+mod processors;
+mod streams;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::{PgConnection, Row};
+
+use crate::append::{Appends, Durability, Locked};
+use crate::engine::{Contexts, Engine, Health};
+use crate::histories::Histories;
+use crate::known::Known;
+use crate::tail::Tail;
+use crate::{ContextSummary, DatabaseError, Error, Reclaimed, Result, Stored, Tag};
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(DatabaseError::new(error))
+    }
+}
+
+impl From<sqlx::migrate::MigrateError> for Error {
+    fn from(error: sqlx::migrate::MigrateError) -> Self {
+        Self::Migration(DatabaseError::new(error))
+    }
+}
+
+/// How long a pooled connection may sit unused and still be handed out without being asked
+/// first whether it is alive.
+const TRUSTED_IDLE: Duration = Duration::from_secs(1);
+
+/// How the pools of the engine connect.
+///
+/// A connection is asked whether it is alive before it is handed out, which is a round trip
+/// of its own, only if it was idle for longer than [`TRUSTED_IDLE`]: one that was just used
+/// is all but certainly alive, and asking every time would double the round trips of every
+/// statement. A connection that broke after all fails the statement it was used for.
+fn pool_options(connections: u32) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(connections.max(1))
+        .test_before_acquire(false)
+        .before_acquire(|connection, metadata| {
+            Box::pin(async move {
+                if metadata.idle_for > TRUSTED_IDLE {
+                    sqlx::Connection::ping(connection).await?;
+                }
+                Ok(true)
+            })
+        })
+}
+
+/// Most connections the appends of a node use at once: one per context being appended to,
+/// and one that announces appends.
+const APPEND_CONNECTIONS: u32 = 16;
+
+/// Returns how the pool of the appends connects: as the main pool does, with every
+/// statement planned once for all its executions, by key.
+///
+/// The statement that stores appends takes arrays of the events' fields. Planned for each
+/// execution, which PostgreSQL does when a plan for the lengths of the arrays at hand looks
+/// cheaper than one for any, it spends more on planning than on storing. A plan made once is
+/// made when the session first runs the statement, possibly while the tables are still
+/// empty, when reading a whole table looks as cheap as looking a row up; the appends'
+/// statements all find their rows by key, so the session plans nothing else. Each setting is
+/// one the session may make for itself, as every user may, on Amazon RDS too.
+fn append_options(main: &PgConnectOptions) -> PgConnectOptions {
+    main.clone().options([
+        ("plan_cache_mode", "force_generic_plan"),
+        ("enable_seqscan", "off"),
+        ("enable_bitmapscan", "off"),
+        ("enable_hashjoin", "off"),
+        ("enable_mergejoin", "off"),
+    ])
+}
+
+/// The PostgreSQL engine. Cloning is cheap and shares the connection pools.
+#[derive(Debug, Clone)]
+pub(crate) struct Postgres {
+    pool: PgPool,
+    /// Where this handle reads stored events and the position of a context: the pool, or
+    /// the replica's.
+    reads: PgPool,
+    /// The pool of the replica, if there is one.
+    replica: Option<PgPool>,
+    /// Where the leader session connects, if not where the pool does.
+    session: Option<SessionOptions>,
+    /// The pool that appends are written on.
+    append_pool: PgPool,
+    appends: Appends<append::Writer>,
+    /// What this node knows of the contexts it appends to, whatever handle appends.
+    known: Arc<Known>,
+    /// The last events this node appended to each context, whatever handle appends.
+    tail: Arc<Tail>,
+    /// The bodies of the events this node read, by the criteria they were read with,
+    /// whatever handle reads: the replica's reader too, as a replica holds the same bodies.
+    histories: Arc<Histories>,
+}
+
+/// How a leader session connects. The options carry a password, which `Debug` leaves out.
+#[derive(Clone)]
+struct SessionOptions(PgConnectOptions);
+
+impl std::fmt::Debug for SessionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<set>")
+    }
+}
+
+impl Postgres {
+    /// Connects to the database at `url`, brings the schema up to date, and connects to the
+    /// replica at `replica_url`, if one is given. Leader sessions connect to `session_url`,
+    /// if one is given, and to `url` otherwise. Up to `event_cache` bytes of the bodies of
+    /// events it reads are kept in memory.
+    pub(crate) async fn connect(
+        url: &str,
+        replica_url: Option<&str>,
+        session_url: Option<&str>,
+        connections: u32,
+        event_cache: usize,
+    ) -> Result<Self> {
+        // Read before anything connects, so that a URL that is not one fails at the start.
+        let session = session_url.map(|url| url.parse().map(SessionOptions)).transpose()?;
+        let options: PgConnectOptions = url.parse()?;
+        let pool = pool_options(connections).connect_with(options.clone()).await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        let append_pool = pool_options(APPEND_CONNECTIONS).connect_lazy_with(append_options(&options));
+        let replica = match replica_url {
+            Some(replica_url) => Some(pool_options(connections).connect(replica_url).await?),
+            None => None,
+        };
+        let known = Arc::new(Known::default());
+        let tail = Arc::new(Tail::default());
+        Ok(Self {
+            histories: Arc::new(Histories::new(event_cache)),
+            reads: pool.clone(),
+            appends: Appends::new(
+                append::Writer::new(append_pool.clone(), Durability::default(), Arc::clone(&known)),
+                Arc::clone(&tail),
+            ),
+            known,
+            tail,
+            append_pool,
+            pool,
+            replica,
+            session,
+        })
+    }
+}
+
+impl Engine for Postgres {
+    fn with_durability(&self, durability: Durability) -> Arc<dyn Engine> {
+        Arc::new(Self {
+            appends: Appends::new(
+                append::Writer::new(self.append_pool.clone(), durability, Arc::clone(&self.known)),
+                Arc::clone(&self.tail),
+            ),
+            ..self.clone()
+        })
+    }
+
+    fn replicated(&self) -> bool {
+        self.replica.is_some()
+    }
+
+    fn reader(&self) -> Arc<dyn Engine> {
+        Arc::new(Self {
+            reads: self.replica.clone().unwrap_or_else(|| self.pool.clone()),
+            ..self.clone()
+        })
+    }
+
+    fn tail(&self) -> &Arc<Tail> {
+        &self.tail
+    }
+
+    fn event_cache_usage(&self) -> crate::EventCacheUsage {
+        self.histories.usage()
+    }
+
+    /// Both pools of the database together: the main one and the appends'.
+    fn pool_usage(&self) -> (u32, u32) {
+        [&self.pool, &self.append_pool]
+            .into_iter()
+            .fold((0, 0), |(in_use, idle), pool| {
+                let free = u32::try_from(pool.num_idle()).unwrap_or(u32::MAX);
+                (in_use + pool.size().saturating_sub(free), idle + free)
+            })
+    }
+}
+
+#[async_trait]
+impl Health for Postgres {
+    async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn ping_replica(&self) -> Option<Result<()>> {
+        let replica = self.replica.as_ref()?;
+        Some(
+            sqlx::query("SELECT 1")
+                .execute(replica)
+                .await
+                .map(|_| ())
+                .map_err(Into::into),
+        )
+    }
+}
+
+#[async_trait]
+impl Contexts for Postgres {
+    async fn create_context_in(&self, name: &str, group: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Taking the group's row, whether it is new or not, keeps a change of leader out
+        // until the context is there: the context starts in the group's current term.
+        let epoch: i64 = sqlx::query_scalar(
+            "INSERT INTO replication_groups (name) VALUES ($1) \
+             ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING epoch",
+        )
+        .bind(group)
+        .fetch_one(&mut *tx)
+        .await?;
+        let created = sqlx::query(
+            "INSERT INTO contexts (name, replication_group, leader_epoch) VALUES ($1, $2, $3) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(name)
+        .bind(group)
+        .bind(epoch)
+        .execute(&mut *tx)
+        .await?;
+        if created.rows_affected() == 0 {
+            // Nothing is kept, a group made for the context included.
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        // Announced, so that the nodes elect a leader for a new group, and learn of a
+        // context that joined one, without waiting for their next look at the contexts.
+        notify(&mut tx, cluster::CREATED_CHANNEL, name).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn delete_context(&self, name: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // The group's row first, as a change of leader takes it, then the context's, which
+        // keeps the writes to it out from here on.
+        let group: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM replication_groups \
+             WHERE name = (SELECT replication_group FROM contexts WHERE name = $1) FOR UPDATE",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let found: Option<i64> = sqlx::query_scalar("SELECT id FROM contexts WHERE name = $1 FOR UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if found.is_none() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        // What refers to the context by name, which is little, goes now; what grows with it
+        // stays for the reclaimer, keyed by its identifier.
+        for statement in [
+            "DELETE FROM append_receipts WHERE context = $1",
+            "DELETE FROM persistent_streams WHERE context = $1",
+            "DELETE FROM processor_balancing WHERE context = $1",
+        ] {
+            sqlx::query(statement).bind(name).execute(&mut *tx).await?;
+        }
+        // The name is free from now on: a context of the same name may be created at once,
+        // and is another context.
+        sqlx::query(
+            "UPDATE contexts SET former_name = name, name = NULL, replication_group = NULL, deleted_at = now() \
+             WHERE name = $1",
+        )
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(group) = group {
+            sqlx::query(
+                "DELETE FROM replication_groups g WHERE g.name = $1 \
+                 AND NOT EXISTS (SELECT 1 FROM contexts c WHERE c.replication_group = g.name)",
+            )
+            .bind(group)
+            .execute(&mut *tx)
+            .await?;
+        }
+        notify(&mut tx, cluster::DELETED_CHANNEL, name).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn reclaim(&self, rows: i64) -> Result<Reclaimed> {
+        let mut tx = self.pool.begin().await?;
+        // One deleted context at a time per node; another node takes another.
+        let claimed: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM contexts WHERE name IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(id) = claimed else {
+            tx.rollback().await?;
+            return Ok(Reclaimed::Nothing);
+        };
+        // Each table's primary key begins with the context, so the rows of one context are
+        // found by an index range; they go a batch at a time, by their physical address.
+        for table in ["dcb_tags", "dcb_events", "dcb_snapshots"] {
+            let removed = sqlx::query(&format!(
+                "DELETE FROM {table} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {table} WHERE context_id = $1 LIMIT $2))"
+            ))
+            .bind(id)
+            .bind(rows)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if removed > 0 {
+                tx.commit().await?;
+                return Ok(Reclaimed::Rows(removed));
+            }
+        }
+        sqlx::query("DELETE FROM contexts WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Reclaimed::Context)
+    }
+
+    async fn contexts(&self) -> Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT name FROM contexts WHERE name IS NOT NULL ORDER BY name")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn context_summaries(&self) -> Result<Vec<ContextSummary>> {
+        let rows = sqlx::query(
+            "SELECT c.name, c.replication_group, c.next_token, \
+             (SELECT COUNT(*) FROM dcb_snapshots s WHERE s.context_id = c.id) \
+             FROM contexts c WHERE c.name IS NOT NULL ORDER BY c.name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(ContextSummary {
+                    name: row.try_get(0)?,
+                    group: row.try_get(1)?,
+                    events: row.try_get(2)?,
+                    snapshots: row.try_get(3)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn next_position(&self, context: &str) -> Result<i64> {
+        sqlx::query_scalar("SELECT next_token FROM contexts WHERE name = $1")
+            .bind(context)
+            .fetch_optional(&self.reads)
+            .await?
+            .ok_or_else(|| Error::UnknownContext(context.to_owned()))
+    }
+
+    async fn next_positions(&self, contexts: &[String]) -> Result<Vec<(String, i64)>> {
+        let rows = sqlx::query("SELECT name, next_token FROM contexts WHERE name = ANY($1)")
+            .bind(contexts)
+            .fetch_all(&self.reads)
+            .await?;
+        rows.iter().map(|row| Ok((row.try_get(0)?, row.try_get(1)?))).collect()
+    }
+}
+
+/// Locks the context row for the rest of the transaction, against other appends and against
+/// a change of leader.
+///
+/// The lock is the weakest that does both. It leaves the row open to the key-share locks of
+/// the writes that only refer to the context, such as storing a snapshot, so those do not
+/// wait for appends; a change of leader takes the full row lock and waits for both.
+async fn lock_context(connection: &mut PgConnection, context: &str) -> Result<Locked> {
+    lock_context_for(connection, context, Durability::Flushed).await
+}
+
+/// Locks the context row as [`lock_context`] does, for a transaction whose commit is
+/// confirmed as `durability` says.
+///
+/// The setting is made in the statement that takes the lock, which costs no round trip of
+/// its own; `set_config` with `true` holds for the rest of the transaction only.
+async fn lock_context_for(connection: &mut PgConnection, context: &str, durability: Durability) -> Result<Locked> {
+    let statement = match durability {
+        Durability::Flushed => "SELECT next_token, leader_epoch FROM contexts WHERE name = $1 FOR NO KEY UPDATE",
+        Durability::Deferred => {
+            "SELECT next_token, leader_epoch, set_config('synchronous_commit', 'off', true) \
+             FROM contexts WHERE name = $1 FOR NO KEY UPDATE"
+        }
+    };
+    let row = sqlx::query(statement)
+        .bind(context)
+        .fetch_optional(connection)
+        .await?
+        .ok_or_else(|| Error::UnknownContext(context.to_owned()))?;
+    Ok(Locked {
+        next_token: row.try_get(0)?,
+        leader_epoch: row.try_get(1)?,
+    })
+}
+
+/// The start of a statement that writes to `context` as its leader in the term with the
+/// epoch bound as `$2`, or as whoever is asked if `$2` is null.
+///
+/// It defines `term`, which holds the context's identifier and epoch and keeps a change of leader out until
+/// the transaction ends, and `fenced`, which has a row only if the write may go ahead. The
+/// statement must select `leader_epoch` from `term` at its end, for [`check_term`].
+const FENCED: &str = "WITH term AS (SELECT id, leader_epoch FROM contexts WHERE name = $1 FOR KEY SHARE), \
+     fenced AS (SELECT 1 FROM term WHERE $2::bigint IS NULL OR leader_epoch = $2)";
+
+/// The identifier of a context, in a query that names it.
+///
+/// The rows of a context's events, tags, and snapshots are keyed by its identifier, which a
+/// context keeps for as long as it exists and which is never given to another, so that a
+/// context of the same name made after a deletion is never mistaken for the old one. Queries
+/// name the context and look the identifier up in the statement itself, which costs an index
+/// lookup on a small table and is always the identifier of the context that has the name now.
+pub(crate) trait PushContext {
+    /// Pushes the identifier of the context named `name`, or null if there is none.
+    fn push_context(&mut self, name: &str) -> &mut Self;
+}
+
+impl PushContext for sqlx::QueryBuilder<'_, sqlx::Postgres> {
+    fn push_context(&mut self, name: &str) -> &mut Self {
+        self.push("(SELECT id FROM contexts WHERE name = ")
+            .push_bind(name.to_owned())
+            .push(")")
+    }
+}
+
+/// Tells what a statement that began with [`FENCED`] did, from the row it returned.
+fn check_term(term: Option<sqlx::postgres::PgRow>, context: &str, epoch: Option<i64>) -> Result<()> {
+    let term = term.ok_or_else(|| Error::UnknownContext(context.to_owned()))?;
+    let current: i64 = term.try_get(0)?;
+    match epoch {
+        Some(epoch) if epoch != current => Err(Error::NotLeader {
+            context: context.to_owned(),
+            epoch,
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Queues a notification that is delivered to every node when the transaction commits.
+async fn notify(connection: &mut PgConnection, channel: &str, context: &str) -> Result<()> {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(channel)
+        .bind(context)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Maps rows of `(position, body)` to [`Stored`] values.
+fn stored(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<Stored>> {
+    rows.iter()
+        .map(|row| {
+            Ok(Stored {
+                position: row.try_get(0)?,
+                body: row.try_get(1)?,
+                tags: None,
+            })
+        })
+        .collect()
+}
+
+/// Reads stored events whose rows also hold the keys and the values of their tags, in the
+/// third and fourth column.
+fn stored_with_tags(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<Stored>> {
+    rows.iter()
+        .map(|row| {
+            Ok(Stored {
+                position: row.try_get(0)?,
+                body: row.try_get(1)?,
+                tags: Some(tags_of(row, 2)?),
+            })
+        })
+        .collect()
+}
+
+/// Reads the tags of an event from the keys in column `keys` of `row` and the values in the
+/// column after it.
+fn tags_of(row: &sqlx::postgres::PgRow, keys: usize) -> Result<Vec<Tag>> {
+    let names: Vec<Vec<u8>> = row.try_get(keys)?;
+    let values: Vec<Vec<u8>> = row.try_get(keys + 1)?;
+    Ok(names
+        .into_iter()
+        .zip(values)
+        .map(|(key, value)| Tag { key, value })
+        .collect())
+}

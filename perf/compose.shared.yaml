@@ -1,0 +1,35 @@
+# One budget of CPU and memory for Lamport and its PostgreSQL together, as one
+# container of Axon Server has it, laid over perf/compose.lamport.yaml:
+#
+#   PERF_COMPOSE_EXTRA=perf/compose.shared.yaml PERF_TARGET_SLICE=perf_target.slice \
+#     perf/run.sh lamport
+#
+# Docker limits each container on its own, so the budget is a systemd slice that holds both:
+# its AllowedCPUs and MemoryMax are the limit, and each container is allowed all of it. The
+# slice is the machine's to set up (perf-cloud/bootstrap.sh makes perf_target.slice with 4 CPUs
+# and 4 GB); Docker must use systemd's cgroup driver. Both containers run on the CPUs of the
+# target and of the database together. PostgreSQL's settings are those the default parameter
+# group of Amazon RDS gives an instance of 4 GB.
+
+services:
+  database:
+    cgroup_parent: ${PERF_TARGET_SLICE:?the slice that holds the budget}
+    cpuset: ${PERF_TARGET_CPUSET:-0-1},${PERF_DATABASE_CPUSET:-2-3}
+    cpus: 4
+    mem_limit: 4g
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=2GB
+      - -c
+      - maintenance_work_mem=66MB
+      - -c
+      - max_wal_size=2GB
+
+  target:
+    cgroup_parent: ${PERF_TARGET_SLICE:?the slice that holds the budget}
+    cpuset: ${PERF_TARGET_CPUSET:-0-1},${PERF_DATABASE_CPUSET:-2-3}
+    cpus: 4
+    mem_limit: 4g

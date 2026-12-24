@@ -1,0 +1,57 @@
+# What `cargo deny check` holds the dependency graph to: known vulnerabilities, licences, duplicate
+# versions, and where crates come from. CI runs it on every change and every day, as new advisories
+# appear without a change here. Run it locally with `cargo deny check`.
+
+[graph]
+# Every target Lamport ships for: the Linux images, and the platforms developers build on.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# Vulnerabilities and yanked crates fail the check. Unmaintained crates fail only when a workspace
+# crate depends on them directly; deeper in the graph Lamport cannot replace them on its own.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Licences compatible with shipping Lamport under Apache-2.0.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+exceptions = [
+    # Mozilla's root certificates, as data. The licence is permissive and asks nothing of software
+    # that uses the data; it is allowed for this crate only.
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[licenses.private]
+# Workspace crates are `publish = false`; their licence is the workspace's.
+ignore = true
+
+[bans]
+# Duplicate versions come from dependencies that have not moved yet (rand, getrandom, hashbrown,
+# syn, ...). They are reported, not failed: Lamport cannot unify them on its own.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

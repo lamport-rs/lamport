@@ -1,0 +1,207 @@
+//! Which node leads a replication group: the lock that decides it and the registry that
+//! records it.
+//!
+//! A replication group is a set of contexts that are led together. A node leads a group,
+//! and with it every context in it, while it holds the group's lock. The locks are taken on
+//! a [`LeaderSession`], which the node keeps for as long as it runs: when the session ends,
+//! however it ends, its locks are gone and another node can take over.
+//!
+//! Taking the lock is followed by one transaction that starts the leader's term: it gives
+//! the group a new epoch, records the leader in the registry, and writes the epoch to every
+//! context of the group. A write carries the epoch of the term it was accepted under and is
+//! refused if its context has moved on ([`Error::NotLeader`](crate::Error::NotLeader)),
+//! which is what keeps a leader that lost its session without noticing from writing.
+//!
+//! One lock, one term, and one announcement per group: what an election costs does not
+//! grow with the number of contexts in the group.
+
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+
+use crate::Result;
+
+/// What the registry says about the leadership of one context, which is that of its
+/// replication group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextLeader {
+    /// Name of the context.
+    pub context: String,
+    /// Name of the replication group the context belongs to.
+    pub group: String,
+    /// Epoch of the group's current term, or 0 if it never had a leader. A later term has
+    /// a higher epoch.
+    pub epoch: i64,
+    /// Name of the leading node, or `None` while the group has no leader.
+    pub node: Option<String>,
+    /// URL of the leader's gRPC services, or `None` while the group has no leader.
+    pub endpoint: Option<String>,
+}
+
+/// What an engine does for a leader session: hold the locks of groups, and start and end
+/// terms. A session is used by one task at a time.
+#[async_trait]
+pub(crate) trait LeaderLocks: std::fmt::Debug + Send + Sync {
+    /// Tells for each of `groups` whether no session holds its lock.
+    async fn free(&mut self, groups: &[String]) -> Result<Vec<bool>>;
+
+    /// Checks that the session still holds what it took.
+    async fn check(&mut self) -> Result<()>;
+
+    /// Takes the lock of `group` if no session holds it, and tells whether it did.
+    async fn lock(&mut self, group: &str) -> Result<bool>;
+
+    /// Releases the lock of `group`, which this session holds.
+    async fn unlock(&mut self, group: &str) -> Result<()>;
+
+    /// Starts a term of `node` for `group`, reachable at `endpoint`, and returns its epoch;
+    /// `None` if the group does not exist. The epoch is written to every context of the
+    /// group, after the writes in flight to them.
+    async fn begin_term(&mut self, group: &str, node: &str, endpoint: &str) -> Result<Option<i64>>;
+
+    /// Ends the term with `epoch` of `group`, leaving the group without a leader, unless
+    /// another term has begun since.
+    async fn end_term(&mut self, group: &str, epoch: i64) -> Result<()>;
+
+    /// Ends the session, which releases every lock it holds.
+    async fn close(self: Box<Self>) -> Result<()>;
+}
+
+/// The session a node holds its group locks on.
+///
+/// Dropping the session ends it, which releases every lock it holds.
+#[derive(Debug)]
+pub struct LeaderSession {
+    locks: Box<dyn LeaderLocks>,
+    node: String,
+    /// Every replication group this session leads, and the epoch of its term.
+    held: HashMap<String, i64>,
+}
+
+impl LeaderSession {
+    pub(crate) fn new(locks: Box<dyn LeaderLocks>, node: &str) -> Self {
+        Self {
+            locks,
+            node: node.to_owned(),
+            held: HashMap::new(),
+        }
+    }
+
+    /// Returns whether this session holds the lock of `group`.
+    #[must_use]
+    pub fn leads(&self, group: &str) -> bool {
+        self.held.contains_key(group)
+    }
+
+    /// Returns the replication groups whose lock this session holds.
+    pub fn led(&self) -> impl Iterator<Item = &str> {
+        self.held.keys().map(String::as_str)
+    }
+
+    /// Returns those of `groups` whose lock no session holds: the groups without a leader,
+    /// which are the ones worth standing for.
+    ///
+    /// One look at the locks, however many groups there are. It also tells whether the
+    /// session is still there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails; the session should then be given up.
+    pub async fn free<'a>(&mut self, groups: &'a [String]) -> Result<Vec<&'a str>> {
+        let free = self.locks.free(groups).await?;
+        Ok(groups
+            .iter()
+            .zip(free)
+            .filter(|(_, free)| *free)
+            .map(|(group, _)| group.as_str())
+            .collect())
+    }
+
+    /// Checks that the session is still there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if it is not, in which case every lock it held is gone.
+    pub async fn check(&mut self) -> Result<()> {
+        self.locks.check().await
+    }
+
+    /// Tries to become the leader of `group` and returns the epoch of the new term.
+    ///
+    /// Returns `None` if another session leads the group, or if the group does not exist,
+    /// which is to say no context belongs to it. A session that already leads the group is
+    /// told so with `None` as well: its term has an epoch already.
+    ///
+    /// Starting the term gives the group its new epoch and writes it to every context of
+    /// the group, waiting for the writes in flight to them, so every write still carrying
+    /// an earlier epoch is refused from then on. `endpoint` is where the other nodes will
+    /// send the writes to the group's contexts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails; the session should then be given up.
+    #[tracing::instrument(name = "store.lead_group", skip_all, fields(group, node = self.node))]
+    pub async fn try_lead(&mut self, group: &str, endpoint: &str) -> Result<Option<i64>> {
+        if self.leads(group) || !self.locks.lock(group).await? {
+            return Ok(None);
+        }
+        let Some(epoch) = self.locks.begin_term(group, &self.node, endpoint).await? else {
+            // The group is gone; so is the reason to hold its lock.
+            self.locks.unlock(group).await?;
+            return Ok(None);
+        };
+        self.held.insert(group.to_owned(), epoch);
+        Ok(Some(epoch))
+    }
+
+    /// Gives up the leadership of `group`, leaving it without a leader.
+    ///
+    /// The group and its contexts get a new epoch, so what this session's node still has
+    /// queued for them is refused, and the lock is released for another session to take.
+    /// Does nothing if this session does not lead the group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails; the session should then be given up.
+    #[tracing::instrument(name = "store.resign_group", skip_all, fields(group, node = self.node))]
+    pub async fn resign(&mut self, group: &str) -> Result<()> {
+        let Some(epoch) = self.held.remove(group) else {
+            return Ok(());
+        };
+        // Only this session's own term is ended: a node that took over after this session
+        // lost the lock without noticing keeps its term.
+        self.locks.end_term(group, epoch).await?;
+        self.locks.unlock(group).await
+    }
+
+    /// Releases the lock of a group without touching the registry, for a group that is gone
+    /// or whose term another node has ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails; the session should then be given up.
+    pub async fn release(&mut self, group: &str) -> Result<()> {
+        if self.held.remove(group).is_some() {
+            self.locks.unlock(group).await?;
+        }
+        Ok(())
+    }
+
+    /// Gives up every leadership and closes the session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure. The session is closed either way, which releases its locks.
+    pub async fn close(mut self) -> Result<()> {
+        let groups: Vec<String> = self.held.keys().cloned().collect();
+        let mut outcome = Ok(());
+        for group in groups {
+            if let Err(error) = self.resign(&group).await {
+                outcome = Err(error);
+                break;
+            }
+        }
+        self.locks.close().await?;
+        outcome
+    }
+}

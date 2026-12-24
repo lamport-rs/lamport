@@ -1,0 +1,2 @@
+# Text files are stored and checked out with Unix line endings, whatever wrote them.
+* text=auto eol=lf

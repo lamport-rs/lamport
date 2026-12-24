@@ -1,0 +1,105 @@
+//! What nodes sharing a database need from it: change notifications and a node registry.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::tail::Tail;
+
+/// Seconds without a refreshed registration after which a node is taken for gone: clients
+/// are no longer sent to it.
+pub(crate) const NODE_TIMEOUT_SECONDS: f64 = 10.0;
+
+/// Something another connection, possibly on another node, did to a context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// Events or snapshots were appended to the context.
+    Appended(String),
+    /// The context was deleted.
+    Deleted(String),
+    /// The context was created.
+    Created(String),
+    /// The replication group got a leader, or lost the one it had.
+    Leader(String),
+    /// A persistent stream, given as `context/stream`, or its connections changed.
+    Stream(String),
+    /// An instruction waits for the client of the platform connection with this identifier.
+    Instruction(String),
+    /// A client answered the instruction with this identifier, or left without answering.
+    InstructionResult(String),
+    /// The feed of changes was interrupted, so changes may have been missed.
+    Interrupted,
+}
+
+/// A change as an engine hears of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Heard {
+    pub(crate) change: Change,
+    /// For [`Change::Appended`], the position the appends left the context at, if the
+    /// announcement says.
+    pub(crate) head: Option<i64>,
+}
+
+impl From<Change> for Heard {
+    fn from(change: Change) -> Self {
+        Self { change, head: None }
+    }
+}
+
+/// Where an engine's changes come from.
+#[async_trait]
+pub(crate) trait ChangeFeed: std::fmt::Debug + Send {
+    /// Waits for the next change. A feed that missed changes says so with
+    /// [`Change::Interrupted`] and goes on.
+    async fn next(&mut self) -> Heard;
+}
+
+/// A subscription to the changes made through any connection to the database.
+///
+/// While one is open, the store keeps the last events this node appended to each context in
+/// memory and serves reads from them; what it hears tells it when those are no longer the
+/// last.
+#[derive(Debug)]
+pub struct Changes {
+    feed: Box<dyn ChangeFeed>,
+    tail: Arc<Tail>,
+}
+
+impl Changes {
+    pub(crate) fn new(feed: Box<dyn ChangeFeed>, tail: Arc<Tail>) -> Self {
+        tail.listen();
+        Self { feed, tail }
+    }
+
+    /// Waits for the next change.
+    ///
+    /// The subscription reconnects on its own after an interruption, which it reports as
+    /// [`Change::Interrupted`].
+    pub async fn next(&mut self) -> Change {
+        let heard = self.feed.next().await;
+        // Before anyone hears of it, and reads.
+        self.tail.heard(&heard.change, heard.head);
+        heard.change
+    }
+}
+
+impl Drop for Changes {
+    fn drop(&mut self) {
+        self.tail.unlisten();
+    }
+}
+
+/// A node serving the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRecord {
+    /// Name of the node.
+    pub name: String,
+    /// Host name clients use to reach the node.
+    pub host_name: String,
+    /// Port of the node's gRPC services.
+    pub grpc_port: i32,
+    /// Port of the node's HTTP endpoints.
+    pub http_port: i32,
+    /// Seconds since the node last refreshed its registration.
+    pub seconds_since_seen: i64,
+}
