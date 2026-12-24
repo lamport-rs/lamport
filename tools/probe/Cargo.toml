@@ -1,6 +1,6 @@
 [package]
 name = "lamport-probe"
-description = "Characterization probe: drives the event-side client protocol and prints every response."
+description = "Characterization probe: drives the client protocol and prints every response."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

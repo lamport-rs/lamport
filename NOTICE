@@ -6,8 +6,8 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 This repository includes the following material from others.
 
 Axon Server API protocol definitions
-  crates/lamport-frontend/proto/admin.proto, common.proto, control.proto,
-  dcb.proto, event.proto, persistent-streams.proto
+  crates/lamport-frontend/proto/admin.proto, command.proto, common.proto,
+  control.proto, dcb.proto, event.proto, persistent-streams.proto, query.proto
   From release 2026.1.0 of https://github.com/AxonIQ/axon-server-api
   (io.axoniq:axon-server-api:2026.1.0), by AxonIQ B.V., licensed under the Apache
   License, Version 2.0. The text is unchanged; line endings were converted to LF.

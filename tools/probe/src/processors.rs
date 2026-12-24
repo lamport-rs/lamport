@@ -55,7 +55,7 @@ struct Client {
 }
 
 /// Replaces everything shaped like a generated identifier by `<id>`.
-fn stable(text: &str) -> String {
+pub(crate) fn stable(text: &str) -> String {
     let characters: Vec<char> = text.chars().collect();
     let is_identifier = |window: &[char]| {
         window.iter().enumerate().all(|(index, character)| {

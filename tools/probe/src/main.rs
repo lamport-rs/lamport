@@ -1,12 +1,15 @@
 //! Drives the event-side client protocol against a running server and prints every response.
 //!
-//! Usage: `lamport-probe <grpc-endpoint> <classic|dcb|streams|compat|markers|processors> [context]`. The
+//! Usage: `lamport-probe <grpc-endpoint> <classic|dcb|streams|compat|markers|processors|commands|queries> [context]`. The
 //! context, `default` unless named, must exist and be empty, and must be a DCB context for the `dcb`, `compat`,
 //! and `markers` scenarios. The `processors` scenario stores nothing in the context; it plays applications that
-//! report event processors and administers them.
+//! report event processors and administers them, and neither does `commands`, which plays command handlers
+//! and dispatches commands at them, and `queries`, which does the same for queries.
 
+mod commands;
 mod compat;
 mod processors;
+mod queries;
 
 use std::fmt::Debug;
 use std::time::Duration;
@@ -1157,12 +1160,12 @@ async fn streams_scenario(channel: Intercepted) {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut arguments = std::env::args().skip(1);
-    let endpoint = arguments
-        .next()
-        .ok_or("usage: lamport-probe <grpc-endpoint> <classic|dcb|streams|compat|markers|processors>")?;
-    let scenario = arguments
-        .next()
-        .ok_or("usage: lamport-probe <grpc-endpoint> <classic|dcb|streams|compat|markers|processors>")?;
+    let endpoint = arguments.next().ok_or(
+        "usage: lamport-probe <grpc-endpoint> <classic|dcb|streams|compat|markers|processors|commands|queries>",
+    )?;
+    let scenario = arguments.next().ok_or(
+        "usage: lamport-probe <grpc-endpoint> <classic|dcb|streams|compat|markers|processors|commands|queries>",
+    )?;
 
     if let Some(context) = arguments.next() {
         let _ignored = CONTEXT.set(context);
@@ -1184,6 +1187,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "compat" => compat::compat(channel).await,
         "markers" => compat::markers(channel).await,
         "processors" => processors::processors(channel).await,
+        "commands" => commands::commands(channel).await,
+        "queries" => queries::queries(channel).await,
         other => return Err(format!("unknown scenario {other:?}").into()),
     }
     Ok(())

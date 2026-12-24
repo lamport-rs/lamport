@@ -5,8 +5,17 @@ use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let proto_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?).join("proto");
-    let protos = ["common", "control", "event", "dcb", "persistent-streams", "admin"]
-        .map(|name| proto_dir.join(format!("{name}.proto")));
+    let protos = [
+        "common",
+        "control",
+        "event",
+        "dcb",
+        "persistent-streams",
+        "admin",
+        "command",
+        "query",
+    ]
+    .map(|name| proto_dir.join(format!("{name}.proto")));
     for proto in &protos {
         println!("cargo:rerun-if-changed={}", proto.display());
     }

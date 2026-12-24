@@ -15,8 +15,9 @@ pub mod compat;
 /// channel a client opens first, [`grpc::event`] is the aggregate-based event store with
 /// its scheduler and transformation service, [`grpc::event::dcb`] is the DCB event store
 /// with its snapshot store, [`grpc::streams`] is persistent streams, where the server
-/// tracks each consumer's progress, and [`grpc::admin`] is administration, of which Lamport
-/// serves the event processor service.
+/// tracks each consumer's progress, [`grpc::admin`] is administration, of which Lamport
+/// serves the event processor service, [`grpc::command`] is the command bus, and
+/// [`grpc::query`] is the query bus.
 #[allow(
     clippy::all,
     clippy::pedantic,
@@ -34,6 +35,14 @@ pub mod grpc {
 
     pub mod admin {
         tonic::include_proto!("io.axoniq.axonserver.grpc.admin");
+    }
+
+    pub mod command {
+        tonic::include_proto!("io.axoniq.axonserver.grpc.command");
+    }
+
+    pub mod query {
+        tonic::include_proto!("io.axoniq.axonserver.grpc.query");
     }
 
     pub mod streams {
