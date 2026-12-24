@@ -13,8 +13,9 @@ It serves:
 - event processor administration
 
 > [!IMPORTANT]
-> Commands reach handlers connected to the same node, which is a start and not yet tried with Axon
-> Framework. Queries are planned. Until both are done your application handles them itself.
+> Commands and queries reach handlers connected to the same node only. Commands are tried with Axon
+> Framework 5.0.5, queries with the Java connector's own tests and not yet with the framework. In a
+> cluster your application still handles both itself.
 
 Lamport can run as a cluster of nodes that share one PostgreSQL database. Clustering is
 experimental.
@@ -73,8 +74,9 @@ top of [`main.rs`](crates/lamport-server/src/main.rs).
 ### Connecting an Axon Framework application
 
 Tried with Axon Framework 5.0.5 and its `axon-server-connector` module. That module sends commands
-and queries through the server unless told otherwise, and Lamport doesn't handle them fully yet. Keep both
-in your application by turning two defaults off:
+and queries through the server unless told otherwise. One node of Lamport passes both on to their
+handlers. In a cluster a command or a query reaches only the handlers connected to the node it was
+sent to, so keep both in your application there by turning two defaults off:
 
 ```java
 var server = new AxonServerConfiguration();
@@ -86,8 +88,6 @@ EventSourcingConfigurer.create()
         .disableEnhancer("org.axonframework.messaging.commandhandling.distributed.DistributedCommandBusConfigurationEnhancer")
         .disableEnhancer("org.axonframework.messaging.queryhandling.distributed.DistributedQueryBusConfigurationEnhancer"));
 ```
-
-Without the second, the first query fails with `UNIMPLEMENTED`.
 
 ### Commands sent twice
 
@@ -118,12 +118,34 @@ send a new identifier, so this covers a sender that repeats a message, not one t
 Axon Server handles a command each time it is sent. Set the retention to `0` for that: nothing is
 recorded then, by an answer or by an append.
 
+### Queries
+
+Lamport passes a query on to the applications that subscribed to its name, and their responses
+back to the sender, as Axon Server's clients know it:
+
+- **Who is asked**: one handler of each application, taking turns. A query for one result
+  (`NR_OF_RESULTS` of 1) is asked of one handler in all
+- **Permits**: a query waits until its handler has a permit, and is not sent once its sender gave up
+- **End of a query**: when every handler asked has completed it. A sender that leaves earlier has
+  the query cancelled at its handlers
+- **Errors**: kept back until the query ends, and dropped when a handler answers after them. Of
+  several the latest is passed on. A handler that disconnects counts as one (`AXONIQ-4001`)
+- **Nobody handles it**: one response with `AXONIQ-5000`
+- **Streamed responses**: a handler is allowed 32 responses to a query, and more as the sender
+  takes them
+- **Subscription queries**: told to every handler subscribed at that moment. Each update costs the
+  subscriber a permit, and without one the subscription ends with `CANCELLED`
+
+Nothing about a query is stored. Lamport does not end a query when its time is up: it tells the
+handler how much time is left, and the sender decides how long to wait.
+
 ## Limits
 
 - **Upgrades**: none before the first beta
 - **Commands**: one node only, where sender and handler are both connected. Answers are kept in
   the database, which every node reads
-- **Queries**: not supported yet
+- **Queries**: one node only, where sender and handler are both connected. A subscription query
+  does not reach handlers that subscribe after it
 - **Event scheduling**: not supported
 - **Contexts**: DCB only
 - **Access**: open to anyone who can reach the ports, until you configure tokens and TLS

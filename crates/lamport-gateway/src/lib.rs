@@ -5,5 +5,7 @@
 //! bus decides into what its protocol's clients expect.
 
 mod commands;
+mod queries;
 
 pub use crate::commands::{Command, Commands, Handler, Outcome};
+pub use crate::queries::{Asked, Deliveries, Delivery, Queries, Query, QueryHandler, Reply, Told, Watch};

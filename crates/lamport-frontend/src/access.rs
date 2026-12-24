@@ -27,6 +27,7 @@ use crate::proto::grpc::event::dcb::dcb_event_store_server::SERVICE_NAME as DCB_
 use crate::proto::grpc::event::dcb::dcb_snapshot_store_server::SERVICE_NAME as DCB_SNAPSHOT_STORE;
 use crate::proto::grpc::event::dcb::snapshotted_dcb_event_store_server::SERVICE_NAME as SNAPSHOTTED_DCB_EVENT_STORE;
 use crate::proto::grpc::event::event_store_server::SERVICE_NAME as EVENT_STORE;
+use crate::proto::grpc::query::query_service_server::SERVICE_NAME as QUERIES;
 use crate::proto::grpc::streams::persistent_stream_service_server::SERVICE_NAME as PERSISTENT_STREAMS;
 use axum::extract::{Request, State};
 use axum::http::header::AUTHORIZATION;
@@ -140,14 +141,18 @@ pub(crate) fn grpc_need(service: &str, method: &str) -> Need {
         | (DCB_SNAPSHOT_STORE, "List" | "GetLast")
         | (SNAPSHOTTED_DCB_EVENT_STORE, "Source")
         | (PERSISTENT_STREAMS, "OpenStream" | "ListStreams")
+        // Asking a query changes nothing.
+        | (QUERIES, "Query" | "Subscription")
         | (PROCESSOR_ADMIN, "GetAllEventProcessors" | "GetEventProcessorsByComponent" | "GetBalancingStrategies") => {
             READ
         }
         (EVENT_STORE, "AppendEvent" | "AppendSnapshot")
         | (DCB_EVENT_STORE, "Append" | "AddTags" | "RemoveTags")
         | (DCB_SNAPSHOT_STORE, "Add" | "Delete")
-        // Sending a command and handling one both change the context's applications.
-        | (COMMANDS, "Dispatch" | "OpenStream") => WRITE,
+        // Sending a command and handling one both change the context's applications, and
+        // so does answering its queries.
+        | (COMMANDS, "Dispatch" | "OpenStream")
+        | (QUERIES, "OpenStream") => WRITE,
         (PERSISTENT_STREAMS, "CreateStream" | "DeleteStream" | "UpdateStream" | "ResetStream") => CHANGE,
         (PROCESSOR_ADMIN, _) => ADMINISTER,
         _ => CLUSTER_ADMIN,
@@ -337,7 +342,7 @@ mod tests {
 
     use super::{
         CHANGE, CLUSTER_ADMIN, CLUSTER_READ, COMMANDS, EVENT_STORE, HttpNeed, PERSISTENT_STREAMS, PLATFORM,
-        PROCESSOR_ADMIN, READ, Target, WRITE, grpc_need, http_need, percent_decoded,
+        PROCESSOR_ADMIN, QUERIES, READ, Target, WRITE, grpc_need, http_need, percent_decoded,
     };
     use crate::proto::grpc::event::dcb::dcb_event_store_server::SERVICE_NAME as DCB_EVENT_STORE;
 
@@ -350,6 +355,9 @@ mod tests {
         assert_eq!(grpc_need(DCB_EVENT_STORE, "RemoveTags"), WRITE);
         assert_eq!(grpc_need(COMMANDS, "Dispatch"), WRITE);
         assert_eq!(grpc_need(COMMANDS, "OpenStream"), WRITE);
+        assert_eq!(grpc_need(QUERIES, "Query"), READ);
+        assert_eq!(grpc_need(QUERIES, "Subscription"), READ);
+        assert_eq!(grpc_need(QUERIES, "OpenStream"), WRITE);
         assert_eq!(grpc_need(PLATFORM, "OpenStream"), READ);
         assert_eq!(grpc_need(PERSISTENT_STREAMS, "OpenStream"), READ);
         assert_eq!(grpc_need(PERSISTENT_STREAMS, "ResetStream"), CHANGE);

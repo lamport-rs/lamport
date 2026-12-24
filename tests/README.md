@@ -85,6 +85,23 @@ The connector's `CommandChannelIntegrationTest` is not rewritten here scenario f
 of it tests how the connector itself reconnects. It runs unchanged in the connector harness, and
 the tests here name the scenarios a server takes part in.
 
+## Queries
+
+`queries.rs` holds the query bus to what Axon Server answers, case by case, as the probe's
+`queries` scenario recorded it: who is asked, permits, responses and errors, the query's end, and
+subscription queries. The tests pass against Axon Server too:
+
+```bash
+LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 cargo test -p lamport-tests --test queries
+```
+
+Where the order of two messages decides the outcome (an error before or after another handler's
+answer), a test waits between them, because Axon Server passes messages of two streams on in
+either order.
+
+The connector's `QueryChannelIntegrationTest`, `QueryChannelLegacyApiIntegrationTest`, and
+`StreamingQueryIntegrationTest` are not rewritten here. They run unchanged in the connector harness.
+
 ## Everything else
 
 The other files cover what Lamport does beyond those scenarios: the aggregate API in depth

@@ -1,6 +1,6 @@
 [package]
 name = "lamport-gateway"
-description = "The Lamport gateway: commands routed from their senders to the handlers that subscribed to them."
+description = "The Lamport gateway: commands and queries routed from their senders to the handlers that subscribed to them."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

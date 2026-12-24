@@ -88,6 +88,19 @@ pub const COMMAND_HANDLER_LOST_CODE: &str = "AXONIQ-4001";
 /// Error code of the answer to a command that could not be given to a handler.
 pub const COMMAND_DISPATCH_ERROR_CODE: &str = "AXONIQ-4003";
 
+/// Error code of the answer to a query nobody handles, and message of the status a
+/// subscription query nobody handles fails with.
+pub const NO_HANDLER_FOR_QUERY_CODE: &str = "AXONIQ-5000";
+
+/// Error code of the answer to a query that could not be given to a handler.
+pub const QUERY_DISPATCH_ERROR_CODE: &str = "AXONIQ-5002";
+
+/// Error code of the answer to a query whose handler disconnected before completing it.
+pub const QUERY_HANDLER_LOST_CODE: &str = "AXONIQ-4001";
+
+/// Milliseconds a handler is told a query has, when its sender gave it no time of its own.
+pub const DEFAULT_QUERY_TIMEOUT_MS: i64 = 5_000;
+
 /// Error code of the acknowledgement of an instruction the server does not know.
 pub const UNSUPPORTED_INSTRUCTION_CODE: &str = "AXONIQ-1002";
 

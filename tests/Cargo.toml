@@ -86,6 +86,10 @@ name = "commands"
 path = "commands.rs"
 
 [[test]]
+name = "queries"
+path = "queries.rs"
+
+[[test]]
 name = "http"
 path = "http.rs"
 
