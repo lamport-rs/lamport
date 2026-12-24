@@ -144,7 +144,7 @@ curl -X PUT http://localhost:9024/api/v1/contexts/default/commands \
 | Handler gives no permit | Waits for one | Waits until the deadline, then `AXONIQ-4003`, command over |
 | Handler or its node dies | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
 | Sender's node dies | Command sent again by the sender | Another node with a handler finishes it, about 15 seconds later |
-| Sender's node stops | Command sent again by the sender | Another node with a handler finishes it, within 5 seconds. `AXONIQ-4003` to a sender that waits |
+| Sender's node stops | Command sent again by the sender | Another node with a handler finishes it, within 5 seconds. `AXONIQ-4003` to the sender of a command that waits |
 | Sender leaves | Runs if a handler has it | Runs |
 | Handler answers with an error | Error, command over | Error, command over. Success if the command's events are stored |
 | Deadline passes | None | Last failure, command over. Success if the command's events are stored. A handler at work is waited for |

@@ -160,6 +160,8 @@ struct Memory {
     stopping: watch::Sender<bool>,
     /// Set once the commands an earlier run of this node had are free to be claimed.
     freed: OnceCell<()>,
+    /// Until when this node may have commands by their rows that it does not see through.
+    strays: Mutex<Option<Instant>>,
 }
 
 impl Memory {
@@ -227,6 +229,7 @@ impl Commands {
                 visiting: Visiting::default(),
                 stopping: watch::Sender::new(false),
                 freed: OnceCell::new(),
+                strays: Mutex::default(),
             }),
             settings,
             claimed: Arc::new(Semaphore::new(accepted::MAX_CLAIMED)),

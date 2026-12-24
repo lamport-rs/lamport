@@ -57,8 +57,9 @@ const CLAIM_BATCH: usize = 100;
 /// Most commands a node has claimed that have not ended.
 pub(super) const MAX_CLAIMED: usize = 1_000;
 
-/// How long after a claim that failed a node goes on looking for what it claimed all the
-/// same: the database may still be at the statement when the node hears that it failed.
+/// How long after a claim or an accept that failed a node goes on looking for what it took
+/// all the same: the database may still be at the statement when the node hears that it
+/// failed.
 const STRAYS_SOUGHT: Duration = Duration::from_mins(1);
 
 /// A node's hold on an accepted command.
@@ -144,6 +145,32 @@ impl Memory {
         }
     }
 
+    /// Has this node look for commands that it has and does not see through: the database
+    /// failed to say whether it gave it one.
+    fn suspect_strays(&self) {
+        let until = Instant::now() + STRAYS_SOUGHT;
+        *self.strays.lock().unwrap_or_else(PoisonError::into_inner) = Some(until);
+    }
+
+    /// Reads something until the database says what it is, and returns it. Returns nothing
+    /// if the node stops before that.
+    async fn until_known<T, F>(&self, read: impl Fn() -> F) -> Option<T>
+    where
+        F: Future<Output = Option<T>>,
+    {
+        let mut pause = FIRST_LOOK;
+        loop {
+            if let Some(known) = read().await {
+                return Some(known);
+            }
+            tokio::select! {
+                () = self.stopped() => return None,
+                () = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(LONGEST_LOOK);
+        }
+    }
+
     /// Records `answer` as what the command `key`, a command named `name`, was answered
     /// with, and ends the command if it was accepted.
     pub(super) async fn finished(&self, key: &Key, name: &str, answer: &[u8]) {
@@ -200,6 +227,8 @@ impl Remembered {
                 // Whether it is stored is not known then, so it is not left at that: stored and
                 // not seen through, the command would be this node's and nobody's.
                 Err(error) => {
+                    // Made late, it takes the hold from the try that follows.
+                    memory.suspect_strays();
                     tracing::warn!(name: "commands.unaccepted", context, error = %error, "cannot store a command to be handled, and tries again");
                 }
             }
@@ -285,27 +314,33 @@ impl Remembered {
                     .handling
                     .tried(context, &self.reach, command.clone(), Some(hold.deadline));
                 match tried.await {
-                    Outcome::Answered(response) => return Some(self.answered(name, response, hold).await),
+                    Outcome::Answered(response) => return self.answered(name, response, hold).await,
                     // The node of its handler takes the token of its sender no longer, so this
                     // node cannot bring it there. That node claims it, and needs no token.
                     _ if self.reach.refused() => {
                         self.give_back(hold).await;
                         return None;
                     }
+                    // A handler that was lost before may have done part of its work. That is
+                    // what the sender is told then, not that this one never got the command.
                     Outcome::NoHandler => {
-                        failure = Outcome::NoHandler;
+                        if !lost {
+                            failure = Outcome::NoHandler;
+                        }
                         Wait::Handler
                     }
                     outcome => {
                         if matches!(outcome, Outcome::HandlerLost { .. }) {
                             lost = true;
+                            failure = outcome;
                             // It may have stored the command's events: then the command is done.
                             match self.standing(hold).await {
                                 ControlFlow::Break(over) => return over,
                                 ControlFlow::Continue(known) => look = !known,
                             }
+                        } else if !lost {
+                            failure = outcome;
                         }
-                        failure = outcome;
                         Wait::Pause
                     }
                 }
@@ -337,18 +372,15 @@ impl Remembered {
     /// recorded the command while it waited for another. Until the database says whether
     /// there is one, the command is not given up.
     async fn expired(&self, hold: Hold, name: &str, failure: Outcome<CommandResponse>) -> Option<CommandResponse> {
-        let mut pause = FIRST_LOOK;
-        loop {
+        let state = self.memory.until_known(|| async {
             match self.standing(hold).await {
-                ControlFlow::Break(over) => return over,
-                ControlFlow::Continue(true) => break,
-                ControlFlow::Continue(false) => {}
+                ControlFlow::Break(over) => Some(ControlFlow::Break(over)),
+                ControlFlow::Continue(true) => Some(ControlFlow::Continue(())),
+                ControlFlow::Continue(false) => None,
             }
-            tokio::select! {
-                () = self.memory.stopped() => return None,
-                () = tokio::time::sleep(pause) => {}
-            }
-            pause = (pause * 2).min(LONGEST_LOOK);
+        });
+        if let ControlFlow::Break(over) = state.await? {
+            return over;
         }
         self.end(hold).await;
         Some(self.handling.answer_for(self.key.1.clone(), name, failure))
@@ -385,19 +417,28 @@ impl Remembered {
     /// Ends the command, whose handler answered it with `response`, and returns its answer.
     ///
     /// An error is dropped if the command's events are stored: the command is done then, and
-    /// the error may only say that a handler before this one stored them.
-    async fn answered(&self, name: &str, response: CommandResponse, hold: Hold) -> CommandResponse {
+    /// the error may only say that a handler before this one stored them. Until the database
+    /// says whether they are, the command is not ended. If this node stops before that, it
+    /// stays accepted, and nothing is returned.
+    async fn answered(&self, name: &str, response: CommandResponse, hold: Hold) -> Option<CommandResponse> {
         let (context, id) = &self.key;
         if response.error_code.is_empty() {
             self.memory.finished(&self.key, name, &response.encode_to_vec()).await;
-            return response;
+            return Some(response);
         }
-        let known = self.memory.events.store().command(context, id).await;
+        let store = self.memory.events.store();
+        let recorded = self.memory.until_known(|| async {
+            match store.command(context, id).await {
+                Ok(known) => Some(known.record),
+                Err(error) => {
+                    tracing::warn!(name: "commands.record.unread", context, error = %error, "cannot tell whether the events of a command are stored");
+                    None
+                }
+            }
+        });
+        let recorded = recorded.await?;
         self.end(hold).await;
-        match known.map(|known| known.record) {
-            Ok(Some(record)) => self.recorded(record),
-            Ok(None) | Err(_) => response,
-        }
+        Some(recorded.map_or(response, |record| self.recorded(record)))
     }
 
     /// Ends the command, which this node has under `hold`, without a record.
@@ -449,8 +490,6 @@ impl Commands {
         let mut handlers = self.bus().subscription_changes();
         let mut look = tokio::time::interval(CLAIM_INTERVAL);
         look.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        // Until when this node may have commands that it does not see through.
-        let mut strays = None;
         // Whether the last claim says that there is more to claim at once.
         let mut more = false;
         tokio::pin!(shutdown);
@@ -463,7 +502,7 @@ impl Commands {
                 Ok(()) = handlers.changed() => {}
             }
             handlers.mark_unchanged();
-            more = match self.claim_some(&mut strays).await {
+            more = match self.claim_some().await {
                 Ok(more) => more,
                 Err(error) => {
                     tracing::warn!(name: "commands.unclaimed", error = %error, "cannot look for commands to claim");
@@ -479,22 +518,23 @@ impl Commands {
     }
 
     /// Gives back the commands this node has by their rows and does not see through, while
-    /// there may be some: `strays` says until when, and is cleared after the last look.
+    /// there may be some (`Memory::strays`).
     ///
     /// A claim that failed may have been made all the same, when its answer was lost on the
-    /// way. Its commands would be this node's for as long as it lives, with nobody at them.
+    /// way, and so may an accept, after the one that followed it. Its commands would be this node's for as long as it lives, with nobody at them.
     ///
     /// The rows are read first, and compared with what is under way after. A command is under
     /// way from before this node accepts it, so one that was read and is not under way now
     /// either ended meanwhile or has nobody at it. It is given back under the hold that was
     /// read, so one that was accepted anew since stays with who accepted it. Claims are made
     /// by the task that runs this, between two of these.
-    async fn give_back_strays(&self, strays: &mut Option<Instant>) -> lamport_persistence::Result<()> {
-        let Some(until) = *strays else {
+    async fn give_back_strays(&self) -> lamport_persistence::Result<()> {
+        let memory = &self.memory;
+        let sought = || memory.strays.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(until) = *sought() else {
             return Ok(());
         };
         let last = Instant::now() >= until;
-        let memory = &self.memory;
         let store = memory.events.store();
         let mut held = store.held_commands(&memory.node).await?;
         {
@@ -504,17 +544,19 @@ impl Commands {
         for HeldCommand { context, id, hold } in held {
             store.release_command(&context, &id, hold).await?;
         }
-        if last {
+        // Unless something failed again meanwhile.
+        let mut strays = sought();
+        if last && *strays == Some(until) {
             *strays = None;
         }
         Ok(())
     }
 
     /// Claims some commands and has them seen through. Returns whether there may be more.
-    async fn claim_some(&self, strays: &mut Option<Instant>) -> lamport_persistence::Result<bool> {
+    async fn claim_some(&self) -> lamport_persistence::Result<bool> {
         // Also without a handler here: other nodes may have one for what this one had.
         self.memory.free_earlier().await?;
-        self.give_back_strays(strays).await?;
+        self.give_back_strays().await?;
         let most = self.claimed.available_permits().min(CLAIM_BATCH);
         let handlers: BTreeSet<Key> = self
             .bus()
@@ -531,7 +573,7 @@ impl Commands {
         let claimed = match store.claim_commands(&self.memory.node, &handlers, limit).await {
             Ok(claimed) => claimed,
             Err(error) => {
-                *strays = Some(Instant::now() + STRAYS_SOUGHT);
+                self.memory.suspect_strays();
                 return Err(error);
             }
         };

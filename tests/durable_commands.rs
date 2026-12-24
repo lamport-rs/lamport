@@ -44,6 +44,9 @@ const HOUR: Duration = Duration::from_hours(1);
 /// How long the servers get to take in what a test just did.
 const SETTLE: Duration = Duration::from_millis(300);
 
+/// How long a node waits after a command lost its first handler, and reads its state then.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+
 /// How often a node looks for commands to claim.
 const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -831,7 +834,7 @@ async fn a_record_made_while_a_command_waited_is_its_answer_at_the_deadline() {
     let Some(fixture) = nodes("durable-recorded", 1).await else {
         return;
     };
-    assert_eq!(accept_commands(&fixture, "default", json!(2_000)).await, 204);
+    assert_eq!(accept_commands(&fixture, "default", json!(6_000)).await, 204);
     let channel = fixture.channel("default").await;
     let pending = start(&channel, command("c-1", "durable.recorded"));
     until_accepted(&fixture, "c-1").await;
@@ -854,8 +857,8 @@ async fn a_record_made_after_the_handler_was_lost_is_found_without_another_handl
     let pending = start(&channel, command("c-1", "durable.after"));
     handler.command().await;
     handler.hang_up();
-    // The node has seen the handler leave, and found nothing recorded.
-    tokio::time::sleep(SETTLE * 2).await;
+    // The node has seen the handler leave, paused, and found nothing recorded.
+    tokio::time::sleep(FIRST_PAUSE + SETTLE * 2).await;
     assert!(!pending.is_finished(), "the command waits for another handler");
 
     record_behind_its_back(&fixture, "c-1").await;
@@ -887,7 +890,7 @@ async fn a_record_made_after_the_handler_was_lost_is_found_while_other_handlers_
             tokio::time::sleep(SETTLE).await;
         }
     });
-    tokio::time::sleep(SETTLE * 2).await;
+    tokio::time::sleep(FIRST_PAUSE + SETTLE * 2).await;
     assert!(!pending.is_finished(), "the command waits for another handler");
 
     record_behind_its_back(&fixture, "c-1").await;
@@ -901,8 +904,8 @@ async fn a_command_is_not_given_up_at_its_deadline_while_its_state_cannot_be_rea
     let Some(fixture) = nodes("durable-unread", 1).await else {
         return;
     };
-    let deadline = Duration::from_secs(3);
-    assert_eq!(accept_commands(&fixture, "default", json!(3_000)).await, 204);
+    let deadline = Duration::from_secs(6);
+    assert_eq!(accept_commands(&fixture, "default", json!(6_000)).await, 204);
     let channel = fixture.channel("default").await;
     let pending = start(&channel, command("c-1", "durable.unread"));
     until_accepted(&fixture, "c-1").await;
@@ -920,4 +923,80 @@ async fn a_command_is_not_given_up_at_its_deadline_while_its_state_cannot_be_rea
 
     assert_done_without_result(&answer_of(pending).await, "c-1");
     until_ended(&fixture, "c-1").await;
+}
+
+#[tokio::test]
+async fn an_error_of_a_handler_waits_until_it_is_known_whether_the_events_are_stored() {
+    let Some(fixture) = nodes_accepting("durable-doubt", 1).await else {
+        return;
+    };
+    let channel = fixture.channel("default").await;
+    let mut handler = handler_of(&channel, "durable.doubt").await;
+    let pending = start(&channel, command("c-1", "durable.doubt"));
+    handler.command().await;
+    append(&channel, "placed", Some("c-1"), None)
+        .await
+        .expect("the handler's events are stored");
+    // Reading the record fails for as long as the column has another name.
+    fixture
+        .in_database("ALTER TABLE commands RENAME COLUMN answer TO renamed")
+        .await;
+
+    handler.respond(failure_of("c-1")).await;
+
+    tokio::time::sleep(SETTLE * 2).await;
+    assert!(!pending.is_finished(), "whether the command is done is not known");
+    fixture
+        .in_database("ALTER TABLE commands RENAME COLUMN renamed TO answer")
+        .await;
+    assert_done_without_result(&answer_of(pending).await, "c-1");
+    until_ended(&fixture, "c-1").await;
+}
+
+#[tokio::test]
+async fn a_command_that_lost_a_handler_is_not_said_to_have_reached_none() {
+    let fixture = accepting(Duration::from_secs(4)).await;
+    let channel = fixture.channel("default").await;
+    let mut first = handler_of(&channel, "durable.partly").await;
+    let pending = start(&channel, command("c-1", "durable.partly"));
+    first.command().await;
+    first.hang_up();
+    // The next one never takes it, for want of a permit.
+    let mut second = Handler::connect(channel.clone(), "handler-2");
+    second.subscribe("durable.partly").await;
+
+    // The first may have done part of its work, which is what the sender has to know.
+    assert_eq!(answer_of(pending).await.error_code, HANDLER_LOST);
+}
+
+#[tokio::test]
+async fn a_command_that_a_node_does_not_see_through_is_given_back_after_an_accept_that_failed() {
+    let Some(fixture) = nodes_accepting("durable-late", 1).await else {
+        return;
+    };
+    let channel = fixture.channel("default").await;
+    // The node has accepted one command, so what an earlier run had is given back by now.
+    let _waits = start(&channel, command("c-0", "durable.late"));
+    until_accepted(&fixture, "c-0").await;
+    // An accept that the database made after the node had given up on it.
+    let stray = format!(
+        "INSERT INTO accepted_commands (context_id, id, name, body, node, hold, deadline_at) \
+         SELECT id, 'c-1', 'durable.late', '', '{}', nextval('accepted_command_holds'), \
+           now() + interval '1 hour' FROM contexts WHERE name = 'default'",
+        fixture.node(0)
+    );
+    fixture.in_database(&stray).await;
+
+    // No handler is connected, so the node makes no claim: only its accept fails.
+    fixture
+        .in_database("ALTER TABLE accepted_commands RENAME COLUMN deadline_at TO renamed")
+        .await;
+    let _accepted_late = start(&channel, command("c-2", "durable.late"));
+    tokio::time::sleep(SETTLE * 2).await;
+    fixture
+        .in_database("ALTER TABLE accepted_commands RENAME COLUMN renamed TO deadline_at")
+        .await;
+
+    let held = "SELECT string_agg(id, ',' ORDER BY id) FROM accepted_commands WHERE node IS NOT NULL";
+    until_stored(&fixture, held, "c-0,c-2").await;
 }
