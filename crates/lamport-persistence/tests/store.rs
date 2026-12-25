@@ -758,6 +758,39 @@ async fn a_command_is_recorded_once_and_answered_from_its_record(subject: Subjec
     assert_eq!(store.command("c", "id").await.unwrap().record, None);
 }
 
+/// An append made again finds the events it stored the first time, which its own condition
+/// asks about. What it is told is that its command has a record, whatever its criteria: a
+/// client answers a condition that is not met by handling the command once more.
+async fn an_append_of_a_recorded_command_is_refused_for_its_record_before_its_condition(subject: Subject) {
+    let store = subject.store().await;
+    let tags = [tag("k", "1"), tag("l", "2")];
+    let criteria = [
+        by_tag(tag("k", "1")),
+        vec![Criterion {
+            names: Vec::new(),
+            tags: tags.to_vec(),
+        }],
+        vec![Criterion {
+            names: vec!["a".to_owned()],
+            tags: Vec::new(),
+        }],
+    ];
+    for (criteria, command) in criteria.into_iter().zip(["one tag", "two tags", "a name"]) {
+        let marker = store.next_position("c").await.unwrap();
+        let append =
+            |events| store.append_dcb_events_of("c", None, None, command, Some((marker, criteria.clone())), events);
+        append(vec![event("a", &tags)]).await.unwrap();
+        for events in [vec![event("a", &tags)], Vec::new()] {
+            let again = append(events).await;
+            assert!(
+                matches!(again, Err(Error::CommandRecorded { .. })),
+                "{command}: {again:?}"
+            );
+        }
+    }
+    assert_eq!(store.next_position("c").await.unwrap(), 3);
+}
+
 async fn the_events_of_a_command_are_appended_once_and_recorded_with_it(subject: Subject) {
     let store = subject.store().await;
     let of = |command: &'static str, receipt: Option<&'static str>, name: &'static str| {
@@ -978,8 +1011,6 @@ async fn tags_are_added_and_removed_and_listed_newest_first(subject: Subject) {
     ));
 }
 
-/// Conditions are decided alike whether the node that appends knows the events since their
-/// marker or has to ask: by tag, by name, by both, and by a tag added to a stored event.
 /// An append without events stores nothing, so no statement that stores can check its
 /// condition: one that names a single tag was once reported as met for that reason.
 async fn an_append_without_events_is_refused_when_its_condition_is_not_met(subject: Subject) {
@@ -1006,6 +1037,8 @@ async fn an_append_without_events_is_refused_when_its_condition_is_not_met(subje
     assert_eq!(store.next_position("c").await.unwrap(), 1);
 }
 
+/// Conditions are decided alike whether the node that appends knows the events since their
+/// marker or has to ask: by tag, by name, by both, and by a tag added to a stored event.
 async fn conditions_hold_on_what_was_appended_and_tagged_since(subject: Subject) {
     let store = subject.store().await;
     let append = |condition: Option<(i64, Vec<Criterion>)>, name: &'static str, tags: Vec<Tag>| {
@@ -1819,6 +1852,7 @@ on_every_engine!(
     the_accepted_commands_that_have_not_ended_are_listed_with_the_node_that_has_them,
     the_handlers_of_a_context_are_listed_whatever_node_they_are_connected_to,
     the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another,
+    an_append_of_a_recorded_command_is_refused_for_its_record_before_its_condition,
     the_events_of_a_command_are_appended_once_and_recorded_with_it,
     events_are_found_by_name_and_tags_and_read_with_their_tags,
     an_event_holds_each_of_its_tags_once_in_the_order_given,

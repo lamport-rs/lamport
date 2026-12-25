@@ -57,8 +57,9 @@ impl Writer {
     ///
     /// Returns `None`, having stored nothing, when the context is no longer where this node
     /// left it, when an append would be refused for a reason that a head this node does not
-    /// know may have caused, or when the appends accepted have no events: then the appends
-    /// must be written under the lock.
+    /// know may have caused, when the appends accepted have no events, or when an append's
+    /// command may have a record that decides instead: then the appends must be written
+    /// under the lock.
     async fn write_from<'a>(
         &self,
         context: &str,
@@ -86,10 +87,17 @@ impl Writer {
             append::with_proven(&proven, append::stored_violations(&unproven, answers))
         };
         let decision = append::decide(context, head, append::Before::default(), &violated, writes);
-        let unsure = decision
-            .outcomes
+        // The statement asks for records of the commands whose events it stores, and of no
+        // others. An append of any other command is not told what it was decided here: it may
+        // have been made before, and be refused for the events it stored then.
+        let unsure = writes
             .iter()
-            .any(|outcome| matches!(outcome, Err(Error::NotLeader { .. } | Error::MarkerAhead { .. })));
+            .zip(&decision.outcomes)
+            .any(|(write, outcome)| match outcome {
+                Ok(_) => write.command.is_some() && write.events.is_empty(),
+                Err(Error::ConditionNotMet) => write.command.is_some(),
+                Err(error) => matches!(error, Error::NotLeader { .. } | Error::MarkerAhead { .. }),
+            });
         if unsure {
             return Ok(None);
         }
