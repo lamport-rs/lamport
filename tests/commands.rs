@@ -724,8 +724,11 @@ async fn an_append_sent_on_to_the_leader_still_belongs_to_its_command() {
     for server in 0..2 {
         let channel = fixture.channel_to(server, "default").await;
         let id = format!("c-{server}");
-        let mut handler = handler_of(&channel, "commands.forwarded").await;
-        let pending = start(&channel, command(&id, "commands.forwarded"));
+        // A name for each server: the second may not have heard yet that the handler of the
+        // first left, and would give it the command.
+        let name = format!("commands.forwarded-{server}");
+        let mut handler = handler_of(&channel, &name).await;
+        let pending = start(&channel, command(&id, &name));
         let received = handler.command().await;
         append(
             &channel,
