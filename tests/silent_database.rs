@@ -428,6 +428,39 @@ async fn a_database_that_takes_connections_again_ends_no_statement() {
     waiting.await.unwrap().expect("the statement is answered");
 }
 
+/// Others take the handlers of a node whose registration is old for gone, and run the commands
+/// it accepted.
+#[tokio::test]
+async fn a_node_whose_reads_hold_every_connection_still_serves() {
+    let fixture = Fixture::start().await;
+    let mut lock = Lock::on(&fixture, "dcb_snapshots").await;
+    let connections = Database::DEFAULT_CONNECTIONS;
+    let contexts = format!("{}/api/v1/contexts", fixture.http(0));
+    let waiting: Vec<_> = (0..=connections)
+        .map(|_| tokio::spawn(reqwest::get(contexts.clone())))
+        .collect();
+    lock.holds_up(i64::from(connections)).await;
+
+    let health = reqwest::get(format!("{}/health", fixture.http(0))).await.unwrap();
+    let (status, report) = (health.status(), health.text().await.unwrap());
+    assert_eq!(status, 200, "{report}");
+    let registered = fixture.in_database("SELECT seen_at FROM nodes").await;
+    let refreshed = tokio::time::timeout(THREE_HEARTBEATS, async {
+        while fixture.in_database("SELECT seen_at FROM nodes").await == registered {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    assert!(
+        refreshed.await.is_ok(),
+        "the registration of {registered} was not refreshed"
+    );
+
+    lock.release().await;
+    for answer in waiting {
+        assert_eq!(answer.await.unwrap().unwrap().status(), 200);
+    }
+}
+
 /// Far more than one transaction takes, so that they would be given up one after another.
 #[tokio::test]
 async fn appends_are_answered_together_when_no_host_takes_the_place_of_the_one_that_vanished() {

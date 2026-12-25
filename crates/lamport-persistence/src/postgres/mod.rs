@@ -172,7 +172,9 @@ pub(crate) struct Postgres {
     replica: Option<Connections>,
     /// Where the leader session connects, if not where the pool does.
     session: Option<SessionOptions>,
-    /// The pool that appends are written on.
+    /// The pool that appends are written on, and what tells that this node is there. Clients
+    /// that read can hold every connection of the main pool; the node must not look gone then. It
+    /// still does if appends stand still in as many contexts as this pool has connections.
     append_pool: Connections,
     appends: Appends<append::Writer>,
     /// What this node knows of the contexts it appends to, whatever handle appends.
@@ -296,7 +298,7 @@ impl Engine for Postgres {
 #[async_trait]
 impl Health for Postgres {
     async fn ping(&self) -> Result<()> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        sqlx::query("SELECT 1").execute(&self.append_pool).await?;
         Ok(())
     }
 
