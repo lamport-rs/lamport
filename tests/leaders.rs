@@ -1046,6 +1046,41 @@ async fn a_node_alone_leads_again_after_stepping_down() {
     assert!(second.epoch > vacant.epoch);
 }
 
+/// A database that failed may come back without its last changes of leader, and it gives the terms
+/// that begin then lower numbers than those the nodes remember.
+#[tokio::test]
+async fn every_node_finds_the_leader_after_the_database_went_back() {
+    let fixture = cluster("wentback", 3).await;
+    let store = store(&fixture).await;
+    let next_epoch = async |epoch: i64| {
+        let set = format!("SELECT setval('replication_group_epochs', {epoch})");
+        assert_eq!(fixture.in_database(&set).await, epoch.to_string());
+    };
+    next_epoch(1000).await;
+    fixture.context("orders").await;
+    let first = any_leader(&store, "orders").await;
+    assert!(first.epoch > 1000);
+    let through_every_node = async |when: &str| {
+        for server in 0..3 {
+            let appended = append(fixture.channel_to(server, "orders").await, &format!("{when} {server}")).await;
+            assert_eq!(
+                appended.map(|_| ()).map_err(|refused| refused.message().to_owned()),
+                Ok(()),
+                "{when} {server}"
+            );
+        }
+    };
+    through_every_node("before").await;
+
+    next_epoch(10).await;
+    // Stays out of the next election, so another node wins it.
+    step_down(&fixture, fixture.server_named(&name(&first)), "orders").await;
+    let second = any_leader(&store, "orders").await;
+    assert!(second.epoch < first.epoch && second.node != first.node, "{second:?}");
+    through_every_node("after").await;
+    assert_eq!(stored(&store, "orders").await.len(), 6);
+}
+
 #[tokio::test]
 async fn an_append_is_refused_when_no_leader_takes_it_in_time() {
     // No server leads here: the only one that stands for the context is not serving.
@@ -2483,7 +2518,7 @@ async fn a_session_leads_every_context_of_a_group_in_one_term() {
     );
     assert_eq!(store.leaders_named("b").await.unwrap(), [named[1].clone()]);
     let alone = store.context_leader("alone").await.unwrap().unwrap();
-    assert_eq!((alone.group.as_str(), alone.node, alone.epoch), ("alone", None, 0));
+    assert_eq!((alone.group.as_str(), alone.node), ("alone", None));
     for context in ["a", "b"] {
         store
             .append_dcb_events(context, Some(epoch), None, None, vec![new_event("in-term")])
@@ -2584,7 +2619,7 @@ async fn epochs_only_grow_even_across_a_context_that_is_created_again() {
     assert!(store.delete_context("orders").await.unwrap());
     session.release("orders").await.unwrap();
     assert!(store.create_context("orders").await.unwrap());
-    assert_eq!(store.context_leader("orders").await.unwrap().unwrap().epoch, 0);
+    epochs.push(store.context_leader("orders").await.unwrap().unwrap().epoch);
     epochs.push(session.try_lead("orders", "http://node").await.unwrap().unwrap());
 
     assert!(epochs.windows(2).all(|pair| pair[0] < pair[1]), "{epochs:?}");

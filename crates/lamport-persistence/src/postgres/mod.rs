@@ -320,9 +320,11 @@ impl Contexts for Postgres {
     async fn create_context_in(&self, name: &str, group: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         // Taking the group's row, whether it is new or not, keeps a change of leader out
-        // until the context is there: the context starts in the group's current term.
+        // until the context is there: the context starts in the group's current term. A new group
+        // has an epoch before its first leader, for a node that still remembers another of its
+        // name.
         let epoch: i64 = sqlx::query_scalar(
-            "INSERT INTO replication_groups (name) VALUES ($1) \
+            "INSERT INTO replication_groups (name, epoch) VALUES ($1, nextval('replication_group_epochs')) \
              ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING epoch",
         )
         .bind(group)

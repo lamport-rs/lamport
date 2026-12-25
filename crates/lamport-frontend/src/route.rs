@@ -385,8 +385,8 @@ impl Routing {
         outbound
     }
 
-    /// Sends a write to `context` on to the node at `endpoint`, which leads it in the term
-    /// with `epoch`, under the identifier `id`, which it gets here if it has none.
+    /// Sends a write to `context` on to `leader`, the node at `endpoint`, under the identifier
+    /// `id`, which it gets here if it has none.
     ///
     /// The node may be silent, and its connection is found broken only seconds after that.
     /// So the write is given up as soon as another term has a leader: nobody waits for a node
@@ -398,14 +398,14 @@ impl Routing {
         inbound: &MetadataMap,
         id: &mut Option<String>,
         endpoint: &str,
-        epoch: i64,
+        leader: &Located,
         remote: &R,
     ) -> Sent<T>
     where
         R: Fn(Channel, MetadataMap) -> RF,
         RF: Future<Output = Result<T, Status>>,
     {
-        let succeeded = self.leaders.succeeded(context, epoch);
+        let succeeded = self.leaders.succeeded(context, leader);
         tokio::pin!(succeeded);
         let connected = tokio::select! {
             biased;
@@ -519,9 +519,9 @@ impl Routing {
                     Err(Error::TooManyAppends) if forwarded => return (Err(no_room(node)), Written::Here),
                     outcome => return (outcome.map_err(status), Written::Here),
                 },
-                Located::There { endpoint, epoch, .. } if !forwarded => {
+                leader @ Located::There { endpoint, .. } if !forwarded => {
                     let began = Instant::now();
-                    match self.send_on(context, inbound, &mut id, endpoint, *epoch, &remote).await {
+                    match self.send_on(context, inbound, &mut id, endpoint, leader, &remote).await {
                         Sent::Answered(Ok(reply)) => {
                             crate::metrics::forwarded(node, context);
                             return (Ok(reply), Written::There);

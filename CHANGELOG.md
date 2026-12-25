@@ -71,4 +71,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The database sessions of a node that vanished ended after 40 seconds at most, instead of two hours
 - Events a node holds in memory given up once the database went back, after a failover that lost its last
   commits or a restore, and other events were stored in their place
+- Writes that find their leader through every node, also after a failover or a restore that lost the last
+  changes of leader
 - Commands and queries across nodes: handlers reached whichever node they are connected to

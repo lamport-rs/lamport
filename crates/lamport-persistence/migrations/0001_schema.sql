@@ -15,18 +15,19 @@
 -- holds on a connection of its own for as long as it leads; the lock is gone the moment that
 -- connection is. The lock says who may lead; this row says who does, and is the registry
 -- where the other nodes find the leader. A row without a node is a group whose leader
--- stepped down and has not been replaced yet; epoch 0 is a group that never had a leader.
+-- stepped down and has not been replaced yet, or a new one that had none so far.
 CREATE TABLE replication_groups (
     name       text PRIMARY KEY,
-    epoch      bigint      NOT NULL DEFAULT 0,
+    epoch      bigint      NOT NULL,
     node_id    text,
     endpoint   text,
     elected_at timestamptz NOT NULL DEFAULT now(),
     CHECK ((node_id IS NULL) = (endpoint IS NULL))
 );
 
--- Every change of leader takes the next value. Values are never reused, not even by a group
--- that is deleted and created again, so an epoch names one term of one leader.
+-- Every change of leader takes the next value, and so does a new group: one that is deleted and
+-- created again is in a later term than before. Values are never reused, so an epoch names one
+-- term of one leader, unless the database goes back and loses the last of them.
 CREATE SEQUENCE replication_group_epochs;
 
 -- A context is an isolated event store. Appends lock its row, so positions are gap-free and

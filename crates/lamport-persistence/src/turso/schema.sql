@@ -7,8 +7,8 @@
 
 CREATE TABLE replication_groups (
     name     TEXT PRIMARY KEY,
-    -- Epoch of the group's current term, or 0 if it never had a leader.
-    epoch    INTEGER NOT NULL DEFAULT 0,
+    -- Epoch of the group's current term. A new group has one before its first leader.
+    epoch    INTEGER NOT NULL,
     node_id  TEXT,
     endpoint TEXT
 );
