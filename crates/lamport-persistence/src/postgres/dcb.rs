@@ -258,17 +258,17 @@ impl Postgres {
         criteria: &[Criterion],
     ) -> Result<(i64, Vec<Stored>)> {
         let mut reading = self.histories.begin(context, criteria, range.from);
-        let mut query = QueryBuilder::new("WITH head AS (SELECT id, next_token FROM contexts WHERE name = ");
+        let mut query = QueryBuilder::new("WITH head AS (SELECT id, next_token, revision FROM contexts WHERE name = ");
         query
             .push_bind(context)
-            .push(") SELECT r.*, head.next_token, head.id FROM head LEFT JOIN LATERAL (");
+            .push(") SELECT r.*, head.next_token, head.id, head.revision FROM head LEFT JOIN LATERAL (");
         push_positions(&mut query, ContextRef::Head, range, criteria, reading.bodies_from());
         query.push(") r ON true ORDER BY r.sequence");
         let answer = query.build().fetch_all(&self.reads).await?;
         let Some(first) = answer.first() else {
             return Err(crate::Error::UnknownContext(context.to_owned()));
         };
-        let (head, id): (i64, i64) = (first.try_get(2)?, first.try_get(3)?);
+        let (head, id, revision): (i64, i64, i64) = (first.try_get(2)?, first.try_get(3)?, first.try_get(4)?);
 
         let mut rows = Vec::with_capacity(answer.len());
         for row in &answer {
@@ -278,7 +278,7 @@ impl Postgres {
             }
         }
         drop(answer);
-        let missing = reading.resolve(id, &mut rows);
+        let missing = reading.resolve((id, revision), &mut rows);
         if !missing.is_empty() {
             let found = sqlx::query(
                 "SELECT sequence, body FROM dcb_events WHERE context_id = $1 AND sequence = ANY($2) ORDER BY sequence",

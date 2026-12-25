@@ -465,9 +465,11 @@ async fn lock_context(connection: &mut PgConnection, context: &str) -> Result<Lo
 /// its own; `set_config` with `true` holds for the rest of the transaction only.
 async fn lock_context_for(connection: &mut PgConnection, context: &str, durability: Durability) -> Result<Locked> {
     let statement = match durability {
-        Durability::Flushed => "SELECT next_token, leader_epoch FROM contexts WHERE name = $1 FOR NO KEY UPDATE",
+        Durability::Flushed => {
+            "SELECT next_token, leader_epoch, revision FROM contexts WHERE name = $1 FOR NO KEY UPDATE"
+        }
         Durability::Deferred => {
-            "SELECT next_token, leader_epoch, set_config('synchronous_commit', 'off', true) \
+            "SELECT next_token, leader_epoch, revision, set_config('synchronous_commit', 'off', true) \
              FROM contexts WHERE name = $1 FOR NO KEY UPDATE"
         }
     };
@@ -479,6 +481,7 @@ async fn lock_context_for(connection: &mut PgConnection, context: &str, durabili
     Ok(Locked {
         next_token: row.try_get(0)?,
         leader_epoch: row.try_get(1)?,
+        revision: row.try_get(2)?,
     })
 }
 

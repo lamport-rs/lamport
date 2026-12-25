@@ -2108,6 +2108,60 @@ async fn postgres_a_database_outlives_its_store() {
     assert_eq!(store.dcb_tags("c", 0).await.unwrap(), [tag("k", "v")]);
 }
 
+/// Takes the last event of the context `c` back, as a database does that lost its last commit:
+/// after a crash with deferred durability, or by the promotion of a replica that was behind.
+async fn lose_the_last_event(subject: &Subject) {
+    let Database::Postgres { url, .. } = &subject.database else {
+        unreachable!("a PostgreSQL subject")
+    };
+    let mut database = sqlx::PgConnection::connect(url).await.unwrap();
+    sqlx::raw_sql(
+        "BEGIN; UPDATE contexts SET next_token = next_token - 1 WHERE name = 'c'; \
+         DELETE FROM dcb_tags t USING contexts c WHERE c.name = 'c' AND t.context_id = c.id AND t.sequence >= c.next_token; \
+         DELETE FROM dcb_events e USING contexts c WHERE c.name = 'c' AND e.context_id = c.id AND e.sequence >= c.next_token; \
+         COMMIT",
+    )
+    .execute(&mut database)
+    .await
+    .unwrap();
+}
+
+/// What a node keeps in memory of events that the database lost is not taken for the events
+/// that came to their positions since.
+#[tokio::test]
+async fn postgres_a_read_after_the_database_went_back_returns_what_was_stored_since() {
+    let k = || tag("k", "1");
+    // The next append may be another node's, and one may have been refused before it.
+    for (elsewhere, refused) in [(false, false), (false, true), (true, false)] {
+        let subject = Subject::postgres().await;
+        let store = subject.store().await;
+        for name in ["a", "lost"] {
+            let events = vec![event(name, &[k()])];
+            store.append_dcb_events("c", None, None, None, events).await.unwrap();
+        }
+        let both = (2, bodies(&[(0, "a"), (1, "lost")]));
+        assert_eq!(sourced(&store, k(), 0, 10).await, both);
+
+        lose_the_last_event(&subject).await;
+        if refused {
+            let condition = Some((0, by_tag(k())));
+            let outcome = store
+                .append_dcb_events("c", None, None, condition, vec![event("x", &[])])
+                .await;
+            assert!(matches!(outcome, Err(Error::ConditionNotMet)), "{outcome:?}");
+        }
+        let writer = if elsewhere { subject.open().await } else { store.clone() };
+        let events = vec![event("new", &[k()])];
+        writer.append_dcb_events("c", None, None, None, events).await.unwrap();
+        let now = (2, bodies(&[(0, "a"), (1, "new")]));
+        assert_eq!(
+            sourced(&store, k(), 0, 10).await,
+            now,
+            "elsewhere: {elsewhere}, refused: {refused}"
+        );
+    }
+}
+
 /// Counts the rows of the context with identifier `id` in each of the tables that grow with
 /// a context, and whether its row is still there.
 async fn rows_of(subject: &Subject, id: i64) -> (i64, i64, i64, bool) {

@@ -49,6 +49,11 @@ CREATE TABLE contexts (
     -- change of leader, which writes it to every context of the group, waits for the writes
     -- in flight and is seen by every later one. A new context takes it from its group.
     leader_epoch      bigint NOT NULL DEFAULT 0,
+    -- Names one history of the context's events, for what the nodes keep of them in memory. It
+    -- is replaced by a random value whenever another event may since have come to a position
+    -- that held one before, as when the database lost its last commits. Compared, never
+    -- ordered or counted up: a count would go back with the rest and come to the same value.
+    revision          bigint NOT NULL DEFAULT 0,
     -- The group the context is led with; none once it is deleted.
     replication_group text REFERENCES replication_groups (name),
     -- The name a deleted context had, and when it was deleted.

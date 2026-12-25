@@ -32,7 +32,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::append::Committed;
+use crate::append::{Committed, Locked};
 use crate::dcb::{Criterion, NewDcbEvent, Tag, selects_everything};
 use crate::{Change, Stored};
 
@@ -54,6 +54,8 @@ const EVENT_OVERHEAD: usize = std::mem::size_of::<NewDcbEvent>() + 2 * std::mem:
 struct Ring {
     /// Epoch of the term the events were appended in.
     epoch: i64,
+    /// Which history of the context the events belong to.
+    revision: i64,
     /// Position of the first event held.
     start: i64,
     events: VecDeque<Arc<NewDcbEvent>>,
@@ -62,10 +64,11 @@ struct Ring {
 }
 
 impl Ring {
-    fn at(epoch: i64, start: i64) -> Self {
+    fn at(head: Locked) -> Self {
         Self {
-            epoch,
-            start,
+            epoch: head.leader_epoch,
+            revision: head.revision,
+            start: head.next_token,
             events: VecDeque::new(),
             bytes: 0,
         }
@@ -170,6 +173,13 @@ impl Context {
     fn fill(&mut self, committed: &Committed<'_>) {
         let at = committed.at;
         match &self.ring {
+            // Another history: the ring's events may not be the ones stored. Asked first, as
+            // the position and the term may have gone back too. That an append of the earlier
+            // history was only filled late cannot be, since one task at a time writes a context.
+            Some(ring) if ring.revision != at.revision => {
+                self.empty();
+                self.ring = Some(Ring::at(at));
+            }
             Some(ring) if ring.epoch == at.leader_epoch && ring.end() == at.next_token => {}
             // Committed before the events the ring holds, by another task appending to the
             // context, and filled late: the ring is ahead already.
@@ -180,7 +190,7 @@ impl Context {
             }
             _ => {
                 self.empty();
-                self.ring = Some(Ring::at(at.leader_epoch, at.next_token));
+                self.ring = Some(Ring::at(at));
             }
         }
         let Some(ring) = self.ring.as_mut() else { return };
@@ -589,6 +599,7 @@ mod tests {
         Locked {
             next_token,
             leader_epoch,
+            revision: 1,
         }
     }
 
@@ -682,6 +693,21 @@ mod tests {
         commit_in(&tail, at(4, 1), &[event("x", Vec::new())]);
         commit_in(&tail, at(5, 2), &[event("x", Vec::new())]);
         assert_eq!(read(&tail, 6, i64::MAX), Some(vec![6]));
+    }
+
+    /// The database lost its last commits, and other events came to their positions.
+    #[test]
+    fn an_append_in_another_history_starts_the_ring_again() {
+        let tail = tail();
+        commit(&tail, 0, &[event("a", Vec::new()), event("lost", Vec::new())]);
+        let went_back = Locked {
+            revision: 2,
+            ..at(1, 1)
+        };
+        commit_in(&tail, went_back, &[event("new", Vec::new())]);
+        let read = tail.read("c", 1, 2, &[], 1, false).unwrap();
+        assert_eq!(read[0].body, b"new");
+        assert!(tail.read("c", 0, 2, &[], 2, false).is_none());
     }
 
     #[test]

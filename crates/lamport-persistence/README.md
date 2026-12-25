@@ -44,6 +44,10 @@ By default an append is confirmed once its commit is on disk (`synchronous_commi
 
 A node keeps the events it appended last to each context in memory (`src/tail.rs`), up to 4096 events or 4 MiB per context, and serves reads of them from there, so that a stream following the head reads what was just appended without a query. It does so only while a subscription to the changes is open, which tells it when another node appended or a context changed leader; for that, appends are announced on `lamport_appended` with the position they left the context at, as `<head>:<context>`. Nothing about the database changes; both engines do the same.
 
+### A database that goes back
+
+A crash or a failover can cost the database its last commits (with `deferred` appends, or an asynchronous standby), and a restore costs more. Positions are then given out a second time, to other events, while nodes still hold the first ones in memory. `contexts.revision` tells the two apart: a random value that an append replaces unless it finds the context exactly as its own node left it, and that everything a node remembers of a context is kept under.
+
 ### Unlogged tables
 
 Three tables are `UNLOGGED`: `platform_clients`, `processor_instances`, and `processor_instructions`. They hold what connected clients report about their event processors and the instructions on their way to those clients. Every row is rewritten or removed within seconds, so keeping it out of the write-ahead log costs nothing that matters. PostgreSQL empties unlogged tables on crash recovery, and on RDS that includes a failover; they are also absent from read replicas. Lamport expects this: a connection whose row is gone registers again and rewrites what it reported, and an operation that was waiting for a client at that moment fails as if the client had left.

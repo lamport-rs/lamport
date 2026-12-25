@@ -499,6 +499,8 @@ impl Batch for Writer {
         let locked = Locked {
             next_token: locked.int(0).map_err(before)?,
             leader_epoch: locked.int(1).map_err(before)?,
+            // The database is this process's, and goes back with what it remembers.
+            revision: 0,
         };
         let receipts = dcb::written_before(&tx, context, writes).await.map_err(before)?;
         let answers = dcb::conditions_violated(&tx, context, &append::conditions(writes))

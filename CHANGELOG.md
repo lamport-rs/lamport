@@ -49,4 +49,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and are refused then, also if the database does not answer
 - Appends answered together when the database cannot be reached, after 30 seconds at most, instead of one
   after another. An append whose caller left while it waited is not stored
+- Events a node holds in memory given up once the database went back, after a failover that lost its last
+  commits or a restore, and other events were stored in their place
 - Commands and queries across nodes: handlers reached whichever node they are connected to

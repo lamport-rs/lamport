@@ -14,10 +14,13 @@
 //! removed from an event, or added to it by a write that then failed, only sends the
 //! condition to the database.
 //!
-//! What is known holds for one position and one term of the context: those its last append
-//! left it at, which the statement that stores the next append checks. If another node
-//! appended in between, or another term began, that statement stores nothing, and the appends
-//! go the long way, which starts what is known again from the position it reads.
+//! What is known holds for one position, one term and one history of the context: those its
+//! last append left it at, which the statement that stores the next append checks. If another
+//! node appended in between, another term began, or the database went back, that statement
+//! stores nothing, and the appends go the long way. The first of them that stores begins
+//! another history (`contexts.revision`), and what is known starts again with it. A position
+//! that was only read is never known: another node may have written up to it, or this one,
+//! before the database lost events and others came in their place.
 //!
 //! Tags added to stored events do not move the position. They are made by the leader in its
 //! term, through the same handle, which records them here before it writes them.
@@ -36,7 +39,7 @@ const CAPACITY: usize = 16_384;
 /// What is known of one context.
 #[derive(Debug)]
 struct Context {
-    /// The position and term this is known for.
+    /// The position, term and history this is known for.
     head: Locked,
     /// The first position from which every event written is known. Below it nothing is.
     from: i64,
@@ -133,13 +136,14 @@ impl Known {
         self.contexts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The position and term of `context` as this node's last append left it, if it knows.
+    /// The position, term and history of `context` as this node's last append left it, if it
+    /// knows.
     pub(crate) fn head(&self, context: &str) -> Option<Locked> {
         self.lock().get(context).map(|known| known.head)
     }
 
     /// For each of `writes`, whether its condition is known to be met on `context` at
-    /// `head`. None is if what is known is for another position or term.
+    /// `head`. None is if what is known is for another position, term or history.
     pub(crate) fn proven(&self, context: &str, head: Locked, writes: &[&Write]) -> Vec<bool> {
         let contexts = self.lock();
         match contexts.get(context).filter(|known| same(known.head, head)) {
@@ -148,13 +152,9 @@ impl Known {
         }
     }
 
-    /// Records that `context` was found at `head` with nothing appended. What was known
-    /// stays if it was known for `head`, and starts again from there otherwise.
-    pub(crate) fn found(&self, context: &str, head: Locked) {
-        let mut contexts = self.lock();
-        if !contexts.get(context).is_some_and(|known| same(known.head, head)) {
-            contexts.insert(context.to_owned(), Context::at(head));
-        }
+    /// Whether `context` stands at `head` as this node's last append left it.
+    pub(crate) fn left_at(&self, context: &str, head: Locked) -> bool {
+        self.lock().get(context).is_some_and(|known| same(known.head, head))
     }
 
     /// Records the events `accepted` that were appended to `context` at `head`, which leaves
@@ -189,7 +189,7 @@ impl Known {
 }
 
 fn same(a: Locked, b: Locked) -> bool {
-    a.next_token == b.next_token && a.leader_epoch == b.leader_epoch
+    a.next_token == b.next_token && a.leader_epoch == b.leader_epoch && a.revision == b.revision
 }
 
 #[cfg(test)]
@@ -235,6 +235,7 @@ mod tests {
         Locked {
             next_token,
             leader_epoch: 1,
+            revision: 1,
         }
     }
 
@@ -242,7 +243,6 @@ mod tests {
     /// `a` at 12 tagged k=2 and j=1.
     fn known() -> Known {
         let known = Known::default();
-        known.found("c", at(10));
         let events = [
             event("a", vec![tag("k", "1")]),
             event("b", vec![tag("k", "1")]),
@@ -322,10 +322,12 @@ mod tests {
         // Known for another position or term.
         assert!(!known.proven("c", at(12), &[&conditional(12, Vec::new())])[0]);
         let other_term = Locked {
-            next_token: 13,
             leader_epoch: 2,
+            ..at(13)
         };
         assert!(!known.proven("c", other_term, &[&conditional(13, Vec::new())])[0]);
+        let other_history = Locked { revision: 2, ..at(13) };
+        assert!(!known.proven("c", other_history, &[&conditional(13, Vec::new())])[0]);
         // A marker at the head: nothing lies at or after it.
         assert!(proves(&known, &conditional(13, vec![Criterion::default()])));
     }
@@ -355,7 +357,6 @@ mod tests {
     #[test]
     fn past_its_capacity_what_is_known_starts_after_the_tags_it_forgets() {
         let known = Known::default();
-        known.found("c", at(0));
         let events: Vec<NewDcbEvent> = (0..=CAPACITY)
             .map(|index| event("a", vec![tag("k", &index.to_string())]))
             .collect();

@@ -126,7 +126,8 @@ impl Writer {
             &mut connection,
             context,
             &decision,
-            Some((head, checks.unwrap_or_default())),
+            head,
+            Some(checks.unwrap_or_default()),
             self.durability,
         )
         .await
@@ -145,7 +146,7 @@ impl Writer {
         allow_transfer(&mut tx, events.map(NewDcbEvent::size).sum())
             .await
             .map_err(before_commit)?;
-        let locked = match lock_context_for(&mut tx, context, self.durability).await {
+        let mut locked = match lock_context_for(&mut tx, context, self.durability).await {
             Ok(locked) => locked,
             Err(error @ Error::Database(_)) => {
                 return Err(Failure::Unavailable {
@@ -162,6 +163,13 @@ impl Writer {
                 ));
             }
         };
+
+        // The context may hold other events than the nodes remember at its last positions,
+        // unless this node knows it as its own last append left it: the database may have lost
+        // its last commits. Whatever is remembered is remembered of another history then.
+        if !self.known.left_at(context, locked) {
+            locked.revision = new_revision();
+        }
 
         // What became of the appends that were made before under the identifiers these
         // carry. Read under the lock: an append still on its way when this one was sent has
@@ -184,10 +192,9 @@ impl Writer {
         };
         let decision = append::decide(context, locked, held, &violated, writes);
         if !decision.stores {
-            self.known.found(context, locked);
             return Ok(Written::outcomes(decision.outcomes));
         }
-        store(&mut tx, context, &decision, None, self.durability)
+        store(&mut tx, context, &decision, locked, None, self.durability)
             .await
             .map_err(before_commit)?;
         tx.commit().await.map_err(|error| Failure::Commit(error.into()))?;
@@ -390,10 +397,11 @@ async fn recorded_commands(
 /// waiting for the lock waiting longer. Each event holds its tags, and `dcb_tags` lists them
 /// once more to find events by.
 ///
-/// With `from`, the position is moved on only if it stands at that head in that term, no
-/// stored event violates one of the checks, and none of the commands has a record, and
-/// nothing is stored otherwise; the statement then takes the context's lock itself. Returns
-/// whether the position was moved on.
+/// The context's history is the one of `head` from here on. With `checks`, the position is
+/// moved on only if it stands at that head in that term and history, no stored event violates
+/// one of the checks, and none of the commands has a record, and nothing is stored otherwise;
+/// the statement then takes the context's lock itself. Returns whether the position was moved
+/// on.
 ///
 /// A command's row is written by its append or by its answer. Appends to a context follow
 /// one another, so two of one command never both find it without a row; an answer recorded
@@ -409,13 +417,12 @@ async fn store(
     connection: &mut sqlx::PgConnection,
     context: &str,
     decision: &Decision<'_>,
-    from: Option<(Locked, Checks<'_>)>,
+    head: Locked,
+    checks: Option<Checks<'_>>,
     durability: Durability,
 ) -> sqlx::Result<bool> {
-    let (head, checks) = match from {
-        Some((head, checks)) => (Some(head), checks),
-        None => (None, Checks::default()),
-    };
+    let from = checks.as_ref().map(|_| head);
+    let checks = checks.unwrap_or_default();
     let (mut sequences, mut timestamps, mut names, mut bodies) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut tag_sequences, mut tag_keys, mut tag_values) = (Vec::new(), Vec::new(), Vec::new());
     // Where each event's tags are in the arrays of all tags, from first to last, counted from
@@ -443,8 +450,8 @@ async fn store(
     let firsts: Vec<i64> = decision.issued.iter().map(|(_, appended)| appended.first).collect();
     let nexts: Vec<i64> = decision.issued.iter().map(|(_, appended)| appended.next).collect();
     let moved = sqlx::query(
-        "WITH moved AS (UPDATE contexts SET next_token = $12 WHERE name = $1 \
-         AND ($13::bigint IS NULL OR (next_token = $13 AND leader_epoch = $14 \
+        "WITH moved AS (UPDATE contexts SET next_token = $12, revision = $22 WHERE name = $1 \
+         AND ($13::bigint IS NULL OR (next_token = $13 AND leader_epoch = $14 AND revision = $22 \
          AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.context_id = contexts.id AND c.id = ANY($21::text[])))) \
          AND NOT EXISTS (SELECT 1 FROM UNNEST($16::bigint[], $17::bytea[], $18::bytea[]) w (marker, key, value) \
          WHERE EXISTS (SELECT 1 FROM dcb_tags t WHERE t.context_id = contexts.id AND t.key = w.key \
@@ -474,8 +481,8 @@ async fn store(
     .bind(&firsts)
     .bind(&nexts)
     .bind(decision.next)
-    .bind(head.map(|head| head.next_token))
-    .bind(head.map(|head| head.leader_epoch))
+    .bind(from.map(|head| head.next_token))
+    .bind(from.map(|head| head.leader_epoch))
     .bind(durability == Durability::Deferred)
     .bind(&checks.markers)
     .bind(&checks.keys)
@@ -483,9 +490,16 @@ async fn store(
     .bind(&first_tags)
     .bind(&last_tags)
     .bind(&decision.commands)
+    .bind(head.revision)
     .fetch_optional(connection)
     .await?;
     Ok(moved.is_some())
+}
+
+/// A value for another history of a context's events, which no history had before: random, as
+/// a count kept in the database would go back with it.
+fn new_revision() -> i64 {
+    uuid::Uuid::new_v4().as_u64_pair().0.cast_signed()
 }
 
 /// Converts the index of an element of an array, counted from one, to the integer PostgreSQL

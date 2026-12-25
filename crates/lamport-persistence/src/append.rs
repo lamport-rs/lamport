@@ -101,6 +101,9 @@ pub(crate) struct Locked {
     pub(crate) next_token: i64,
     /// Epoch of the context's current term of leadership.
     pub(crate) leader_epoch: i64,
+    /// Which history of the context's events this is a position in: two positions with
+    /// different ones say nothing of each other's events.
+    pub(crate) revision: i64,
 }
 
 /// Why a transaction of several appends came to nothing.
@@ -721,6 +724,7 @@ mod tests {
     const LOCKED: Locked = Locked {
         next_token: 10,
         leader_epoch: 3,
+        revision: 7,
     };
 
     #[test]

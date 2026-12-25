@@ -2,8 +2,10 @@
 //! so that the next read of the same criteria asks the database for the positions only.
 //!
 //! A stored event's body never changes, and a context's identifier is never given to
-//! another context. So a body kept under an identifier and a position is the body the
-//! database holds there, whatever has happened since. Nothing else is taken from memory:
+//! another context. The one thing that puts another event at a position is a database that
+//! goes back: one that lost its last commits, or was restored. The first append after that
+//! gives the context another revision, so a body kept under an identifier, a revision and a
+//! position ([`Origin`]) is the body the database holds there. Nothing else is taken from memory:
 //! which context a name stands for, where its head is, and which events match the criteria
 //! are asked of the database on every read, because tags change, through other nodes too,
 //! and a context can be deleted and made anew under its name.
@@ -37,11 +39,15 @@ const BODY: usize = 40;
 /// A row of a read: a position, and its body if it is known.
 pub(crate) type Row = (i64, Option<Vec<u8>>);
 
+/// Where bodies come from: the identifier of the context, and which history of its events was
+/// read. Under one origin a position has one body.
+pub(crate) type Origin = (i64, i64);
+
 /// The matches of some criteria in a range of positions of a context, with their bodies.
 #[derive(Debug)]
 struct History {
-    /// The identifier of the context the bodies were read from.
-    id: i64,
+    /// Where the bodies were read from.
+    origin: Origin,
     /// Every match at or after this position and before `through` was read.
     from: i64,
     through: i64,
@@ -54,12 +60,12 @@ struct History {
 }
 
 impl History {
-    /// A history of the context `id` that covers `from..through` with `bodies`, and counts
+    /// A history from `origin` that covers `from..through` with `bodies`, and counts
     /// as used: it was just read.
-    fn new(id: i64, from: i64, through: i64, bodies: Vec<(i64, Arc<[u8]>)>) -> Self {
+    fn new(origin: Origin, from: i64, through: i64, bodies: Vec<(i64, Arc<[u8]>)>) -> Self {
         let cost = HISTORY + bodies.iter().map(|(_, body)| body.len() + BODY).sum::<usize>();
         Self {
-            id,
+            origin,
             from,
             through,
             bodies,
@@ -181,7 +187,7 @@ impl Histories {
             from,
             known,
             fresh: Vec::new(),
-            id: None,
+            origin: None,
         }
     }
 
@@ -226,8 +232,8 @@ pub(crate) struct Reading<'a> {
     known: Option<Arc<History>>,
     /// The bodies this read got from the database, in the order they came.
     fresh: Vec<(i64, Arc<[u8]>)>,
-    /// The identifier of the context the read found under its name.
-    id: Option<i64>,
+    /// Where the database's answer came from.
+    origin: Option<Origin>,
 }
 
 impl Reading<'_> {
@@ -237,14 +243,14 @@ impl Reading<'_> {
         self.known.as_ref().map_or(self.from, |history| history.through)
     }
 
-    /// Takes the database's answer: the matching positions of the context `id`, in order,
+    /// Takes the database's answer: the matching positions of the context of `origin`, in order,
     /// each with its body or without. Gives the rows without one the body held for them
     /// and returns the positions that are still without, in order.
-    pub(crate) fn resolve(&mut self, id: i64, rows: &mut [Row]) -> Vec<i64> {
-        self.id = Some(id);
-        // Another identifier under the name: the context was made anew, and what was
-        // kept is another context's.
-        if self.known.as_ref().is_some_and(|history| history.id != id) {
+    pub(crate) fn resolve(&mut self, origin: Origin, rows: &mut [Row]) -> Vec<i64> {
+        self.origin = Some(origin);
+        // Another identifier under the name: the context was made anew, and what was kept is
+        // another context's. Another revision: other events may have come to its positions.
+        if self.known.as_ref().is_some_and(|history| history.origin != origin) {
             self.known = None;
         }
         let mut held = self
@@ -301,7 +307,7 @@ impl Reading<'_> {
     /// Keeps what the read returned, for the reads that continue it. `through` is the
     /// position the read covered the matches up to: every row has its body by now.
     pub(crate) fn finish(mut self, through: i64) {
-        let Some(id) = self.id else { return };
+        let Some(origin) = self.origin else { return };
         // Nothing new: what is kept already says all of it. That the head moved on is not
         // worth a new history, as a later read asks for bodies from the old end and gets none.
         if self.fresh.is_empty() {
@@ -311,12 +317,12 @@ impl Reading<'_> {
         self.fresh.sort_unstable_by_key(|(position, _)| *position);
         let history = match self.known.take() {
             Some(known) => History::new(
-                id,
+                origin,
                 known.from,
                 known.through.max(through),
                 merged(&known.bodies, self.fresh),
             ),
-            None => History::new(id, self.from, through, self.fresh),
+            None => History::new(origin, self.from, through, self.fresh),
         };
         self.histories.keep(self.key, history);
     }
@@ -341,11 +347,11 @@ fn merged(kept: &[(i64, Arc<[u8]>)], fresh: Vec<(i64, Arc<[u8]>)>) -> Vec<(i64, 
 
 #[cfg(test)]
 mod tests {
-    use super::{BODY, HISTORY, Histories, Row};
+    use super::{BODY, HISTORY, Histories, Origin, Row};
     use crate::{Criterion, Tag};
 
-    /// The identifier of the context the tests read, which they call `c`.
-    const ID: i64 = 1;
+    /// Where the bodies the tests read come from: the context they call `c`.
+    const ID: Origin = (1, 1);
 
     fn tagged(value: &str) -> Vec<Criterion> {
         vec![Criterion {
@@ -413,6 +419,28 @@ mod tests {
         );
     }
 
+    /// The database lost its last commits, and another event came to the position of one that
+    /// a read has in memory, or is about to keep.
+    #[test]
+    fn a_read_from_before_the_database_went_back_leaves_nothing_for_the_reads_after() {
+        let after: Origin = (ID.0, ID.1 + 1);
+        let histories = Histories::new(1 << 20);
+        read(&histories, "a", vec![with(3, b"lost")], 12);
+
+        let mut late = histories.begin("c", &tagged("a"), 0);
+        late.resolve(ID, &mut [without(3), with(13, b"later")]);
+        let mut rows = [without(3)];
+        let mut first = histories.begin("c", &tagged("a"), 0);
+        assert_eq!(first.resolve(after, &mut rows), [3]);
+        first.fill(&mut rows, vec![(3, b"new".to_vec())]);
+        first.finish(4);
+        late.finish(14);
+
+        let mut rows = [without(3)];
+        let missing = histories.begin("c", &tagged("a"), 0).resolve(after, &mut rows);
+        assert_eq!((missing, rows), (vec![3], [without(3)]));
+    }
+
     #[test]
     fn a_read_continues_what_was_read_only_from_inside_it_or_from_its_end() {
         let histories = Histories::new(1 << 20);
@@ -472,13 +500,13 @@ mod tests {
 
         let mut rows = vec![without(3)];
         let mut reading = histories.begin("c", &tagged("a"), 0);
-        assert_eq!(reading.resolve(ID + 1, &mut rows), [3]);
+        assert_eq!(reading.resolve((ID.0 + 1, ID.1), &mut rows), [3]);
         reading.fill(&mut rows, vec![(3, b"another".to_vec())]);
         reading.finish(4);
 
         let mut again = vec![without(3)];
         let mut reading = histories.begin("c", &tagged("a"), 0);
-        assert_eq!(reading.resolve(ID + 1, &mut again), Vec::<i64>::new());
+        assert_eq!(reading.resolve((ID.0 + 1, ID.1), &mut again), Vec::<i64>::new());
         assert_eq!(again, [with(3, b"another")]);
     }
 
