@@ -1,4 +1,5 @@
-//! What a stored body holds: the record of a tagged event and of a keyed snapshot.
+//! What a stored body holds: the record of a tagged event and of a keyed snapshot, and what a
+//! subscription selects.
 //!
 //! The storage layer keeps bodies as opaque bytes. They are these messages, generated from
 //! `proto/record.proto`, encoded as protocol buffers. Every frontend writes bodies in this
@@ -19,4 +20,4 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/lamport.store.v1.rs"));
 }
 
-pub use generated::{Binary, Event, Snapshot, Value, value};
+pub use generated::{Binary, Criterion, Event, Everything, Selection, Snapshot, Tag, Value, selection, value};

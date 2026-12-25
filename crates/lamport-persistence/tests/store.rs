@@ -12,7 +12,7 @@ use lamport_persistence::{
     Accepted, AcceptedCommand, AcceptedCount, AcceptedState, Assignment, Change, Changes, CommandLookup, CommandRecord,
     Criterion, Database, Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, HeldCommand,
     NewDcbEvent, NewInstruction, NodeLoad, OpenCommand, Outcome, PlatformClient, ProcessorReport, ReadTo, Reclaimed,
-    Store, StreamDefinition, Tag,
+    SelectionChange, Store, StreamDefinition, Tag,
 };
 use sqlx::{Connection as _, Executor as _};
 use testcontainers_modules::postgres::Postgres;
@@ -222,6 +222,7 @@ async fn a_deleted_context_is_gone_at_once_and_what_it_stored_is_reclaimed_after
                 policy: "SequentialPolicy".to_owned(),
                 policy_parameters: Vec::new(),
                 filter: String::new(),
+                selection: None,
             },
             0,
         )
@@ -1305,12 +1306,19 @@ fn stream_of(segments: i32) -> StreamDefinition {
         policy: "p".to_owned(),
         policy_parameters: vec!["x".to_owned()],
         filter: String::new(),
+        selection: None,
     }
 }
 
 /// Returns the numbers of the segments a connection holds.
 fn numbers(assignment: &Assignment) -> Vec<i32> {
     assignment.held.iter().map(|claimed| claimed.segment).collect()
+}
+
+/// Connects to the stream `s`, which has no selection.
+async fn connect(store: &Store, connection: &str, client: &str) {
+    let connected = store.connect_to_stream("c", "s", connection, client, None).await;
+    connected.unwrap();
 }
 
 async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject) {
@@ -1331,14 +1339,14 @@ async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject
     let events = vec![event("e", &[]); 42];
     store.append_dcb_events("c", None, None, None, events).await.unwrap();
 
-    store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
+    connect(&store, "one", "client-1").await;
     let alone = store
         .rebalance_stream("c", "s", "one", &[], &[])
         .await
         .unwrap()
         .unwrap();
     assert_eq!(alone.held.len(), 3);
-    store.connect_to_stream("c", "s", "two", "client-2").await.unwrap();
+    connect(&store, "two", "client-2").await;
     let given_up = store
         .rebalance_stream("c", "s", "one", &[], &[])
         .await
@@ -1436,9 +1444,9 @@ async fn a_segment_is_handed_on_once_its_client_is_done(subject: Subject) {
         let assignment = assignment.unwrap();
         numbers(&assignment.unwrap())
     };
-    store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
+    connect(&store, "one", "client-1").await;
     assert_eq!(held("one", &[]).await, [0, 1, 2, 3]);
-    store.connect_to_stream("c", "s", "two", "client-2").await.unwrap();
+    connect(&store, "two", "client-2").await;
     assert_eq!(held("one", &[0, 3]).await, [0, 1]);
     assert_eq!(held("two", &[]).await, [2], "the client of `one` is still at segment 3");
     // It gives up no more in its place, and what its client confirms meanwhile counts.
@@ -1458,7 +1466,7 @@ async fn a_segment_is_handed_on_once_its_client_is_done(subject: Subject) {
     // A connection that leaves is not waited for.
     store.disconnect_from_stream("c", "s", "two").await.unwrap();
     assert_eq!(held("one", &[0]).await, [0, 1, 2, 3]);
-    store.connect_to_stream("c", "s", "three", "client-3").await.unwrap();
+    connect(&store, "three", "client-3").await;
     let kept = held("one", &[0, 1, 2, 3]).await.len();
     assert_eq!(held("three", &[]).await.len(), 0);
     store.disconnect_from_stream("c", "s", "one").await.unwrap();
@@ -1474,7 +1482,7 @@ async fn a_segment_begins_anew_when_the_events_that_were_read_for_it_are_gone(su
     store.create_stream("c", &definition, -1).await.unwrap();
     let events = vec![event("e", &[]); 5];
     store.append_dcb_events("c", None, None, None, events).await.unwrap();
-    store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
+    connect(&store, "one", "client-1").await;
     let look = async |read: &[(i32, i64, i64)]| {
         let read: Vec<ReadTo> = read
             .iter()
@@ -1508,8 +1516,157 @@ async fn a_segment_begins_anew_when_the_events_that_were_read_for_it_are_gone(su
     // What the client is still told is closed was read for a delivery that is over.
     assert_eq!(look(&[(1, 1, 7)]).await, [(1, 3), (2, -1)]);
     store.disconnect_from_stream("c", "s", "one").await.unwrap();
-    store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
+    connect(&store, "one", "client-1").await;
     assert_eq!(look(&[(0, 1, 7)]).await, [(2, 3), (2, -1)]);
+}
+
+/// What a subscription of Lamport's own protocol selects changes while its consumers are at
+/// work. An event that only the new selection has must not be passed over by what they confirm
+/// of the old one.
+async fn a_stream_changes_its_selection_if_it_is_the_one_the_caller_saw(subject: Subject) {
+    let store = subject.store().await;
+    let definition = StreamDefinition {
+        filter: "old".to_owned(),
+        selection: Some(vec![1]),
+        ..stream_of(2)
+    };
+    store.create_stream("c", &definition, -1).await.unwrap();
+    assert_eq!(store.stream("c", "s").await.unwrap(), Some(definition));
+    let events = vec![event("e", &[]); 9];
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    store
+        .connect_to_stream("c", "s", "one", "client-1", Some(&[1]))
+        .await
+        .unwrap();
+    let look = async |connection: &str| {
+        let assignment = store.rebalance_stream("c", "s", connection, &[0], &[]).await.unwrap();
+        let assignment = assignment.unwrap();
+        let held = assignment.held.iter();
+        let held: Vec<_> = held.map(|claimed| (claimed.epoch, claimed.position)).collect();
+        (assignment.selection, held)
+    };
+    let confirm = async |connection: &str, epoch: i64, position: i64| {
+        let stored = store.confirm_stream_position("c", "s", connection, 0, epoch, position);
+        stored.await.unwrap()
+    };
+    let change = |expected, selection, segments| SelectionChange {
+        expected,
+        selection,
+        filter: "new",
+        segments,
+    };
+    assert_eq!(look("one").await, (Some(vec![1]), vec![(0, -1), (0, -1)]));
+    assert!(confirm("one", 0, 3).await);
+
+    let late = change(&[7], &[2], Some(5));
+    assert!(!store.change_selection("c", "s", late).await.unwrap());
+    assert_eq!(look("one").await, (Some(vec![1]), vec![(0, 3), (0, -1)]));
+
+    let first = change(&[1], &[2], None);
+    assert!(store.change_selection("c", "s", first).await.unwrap());
+    let (stored, _) = store.streams("c").await.unwrap().remove(0);
+    assert_eq!((stored.selection, stored.filter.as_str()), (Some(vec![2]), "new"));
+    assert!(!confirm("one", 0, 5).await, "it is of an event of the old selection");
+
+    // Who serves the old one has no share any more, and leaves the segment that nothing is under
+    // way of at once.
+    store
+        .connect_to_stream("c", "s", "two", "client-2", Some(&[2]))
+        .await
+        .unwrap();
+    assert_eq!(look("two").await, (Some(vec![2]), vec![]));
+    assert_eq!(look("one").await, (Some(vec![2]), vec![]));
+    assert_eq!(look("two").await, (Some(vec![2]), vec![(1, -1)]));
+    store.release_stream_segment("c", "s", "one", 0).await.unwrap();
+    assert_eq!(look("two").await, (Some(vec![2]), vec![(1, 3), (1, -1)]));
+    assert_eq!(look("one").await, (Some(vec![2]), vec![]));
+    assert!(confirm("two", 1, 5).await);
+
+    // The same selection again leaves what is under way alone.
+    assert!(
+        store
+            .change_selection("c", "s", change(&[2], &[2], None))
+            .await
+            .unwrap()
+    );
+    assert!(confirm("two", 1, 6).await);
+
+    // With another number of segments, all start again from the lowest position.
+    let divided = change(&[2], &[3], Some(3));
+    assert!(store.change_selection("c", "s", divided).await.unwrap());
+    store
+        .connect_to_stream("c", "s", "three", "client-3", Some(&[3]))
+        .await
+        .unwrap();
+    let (selection, held) = look("three").await;
+    assert_eq!((selection, held.len()), (Some(vec![3]), 3));
+    let anew = held.iter().all(|(epoch, position)| *epoch > 1 && *position == -1);
+    assert!(anew, "{held:?}");
+
+    // What no frontend gave a selection has none to change.
+    let other = StreamDefinition {
+        stream_id: "t".to_owned(),
+        ..stream_of(1)
+    };
+    store.create_stream("c", &other, -1).await.unwrap();
+    assert!(!store.change_selection("c", "t", change(&[], &[2], None)).await.unwrap());
+    let unknown = store.change_selection("c", "u", change(&[], &[2], None)).await;
+    assert!(matches!(unknown, Err(Error::UnknownStream(_))));
+}
+
+/// What the caller looked up before may be of an earlier context of the name. Started beyond the
+/// head, a subscription would pass over every event up to there.
+async fn a_stream_with_a_selection_starts_no_later_than_at_the_head(subject: Subject) {
+    let store = subject.store().await;
+    let events = vec![event("e", &[]); 3];
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    let definition = StreamDefinition {
+        selection: Some(vec![1]),
+        ..stream_of(1)
+    };
+    let ahead = store.create_stream("c", &definition, 3).await;
+    assert!(
+        matches!(ahead, Err(Error::StartAhead { next: 4, head: 3 })),
+        "{ahead:?}"
+    );
+    assert_eq!(store.stream("c", "s").await.unwrap(), None);
+    assert!(store.create_stream("c", &definition, 2).await.unwrap());
+    let ahead = store.reset_stream("c", "s", 3).await;
+    assert!(
+        matches!(ahead, Err(Error::StartAhead { next: 4, head: 3 })),
+        "{ahead:?}"
+    );
+    store.reset_stream("c", "s", -1).await.unwrap();
+    store.reset_stream("c", "s", 2).await.unwrap();
+    let (_, segments) = store.streams("c").await.unwrap().remove(0);
+    assert_eq!(segments[0].position, 2);
+}
+
+/// An event that comes again is told from one that is to be handled anew by the stream it is
+/// of and how often that was reset, which a claim says with the position it goes on from.
+async fn a_claim_says_which_stream_it_is_of_and_how_often_that_was_reset(subject: Subject) {
+    let store = subject.store().await;
+    let claim = async |connection: &str| {
+        let assignment = store.rebalance_stream("c", "s", connection, &[], &[]).await.unwrap();
+        let assignment = assignment.unwrap();
+        (assignment.incarnation, assignment.resets, assignment.held[0].position)
+    };
+    store.create_stream("c", &stream_of(1), 4).await.unwrap();
+    connect(&store, "one", "client-1").await;
+    let (first, resets, position) = claim("one").await;
+    assert_eq!((resets, position), (0, 4));
+    store.reset_stream("c", "s", 2).await.unwrap();
+    store.reset_stream("c", "s", 1).await.unwrap();
+    assert_eq!(claim("one").await, (first, 2, 1));
+    store.update_stream("c", "s", Some(3), None).await.unwrap();
+    assert_eq!(claim("one").await, (first, 2, 1), "another division is no reset");
+
+    store.delete_stream("c", "s").await.unwrap();
+    store.create_stream("c", &stream_of(1), 4).await.unwrap();
+    connect(&store, "two", "client-1").await;
+    let (second, resets, _) = claim("two").await;
+    assert_ne!(second, first);
+    assert_eq!(resets, 0);
 }
 
 async fn a_rebalancing_run_that_is_not_finished_is_due_again(subject: Subject) {
@@ -2148,6 +2305,9 @@ on_every_engine!(
     the_segments_of_a_stream_are_shared_by_its_connections,
     a_segment_is_handed_on_once_its_client_is_done,
     a_segment_begins_anew_when_the_events_that_were_read_for_it_are_gone,
+    a_stream_changes_its_selection_if_it_is_the_one_the_caller_saw,
+    a_claim_says_which_stream_it_is_of_and_how_often_that_was_reset,
+    a_stream_with_a_selection_starts_no_later_than_at_the_head,
     instructions_reach_their_connection_and_answers_come_back,
     a_rebalancing_run_that_is_not_finished_is_due_again,
     the_tags_of_events_far_apart_and_close_together_are_read,

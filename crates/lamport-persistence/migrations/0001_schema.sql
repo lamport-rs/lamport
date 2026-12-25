@@ -215,6 +215,15 @@ CREATE TABLE persistent_streams (
     policy            text    NOT NULL,
     policy_parameters text[]  NOT NULL,
     filter            text    NOT NULL,
+    -- What a subscription of Lamport's own protocol selects and keeps in order, as its frontend
+    -- encoded it. Its filter is a text for people then.
+    selection         bytea,
+    -- Tells the stream from every other there was, one deleted under its name included: random,
+    -- as a count kept in the database would go back with it.
+    incarnation       bigint  NOT NULL,
+    -- How often the stream was reset. With the incarnation it tells an event that comes again
+    -- from one that is to be handled anew.
+    resets            bigint  NOT NULL DEFAULT 0,
     PRIMARY KEY (context, stream_id)
 );
 
@@ -225,6 +234,8 @@ CREATE TABLE persistent_stream_connections (
     context   text NOT NULL,
     stream_id text NOT NULL,
     client_id text NOT NULL,
+    -- The selection of the stream it serves. It has no share of a stream with another one.
+    selection bytea,
     seen_at   timestamptz NOT NULL DEFAULT now(),
     -- Since when it refreshes seen_at without a gap. After one, the others may have had the
     -- same gap, as when the database was away, and it does not take them for gone at once.
@@ -244,8 +255,8 @@ CREATE TABLE persistent_stream_segments (
     -- Connection that currently consumes the segment, if any.
     owner        text REFERENCES persistent_stream_connections (id) ON DELETE SET NULL,
     error        text    NOT NULL DEFAULT '',
-    -- Incremented by a reset, by a new division of the stream, when the segment is taken from
-    -- an owner that never said it was done, and when the database lost events that were read
+    -- Incremented by a reset, by a new division or selection of the stream, when the segment is
+    -- taken from an owner that never said it was done, and when the database lost events that were read
     -- for it, so that what a client confirms of an earlier delivery is told from what it
     -- confirms of this one.
     epoch        bigint  NOT NULL DEFAULT 0,

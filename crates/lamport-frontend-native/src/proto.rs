@@ -1,4 +1,4 @@
-//! The wire contract of Lamport's own protocol, generated from `proto/events.proto`.
+//! The wire contract of Lamport's own protocol, generated from the contracts in `proto/`.
 //!
 //! Beside what the server needs it has the clients of the services, for tests and tools.
 

@@ -58,7 +58,7 @@
 //! | `LAMPORT_RECLAIM_PAUSE_MS` | Pause after each such transaction, which sets the pace at which the write-ahead log and a replica take a removal | 20 |
 //! | `LAMPORT_RECLAIM_INTERVAL_MS` | How often the node looks for deleted contexts to reclaim, besides when it hears that one was deleted | 10000 |
 //! | `LAMPORT_COMMAND_RETENTION_MS` | How long the answer of a command is kept at least. A command that was answered with success and is sent again under its identifier within that time is answered as the first time and not handled again. With `0`, commands are not remembered: each is handled as often as it is sent | 86400000 |
-//! | `LAMPORT_LIMIT_STREAM_SEGMENTS` | Most segments of a persistent stream, when it is created or changed. For this limit and the ones below, a client that sends more is refused, and the node does not start with a limit of 0 | 1024 |
+//! | `LAMPORT_LIMIT_STREAM_SEGMENTS` | Most segments of a persistent stream or a subscription, when it is created or changed. For this limit and the ones below, a client that sends more is refused, and the node does not start with a limit of 0 | 1024 |
 //! | `LAMPORT_LIMIT_FILTER_BYTES` | Most bytes in the filter of a persistent stream, when it is created, and in an ad-hoc query | 16384 |
 //! | `LAMPORT_LIMIT_FILTER_DEPTH` | Most parentheses and `not`s inside each other in such a filter, 256 at the highest | 64 |
 //! | `LAMPORT_LIMIT_FILTER_TERMS` | Most conditions in such a filter; each value in the list of an `in` counts as one | 1024 |

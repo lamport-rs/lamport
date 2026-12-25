@@ -25,6 +25,7 @@ use crate::aggregate;
 use crate::decode;
 use crate::events::{is_full, load};
 use crate::http::{NAME_RULE, is_name};
+use crate::streams::check_own;
 
 /// Rows a page of the event browser holds unless the caller asks for fewer.
 const DEFAULT_PAGE: i64 = 50;
@@ -403,6 +404,7 @@ async fn delete_stream(
     State(store): Store,
     Path((context, stream)): Path<(String, String)>,
 ) -> Result<StatusCode, Failure> {
+    check_own(&store, &context, &stream).await?;
     store.store().delete_stream(&context, &stream).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -419,6 +421,7 @@ async fn reset_stream(
         Some(Value::Number(position)) => position.as_i64().unwrap_or(0).max(0),
         _ => return Err(bad_request("\"to\" must be \"head\", \"tail\", or a position")),
     };
+    check_own(&store, &context, &stream).await?;
     store.store().reset_stream(&context, &stream, start - 1).await?;
     Ok(StatusCode::NO_CONTENT)
 }

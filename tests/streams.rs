@@ -16,7 +16,9 @@ use lamport_frontend::proto::grpc::streams::{
     ProgressAcknowledgement, Requests, ResetStreamConfiguration, ResetStreamRequest, SegmentError, SequencingPolicy,
     StreamRequest, StreamSignal, StreamStatus, UpdateStreamRequest,
 };
+use lamport_persistence::{Store, StreamDefinition};
 use lamport_server::Access;
+use serde_json::json;
 use sqlx::Connection as _;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -1489,4 +1491,66 @@ async fn updating_and_deleting_a_stream_reaches_its_connections() {
         (rejected.code(), rejected.message()),
         (Code::Cancelled, "no persistent stream orders/managed")
     );
+}
+
+/// Lamport's own protocol keeps its subscriptions among the persistent streams, under orders
+/// these clients do not know. Served as a persistent stream, one would deliver every event; and
+/// a reset or another division by its name alone would undo what its own consumers rely on.
+#[tokio::test]
+async fn a_subscription_of_lamports_own_protocol_is_listed_and_nothing_else() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 2).await;
+    let definition = StreamDefinition {
+        stream_id: "native".to_owned(),
+        name: "native".to_owned(),
+        segments: 2,
+        policy: "lamport.tag".to_owned(),
+        policy_parameters: vec!["order".to_owned()],
+        filter: String::new(),
+        selection: Some(vec![1]),
+    };
+    let store = Store::connect(fixture.database_url()).await.unwrap();
+    store.create_stream("orders", &definition, 0).await.unwrap();
+    let before = status(&mut client, "native").await;
+    assert_eq!(before.sequencing_policy.as_ref().unwrap().policy_name, "lamport.tag");
+    assert_eq!(before.segments.len(), 2);
+
+    let mut connection = Connection::open(&mut client, "native", "worker", None).await;
+    let refused = connection.signals.message().await.expect_err("it is not opened");
+    assert_eq!(refused.code(), Code::Cancelled);
+    let mut connection = Connection::open(&mut client, "native", "worker", Some(properties(2, PER_AGGREGATE, 0))).await;
+    let refused = connection.signals.message().await.expect_err("it is not opened");
+    assert_eq!(refused.code(), Code::Cancelled);
+
+    let reset = ResetStreamRequest {
+        stream_id: "native".to_owned(),
+        options: Some(ResetStreamConfiguration {
+            r#type: Some(ResetTo::Head(())),
+        }),
+    };
+    let update = UpdateStreamRequest {
+        stream_id: "native".to_owned(),
+        segments: 3,
+        stream_name: "renamed".to_owned(),
+    };
+    let delete = DeleteStreamRequest {
+        stream_id: "native".to_owned(),
+    };
+    let reset = client.reset_stream(reset).await.map(drop);
+    let update = client.update_stream(update).await.map(drop);
+    let delete = client.delete_stream(delete).await.map(drop);
+    for answer in [reset, update, delete] {
+        assert_eq!(answer.expect_err("it is another protocol's").code(), Code::Cancelled);
+    }
+
+    let stream = format!("{}/api/v1/contexts/orders/streams/native", fixture.http(0));
+    let http = reqwest::Client::new();
+    let reset = http
+        .post(format!("{stream}/reset"))
+        .json(&json!({ "to": "head" }))
+        .send();
+    assert_eq!(reset.await.unwrap().status(), 409);
+    assert_eq!(http.delete(stream).send().await.unwrap().status(), 409);
+    assert_eq!(status(&mut client, "native").await, before);
 }

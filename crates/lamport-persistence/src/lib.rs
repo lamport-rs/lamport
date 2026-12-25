@@ -44,7 +44,9 @@ pub use crate::processors::{
     ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
-pub use crate::streams::{Assignment, CLOSE_TIMEOUT, Claimed, ReadTo, SegmentStatus, StreamDefinition};
+pub use crate::streams::{
+    Assignment, CLOSE_TIMEOUT, Claimed, ReadTo, SegmentStatus, SelectionChange, StreamDefinition,
+};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -234,6 +236,15 @@ pub enum Error {
     StreamConflict {
         /// The policy the existing stream has.
         expected_policy: String,
+    },
+    /// A stream with a selection would start after an event that there is not, and pass over
+    /// every event up to there.
+    #[error("the stream would start at {next}, beyond the head {head}")]
+    StartAhead {
+        /// The first position it would deliver.
+        next: i64,
+        /// Position the next event of the context gets.
+        head: i64,
     },
     /// The database rejected or failed the operation.
     #[error(transparent)]
@@ -987,7 +998,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::StreamConflict`] if the stream exists with a different policy.
+    /// Returns [`Error::StreamConflict`] if the stream exists with a different policy, and
+    /// [`Error::StartAhead`] if one with a selection would start after an event there is not.
     pub async fn create_stream(&self, context: &str, definition: &StreamDefinition, position: i64) -> Result<bool> {
         self.engine.create_stream(context, definition, position).await
     }
@@ -1042,6 +1054,24 @@ impl Store {
         self.engine.update_stream(context, stream_id, segments, name).await
     }
 
+    /// Changes the selection of a stream, and its number of segments, if the stream still has
+    /// the selection the change was decided on.
+    ///
+    /// The new selection counts from what is confirmed of each segment. Confirmations that are
+    /// under way are ignored from here on, as they are of events of the old one: taken, they
+    /// could pass over an event that only the new one selects. Connections that serve the old one
+    /// give up their segments when they next look at them. Another number of segments has them start again as in
+    /// [`update_stream`](Self::update_stream).
+    ///
+    /// Returns `false`, and changes nothing, if the stream has another selection, or none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownStream`] if the stream does not exist.
+    pub async fn change_selection(&self, context: &str, stream_id: &str, change: SelectionChange<'_>) -> Result<bool> {
+        self.engine.change_selection(context, stream_id, change).await
+    }
+
     /// Moves every segment of a stream to `position` and takes the segments from their owners.
     ///
     /// Events up to the highest position confirmed so far are marked as replays when they are
@@ -1049,12 +1079,15 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UnknownStream`] if the stream does not exist.
+    /// Returns [`Error::UnknownStream`] if the stream does not exist, and [`Error::StartAhead`]
+    /// if one with a selection would start after an event there is not.
     pub async fn reset_stream(&self, context: &str, stream_id: &str, position: i64) -> Result<()> {
         self.engine.reset_stream(context, stream_id, position).await
     }
 
     /// Registers a connection to a stream and tells the other connections.
+    ///
+    /// `selection` is the one the connection serves ([`StreamDefinition::selection`]).
     ///
     /// # Errors
     ///
@@ -1065,9 +1098,10 @@ impl Store {
         stream_id: &str,
         connection: &str,
         client_id: &str,
+        selection: Option<&[u8]>,
     ) -> Result<()> {
         self.engine
-            .connect_to_stream(context, stream_id, connection, client_id)
+            .connect_to_stream(context, stream_id, connection, client_id, selection)
             .await
     }
 
@@ -1097,7 +1131,8 @@ impl Store {
     /// what kept it from the database may have kept them. The live connections, ordered
     /// by identifier, each get an equal share of the segments, the first ones taking the
     /// remainder. A connection above its share gives up its highest segments; one below it
-    /// takes free segments.
+    /// takes free segments. One that serves another selection than the stream has by now counts
+    /// for nothing in this and gives up all it has.
     ///
     /// `unconfirmed` are the segments of which the connection's client was sent events that it
     /// did not confirm. One of those that is given up stays the connection's, though no longer
@@ -1157,7 +1192,7 @@ impl Store {
     ///
     /// A confirmation is ignored if the segment is no longer the connection's, if it is of an
     /// earlier delivery than the one of `epoch` ([`Claimed::epoch`]), or if there is no event
-    /// at `position`, as when the database lost it in a failure.
+    /// at `position`, as when the database lost it in a failure. Returns whether it was stored.
     ///
     /// # Errors
     ///
@@ -1170,7 +1205,7 @@ impl Store {
         segment: i32,
         epoch: i64,
         position: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.engine
             .confirm_stream_position(context, stream_id, connection, segment, epoch, position)
             .await

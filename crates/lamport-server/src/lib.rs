@@ -332,6 +332,7 @@ fn native_router(
         criteria_terms: limits.criteria_terms,
         append_events: limits.append_events,
         append_bytes: limits.append_bytes,
+        segments: limits.stream_segments,
     };
     let services = native::router(events, leader, access.clone(), limits);
     observed(services, leaders.node(), native::CONTEXT_METADATA_KEY, native::serves)

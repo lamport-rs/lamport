@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use crate::engine::Streams;
 use crate::streams::{
     Assignment, CLOSE_TIMEOUT, CONNECTION_GAP_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, ReadTo, SegmentStatus,
-    StreamDefinition, give_up, read_past, share, stream_key,
+    SelectionChange, StreamDefinition, check_start, give_up, new_incarnation, read_past, share, stream_key,
 };
 use crate::turso::sql::Sql;
 use crate::turso::{Turso, Tx, now};
@@ -31,17 +31,50 @@ fn of_stream(start: &str, context: &str, stream_id: &str) -> Sql {
     sql
 }
 
-/// Returns the segment count of a stream, if it exists.
-async fn segments_of(tx: &Tx<'_>, context: &str, stream_id: &str) -> Result<Option<i32>> {
+/// Returns what the segments of a stream are held under, if it exists, and none of them.
+async fn stream_of(tx: &Tx<'_>, context: &str, stream_id: &str) -> Result<Option<Assignment>> {
     tx.query(&of_stream(
-        "SELECT segments FROM persistent_streams",
+        "SELECT segments, selection, incarnation, resets FROM persistent_streams",
         context,
         stream_id,
     ))
     .await?
     .first()
-    .map(|row| row.int32(0))
+    .map(|row| {
+        Ok(Assignment {
+            segments: row.int32(0)?,
+            selection: row.opt_blob(1)?,
+            incarnation: row.int(2)?,
+            resets: row.int(3)?,
+            held: Vec::new(),
+        })
+    })
     .transpose()
+}
+
+/// Divides the events of a stream over another number of segments, which all start from the
+/// lowest position there was.
+async fn divide(tx: &Tx<'_>, context: &str, stream_id: &str, segments: i32) -> Result<()> {
+    let range = tx
+        .query(&of_stream(
+            "SELECT MIN(position), MAX(MAX(position, replay_until)), MAX(epoch) + 1 FROM persistent_stream_segments",
+            context,
+            stream_id,
+        ))
+        .await?;
+    let row = range.one()?;
+    let like = Claimed {
+        replay_until: row.int(1)?,
+        epoch: row.int(2)?,
+        ..Claimed::first(row.int(0)?)
+    };
+    tx.execute(
+        Sql::new("UPDATE persistent_streams SET segments = ")
+            .bind(segments)
+            .push_sql(&of_stream("", context, stream_id)),
+    )
+    .await?;
+    recreate_segments(tx, context, stream_id, segments, like).await
 }
 
 /// Returns the position the next event of a context gets.
@@ -207,9 +240,10 @@ impl Streams for Turso {
             }
             return Ok(false);
         }
+        check_start(definition.selection.as_deref(), position, head_of(&tx, context).await?)?;
         tx.execute(
             Sql::new(
-                "INSERT INTO persistent_streams (context, stream_id, name, segments, policy, policy_parameters, filter) VALUES (",
+                "INSERT INTO persistent_streams (context, stream_id, name, segments, policy, policy_parameters, filter, selection, incarnation) VALUES (",
             )
             .bind(context)
             .push(", ")
@@ -224,6 +258,10 @@ impl Streams for Turso {
             .bind(encode_parameters(&definition.policy_parameters)?)
             .push(", ")
             .bind(definition.filter.as_str())
+            .push(", ")
+            .bind(definition.selection.clone())
+            .push(", ")
+            .bind(new_incarnation())
             .push(")"),
         )
         .await?;
@@ -238,7 +276,7 @@ impl Streams for Turso {
         let definitions = tx
             .query(
                 Sql::new(
-                    "SELECT stream_id, name, segments, policy, policy_parameters, filter FROM persistent_streams \
+                    "SELECT stream_id, name, segments, policy, policy_parameters, filter, selection FROM persistent_streams \
                      WHERE context = ",
                 )
                 .bind(context)
@@ -266,6 +304,7 @@ impl Streams for Turso {
                 policy: row.text(3)?,
                 policy_parameters: decode_parameters(&row.text(4)?)?,
                 filter: row.text(5)?,
+                selection: row.opt_blob(6)?,
             };
             let mut statuses = Vec::new();
             for segment in segments.iter() {
@@ -305,7 +344,7 @@ impl Streams for Turso {
         name: Option<&str>,
     ) -> Result<()> {
         let mut tx = self.db.begin().await?;
-        let Some(current) = segments_of(&tx, context, stream_id).await? else {
+        let Some(current) = stream_of(&tx, context, stream_id).await? else {
             tx.rollback().await?;
             return Err(Error::UnknownStream(stream_key(context, stream_id)));
         };
@@ -317,38 +356,54 @@ impl Streams for Turso {
             )
             .await?;
         }
-        if let Some(segments) = segments.filter(|segments| *segments != current) {
-            let range = tx
-                .query(&of_stream(
-                    "SELECT MIN(position), MAX(MAX(position, replay_until)), MAX(epoch) + 1 FROM persistent_stream_segments",
-                    context,
-                    stream_id,
-                ))
-                .await?;
-            let row = range.one()?;
-            let like = Claimed {
-                replay_until: row.int(1)?,
-                epoch: row.int(2)?,
-                ..Claimed::first(row.int(0)?)
-            };
-            tx.execute(
-                Sql::new("UPDATE persistent_streams SET segments = ")
-                    .bind(segments)
-                    .push_sql(&of_stream("", context, stream_id)),
-            )
-            .await?;
-            recreate_segments(&tx, context, stream_id, segments, like).await?;
+        if let Some(segments) = segments.filter(|segments| *segments != current.segments) {
+            divide(&tx, context, stream_id, segments).await?;
         }
         tx.notify(Change::Stream(stream_key(context, stream_id)));
         tx.commit().await
     }
 
-    async fn reset_stream(&self, context: &str, stream_id: &str, position: i64) -> Result<()> {
+    async fn change_selection(&self, context: &str, stream_id: &str, change: SelectionChange<'_>) -> Result<bool> {
         let mut tx = self.db.begin().await?;
-        if segments_of(&tx, context, stream_id).await?.is_none() {
+        let Some(current) = stream_of(&tx, context, stream_id).await? else {
             tx.rollback().await?;
             return Err(Error::UnknownStream(stream_key(context, stream_id)));
+        };
+        if current.selection.as_deref() != Some(change.expected) {
+            tx.rollback().await?;
+            return Ok(false);
         }
+        if change.selection != change.expected {
+            tx.execute(
+                Sql::new("UPDATE persistent_streams SET selection = ")
+                    .bind(change.selection)
+                    .push(", filter = ")
+                    .bind(change.filter)
+                    .push_sql(&of_stream("", context, stream_id)),
+            )
+            .await?;
+            tx.execute(&of_stream(
+                "UPDATE persistent_stream_segments SET epoch = epoch + 1",
+                context,
+                stream_id,
+            ))
+            .await?;
+        }
+        if let Some(segments) = change.segments.filter(|segments| *segments != current.segments) {
+            divide(&tx, context, stream_id, segments).await?;
+        }
+        tx.notify(Change::Stream(stream_key(context, stream_id)));
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn reset_stream(&self, context: &str, stream_id: &str, position: i64) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let Some(stream) = stream_of(&tx, context, stream_id).await? else {
+            tx.rollback().await?;
+            return Err(Error::UnknownStream(stream_key(context, stream_id)));
+        };
+        check_start(stream.selection.as_deref(), position, head_of(&tx, context).await?)?;
         tx.execute(
             Sql::new("UPDATE persistent_stream_segments SET replay_until = MAX(replay_until, position), position = ")
                 .bind(position)
@@ -356,19 +411,32 @@ impl Streams for Turso {
                 .push_sql(&of_stream("", context, stream_id)),
         )
         .await?;
+        tx.execute(&of_stream(
+            "UPDATE persistent_streams SET resets = resets + 1",
+            context,
+            stream_id,
+        ))
+        .await?;
         tx.notify(Change::Stream(stream_key(context, stream_id)));
         tx.commit().await
     }
 
-    async fn connect_to_stream(&self, context: &str, stream_id: &str, connection: &str, client_id: &str) -> Result<()> {
+    async fn connect_to_stream(
+        &self,
+        context: &str,
+        stream_id: &str,
+        connection: &str,
+        client_id: &str,
+        selection: Option<&[u8]>,
+    ) -> Result<()> {
         let mut tx = self.db.begin().await?;
-        if segments_of(&tx, context, stream_id).await?.is_none() {
+        if stream_of(&tx, context, stream_id).await?.is_none() {
             tx.rollback().await?;
             return Err(Error::UnknownStream(stream_key(context, stream_id)));
         }
         let at = now();
         tx.execute(
-            Sql::new("INSERT INTO persistent_stream_connections (id, context, stream_id, client_id, seen_at, steady_since) VALUES (")
+            Sql::new("INSERT INTO persistent_stream_connections (id, context, stream_id, client_id, selection, seen_at, steady_since) VALUES (")
                 .bind(connection)
                 .push(", ")
                 .bind(context)
@@ -376,6 +444,8 @@ impl Streams for Turso {
                 .bind(stream_id)
                 .push(", ")
                 .bind(client_id)
+                .push(", ")
+                .bind(selection.map(<[u8]>::to_vec))
                 .push(", ")
                 .bind(at)
                 .push(", ")
@@ -409,7 +479,7 @@ impl Streams for Turso {
         read: &[ReadTo],
     ) -> Result<Option<Assignment>> {
         let mut tx = self.db.begin().await?;
-        let Some(segments) = segments_of(&tx, context, stream_id).await? else {
+        let Some(stream) = stream_of(&tx, context, stream_id).await? else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -464,12 +534,22 @@ impl Streams for Turso {
         let mut freed = tx.execute(&overdue).await? > 0;
 
         let connections: Vec<String> = tx
-            .query(of_stream("SELECT id FROM persistent_stream_connections", context, stream_id).push(" ORDER BY id"))
+            .query(
+                of_stream(
+                    "SELECT id, selection FROM persistent_stream_connections",
+                    context,
+                    stream_id,
+                )
+                .push(" ORDER BY id"),
+            )
             .await?
             .iter()
-            .map(|row| row.text(0))
-            .collect::<Result<_>>()?;
-        let share = share(segments, &connections, connection);
+            .map(|row| Ok((row.text(0)?, row.opt_blob(1)?)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(id, selection)| (selection == stream.selection).then_some(id))
+            .collect();
+        let share = share(stream.segments, &connections, connection);
         freed |= take_share(&tx, context, stream_id, connection, share, unconfirmed).await?;
 
         let rows = tx
@@ -498,7 +578,7 @@ impl Streams for Turso {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(Some(Assignment { segments, held }))
+        Ok(Some(Assignment { held, ..stream }))
     }
 
     async fn release_stream_segment(
@@ -533,7 +613,7 @@ impl Streams for Turso {
         segment: i32,
         epoch: i64,
         position: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut sql = Sql::new("UPDATE persistent_stream_segments SET position = ");
         sql.bind(position)
             .push(", error = '' WHERE context = ")
@@ -551,8 +631,7 @@ impl Streams for Turso {
             .push(" < (SELECT next_token FROM contexts WHERE name = ")
             .bind(context)
             .push(")");
-        self.db.execute(&sql).await?;
-        Ok(())
+        Ok(self.db.execute(&sql).await? > 0)
     }
 
     async fn report_stream_error(

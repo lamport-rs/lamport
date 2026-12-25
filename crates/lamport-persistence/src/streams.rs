@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use crate::{Error, Result};
+
 /// Seconds without a refresh after which a connection is considered gone.
 ///
 /// Connections refresh every couple of seconds, so this tolerates a few missed refreshes
@@ -39,6 +41,23 @@ pub struct StreamDefinition {
     pub policy_parameters: Vec<String>,
     /// Expression selecting the events the stream delivers. Empty selects all.
     pub filter: String,
+    /// What a subscription of Lamport's own protocol selects and keeps in order, in the form
+    /// its frontend gave it: the same bytes are the same selection. Its filter is a text for
+    /// people then, and says nothing about the events.
+    pub selection: Option<Vec<u8>>,
+}
+
+/// Another selection for a subscription of Lamport's own protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionChange<'a> {
+    /// The selection the change was decided on.
+    pub expected: &'a [u8],
+    /// The selection from now on.
+    pub selection: &'a [u8],
+    /// The text for people that goes with it.
+    pub filter: &'a str,
+    /// Number of segments from now on, if it is to change.
+    pub segments: Option<i32>,
 }
 
 /// Progress of one segment of a persistent stream.
@@ -75,7 +94,7 @@ pub struct Claimed {
     /// Events up to this token are replays of an earlier delivery.
     pub replay_until: i64,
     /// Number of the segment's delivery: another one begins with a reset, with a new division
-    /// of the stream, and when an owner that never said it was done lost the segment.
+    /// or selection of the stream, and when an owner that never said it was done lost the segment.
     pub epoch: i64,
 }
 
@@ -96,8 +115,21 @@ impl Claimed {
 pub struct Assignment {
     /// Number of segments the events of the stream are divided over.
     pub segments: i32,
+    /// The selection of the stream ([`StreamDefinition::selection`]) that the segments are held
+    /// under.
+    pub selection: Option<Vec<u8>>,
+    /// What tells the stream from every other there was, one deleted under its name included.
+    pub incarnation: i64,
+    /// How often the stream was reset.
+    pub resets: i64,
     /// Every segment the connection now holds, without those it is to give up.
     pub held: Vec<Claimed>,
+}
+
+/// Returns what tells a new stream from every other there was: random, as a count kept in the
+/// database would go back with it.
+pub(crate) fn new_incarnation() -> i64 {
+    uuid::Uuid::new_v4().as_u64_pair().0.cast_signed()
 }
 
 /// Returns the name of a stream in its context, as notifications and errors give it.
@@ -105,12 +137,29 @@ pub(crate) fn stream_key(context: &str, stream_id: &str) -> String {
     format!("{context}/{stream_id}")
 }
 
+/// Refuses to have a stream with a selection start after `position` in a context whose next
+/// event gets the position `head`, if there is no such event.
+///
+/// What the caller looked up before may be of another context of the name by now.
+pub(crate) fn check_start(selection: Option<&[u8]>, position: i64, head: i64) -> Result<()> {
+    if selection.is_some() && position >= head {
+        return Err(Error::StartAhead {
+            next: position + 1,
+            head,
+        });
+    }
+    Ok(())
+}
+
 /// Returns how many of `segments` the connection `connection` is to hold among the live
-/// `connections`, ordered by identifier: an equal share each, the first ones taking the
-/// remainder.
+/// `connections` that serve the stream, ordered by identifier: an equal share each, the first
+/// ones taking the remainder. One that is not among them is to hold none.
 pub(crate) fn share(segments: i32, connections: &[String], connection: &str) -> i64 {
+    let Some(rank) = connections.iter().position(|id| id == connection) else {
+        return 0;
+    };
     let count = i32::try_from(connections.len()).unwrap_or(i32::MAX).max(1);
-    let rank = i32::try_from(connections.iter().position(|id| id == connection).unwrap_or(0)).unwrap_or(i32::MAX);
+    let rank = i32::try_from(rank).unwrap_or(i32::MAX);
     i64::from(segments / count + i32::from(rank < segments % count))
 }
 
@@ -174,6 +223,6 @@ mod tests {
             .map(|connection| share(5, &connections, connection))
             .collect();
         assert_eq!(shares, [2, 2, 1]);
-        assert_eq!(share(5, &[], "a"), 5);
+        assert_eq!(share(5, &connections, "d"), 0);
     }
 }

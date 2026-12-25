@@ -2205,8 +2205,10 @@ dependencies = [
  "protoc-bin-vendored",
  "thiserror",
  "tokio",
+ "tokio-stream",
  "tonic-prost-build",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

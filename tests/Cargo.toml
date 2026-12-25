@@ -143,8 +143,16 @@ name = "native_backward"
 path = "native_backward.rs"
 
 [[test]]
+name = "native_consume"
+path = "native_consume.rs"
+
+[[test]]
 name = "native_follow"
 path = "native_follow.rs"
+
+[[test]]
+name = "native_subscriptions"
+path = "native_subscriptions.rs"
 
 [[test]]
 name = "processors"

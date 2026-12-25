@@ -104,6 +104,9 @@ CREATE TABLE persistent_streams (
     -- A JSON array of strings.
     policy_parameters TEXT    NOT NULL,
     filter            TEXT    NOT NULL,
+    selection         BLOB,
+    incarnation       INTEGER NOT NULL,
+    resets            INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (context, stream_id)
 );
 
@@ -112,6 +115,7 @@ CREATE TABLE persistent_stream_connections (
     context   TEXT NOT NULL,
     stream_id TEXT NOT NULL,
     client_id TEXT NOT NULL,
+    selection BLOB,
     seen_at   REAL NOT NULL,
     steady_since REAL NOT NULL
 );

@@ -324,7 +324,7 @@ fn status(error: Error) -> Status {
         Error::UnknownContext(_) => coded(Status::not_found(error.to_string()), OTHER_ERROR_CODE),
         Error::NotLeader { context, .. } => no_leader(context),
         Error::CommandRecorded { .. } => coded(Status::already_exists(error.to_string()), OTHER_ERROR_CODE),
-        Error::UnknownStream(_) | Error::StreamConflict { .. } | Error::TooManyAppends => {
+        Error::UnknownStream(_) | Error::StreamConflict { .. } | Error::StartAhead { .. } | Error::TooManyAppends => {
             coded(Status::cancelled(error.to_string()), OTHER_ERROR_CODE)
         }
         Error::Database(_) | Error::SharedTransaction(_) | Error::Migration(_) => {

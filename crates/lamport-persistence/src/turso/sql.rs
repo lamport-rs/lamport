@@ -175,8 +175,14 @@ impl Row {
     }
 
     pub(crate) fn blob(&self, column: usize) -> Result<Vec<u8>> {
+        self.opt_blob(column)?
+            .ok_or_else(|| Self::unexpected(column, &Value::Null, "a blob"))
+    }
+
+    pub(crate) fn opt_blob(&self, column: usize) -> Result<Option<Vec<u8>>> {
         match self.value(column)? {
-            Value::Blob(value) => Ok(value),
+            Value::Null => Ok(None),
+            Value::Blob(value) => Ok(Some(value)),
             other => Err(Self::unexpected(column, &other, "a blob")),
         }
     }

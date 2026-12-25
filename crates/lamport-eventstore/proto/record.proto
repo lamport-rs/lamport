@@ -1,4 +1,5 @@
-// What Lamport stores as the body of a tagged event and of a keyed snapshot.
+// What Lamport stores as the body of a tagged event and of a keyed snapshot, and as the
+// selection of a subscription.
 //
 // The storage layer keeps bodies as opaque bytes; this file says what they hold. Every
 // frontend writes bodies in this form and reads them back from it, whatever protocol its
@@ -87,4 +88,35 @@ message Binary {
   string version = 2;
 
   bytes data = 3;
+}
+
+// What a subscription of Lamport's own protocol selects, and which of its events it keeps in
+// order. The store compares the bytes: the same settings are always encoded as the same bytes.
+message Selection {
+  // An event is selected if it matches one of them, or if there are none.
+  repeated Criterion criteria = 1;
+
+  oneof order {
+    // Every event, one after the other.
+    Everything everything = 2;
+
+    // Those with the same value of the tag with this key.
+    bytes tag = 3;
+  }
+}
+
+// Every event.
+message Everything {}
+
+// Selects the events that have one of the names, or any name if there are none, and that have
+// every tag.
+message Criterion {
+  repeated string names = 1;
+  repeated Tag tags = 2;
+}
+
+// A tag of an event.
+message Tag {
+  bytes key = 1;
+  bytes value = 2;
 }
