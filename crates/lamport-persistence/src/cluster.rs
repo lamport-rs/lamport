@@ -33,7 +33,7 @@ pub enum Change {
     InstructionResult(String),
     /// The handlers of commands and queries connected to the node of this name changed.
     Handlers(String),
-    /// The feed of changes was interrupted, so changes may have been missed.
+    /// The feed of changes was interrupted and is over, so changes may have been missed.
     Interrupted,
 }
 
@@ -55,8 +55,8 @@ impl From<Change> for Heard {
 /// Where an engine's changes come from.
 #[async_trait]
 pub(crate) trait ChangeFeed: std::fmt::Debug + Send {
-    /// Waits for the next change. A feed that missed changes says so with
-    /// [`Change::Interrupted`] and goes on.
+    /// Waits for the next change. A feed that missed changes, or can hear no more, says so
+    /// with [`Change::Interrupted`], and is not asked again.
     async fn next(&mut self) -> Heard;
 }
 
@@ -79,8 +79,8 @@ impl Changes {
 
     /// Waits for the next change.
     ///
-    /// The subscription reconnects on its own after an interruption, which it reports as
-    /// [`Change::Interrupted`].
+    /// [`Change::Interrupted`] is the last one: the subscription is over then, and whoever
+    /// wants to hear more opens another.
     pub async fn next(&mut self) -> Change {
         let heard = self.feed.next().await;
         // Before anyone hears of it, and reads.

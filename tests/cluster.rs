@@ -2,6 +2,8 @@
 
 use lamport_tests as common;
 
+use std::time::Duration;
+
 use common::{EVENTUALLY, Fixture, event, payload, subscribe};
 use lamport_frontend::proto::grpc::control::ClientIdentification;
 use lamport_frontend::proto::grpc::control::platform_service_client::PlatformServiceClient;
@@ -14,6 +16,7 @@ use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{GetEventsRequest, GetLastTokenRequest};
 use lamport_persistence::{Change, Store};
 use serde_json::Value;
+use sqlx::Connection as _;
 use tokio_stream::StreamExt as _;
 
 fn from_start() -> impl tokio_stream::Stream<Item = GetEventsRequest> {
@@ -63,6 +66,48 @@ async fn a_stream_on_one_node_follows_appends_made_on_another() {
             .token,
         1
     );
+}
+
+#[tokio::test]
+async fn a_stream_follows_other_nodes_while_the_registration_waits() {
+    let mut fixture = Fixture::start().await;
+    fixture.context("orders").await;
+    let other = fixture.add_server().await;
+    // Its own append would wake the stream whatever the relay does.
+    let leader = fixture.in_database("SELECT node_id FROM replication_groups WHERE name = 'orders'");
+    assert_eq!(leader.await, fixture.node(0));
+    let mut writer = EventStoreClient::new(fixture.channel_to(0, "orders").await);
+    let mut reader = EventStoreClient::new(fixture.channel_to(other, "orders").await);
+    let mut stream = subscribe(async move { reader.list_events(from_start()).await });
+    stream.assert_quiet().await;
+
+    let mut held = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+    let mut held = held.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM nodes WHERE name = $1 FOR UPDATE")
+        .bind(fixture.node(other))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let waiting =
+        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO nodes%'";
+    tokio::time::timeout(EVENTUALLY, async {
+        while fixture.in_database(waiting).await != "1" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the node waits to refresh its registration");
+
+    writer
+        .append_event(tokio_stream::iter(vec![event("first", 1)]))
+        .await
+        .unwrap();
+    let first = stream
+        .next_within(EVENTUALLY)
+        .await
+        .expect("the stream hears of the append");
+    assert_eq!(payload(first.event.as_ref().unwrap()), "first");
+    held.rollback().await.unwrap();
 }
 
 #[tokio::test]

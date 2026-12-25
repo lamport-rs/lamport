@@ -110,6 +110,9 @@ fn connected(row: &PgRow) -> Result<HandlerElsewhere> {
 impl Cluster for Postgres {
     async fn changes(&self) -> Result<Box<dyn ChangeFeed>> {
         let mut listener = PgListener::connect_with(&self.pool).await?;
+        // A listener that connects again by itself can be stopped halfway, and then forgets
+        // that it was interrupted.
+        listener.eager_reconnect(false);
         listener
             .listen_all([
                 APPENDED_CHANNEL,

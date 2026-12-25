@@ -13,16 +13,10 @@ use std::time::{Duration, Instant};
 
 use lamport_persistence::Result;
 
-use crate::{EventStore, Leaders, Subscription};
+use crate::{EventStore, Leaders};
 
 /// How long the database and the replica have to answer a ping.
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// How long after its last interruption the change subscription still counts as
-/// interrupted. While the database cannot be reached the subscription is interrupted again
-/// and again; once it has reconnected nothing more is heard of it, so a quiet stretch this
-/// long is what tells that it is back.
-const INTERRUPTION_GRACE: Duration = Duration::from_secs(10);
 
 /// How long since its last refresh the node's registration still counts: three heartbeats.
 /// The other nodes see the node as gone soon after.
@@ -130,7 +124,7 @@ impl Health {
         if let Some(replica) = replica {
             checks.push(pinged("replica", &replica));
         }
-        checks.push(changes(self.events.subscription()));
+        checks.push(changes(self.events.listening()));
         checks.push(registration(self.events.since_registered()));
         checks.push(leader_session(self.leaders.session_open()));
         Report::of(checks)
@@ -183,21 +177,12 @@ fn pinged(name: &'static str, ping: &Ping) -> Check {
 }
 
 /// Whether the node hears the changes made on other nodes, which wake its streams.
-fn changes(subscription: Subscription) -> Check {
-    let (state, detail) = match subscription {
-        Subscription::Listening => (State::Serving, "listening".to_owned()),
-        Subscription::Interrupted(since) if since >= INTERRUPTION_GRACE => (
-            State::Serving,
-            format!("listening again since an interruption {} s ago", since.as_secs()),
-        ),
-        Subscription::Interrupted(since) => (State::NotServing, format!("interrupted {} s ago", since.as_secs())),
-        Subscription::Absent => (State::NotServing, "not subscribed".to_owned()),
-    };
+fn changes(listening: bool) -> Check {
     Check {
         name: "changes",
-        state,
+        state: State::of(listening),
         enforced: true,
-        detail,
+        detail: if listening { "listening" } else { "not subscribed" }.to_owned(),
     }
 }
 
@@ -265,19 +250,9 @@ mod tests {
     }
 
     #[test]
-    fn the_change_subscription_serves_once_it_has_been_quiet_for_a_while() {
-        assert_eq!(changes(Subscription::Listening).state, State::Serving);
-        assert_eq!(changes(Subscription::Absent).state, State::NotServing);
-        assert_eq!(
-            changes(Subscription::Interrupted(Duration::from_secs(1))).state,
-            State::NotServing,
-            "a recent interruption may well go on"
-        );
-        assert_eq!(
-            changes(Subscription::Interrupted(INTERRUPTION_GRACE)).state,
-            State::Serving,
-            "a subscription not interrupted again has reconnected"
-        );
+    fn a_node_serves_while_it_hears_of_changes() {
+        assert_eq!(changes(true).state, State::Serving);
+        assert_eq!(changes(false).state, State::NotServing);
     }
 
     #[test]

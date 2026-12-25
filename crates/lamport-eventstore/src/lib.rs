@@ -27,12 +27,13 @@ pub mod record;
 mod watches;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lamport_persistence::{Change, Criterion, DcbAppend, NewDcbEvent, Result, Store};
 use tokio::sync::{Notify, broadcast, watch};
+use tokio::time::MissedTickBehavior;
 
 pub use crate::leaders::{LeaderSettings, Leaders, Located};
 pub use crate::reclaim::ReclaimSettings;
@@ -41,7 +42,8 @@ use crate::watches::Watches;
 /// How often a node refreshes its registration.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
-/// How long to wait before retrying after the change subscription could not be set up.
+/// How long passes at least between two attempts to subscribe to changes, and before the
+/// replica is asked again after it failed.
 const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 
 /// How often a node looks whether the replica shows the appends it has heard of, while it
@@ -93,33 +95,12 @@ pub struct EventStore {
     handler_changes: watch::Sender<()>,
     /// Times the subscription to other nodes' changes was lost since this node started.
     interruptions: AtomicU64,
-    /// How the subscription to other nodes' changes stands.
-    subscription: Mutex<SubscriptionState>,
+    /// Whether there is a subscription to other nodes' changes.
+    listening: AtomicBool,
     /// When this node last refreshed its registration.
     registered_at: Mutex<Option<Instant>>,
     /// Told when a context is deleted, here or on another node, for the reclaimer.
     deletions: Notify,
-}
-
-/// What this node knows of its subscription to the changes made on other nodes.
-#[derive(Debug, Default)]
-struct SubscriptionState {
-    /// Whether there is a subscription.
-    listening: bool,
-    /// When it was last interrupted, unless a change has been heard since.
-    interrupted_at: Option<Instant>,
-}
-
-/// How this node's subscription to the changes made on other nodes stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Subscription {
-    /// There is none: it could not be set up, or [`EventStore::run`] is not running.
-    Absent,
-    /// It was interrupted this long ago, and no change has been heard since. It reconnects on
-    /// its own; while the database cannot be reached it is interrupted again and again.
-    Interrupted(Duration),
-    /// It hears the changes.
-    Listening,
 }
 
 impl EventStore {
@@ -139,7 +120,7 @@ impl EventStore {
             context_changes: broadcast::channel(ANNOUNCEMENT_BUFFER).0,
             handler_changes: watch::Sender::new(()),
             interruptions: AtomicU64::new(0),
-            subscription: Mutex::new(SubscriptionState::default()),
+            listening: AtomicBool::new(false),
             registered_at: Mutex::new(None),
             deletions: Notify::new(),
         }
@@ -171,15 +152,10 @@ impl EventStore {
         self.interruptions.load(Ordering::Relaxed)
     }
 
-    /// Returns how this node's subscription to the changes made on other nodes stands.
+    /// Returns whether this node hears the changes made on other nodes.
     #[must_use]
-    pub fn subscription(&self) -> Subscription {
-        let state = self.subscription.lock().unwrap_or_else(PoisonError::into_inner);
-        match (state.listening, state.interrupted_at) {
-            (false, _) => Subscription::Absent,
-            (true, Some(at)) => Subscription::Interrupted(at.elapsed()),
-            (true, None) => Subscription::Listening,
-        }
+    pub fn listening(&self) -> bool {
+        self.listening.load(Ordering::Relaxed)
     }
 
     /// Returns how long ago this node last refreshed its registration, or `None` if it has
@@ -190,11 +166,6 @@ impl EventStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .map(|at| at.elapsed())
-    }
-
-    /// Records how the subscription to other nodes' changes stands.
-    fn subscribed(&self, change: impl FnOnce(&mut SubscriptionState)) {
-        change(&mut self.subscription.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
     /// Returns a receiver that changes whenever something is appended to `context`.
@@ -387,71 +358,80 @@ impl EventStore {
     /// Runs this node's background work until `shutdown` completes.
     ///
     /// Relays changes made on other nodes to this node's streams, wakes the streams that
-    /// read from the replica as it catches up, and refreshes the registration of `node`. The registration is removed on the way out.
+    /// read from the replica as it catches up, and refreshes the registration of `node`. The
+    /// registration is removed on the way out.
+    ///
+    /// The three run side by side, so that none of them waits while another waits for the
+    /// database.
     pub async fn run(&self, node: &Node, shutdown: impl Future<Output = ()>) {
-        tokio::pin!(shutdown);
-        let follow = self.follow_replica();
-        tokio::pin!(follow);
-        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
-        let mut subscription = None;
-        loop {
-            if subscription.is_none() {
-                match self.store.changes().await {
-                    Ok(changes) => {
-                        subscription = Some(changes);
-                        self.subscribed(|state| {
-                            *state = SubscriptionState {
-                                listening: true,
-                                interrupted_at: None,
-                            }
-                        });
-                        // Anything appended while there was no subscription went unannounced.
-                        self.changed_everywhere();
-                    }
-                    Err(error) => {
-                        self.subscribed(|state| state.listening = false);
-                        tracing::warn!(name: "eventstore.subscribe.failed", error = %error, "cannot subscribe to changes");
-                    }
-                }
-            }
-            let next_change = async {
-                if let Some(changes) = subscription.as_mut() {
-                    Some(changes.next().await)
-                } else {
-                    tokio::time::sleep(RESUBSCRIBE_DELAY).await;
-                    None
-                }
-            };
-            tokio::select! {
-                change = next_change => match change {
-                    Some(Change::Interrupted) => {
-                        self.interruptions.fetch_add(1, Ordering::Relaxed);
-                        self.subscribed(|state| state.interrupted_at = Some(Instant::now()));
-                        tracing::warn!(name: "eventstore.subscription.interrupted", "lost the change subscription; waking every stream");
-                        self.changed_everywhere();
-                    }
-                    Some(change) => {
-                        self.subscribed(|state| state.interrupted_at = None);
-                        self.relay(change);
-                    }
-                    None => {}
-                },
-                _ = heartbeat.tick() => {
-                    let registered =
-                        self.store.register_node(&node.name, &node.host_name, node.grpc_port, node.http_port).await;
-                    match registered {
-                        Ok(()) => *self.registered_at.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now()),
-                        Err(error) => {
-                            tracing::warn!(name: "eventstore.heartbeat.failed", error = %error, "cannot refresh the node registration");
-                        }
-                    }
-                }
-                () = &mut follow => {}
-                () = &mut shutdown => break,
-            }
+        tokio::select! {
+            () = self.listen() => {}
+            () = self.follow_replica() => {}
+            () = self.keep_registered(node, shutdown) => {}
         }
         if let Err(error) = self.store.remove_node(&node.name).await {
             tracing::warn!(name: "eventstore.deregister.failed", error = %error, "cannot remove the node registration");
+        }
+    }
+
+    /// Relays the changes made on other nodes, and subscribes to them again when the
+    /// subscription is lost, once every [`RESUBSCRIBE_DELAY`] at most. Never returns.
+    ///
+    /// What was announced while there was no subscription is lost, so every stream is woken
+    /// once there is one again. Not before: the database may be away until then, and a
+    /// stream that is sent to read from it ends with an error.
+    async fn listen(&self) {
+        let mut attempts = tokio::time::interval(RESUBSCRIBE_DELAY);
+        attempts.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            attempts.tick().await;
+            let mut changes = match self.store.changes().await {
+                Ok(changes) => changes,
+                Err(error) => {
+                    tracing::warn!(name: "eventstore.subscribe.failed", error = %error, "cannot subscribe to changes");
+                    continue;
+                }
+            };
+            self.listening.store(true, Ordering::Relaxed);
+            self.changed_everywhere();
+            loop {
+                match changes.next().await {
+                    Change::Interrupted => break,
+                    change => self.relay(change),
+                }
+            }
+            self.listening.store(false, Ordering::Relaxed);
+            self.interruptions.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(name: "eventstore.subscription.interrupted", "lost the change subscription; subscribing again");
+        }
+    }
+
+    /// Refreshes the registration of `node` every [`HEARTBEAT_INTERVAL`] until `shutdown`
+    /// completes.
+    ///
+    /// A refresh under way is waited for: one that reached the database after the
+    /// registration was removed would bring it back.
+    async fn keep_registered(&self, node: &Node, shutdown: impl Future<Output = ()>) {
+        tokio::pin!(shutdown);
+        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => {}
+                () = &mut shutdown => return,
+            }
+            let registered = self
+                .store
+                .register_node(&node.name, &node.host_name, node.grpc_port, node.http_port)
+                .await;
+            match registered {
+                Ok(()) => {
+                    *self.registered_at.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                }
+                Err(error) => {
+                    tracing::warn!(name: "eventstore.heartbeat.failed", error = %error, "cannot refresh the node registration");
+                }
+            }
         }
     }
 

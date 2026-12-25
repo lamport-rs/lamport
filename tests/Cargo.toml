@@ -37,6 +37,7 @@ lamport-ui = { path = "../crates/lamport-ui" }
 [dev-dependencies]
 axum = { workspace = true, features = ["form", "http1", "query", "tokio"] }
 sha2 = { workspace = true }
+lamport-eventstore = { path = "../crates/lamport-eventstore" }
 lamport-persistence = { path = "../crates/lamport-persistence" }
 prost = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
@@ -126,6 +127,10 @@ path = "metrics.rs"
 [[test]]
 name = "processors"
 path = "processors.rs"
+
+[[test]]
+name = "silent_database"
+path = "silent_database.rs"
 
 [[test]]
 name = "streams"
