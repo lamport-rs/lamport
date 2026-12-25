@@ -30,5 +30,9 @@ flamegraph.svg
 *~
 .DS_Store
 
+# Left in older clones by the performance tests, which were here once. Some of their results must
+# not be published.
+/perf/
+
 # Claude Code local settings
 .claude/settings.local.json

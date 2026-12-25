@@ -206,7 +206,10 @@ Not measured yet.
 ## Tests
 
 [`tests/README.md`](tests/README.md) says what the tests cover and how to run
-them. The Java connector's own tests are run against Lamport too, outside this repository.
+them. The Java connector's own tests are run against Lamport too, outside this repository. Of its
+378 tests, 304 pass, 60 are skipped and 14 fail: ten where a DCB context answers differently from
+a classic one ([`tests/README.md`](tests/README.md) says how), and four that use Axon Server's REST
+paths for event processors, which Lamport doesn't serve.
 
 ## Acknowledgements
 
