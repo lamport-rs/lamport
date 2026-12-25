@@ -4,7 +4,8 @@
 //! process on top of it, or, with `LAMPORT_TEST_ENGINE=turso`, one server on the Turso engine
 //! a development server runs on, with no container. [`Target`] is what the connector scenarios run against: by default
 //! a [`Fixture`], or, when `LAMPORT_TEST_SERVER` names one, a server that is already
-//! running, which is how the scenarios are checked against Axon Server.
+//! running, which is how the scenarios are checked against Axon Server. [`connector`] reads
+//! a stream of events the way the connector does.
 
 #![allow(
     clippy::missing_panics_doc,
@@ -14,6 +15,7 @@
 )]
 
 pub mod commands;
+pub mod connector;
 pub mod identity;
 pub mod pki;
 pub mod queries;
@@ -582,10 +584,16 @@ impl Fixture {
 
     /// Creates a context through the first server's HTTP endpoint and returns a channel to it.
     pub async fn context(&self, name: &str) -> ContextChannel {
+        self.context_of(name, true).await
+    }
+
+    /// Creates a context the way Axon Server's clients ask for a DCB context (`dcb`) or for a
+    /// classic one, and returns a channel to it.
+    async fn context_of(&self, name: &str, dcb: bool) -> ContextChannel {
         let created = self
             .http_client
             .post(format!("{}/v1/context", self.http(0)))
-            .json(&serde_json::json!({ "context": name, "dcbContext": true }))
+            .json(&serde_json::json!({ "context": name, "dcbContext": dcb }))
             .send()
             .await
             .expect("create request is sent");
@@ -735,7 +743,7 @@ const SCENARIO_CONTEXT: &str = "default";
 /// Lets one scenario at a time use a running server, which has only the one context.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The server a connector scenario runs against, with an empty DCB context.
+/// The server a connector scenario runs against, with an empty context.
 pub struct Target {
     grpc: String,
     http: String,
@@ -745,12 +753,27 @@ pub struct Target {
 
 impl Target {
     /// Starts Lamport, or takes a turn on the server named by [`TEST_SERVER`] and purges its
-    /// context the way the connector's tests do before each scenario.
+    /// context the way the connector's tests do before each scenario. The context is a DCB
+    /// context.
     pub async fn start() -> Self {
+        Self::start_on(true).await
+    }
+
+    /// Does what [`Target::start`] does, with a classic context: one that stores aggregate
+    /// events, which is what the connector's own tests ask for outside its DCB classes.
+    ///
+    /// Lamport is asked for it the way Axon Server is, with `dcbContext` false. Until Lamport
+    /// has that kind of context it answers with a DCB context, so a scenario that starts
+    /// here fails on Lamport and is marked `#[ignore]` with the step that makes it pass.
+    pub async fn start_classic() -> Self {
+        Self::start_on(false).await
+    }
+
+    async fn start_on(dcb: bool) -> Self {
         lamport_server::security::tls::install_default_provider();
         let Ok(server) = std::env::var(TEST_SERVER) else {
             let fixture = Fixture::start().await;
-            fixture.context(SCENARIO_CONTEXT).await;
+            fixture.context_of(SCENARIO_CONTEXT, dcb).await;
             return Self {
                 grpc: fixture.grpc(0),
                 http: fixture.http(0),
@@ -768,7 +791,7 @@ impl Target {
             fixture: None,
             _turn: Some(turn),
         };
-        target.purge().await;
+        target.purge(dcb).await;
         target
     }
 
@@ -812,8 +835,9 @@ impl Target {
         }
     }
 
-    /// Deletes the scenario context and creates it again as a DCB context.
-    async fn purge(&self) {
+    /// Deletes the scenario context and creates it again, as a DCB context (`dcb`) or as a
+    /// classic one.
+    async fn purge(&self, dcb: bool) {
         let client = reqwest::Client::new();
         let _absent_is_fine = client
             .delete(format!("{}/v1/context/{SCENARIO_CONTEXT}", self.http))
@@ -825,7 +849,7 @@ impl Target {
             .post(format!("{}/v1/context", self.http))
             .json(&serde_json::json!({
                 "context": SCENARIO_CONTEXT,
-                "dcbContext": true,
+                "dcbContext": dcb,
                 "replicationGroup": SCENARIO_CONTEXT,
                 "roles": [{ "node": SINGLE_NODE_NAME, "role": "PRIMARY" }],
             }))

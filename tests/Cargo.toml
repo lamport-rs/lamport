@@ -60,6 +60,14 @@ name = "event_transformation"
 path = "event_transformation.rs"
 
 [[test]]
+name = "classic_event_handling"
+path = "classic_event_handling.rs"
+
+[[test]]
+name = "classic_event_transformation"
+path = "classic_event_transformation.rs"
+
+[[test]]
 name = "scenarios"
 path = "scenarios.rs"
 
