@@ -144,6 +144,21 @@ impl Client {
         }
     }
 
+    /// Asserts that the server asks for the release of no segment for a while.
+    async fn assert_no_release(&mut self) {
+        let release = async {
+            loop {
+                let instruction = self.next_instruction().await;
+                if matches!(instruction.request, Some(Outbound::ReleaseSegment(_))) {
+                    return instruction;
+                }
+            }
+        };
+        if let Ok(instruction) = tokio::time::timeout(QUIET, release).await {
+            panic!("expected no release, got {instruction:?}");
+        }
+    }
+
     /// Ends the client's side of the call, as an application that stops does.
     fn hang_up(&mut self) {
         self.requests = None;
@@ -1154,8 +1169,9 @@ async fn segments_are_rebalanced_when_a_client_leaves() {
     // By now the idle instance has threads to spare.
     report_when_asked(&mut idle, processor("invoices", &[])).await;
     assert_eq!(released(&mut staying).await.0, 1);
-    staying.assert_no_instruction().await;
-    idle.assert_no_instruction().await;
+    // The idle instance's threads changed, so another run asks for the status in a moment.
+    staying.assert_no_release().await;
+    idle.assert_no_release().await;
 }
 
 /// Returns the URL of the processor part of the first server's JSON API for the context `orders`.
