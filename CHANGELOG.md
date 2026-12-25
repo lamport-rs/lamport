@@ -36,6 +36,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Durable commands, turned on per context (`PUT /api/v1/contexts/{context}/commands`): stored before
   they are handled, kept until a handler connects, given to another handler or node when one dies,
   answered from their record when sent again
-- Query bus: queries to one handler per application, streamed responses with permits, subscription
-  queries
+- Query bus: queries to one handler per application, whose instances take turns for each query name,
+  streamed responses with permits, subscription queries
 - Commands and queries across nodes: handlers reached whichever node they are connected to

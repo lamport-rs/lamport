@@ -249,8 +249,10 @@ struct State<Q, R, S, U> {
     watches: HashMap<u64, Watching<S, U>>,
     /// The number the next connection, query, or subscription query gets.
     next: u64,
-    /// Counts the queries asked, which takes turns among the instances of an application.
-    turn: usize,
+    /// Counts the queries asked, by context and name, which takes turns among the instances of
+    /// an application. One count for all of them would send queries that are always asked in the
+    /// same order to the same instances. Holds only names that a handler is subscribed to.
+    turns: HashMap<String, HashMap<String, usize>>,
 }
 
 struct Connected<Q, S> {
@@ -383,9 +385,10 @@ struct Watching<S, U> {
     /// What tells a handler that the subscription has ended. `None` once they were told,
     /// after which nothing is passed on.
     unsubscribe: Option<S>,
-    /// Whether the subscriber is the bus of another node, which counts permits itself and
-    /// is to hear when the handler leaves.
-    relayed: bool,
+    /// The context and the name of the query. `None` if the subscriber is the bus of another
+    /// node, which chose the handler itself, counts permits itself, and is to hear when the
+    /// handler leaves.
+    asked: Option<(String, String)>,
 }
 
 /// A handler a query may be given to.
@@ -398,6 +401,13 @@ enum Candidate<'a> {
 enum Chosen {
     Here(u64),
     There(Elsewhere<QuerySubscription>),
+}
+
+/// Returns what `all` holds for the name `name` in `context`.
+fn named<'a, T>(all: &'a HashMap<String, HashMap<String, Vec<T>>>, context: &str, name: &str) -> &'a [T] {
+    all.get(context)
+        .and_then(|names| names.get(name))
+        .map_or(&[], Vec::as_slice)
 }
 
 fn own(candidates: Vec<Candidate<'_>>) -> Vec<Chosen> {
@@ -456,11 +466,6 @@ impl<Q, R, S, U> State<Q, R, S, U> {
     /// The handlers of every node subscribed to the queries named `name` in `context`, each
     /// with its application.
     fn subscribed(&self, context: &str, name: &str) -> Vec<(&str, Candidate<'_>)> {
-        fn named<'a, T>(all: &'a HashMap<String, HashMap<String, Vec<T>>>, context: &str, name: &str) -> &'a [T] {
-            all.get(context)
-                .and_then(|names| names.get(name))
-                .map_or(&[], Vec::as_slice)
-        }
         let here = named(&self.subscribers, context, name).iter().filter_map(|connection| {
             let handler = self.handlers.get(connection)?;
             Some((handler.component.as_str(), Candidate::Here(*connection)))
@@ -469,6 +474,43 @@ impl<Q, R, S, U> State<Q, R, S, U> {
             .iter()
             .map(|handler| (handler.subscription.component.as_str(), Candidate::There(handler)));
         here.chain(there).collect()
+    }
+
+    /// Returns whose turn it is for the queries named `name` in `context`, and moves it on.
+    /// Returns `None` if nobody is subscribed to them.
+    fn turn(&mut self, context: &str, name: &str) -> Option<usize> {
+        if named(&self.subscribers, context, name).is_empty() && named(&self.elsewhere, context, name).is_empty() {
+            return None;
+        }
+        // Looked up first, so that only the first query of a name costs the names' copies.
+        let known = self.turns.get_mut(context).and_then(|names| names.get_mut(name));
+        let turn = match known {
+            Some(turn) => turn,
+            None => self
+                .turns
+                .entry(context.to_owned())
+                .or_default()
+                .entry(name.to_owned())
+                .or_default(),
+        };
+        *turn = turn.wrapping_add(1);
+        Some(*turn)
+    }
+
+    /// Forgets the turns of the names nobody is subscribed to any more.
+    fn forget_turns(&mut self) {
+        let Self {
+            turns,
+            subscribers,
+            elsewhere,
+            ..
+        } = self;
+        turns.retain(|context, names| {
+            names.retain(|name, _| {
+                !named(subscribers, context, name).is_empty() || !named(elsewhere, context, name).is_empty()
+            });
+            !names.is_empty()
+        });
     }
 
     /// Gives the query `number` to the handler `connection`.
@@ -518,14 +560,15 @@ impl<Q, R, S, U> State<Q, R, S, U> {
     }
 
     /// Begins a subscription query of the handlers `connections`, and returns its number
-    /// and where what they send for it is read.
+    /// and where what they send for it is read. `asked` is the context and the name of the
+    /// query, or `None` if the subscriber is the bus of another node.
     fn begin(
         &mut self,
         id: &str,
         connections: Vec<u64>,
         subscribe: &S,
         unsubscribe: S,
-        relayed: bool,
+        asked: Option<(&str, &str)>,
     ) -> (u64, Updates<U>)
     where
         S: Clone,
@@ -546,10 +589,10 @@ impl<Q, R, S, U> State<Q, R, S, U> {
                 id: id.to_owned(),
                 held: held.clone(),
                 handlers: connections,
-                permits: if relayed { u64::MAX } else { 0 },
+                permits: if asked.is_none() { u64::MAX } else { 0 },
                 updates: Some(updates),
                 unsubscribe: Some(unsubscribe),
-                relayed,
+                asked: asked.map(|(context, name)| (context.to_owned(), name.to_owned())),
             },
         );
         (number, Updates { read, held })
@@ -698,7 +741,7 @@ impl<Q, R, S, U> Queries<Q, R, S, U> {
                 queries: HashMap::new(),
                 watches: HashMap::new(),
                 next: 0,
-                turn: 0,
+                turns: HashMap::new(),
             }),
             instance: Uuid::new_v4().to_string(),
             subscriptions: watch::Sender::new(()),
@@ -742,14 +785,14 @@ impl<Q, R, S, U> Queries<Q, R, S, U> {
         Q: Clone,
     {
         let mut state = self.state();
-        state.turn = state.turn.wrapping_add(1);
+        let turn = state.turn(context, &query.name)?;
         let mut subscribed = state.subscribed(context, &query.name);
         let chosen = if subscribed.is_empty() {
             return None;
         } else if query.single {
-            vec![subscribed.swap_remove(state.turn % subscribed.len()).1]
+            vec![subscribed.swap_remove(turn % subscribed.len()).1]
         } else {
-            one_of_each(state.turn, subscribed.into_iter())
+            one_of_each(turn, subscribed.into_iter())
         };
         let chosen = own(chosen);
         let (connections, relays) = self.connect_chosen(&mut state, context, chosen);
@@ -825,7 +868,7 @@ impl<Q, R, S, U> Queries<Q, R, S, U> {
         }
         let handlers = own(handlers);
         let (connections, relays) = self.connect_chosen(&mut state, context, handlers);
-        let (number, read) = state.begin(id, connections, subscribe, unsubscribe, false);
+        let (number, read) = state.begin(id, connections, subscribe, unsubscribe, Some((context, name)));
         drop(state);
         relays.into_iter().for_each(relay);
         Some(Watch {
@@ -854,7 +897,7 @@ impl<Q, R, S, U> Queries<Q, R, S, U> {
     {
         let mut state = self.state();
         let connection = self.connection_of(&state, context, connection)?;
-        let (number, read) = state.begin(id, vec![connection], subscribe, unsubscribe, true);
+        let (number, read) = state.begin(id, vec![connection], subscribe, unsubscribe, None);
         drop(state);
         Some(Watch {
             bus: Arc::clone(self),
@@ -926,7 +969,9 @@ impl<Q, R, S, U> Queries<Q, R, S, U> {
                 .or_default()
                 .push(handler);
         }
-        self.state().elsewhere = elsewhere;
+        let mut state = self.state();
+        state.elsewhere = elsewhere;
+        state.forget_turns();
     }
 
     /// Returns the handler of `context` whose connection to this bus is named `connection`.
@@ -1059,6 +1104,7 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
         if names.is_empty() {
             subscribers.remove(&handler.context);
         }
+        state.forget_turns();
         self.bus.subscriptions.send_replace(());
     }
 
@@ -1208,9 +1254,13 @@ impl<Q, R, S, U> Drop for QueryHandler<Q, R, S, U> {
                 state.subscribers.remove(&handler.context);
             }
         }
+        // A relay comes and goes with each query, and is subscribed to nothing.
+        if !handler.relay {
+            state.forget_turns();
+        }
         for watching in state.watches.values_mut() {
             watching.handlers.retain(|connection| *connection != self.connection);
-            if watching.relayed && watching.handlers.is_empty() {
+            if watching.asked.is_none() && watching.handlers.is_empty() {
                 watching.updates = None;
             }
         }
@@ -1399,18 +1449,22 @@ impl<Q, R, S: Clone, U> Watch<Q, R, S, U> {
     /// initial result, with `request`. What they answer comes as any other update.
     pub fn initial(&self, request: &S) {
         let mut state = self.bus.state();
-        state.turn = state.turn.wrapping_add(1);
-        let Some(watching) = state.watches.get(&self.subscription) else {
+        let watching = state.watches.get(&self.subscription);
+        let Some(watching) = watching.filter(|watching| watching.unsubscribe.is_some()) else {
             return;
         };
-        if watching.unsubscribe.is_none() {
-            return;
-        }
-        let handlers = watching.handlers.iter().filter_map(|connection| {
+        let asked = watching.asked.clone();
+        // Its handlers may hold the subscription and be subscribed to the name no longer.
+        let turn = asked
+            .and_then(|(context, name)| state.turn(&context, &name))
+            .unwrap_or(0);
+        let watching = state.watches.get(&self.subscription);
+        let handlers = watching.into_iter().flat_map(|watching| &watching.handlers);
+        let handlers = handlers.filter_map(|connection| {
             let handler = state.handlers.get(connection)?;
             Some((handler.component.as_str(), *connection))
         });
-        for connection in one_of_each(state.turn, handlers) {
+        for connection in one_of_each(turn, handlers) {
             if let Some(handler) = state.handlers.get(&connection) {
                 let _gone = handler.deliveries.send(Delivery::Subscription(request.clone()));
             }
@@ -1696,6 +1750,85 @@ mod tests {
         assert_eq!(replies(&mut sender), (vec![Reply::Response("from b")], false));
         other.complete("q-2");
         assert_eq!(replies(&mut sender), (Vec::new(), true));
+    }
+
+    #[test]
+    fn queries_of_two_names_asked_in_turn_are_each_shared_by_the_instances() {
+        for single in [false, true] {
+            let bus = Arc::new(Bus::new());
+            let (first, mut first_sent) = handler(&bus, "a-1", "a", "list", 1000);
+            let (second, mut second_sent) = handler(&bus, "a-2", "a", "list", 1000);
+            first.subscribe("find");
+            second.subscribe("find");
+            for number in 0..50 {
+                for name in ["list", "find"] {
+                    let asked = Query {
+                        single,
+                        ..query(&format!("{name}-{number}"), name)
+                    };
+                    let _sender = ask(&bus, "context", &asked).expect("handlers");
+                }
+            }
+
+            for sent_to in [sent(&mut first_sent), sent(&mut second_sent)] {
+                for name in ["list", "find"] {
+                    let cancelled = format!("cancel {name}-");
+                    let count = sent_to.iter().filter(|line| line.starts_with(&cancelled)).count();
+                    assert_eq!(count, 25, "{name}, single: {single}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn initial_results_of_two_names_asked_in_turn_are_each_shared_by_the_instances() {
+        let bus = Arc::new(Bus::new());
+        let (first, mut first_sent) = handler(&bus, "a-1", "a", "list", 0);
+        let (second, mut second_sent) = handler(&bus, "a-2", "a", "list", 0);
+        first.subscribe("find");
+        second.subscribe("find");
+        for number in 0..10 {
+            for name in ["list", "find"] {
+                let id = format!("{name}-{number}");
+                let subscriber = bus
+                    .watch("context", name, &id, (&"subscribe", "unsubscribe"), |_| {})
+                    .expect("handlers");
+                subscriber.initial(&name);
+            }
+        }
+
+        for sent_to in [sent(&mut first_sent), sent(&mut second_sent)] {
+            for name in ["list", "find"] {
+                let asked = format!("subscription {name}");
+                assert_eq!(sent_to.iter().filter(|line| **line == asked).count(), 5, "{sent_to:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn turns_are_kept_only_for_names_that_have_a_handler() {
+        let (bus, there) = (Arc::new(Bus::new()), Arc::new(Bus::new()));
+        let kept = || {
+            let state = bus.state();
+            let names = state.turns.values().flat_map(|names| names.keys()).cloned();
+            names.collect::<std::collections::BTreeSet<_>>()
+        };
+        let (leaving, _left) = handler(&bus, "a-1", "a", "left", 5);
+        let (staying, _sent) = handler(&bus, "a-2", "a", "unsubscribed", 5);
+        let (_there, _) = handler(&there, "a-3", "a", "elsewhere", 5);
+        bus.know(at("there", &there));
+        for name in ["left", "unsubscribed", "elsewhere"] {
+            assert!(bus.ask("context", &query("q", name), |_| {}).is_some());
+        }
+        assert!(ask(&bus, "context", &query("q", "made up")).is_none());
+        assert_eq!(kept(), ["elsewhere", "left", "unsubscribed"].map(str::to_owned).into());
+
+        drop(leaving);
+        assert_eq!(kept(), ["elsewhere", "unsubscribed"].map(str::to_owned).into());
+        staying.unsubscribe("unsubscribed");
+        assert_eq!(kept(), ["elsewhere".to_owned()].into());
+        bus.know(Vec::new());
+        assert!(bus.state().turns.is_empty());
     }
 
     #[test]

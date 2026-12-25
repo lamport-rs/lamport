@@ -175,8 +175,8 @@ curl -X PUT http://localhost:9024/api/v1/contexts/default/commands \
 Lamport passes a query on to the applications that subscribed to its name, and their responses
 back to the sender, as Axon Server's clients know it:
 
-- **Who is asked**: one handler of each application, taking turns. A query for one result
-  (`NR_OF_RESULTS` of 1) is asked of one handler in all
+- **Who is asked**: one handler of each application. Its instances take turns for each query name.
+  A query for one result (`NR_OF_RESULTS` of 1) is asked of one handler in all
 - **Permits**: a query waits until its handler has a permit, and is not sent once its sender gave up
 - **End of a query**: when every handler asked has completed it. A sender that leaves earlier has
   the query cancelled at its handlers
