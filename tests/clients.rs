@@ -185,3 +185,30 @@ async fn clients_stay_where_they_connect_when_they_are_not_spread() {
     assert!(info.same_connection);
     assert_eq!(info.primary.unwrap().node_name, "node-0");
 }
+
+/// A node that dies says nothing, and its registration stays until it is old. A client that is
+/// sent there leaves a connection that works for one that cannot be made.
+#[tokio::test]
+async fn no_client_is_sent_to_a_node_that_stopped_refreshing_its_registration() {
+    let rate = Duration::from_secs(1);
+    let mut fixture = two_servers(rate).await;
+    let mut first = connect(&fixture, 0, "shop-1", "shop").await;
+    sent_to(&fixture, 0, "shop", "node-1").await;
+
+    fixture.crash(1);
+    fixture
+        .in_database("UPDATE nodes SET seen_at = now() - interval '6 seconds' WHERE name = 'node-1'")
+        .await;
+    let old = fixture
+        .in_database("SELECT count(*) FROM nodes WHERE name = 'node-1' AND seen_at < now() - interval '5 seconds'")
+        .await;
+    assert_eq!(old.trim(), "1", "the node is still registered, and gone");
+
+    let info = ask(&fixture, 0, "newcomer", "shop").await;
+    assert!(info.same_connection, "sent to {info:?}");
+
+    // Nor is one that is connected asked to go there: this node has two more than the other.
+    let mut second = connect(&fixture, 0, "shop-2", "shop").await;
+    assert!(!asked_to_reconnect(&mut first, rate * 2).await);
+    assert!(!asked_to_reconnect(&mut second, rate).await);
+}

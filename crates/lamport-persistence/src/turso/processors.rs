@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 
-use crate::cluster::NODE_TIMEOUT_SECONDS;
+use crate::cluster::NODE_SERVING_SECONDS;
 use crate::engine::Platform;
 use crate::processors::{
     ApplicationLoad, BalancingStrategy, CLIENT_TIMEOUT_SECONDS, Instruction, NewInstruction, NodeLoad, Outcome,
@@ -189,7 +189,7 @@ impl Platform for Turso {
                 .push(" AND c.component = ")
                 .bind(component)
                 .push(" WHERE n.seen_at >= ")
-                .bind(now() - NODE_TIMEOUT_SECONDS)
+                .bind(now() - NODE_SERVING_SECONDS)
                 .push(" GROUP BY n.name, n.host_name, n.grpc_port, n.http_port ORDER BY n.name"),
             )
             .await?
@@ -220,7 +220,7 @@ impl Platform for Turso {
                      ON c.node = n.name AND c.context = a.context AND c.component = a.component \
                      WHERE n.seen_at >= ",
                 )
-                .bind(now() - NODE_TIMEOUT_SECONDS)
+                .bind(now() - NODE_SERVING_SECONDS)
                 .push(" GROUP BY a.context, a.component, n.name ORDER BY a.context, a.component, n.name"),
             )
             .await?

@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use sqlx::Row;
 
-use crate::cluster::NODE_TIMEOUT_SECONDS;
+use crate::cluster::NODE_SERVING_SECONDS;
 use crate::engine::Platform;
 use crate::postgres::cluster::{INSTRUCTION_CHANNEL, INSTRUCTION_RESULT_CHANNEL};
 use crate::postgres::{Postgres, notify};
@@ -120,7 +120,7 @@ impl Platform for Postgres {
         )
         .bind(context)
         .bind(component)
-        .bind(NODE_TIMEOUT_SECONDS)
+        .bind(NODE_SERVING_SECONDS)
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
@@ -147,7 +147,7 @@ impl Platform for Postgres {
              GROUP BY a.context, a.component, n.name ORDER BY a.context, a.component, n.name",
         )
         .bind(node)
-        .bind(NODE_TIMEOUT_SECONDS)
+        .bind(NODE_SERVING_SECONDS)
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
