@@ -114,8 +114,9 @@ pub enum Reply<R> {
         /// The handler, as it named itself.
         client: String,
     },
-    /// A handler sent more than the bus holds for a sender that does not read it, and no
-    /// handler answered after that. That handler was told that the query is over.
+    /// A handler sent more than the bus holds for a sender that does not read it, and was told
+    /// that the query is over. Always the last reply, whatever other handlers answered: the
+    /// sender did not get all there was.
     Unread {
         /// The handler, as it named itself.
         client: String,
@@ -340,7 +341,8 @@ struct Open<R> {
     /// The handlers the query was sent to, which are told when the sender stops waiting.
     sent: Vec<u64>,
     /// The latest failure, with the handler it came from. It is kept back until the query
-    /// ends, and dropped when a handler answers after it.
+    /// ends, and dropped when a handler answers after it. That what a handler sent was left out
+    /// ([`Reply::Unread`]) stays, whatever comes after it.
     failure: Option<(u64, Reply<R>)>,
     /// Whether the sender is the bus of another node, which keeps failures back and allows
     /// responses itself.
@@ -350,8 +352,15 @@ struct Open<R> {
 impl<R> Open<R> {
     /// Passes a reply on to the sender, and with it drops the failure that was kept back.
     fn pass(&mut self, connection: u64, reply: Reply<R>) {
-        self.failure = None;
+        self.keep(None);
         self.send(connection, reply);
+    }
+
+    /// Keeps `failure` back instead of the one before it.
+    fn keep(&mut self, failure: Option<(u64, Reply<R>)>) {
+        if !matches!(self.failure, Some((_, Reply::Unread { .. }))) {
+            self.failure = failure;
+        }
     }
 
     fn send(&self, connection: u64, reply: Reply<R>) {
@@ -598,7 +607,7 @@ impl<Q, R, S, U> State<Q, R, S, U> {
             return;
         }
         if let Some(failure) = failure {
-            open.failure = Some((connection, failure));
+            open.keep(Some((connection, failure)));
         }
         open.pending.remove(&connection);
         if open.pending.is_empty() {
@@ -1090,7 +1099,7 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
             return;
         }
         if failed && !open.relayed {
-            open.failure = Some((self.connection, Reply::Response(response)));
+            open.keep(Some((self.connection, Reply::Response(response))));
         } else if !open.held.add(size, self.bus.unread.bytes) {
             state.overrun(query, id, self.connection);
         } else {
@@ -1591,10 +1600,17 @@ mod tests {
         second.respond("q-1", "123", false);
         assert_eq!(sent(&mut second_sent), ["cancel q-1"]);
         assert_eq!(sent(&mut first_sent), Vec::<String>::new());
-        // The other handler goes on; its answer drops the failure, as any answer does.
+        // The other handler goes on. Neither its answer nor its failure hides that the sender
+        // did not get all there was.
         first.respond("q-1", "90", false);
+        first.respond("q-1", "refused", true);
         first.complete("q-1");
-        let read = vec![Reply::Response("12345678"), Reply::Response("90")];
+        let client = "b-1".to_owned();
+        let read = vec![
+            Reply::Response("12345678"),
+            Reply::Response("90"),
+            Reply::Unread { client },
+        ];
         assert_eq!(replies(&mut sender), (read, true));
     }
 

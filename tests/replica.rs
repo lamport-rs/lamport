@@ -161,3 +161,43 @@ async fn an_aggregate_is_read_from_the_database() {
     assert_eq!(payload(read[0].as_ref().unwrap()), "placed");
     fixture.resume_replica().await;
 }
+
+#[tokio::test]
+async fn a_stream_hears_of_an_append_nobody_announced_before_it_started() {
+    let mut fixture = with_replica().await;
+    let channel = fixture.context("orders").await;
+    EventStoreClient::new(channel)
+        .append_event(tokio_stream::iter(vec![event("first", 1)]))
+        .await
+        .unwrap();
+    // A node that appended nothing, and so knows of the context only what it reads.
+    let reading = fixture.add_server().await;
+    let deadline = tokio::time::Instant::now() + EVENTUALLY;
+    while fixture
+        .in_replica("SELECT next_token FROM contexts WHERE name = 'orders'")
+        .await
+        != "1"
+    {
+        assert!(tokio::time::Instant::now() < deadline, "the replica does not follow");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // An append whose announcement was lost, as when the change feed was interrupted, while
+    // the replica is behind.
+    fixture.pause_replica().await;
+    fixture
+        .in_database(
+            "INSERT INTO dcb_events (context_id, sequence, timestamp, name, body, tag_keys, tag_values) \
+             SELECT context_id, 1, timestamp, name, body, tag_keys, tag_values FROM dcb_events \
+             WHERE context_id = (SELECT id FROM contexts WHERE name = 'orders') AND sequence = 0; \
+             UPDATE contexts SET next_token = 2 WHERE name = 'orders'",
+        )
+        .await;
+    let mut events = EventStoreClient::new(fixture.channel_to(reading, "orders").await);
+    let mut stream = subscribe(async move { events.list_events(tracking(false)).await });
+    assert_eq!(stream.next().await.token, 0);
+    stream.assert_quiet().await;
+
+    fixture.resume_replica().await;
+    assert_eq!(stream.next().await.token, 1);
+}

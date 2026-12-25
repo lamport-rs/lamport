@@ -17,13 +17,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Opening a persistent stream that does not exist needs the `write` role, as creating one does
 - Names of contexts and replication groups: 1 to 255 ASCII letters, digits, `-`, `_`, `.` and `@`, and
   not `lamport-system`. A call whose context name is not ASCII is refused
-- Limits on what a client sends (`LAMPORT_LIMIT_*`), with more refused as `CANCELLED`: the segments of a
-  persistent stream, the length, depth and conditions of a filter, the events and bytes of an append,
-  the names a handler subscribes to, and what handlers send for a query while its sender does not read
+- Limits on what a client sends (`LAMPORT_LIMIT_*`): the segments of a persistent stream, the length, depth
+  and conditions of a filter, the events and bytes of an append, the names a handler subscribes to, the
+  reports of an application's event processors, and what handlers send for a query while its sender does
+  not read. More is refused as `CANCELLED`, an instruction by its acknowledgement, and a query ends with
+  `AXONIQ-5002`
 - Long replies read and sent in pages: the events of an aggregate, its snapshots, and
   `GET /api/v1/contexts/{context}/aggregates/{id}` (`from`, `limit`, `next`)
-- Prometheus metrics and OpenTelemetry export. Labels name only methods the node serves, contexts there
-  are, and error codes of the protocol
+- Prometheus metrics and OpenTelemetry export. Counters and durations name only methods the node serves,
+  contexts there are, and error codes of the protocol
 - Health checks for containers
 - Command bus: subscription, routing by key and load factor, permits, priorities
 - Commands remembered by their identifier: a command answered with success and sent again gets the

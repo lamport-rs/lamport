@@ -579,10 +579,14 @@ impl Parser<'_> {
             return Ok(Node::Compare(left, Comparison::Contains, self.operand()?));
         }
         if self.take_word("in") {
+            self.count_term()?;
             self.expect("[")?;
             let mut options = Vec::new();
             while !self.take(&Token::Symbol("]")) {
-                self.count_term()?;
+                // The first value is the condition's own term, counted above.
+                if !options.is_empty() {
+                    self.count_term()?;
+                }
                 options.push(self.operand()?);
                 if !self.take(&Token::Symbol(",")) {
                     self.expect("]")?;
@@ -884,6 +888,8 @@ mod tests {
         parsed("((token > 1))").unwrap_err();
         parsed("token in [1, 2, 3]").unwrap();
         parsed("token in [1, 2, 3] or token = 4").unwrap_err();
+        parsed("token in [] or token in [] or token in []").unwrap();
+        parsed("token in [] or token in [] or token in [] or token in []").unwrap_err();
         parsed("metaData.a contains \"x\" and metaData.b and token > 1 and token < 9").unwrap_err();
     }
 }

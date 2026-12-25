@@ -6,6 +6,12 @@ use common::{ContextChannel, Fixture, commands, drain, event, queries};
 use lamport_frontend::proto::compat::{APPEND_TOO_LARGE_CODE, ERROR_CODE_METADATA_KEY, OTHER_ERROR_CODE};
 use lamport_frontend::proto::grpc::FlowControl;
 use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as FromCommandHandler;
+use lamport_frontend::proto::grpc::control::platform_inbound_instruction::Request as FromApplication;
+use lamport_frontend::proto::grpc::control::platform_outbound_instruction::Request as ToApplication;
+use lamport_frontend::proto::grpc::control::platform_service_client::PlatformServiceClient;
+use lamport_frontend::proto::grpc::control::{
+    ClientIdentification, EventProcessorInfo, PlatformInboundInstruction, PlatformOutboundInstruction,
+};
 use lamport_frontend::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
 use lamport_frontend::proto::grpc::event::dcb::{
     self, AppendEventsRequest, ConsistencyCondition, GetHeadRequest, TaggedEvent,
@@ -613,6 +619,8 @@ async fn overrun_a_subscription(sending: ContextChannel, handling: &ContextChann
         let mut update = handler.update("s-1", number);
         update.message_identifier = "x".repeat(64 * 1_024);
         handler.publish(update).await;
+        // Slowly enough for the node to pass on all it would.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     assert!(matches!(handler.said().await, FromSubscriber::Unsubscribe(_)));
     let mut passed = 0;
@@ -628,7 +636,8 @@ async fn overrun_a_subscription(sending: ContextChannel, handling: &ContextChann
         (Code::Cancelled, Some(OTHER_ERROR_CODE)),
         "{refused:?}"
     );
-    assert!((16..300).contains(&passed), "{passed} updates");
+    // Beside the limit, only what the connection takes in without anyone reading it.
+    assert!((16..80).contains(&passed), "{passed} updates");
 }
 
 #[tokio::test]
@@ -685,9 +694,122 @@ async fn permits_beyond_what_can_be_counted_are_as_good_as_all_there_are() {
         more_events.send(events(permits)).unwrap();
         more_rows.send(rows(permits)).unwrap();
     }
+    // Permits below zero take nothing from those that follow, the first ones included.
+    let mut below = {
+        let mut store = store.clone();
+        let asked = tokio_stream::iter([events(i64::MIN), events(-10), events(1)]);
+        common::subscribe(async move { store.list_events(asked.chain(tokio_stream::pending())).await })
+    };
+    assert_eq!(below.next().await.token, 0);
+    let mut below = {
+        let mut store = store.clone();
+        let asked = tokio_stream::iter([rows(i64::MIN), rows(-10), rows(1)]);
+        common::subscribe(async move { store.query_events(asked.chain(tokio_stream::pending())).await })
+    };
+    below.take(2).await;
+
     // The permits arrive apart from the append, so it is made once they have.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     store.append_event(append("b")).await.unwrap();
     assert_eq!(common::next(&mut tracked).await.token, 1);
     common::next(&mut queried).await;
+}
+
+/// An application on its platform stream.
+struct Application {
+    says: tokio::sync::mpsc::UnboundedSender<PlatformInboundInstruction>,
+    told: tonic::Streaming<PlatformOutboundInstruction>,
+}
+
+impl Application {
+    async fn open(channel: &ContextChannel) -> Self {
+        let (says, said) = tokio::sync::mpsc::unbounded_channel();
+        let said = tokio_stream::wrappers::UnboundedReceiverStream::new(said);
+        let mut client = PlatformServiceClient::new(channel.clone());
+        let told = client.open_stream(said).await.unwrap().into_inner();
+        Self { says, told }
+    }
+
+    fn say(&self, request: FromApplication, id: &str) {
+        let instruction = PlatformInboundInstruction {
+            instruction_id: id.to_owned(),
+            request: Some(request),
+        };
+        self.says.send(instruction).unwrap();
+    }
+
+    /// Says something and returns the error code it is refused with, if it is.
+    async fn refused(&mut self, request: FromApplication) -> Option<String> {
+        self.say(request, "asked");
+        loop {
+            if let Some(ToApplication::Ack(ack)) = common::next(&mut self.told).await.request {
+                assert_eq!(
+                    (ack.instruction_id.as_str(), ack.success),
+                    ("asked", ack.error.is_none())
+                );
+                return ack.error.map(|error| error.error_code);
+            }
+        }
+    }
+}
+
+fn named(component: &str) -> FromApplication {
+    FromApplication::Register(ClientIdentification {
+        client_id: "client".to_owned(),
+        component_name: component.to_owned(),
+        ..ClientIdentification::default()
+    })
+}
+
+fn reported(processor: &str, mode: usize) -> FromApplication {
+    FromApplication::EventProcessorInfo(EventProcessorInfo {
+        processor_name: processor.to_owned(),
+        mode: "x".repeat(mode),
+        ..EventProcessorInfo::default()
+    })
+}
+
+#[tokio::test]
+async fn an_application_reports_no_more_than_the_limits() {
+    let mut fixture = Fixture::without_servers("reporting", Access::open()).await;
+    fixture.limit_clients(Limits {
+        report_bytes: 128 * 1_024,
+        ..Limits::default()
+    });
+    fixture.add_server().await;
+    let channel = fixture.context("orders").await;
+    let refused = Some(OTHER_ERROR_CODE.to_owned());
+    let mut application = Application::open(&channel).await;
+
+    // What it calls itself is a label of metrics that never expire.
+    let too_long = "n".repeat(1_025);
+    assert_eq!(application.refused(named(&too_long)).await, refused);
+    let longest = "n".repeat(1_024);
+    assert_eq!(application.refused(named(&longest)).await, None);
+    let scraped = reqwest::get(fixture.metrics(0)).await.unwrap().text().await.unwrap();
+    assert!(scraped.contains(&longest) && !scraped.contains(&too_long));
+
+    assert_eq!(application.refused(reported(&too_long, 0)).await, refused);
+    assert_eq!(application.refused(reported("large", 40 * 1_024)).await, None);
+    assert_eq!(application.refused(reported("larger", 40 * 1_024)).await, refused);
+    // A report replaces the one before it, and is not counted beside it.
+    for _ in 0..5 {
+        assert_eq!(application.refused(reported("large", 40 * 1_024)).await, None);
+    }
+    assert_eq!(application.refused(reported("large", 70 * 1_024)).await, refused);
+    assert_eq!(application.refused(reported("large", 1)).await, None);
+    assert_eq!(application.refused(reported("larger", 40 * 1_024)).await, None);
+
+    // Many small ones cost the node more than their bytes.
+    let mut taken = 0;
+    while application.refused(reported(&format!("p-{taken}"), 0)).await.is_none() {
+        taken += 1;
+        assert!(taken < 1_000, "{taken} reports and no end");
+    }
+
+    // Without an identifier to refuse, the stream ends.
+    let mut application = Application::open(&channel).await;
+    application.say(named(&too_long), "");
+    let ended = application.told.message().await.expect_err("the name is too long");
+    assert_eq!(refusal(&ended), (Code::Cancelled, Some(OTHER_ERROR_CODE)), "{ended:?}");
 }

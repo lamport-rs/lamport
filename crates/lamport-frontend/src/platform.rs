@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::proto::grpc::InstructionAck;
+use crate::proto::grpc::control::event_processor_info::SegmentStatus;
 use crate::proto::grpc::control::platform_inbound_instruction::Request as Inbound;
 use crate::proto::grpc::control::platform_outbound_instruction::Request as Outbound;
 use crate::proto::grpc::control::platform_service_server::PlatformService;
@@ -30,6 +30,8 @@ use uuid::Uuid;
 
 use crate::clients::Clients;
 use crate::control::ProcessorSettings;
+use crate::gateway::acknowledgement;
+use crate::limits::{Limits, Names, refused};
 use crate::metrics::Application;
 use crate::processors::reports_results;
 use crate::{Node, ReplyStream, context_of, decode, reply_channel};
@@ -65,6 +67,7 @@ pub(crate) struct Platform {
     settings: ProcessorSettings,
     clients: Arc<Clients>,
     leaders: Arc<Leaders>,
+    limits: Limits,
 }
 
 impl Platform {
@@ -74,6 +77,7 @@ impl Platform {
         settings: ProcessorSettings,
         clients: Arc<Clients>,
         leaders: Arc<Leaders>,
+        limits: Limits,
     ) -> Self {
         Self {
             node,
@@ -81,6 +85,7 @@ impl Platform {
             settings,
             clients,
             leaders,
+            limits,
         }
     }
 }
@@ -120,7 +125,8 @@ impl PlatformService for Platform {
             client: None,
             application: None,
             registered: false,
-            reports: HashMap::new(),
+            names: Names::new(self.limits),
+            reports: Reports::new(self.limits.report_bytes),
             flush_pending: false,
             awaited: HashMap::new(),
             status_requested: HashSet::new(),
@@ -137,8 +143,52 @@ impl PlatformService for Platform {
     }
 }
 
+/// The latest report of each event processor of a connection.
+struct Reports {
+    /// The reports, by processor name.
+    by_processor: HashMap<String, Reported>,
+    /// About how many bytes they take in memory.
+    held: usize,
+    /// The most they may take.
+    most: usize,
+}
+
+impl Reports {
+    fn new(most: usize) -> Self {
+        Self {
+            by_processor: HashMap::new(),
+            held: 0,
+            most,
+        }
+    }
+
+    /// Makes room for a report of `processor` that takes `size` bytes instead of the one there
+    /// is.
+    fn replace(&mut self, processor: &str, size: usize) -> Result<(), Status> {
+        let before = self.by_processor.get(processor).map_or(0, |reported| reported.size);
+        let held = self.held - before + size;
+        if held > self.most {
+            return Err(refused(format!(
+                "the reports of the event processors of a connection take at most {} bytes",
+                self.most
+            )));
+        }
+        self.held = held;
+        Ok(())
+    }
+
+    /// Forgets the reports their client stopped repeating.
+    fn forget_old(&mut self, now: Instant) {
+        self.by_processor
+            .retain(|_, reported| now.duration_since(reported.received) < REPORT_RETENTION);
+        self.held = self.by_processor.values().map(|reported| reported.size).sum();
+    }
+}
+
 /// The latest report of one event processor.
 struct Reported {
+    /// About how many bytes the report takes in memory, with its place among the reports.
+    size: usize,
     /// The report as it is stored.
     bytes: Vec<u8>,
     /// The report without what changes as events are processed.
@@ -166,8 +216,9 @@ struct Connection {
     /// Whether the database knows this connection. It learns of it once the client has
     /// said who it is.
     registered: bool,
-    /// The latest report of each processor, by processor name.
-    reports: HashMap<String, Reported>,
+    /// What the client may call itself and its processors.
+    names: Names,
+    reports: Reports,
     /// Whether a write is already due sooner than the regular interval.
     flush_pending: bool,
     /// The instructions sent to the client whose answer someone waits for, with when they
@@ -175,9 +226,9 @@ struct Connection {
     awaited: HashMap<String, Instant>,
     /// The processors whose status the client was asked for and has not reported since.
     status_requested: HashSet<String>,
-    /// The processors, each with its token store, that gained an instance here or whose
-    /// instance here changed how many segments it processes: the ones to rebalance.
-    rebalance: HashSet<(String, String)>,
+    /// The processors that gained an instance here or whose instance here changed how many
+    /// segments it processes: the ones to rebalance.
+    rebalance: HashSet<String>,
     /// How long after such a change a processor is rebalanced.
     balance_delay: Duration,
     replies: mpsc::Sender<Result<PlatformOutboundInstruction, Status>>,
@@ -190,6 +241,13 @@ fn shape(info: &EventProcessorInfo) -> EventProcessorInfo {
         segment.token_position = 0;
     }
     shape
+}
+
+/// Returns about how many bytes `info` takes in memory, stored as `bytes` bytes: both that and
+/// its shape are kept.
+fn size(info: &EventProcessorInfo, bytes: usize) -> usize {
+    let segments = info.segment_status.len() * size_of::<SegmentStatus>();
+    size_of::<Reported>() + info.processor_name.len() + 2 * bytes + segments
 }
 
 /// Returns what an answer of the client means: `done` if it reports success, else its failure.
@@ -245,55 +303,72 @@ impl Connection {
 
     /// Handles one instruction of the client. Returns whether it changed what the database
     /// is to know soon: who the client is, or what a processor looks like.
+    ///
+    /// An instruction with more than the limits is refused by its acknowledgement. One that
+    /// asks for none ends the stream.
     async fn handle(&mut self, instruction: PlatformInboundInstruction) -> Result<bool, Gone> {
-        let reshaped = match instruction.request {
-            Some(Inbound::Register(identification)) => {
-                if self.client.is_none() {
-                    // The application is counted under its context for as long as it stays, so
-                    // a context created a moment ago is looked up if the node has not heard of
-                    // it. Without an answer the application is counted under no context.
-                    if let Err(error) = self.leaders.locate(&self.context).await {
-                        tracing::debug!(name: "platform.context.unknown", error = %error, "cannot look up the context of a client");
-                    }
-                    self.application = Some(Application::connected(
-                        &*self.leaders,
-                        &self.context,
-                        &identification.component_name,
-                    ));
-                    self.client = Some(identification);
-                    // Registered soon, so that the nodes count this client where it is.
-                    true
-                } else {
-                    false
-                }
-            }
+        let done = match instruction.request {
+            Some(Inbound::Register(identification)) => self.register(identification).await,
             // A report says nothing about whose processor it is; that comes from the registration.
             Some(Inbound::EventProcessorInfo(info)) if self.client.is_some() => self.record(info),
             Some(Inbound::Result(result)) => {
                 let outcome = outcome(result.success, Outcome::Success, result.error);
                 self.answer(&result.instruction_id, outcome).await;
-                false
+                Ok(false)
             }
             // A client from before results existed says no more than this about an instruction.
             Some(Inbound::Ack(ack)) if !self.reports_results() => {
                 let outcome = outcome(ack.success, Outcome::Accepted, ack.error);
                 self.answer(&ack.instruction_id, outcome).await;
-                false
+                Ok(false)
             }
-            _ => false,
+            _ => Ok(false),
         };
-        if !instruction.instruction_id.is_empty() {
-            let ack = PlatformOutboundInstruction {
-                instruction_id: String::new(),
-                request: Some(Outbound::Ack(InstructionAck {
-                    instruction_id: instruction.instruction_id,
-                    success: true,
-                    error: None,
-                })),
-            };
-            self.replies.send(Ok(ack)).await.map_err(|_closed| Gone)?;
+        let (reshaped, done) = match done {
+            Ok(reshaped) => (reshaped, Ok(())),
+            Err(refusal) => (false, Err(refusal)),
+        };
+        match acknowledgement(instruction.instruction_id, done, &self.node) {
+            Ok(None) => {}
+            Ok(Some(ack)) => {
+                let ack = PlatformOutboundInstruction {
+                    instruction_id: String::new(),
+                    request: Some(Outbound::Ack(ack)),
+                };
+                self.replies.send(Ok(ack)).await.map_err(|_closed| Gone)?;
+            }
+            Err(refusal) => {
+                let _gone = self.replies.send(Err(refusal)).await;
+                return Err(Gone);
+            }
         }
         Ok(reshaped)
+    }
+
+    /// Takes who the client is, once. Returns whether that is news.
+    async fn register(&mut self, identification: ClientIdentification) -> Result<bool, Status> {
+        if self.client.is_some() {
+            return Ok(false);
+        }
+        let ClientIdentification {
+            client_id,
+            component_name,
+            version,
+            ..
+        } = &identification;
+        for name in [client_id, component_name, version] {
+            self.names.check(name)?;
+        }
+        // The application is counted under its context for as long as it stays, so a context
+        // created a moment ago is looked up if the node has not heard of it. Without an answer
+        // the application is counted under no context.
+        if let Err(error) = self.leaders.locate(&self.context).await {
+            tracing::debug!(name: "platform.context.unknown", error = %error, "cannot look up the context of a client");
+        }
+        self.application = Some(Application::connected(&*self.leaders, &self.context, component_name));
+        self.client = Some(identification);
+        // Registered soon, so that the nodes count this client where it is.
+        Ok(true)
     }
 
     /// Returns whether the client answers an instruction with its result.
@@ -350,37 +425,42 @@ impl Connection {
 
     /// Keeps a report. Returns whether it is to be written soon: the processor now looks
     /// different, or the report was asked for.
-    fn record(&mut self, info: EventProcessorInfo) -> bool {
+    fn record(&mut self, info: EventProcessorInfo) -> Result<bool, Status> {
+        self.names.check(&info.processor_name)?;
+        self.names.check(&info.token_store_identifier)?;
         let bytes = info.encode_to_vec();
+        let size = size(&info, bytes.len());
+        self.reports.replace(&info.processor_name, size)?;
         let now = Instant::now();
         let requested = self.status_requested.remove(&info.processor_name);
-        let processor = || (info.processor_name.clone(), info.token_store_identifier.clone());
-        if let Some(reported) = self.reports.get_mut(&info.processor_name) {
+        if let Some(reported) = self.reports.by_processor.get_mut(&info.processor_name) {
             reported.received = now;
             reported.changed |= requested;
             if reported.bytes == bytes {
-                return requested;
+                return Ok(requested);
             }
             let shape = shape(&info);
             let reshaped = reported.shape != shape;
             if reported.shape.active_threads != shape.active_threads {
-                self.rebalance.insert(processor());
+                self.rebalance.insert(info.processor_name);
             }
+            reported.size = size;
             reported.bytes = bytes;
             reported.shape = shape;
             reported.changed = true;
-            reshaped || requested
+            Ok(reshaped || requested)
         } else {
             let reported = Reported {
+                size,
                 bytes,
                 shape: shape(&info),
                 changed: true,
                 received: now,
                 written: None,
             };
-            self.rebalance.insert(processor());
-            self.reports.insert(info.processor_name, reported);
-            true
+            self.rebalance.insert(info.processor_name.clone());
+            self.reports.by_processor.insert(info.processor_name, reported);
+            Ok(true)
         }
     }
 
@@ -391,8 +471,9 @@ impl Connection {
     async fn flush(&mut self) -> Result<(), Gone> {
         self.flush_pending = false;
         let now = Instant::now();
-        self.reports
-            .retain(|_, reported| now.duration_since(reported.received) < REPORT_RETENTION);
+        self.reports.forget_old(now);
+        self.rebalance
+            .retain(|processor| self.reports.by_processor.contains_key(processor));
         self.awaited
             .retain(|_, sent| now.duration_since(*sent) < ANSWER_RETENTION);
         let Some(client) = &self.client else { return Ok(()) };
@@ -411,7 +492,7 @@ impl Connection {
                 return Ok(());
             }
             self.registered = true;
-            for reported in self.reports.values_mut() {
+            for reported in self.reports.by_processor.values_mut() {
                 reported.changed = true;
             }
         }
@@ -423,6 +504,7 @@ impl Connection {
         };
         let reports: Vec<ProcessorReport<'_>> = self
             .reports
+            .by_processor
             .iter()
             .filter(|(_, reported)| due(reported))
             .map(|(processor, reported)| ProcessorReport {
@@ -433,7 +515,7 @@ impl Connection {
             .collect();
         match store.report_processors(&self.id, &reports).await {
             Ok(refreshed) if refreshed.registered => {
-                for reported in self.reports.values_mut().filter(|reported| due(reported)) {
+                for reported in self.reports.by_processor.values_mut().filter(|reported| due(reported)) {
                     reported.changed = false;
                     reported.written = Some(now);
                 }
@@ -459,7 +541,15 @@ impl Connection {
         if self.rebalance.is_empty() {
             return;
         }
-        let processors: Vec<(String, String)> = self.rebalance.drain().collect();
+        let reports = &self.reports.by_processor;
+        let processors: Vec<(String, String)> = self
+            .rebalance
+            .drain()
+            .filter_map(|processor| {
+                let token_store = reports.get(&processor)?.shape.token_store_identifier.clone();
+                Some((processor, token_store))
+            })
+            .collect();
         let scheduled = self
             .store
             .store()

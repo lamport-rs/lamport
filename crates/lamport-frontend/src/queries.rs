@@ -53,7 +53,7 @@ use crate::proto::grpc::query::{
 };
 use crate::proto::grpc::{ErrorMessage, InstructionAck, MetaDataValue, ProcessingInstruction, ProcessingKey};
 use crate::route::{Nodes, passed_on};
-use crate::{ReplyStream, coded, context_of, reply_all, reply_channel};
+use crate::{ReplyStream, coded, context_of, reply_all, reply_channel, reply_channel_of};
 
 /// This node's query bus, for the queries, responses, and subscription messages of Axon
 /// Server's protocol.
@@ -93,8 +93,8 @@ impl Queries {
         Self {
             bus: Arc::new(Bus::bounded(Unread {
                 bytes: limits.unread_bytes,
-                response: QueryResponse::encoded_len,
-                update: SubscriptionQueryResponse::encoded_len,
+                response: held,
+                update: held,
             })),
             node: Arc::from(leaders.node()),
             leaders,
@@ -324,7 +324,8 @@ impl QueryService for Queries {
     ) -> Result<Response<Self::SubscriptionStream>, Status> {
         let context = context_of(&request);
         let line = self.line(request.metadata());
-        let (replies, stream) = reply_channel();
+        // What waits here counts as read, so it is as little as can be.
+        let (replies, stream) = reply_channel_of(1);
         let subscriber = Subscriber {
             line,
             bus: Arc::clone(&self.bus),
@@ -856,6 +857,12 @@ impl Connection {
     }
 }
 
+/// Returns about how many bytes a node needs to hold `message` until it is read. A small one
+/// takes far more than it does on the wire.
+fn held<M: prost::Message>(message: &M) -> usize {
+    size_of::<M>() + message.encoded_len()
+}
+
 /// A subscriber's stream: one subscription query.
 struct Subscriber {
     bus: Arc<Bus>,
@@ -977,9 +984,9 @@ async fn next(watch: &mut Option<Watch>) -> Option<Told<SubscriptionQueryRespons
 mod tests {
     use std::time::Duration;
 
-    use super::{as_handled, single};
+    use super::{as_handled, held, single};
     use crate::proto::grpc::meta_data_value::Data;
-    use crate::proto::grpc::query::QueryRequest;
+    use crate::proto::grpc::query::{QueryRequest, QueryResponse, SubscriptionQueryResponse};
     use crate::proto::grpc::{MetaDataValue, ProcessingInstruction, ProcessingKey};
 
     fn with(instructions: Vec<(ProcessingKey, Data)>) -> QueryRequest {
@@ -993,6 +1000,17 @@ mod tests {
                 .collect(),
             ..QueryRequest::default()
         }
+    }
+
+    #[test]
+    fn a_message_without_content_counts_as_the_memory_it_takes() {
+        assert!(held(&QueryResponse::default()) >= size_of::<QueryResponse>());
+        assert!(held(&SubscriptionQueryResponse::default()) >= size_of::<SubscriptionQueryResponse>());
+        let named = QueryResponse {
+            message_identifier: "x".repeat(1_000),
+            ..QueryResponse::default()
+        };
+        assert!(held(&named) >= size_of::<QueryResponse>() + 1_000);
     }
 
     #[test]

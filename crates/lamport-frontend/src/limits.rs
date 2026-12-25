@@ -34,8 +34,12 @@ pub struct Limits {
     /// most [`Limits::HIGHEST_SUBSCRIPTION_NAME_BYTES`].
     pub subscription_name_bytes: usize,
     /// Bytes of what handlers sent for one query, or one subscription query, that its sender
-    /// has not read yet. One response or update is taken whatever its size.
+    /// has not read yet, as the node holds them. One response or update is taken whatever its
+    /// size.
     pub unread_bytes: usize,
+    /// Bytes of the latest reports of event processors one connection sent, as the node holds
+    /// them.
+    pub report_bytes: usize,
 }
 
 impl Limits {
@@ -60,6 +64,7 @@ impl Default for Limits {
             subscriptions: 10_000,
             subscription_name_bytes: 1_024,
             unread_bytes: 64 * 1_024 * 1_024,
+            report_bytes: 16 * 1_024 * 1_024,
         }
     }
 }
@@ -106,7 +111,7 @@ impl AppendSize {
     }
 }
 
-/// What a handler's connection may name: itself, its application, and what it subscribes to.
+/// What a connection may name: itself, its application, and what it subscribes to or reports.
 ///
 /// A node publishes the handlers of all its connections in one statement, so a name the
 /// database does not take would keep the other nodes from hearing of any of them.
@@ -182,6 +187,6 @@ impl Names {
     }
 }
 
-fn refused(message: String) -> Status {
+pub(crate) fn refused(message: String) -> Status {
     coded(Status::cancelled(message), OTHER_ERROR_CODE)
 }

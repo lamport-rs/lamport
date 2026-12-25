@@ -66,7 +66,8 @@
 //! | `LAMPORT_LIMIT_APPEND_BYTES` | Most bytes in the events of one append | 67108864 |
 //! | `LAMPORT_LIMIT_SUBSCRIPTIONS` | Most names of commands, or of queries, that one connection of a handler is subscribed to | 10000 |
 //! | `LAMPORT_LIMIT_SUBSCRIPTION_NAME_BYTES` | Most bytes in such a name, and in the names of the handler's client and application, 2048 at the highest | 1024 |
-//! | `LAMPORT_LIMIT_UNREAD_BYTES` | Most bytes of what handlers sent for one query or subscription query and its sender has not read yet | 67108864 |
+//! | `LAMPORT_LIMIT_UNREAD_BYTES` | Most bytes of what handlers sent for one query or subscription query and its sender has not read yet, counted as the node holds them | 67108864 |
+//! | `LAMPORT_LIMIT_REPORT_BYTES` | Most bytes of the latest reports of event processors that one connection of a client sent, counted as the node holds them | 16777216 |
 //! | `LAMPORT_AUTO_BALANCE_DELAY_MS` | How long after its instances changed a processor with a load balancing strategy is rebalanced | 15000 |
 //!
 //! The other standard `OTEL_*` variables apply as well, such as `OTEL_EXPORTER_OTLP_PROTOCOL`
@@ -202,6 +203,7 @@ fn limits() -> Result<Limits, Box<dyn Error>> {
             Limits::HIGHEST_SUBSCRIPTION_NAME_BYTES,
         )?,
         unread_bytes: read("LAMPORT_LIMIT_UNREAD_BYTES", defaults.unread_bytes, highest)?,
+        report_bytes: read("LAMPORT_LIMIT_REPORT_BYTES", defaults.report_bytes, highest)?,
     })
 }
 

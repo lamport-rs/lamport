@@ -375,6 +375,10 @@ async fn query_snapshots(store: &Store, context: &str, rows: &mut Rows) -> Resul
 
 /// Runs a query with a limit: the first rows that pass the filter, oldest first, are the
 /// result, and are sent newest first. Such a query ends there, live or not.
+///
+/// A result of more than a batch is read twice, first to find where it ends, so that it is never
+/// all in memory. Tags that change in between count as they are when an event is sent, as in a
+/// query without a limit; the oldest rows can then be missing.
 async fn query_first(
     reads: &lamport_persistence::Store,
     context: &str,
@@ -535,7 +539,7 @@ async fn run_event_stream(
     };
     let _open = Open::tracking_stream(&node, &context);
     let mut position = first.tracking_token.max(0);
-    let mut permits = first.number_of_permits;
+    let mut permits = first.number_of_permits.max(0);
     // The events are read from the replica, if there is one, unless the client insists on
     // the leader's.
     let from_leader = first.force_read_from_leader;
@@ -825,7 +829,7 @@ impl EventStore for Events {
             query,
             flow: Flow {
                 inbound,
-                permits: first.number_of_permits,
+                permits: first.number_of_permits.max(0),
             },
             replies: replies.clone(),
             matched: 0,

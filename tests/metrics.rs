@@ -20,7 +20,10 @@ use lamport_frontend::proto::grpc::event::dcb::{
     StreamEventsRequest, Tag, TaggedEvent, TagsAndNamesCriterion,
 };
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
-use lamport_frontend::proto::grpc::event::{GetAggregateEventsRequest, GetAggregateSnapshotsRequest, GetEventsRequest};
+use lamport_frontend::proto::grpc::event::event_transformation_service_client::EventTransformationServiceClient;
+use lamport_frontend::proto::grpc::event::{
+    GetAggregateEventsRequest, GetAggregateSnapshotsRequest, GetEventsRequest, StartTransformationRequest,
+};
 use lamport_frontend::proto::grpc::query::query_service_client::QueryServiceClient;
 use lamport_frontend::proto::grpc::query::{SubscriptionQuery, SubscriptionQueryRequest, subscription_query_request};
 use lamport_frontend::proto::grpc::streams::persistent_stream_service_client::PersistentStreamServiceClient;
@@ -855,6 +858,29 @@ async fn calls_to_methods_there_are_not_share_one_series() {
         .filter(|line| !line.starts_with('#') && (line.contains("made") || line.contains("MadeUp")))
         .collect();
     assert_eq!(made_up, [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn calls_a_dcb_context_refuses_are_counted_under_their_method() {
+    let node = "transforming-0";
+    let fixture = Fixture::start_as("transforming", Access::open()).await;
+    let mut client = EventTransformationServiceClient::new(fixture.channel("default").await);
+    client.transformations(()).await.unwrap();
+    client
+        .start_transformation(StartTransformationRequest::default())
+        .await
+        .unwrap_err();
+    let scraped = scrape(&fixture).await;
+
+    for method in ["Transformations", "StartTransformation"] {
+        let labels = [
+            (metric::NODE_LABEL, node),
+            ("service", "io.axoniq.axonserver.grpc.event.EventTransformationService"),
+            ("method", method),
+        ];
+        let calls = sample(&scraped, "lamport_rpc_server_calls_total", &labels);
+        assert_eq!(calls, Some(1.0), "{method}");
+    }
 }
 
 #[tokio::test]

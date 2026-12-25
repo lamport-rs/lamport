@@ -35,6 +35,7 @@ use crate::proto::grpc::event::dcb::dcb_event_store_server::SERVICE_NAME as DCB_
 use crate::proto::grpc::event::dcb::dcb_snapshot_store_server::SERVICE_NAME as DCB_SNAPSHOT_STORE;
 use crate::proto::grpc::event::dcb::snapshotted_dcb_event_store_server::SERVICE_NAME as SNAPSHOTTED_DCB_EVENT_STORE;
 use crate::proto::grpc::event::event_store_server::SERVICE_NAME as EVENT_STORE;
+use crate::proto::grpc::event::event_transformation_service_server::SERVICE_NAME as EVENT_TRANSFORMATION;
 use crate::proto::grpc::query::query_service_server::SERVICE_NAME as QUERIES;
 use crate::proto::grpc::streams::persistent_stream_service_server::SERVICE_NAME as PERSISTENT_STREAMS;
 use axum::extract::{Request, State};
@@ -248,6 +249,15 @@ fn served_need(service: &str, method: &str) -> Option<Need> {
             | "MergeEventProcessor"
             | "MoveEventProcessorSegment",
         ) => STEER,
+        (
+            EVENT_TRANSFORMATION,
+            "StartTransformation"
+            | "CancelTransformation"
+            | "ApplyTransformation"
+            | "TransformEvents"
+            | "Transformations"
+            | "Compact",
+        ) => CLUSTER_ADMIN,
         _ => return None,
     };
     Some(need)

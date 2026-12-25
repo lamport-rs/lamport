@@ -140,6 +140,7 @@ pub fn grpc_routes(
         control.settings(),
         Arc::clone(clients),
         Arc::clone(leaders),
+        limits,
     )))
     .add_service(EventProcessorAdminServiceServer::new(admin::Admin::new(Arc::clone(
         control,
@@ -187,7 +188,12 @@ type ReplyStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 /// Creates the sending half and the client-facing half of a reply stream.
 fn reply_channel<T: Send + 'static>() -> (mpsc::Sender<Result<T, Status>>, ReplyStream<T>) {
-    let (sender, receiver) = mpsc::channel(REPLY_BUFFER);
+    reply_channel_of(REPLY_BUFFER)
+}
+
+/// The same, with room for `replies` replies the client has not taken.
+fn reply_channel_of<T: Send + 'static>(replies: usize) -> (mpsc::Sender<Result<T, Status>>, ReplyStream<T>) {
+    let (sender, receiver) = mpsc::channel(replies);
     (sender, Box::pin(ReceiverStream::new(receiver)))
 }
 
