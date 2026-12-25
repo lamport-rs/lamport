@@ -3,7 +3,11 @@
 use lamport_tests as common;
 
 use common::{ContextChannel, Fixture, drain, event};
-use lamport_frontend::proto::compat::{ERROR_CODE_METADATA_KEY, OTHER_ERROR_CODE};
+use lamport_frontend::proto::compat::{APPEND_TOO_LARGE_CODE, ERROR_CODE_METADATA_KEY, OTHER_ERROR_CODE};
+use lamport_frontend::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
+use lamport_frontend::proto::grpc::event::dcb::{
+    self, AppendEventsRequest, ConsistencyCondition, GetHeadRequest, TaggedEvent,
+};
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{QueryEventsRequest, QueryEventsResponse};
 use lamport_frontend::proto::grpc::streams::persistent_stream_service_client::PersistentStreamServiceClient;
@@ -13,6 +17,7 @@ use lamport_frontend::proto::grpc::streams::{
     StreamRequest, UpdateStreamRequest,
 };
 use lamport_server::{Access, Limits};
+use prost::Message as _;
 use tokio_stream::StreamExt as _;
 use tonic::{Code, Status};
 
@@ -227,4 +232,157 @@ async fn a_node_applies_the_limits_it_is_given_and_keeps_the_streams_there_are()
         (Code::Cancelled, Some(OTHER_ERROR_CODE)),
         "{refused:?}"
     );
+}
+
+/// Appends events of the payloads `payloads` through the aggregate API.
+async fn append(channel: &ContextChannel, payloads: impl IntoIterator<Item = String>) -> Result<(), Status> {
+    let events: Vec<_> = payloads.into_iter().map(|payload| event(&payload, 1)).collect();
+    let mut store = EventStoreClient::new(channel.clone());
+    store.append_event(tokio_stream::iter(events)).await.map(drop)
+}
+
+/// Makes a tagged event of the payload `payload`.
+fn tagged(payload: &str) -> TaggedEvent {
+    TaggedEvent {
+        event: Some(dcb::Event {
+            identifier: format!("id-{payload}"),
+            name: "placed".to_owned(),
+            payload: payload.as_bytes().to_vec(),
+            ..dcb::Event::default()
+        }),
+        tag: Vec::new(),
+    }
+}
+
+async fn append_tagged(channel: &ContextChannel, parts: Vec<AppendEventsRequest>) -> Result<(), Status> {
+    let mut store = DcbEventStoreClient::new(channel.clone());
+    store.append(tokio_stream::iter(parts)).await.map(drop)
+}
+
+/// Returns how many events the context has.
+async fn head(channel: &ContextChannel) -> i64 {
+    let mut store = DcbEventStoreClient::new(channel.clone());
+    store.get_head(GetHeadRequest {}).await.unwrap().into_inner().sequence
+}
+
+fn assert_too_large(answer: Result<(), Status>, shown: &str) {
+    let answer = answer.expect_err(shown);
+    assert_eq!(
+        refusal(&answer),
+        (Code::Cancelled, Some(APPEND_TOO_LARGE_CODE)),
+        "{shown}: {answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_append_has_no_more_events_than_the_limit() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let numbered = |events: usize| (0..events).map(|number| number.to_string());
+    // Requests of 100 events each: the events count, not the requests.
+    let parts = |events: usize| -> Vec<AppendEventsRequest> {
+        let events: Vec<_> = numbered(events).map(|payload| tagged(&payload)).collect();
+        events
+            .chunks(100)
+            .map(|events| AppendEventsRequest {
+                condition: None,
+                event: events.to_vec(),
+            })
+            .collect()
+    };
+
+    append(&channel, numbered(10_000)).await.unwrap();
+    append_tagged(&channel, parts(10_000)).await.unwrap();
+    let stored = head(&channel).await;
+    assert_eq!(stored, 20_000);
+
+    assert_too_large(append(&channel, numbered(10_001)).await, "aggregate API");
+    assert_too_large(append_tagged(&channel, parts(10_001)).await, "tagged API");
+    assert_eq!(head(&channel).await, stored, "nothing of a refused append is stored");
+}
+
+#[tokio::test]
+async fn an_append_is_no_larger_than_the_limit() {
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    let payload = "x".repeat(1_000);
+    let limits = |bytes| Limits {
+        append_bytes: bytes,
+        ..Limits::default()
+    };
+    fixture.limit_clients(limits(3 * event(&payload, 1).encoded_len()));
+    fixture.add_server().await;
+    let channel = fixture.context("orders").await;
+    append(&channel, vec![payload.clone(); 3]).await.unwrap();
+    assert_too_large(append(&channel, vec![payload.clone(); 4]).await, "aggregate API");
+    let longer = vec![payload.clone(), payload.clone(), format!("{payload}x")];
+    assert_too_large(append(&channel, longer).await, "aggregate API, one byte more");
+
+    let part = AppendEventsRequest {
+        condition: None,
+        event: vec![tagged(&payload)],
+    };
+    assert!(part.encoded_len() < event(&payload, 1).encoded_len() + 100);
+    append_tagged(&channel, vec![part.clone(); 2]).await.unwrap();
+    assert_too_large(append_tagged(&channel, vec![part; 4]).await, "tagged API");
+    assert_eq!(head(&channel).await, 5, "nothing of a refused append is stored");
+}
+
+#[tokio::test]
+async fn requests_without_events_cost_an_append_nothing() {
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    fixture.limit_clients(Limits {
+        append_events: 2,
+        ..Limits::default()
+    });
+    fixture.add_server().await;
+    let channel = fixture.context("orders").await;
+    let part = |events: &[&str], marker: Option<i64>| AppendEventsRequest {
+        condition: marker.map(|consistency_marker| ConsistencyCondition {
+            consistency_marker,
+            // Any event at or after the marker.
+            criterion: vec![dcb::Criterion::default()],
+        }),
+        event: events.iter().map(|payload| tagged(payload)).collect(),
+    };
+
+    append_tagged(
+        &channel,
+        vec![
+            part(&[], Some(0)),
+            part(&[], None),
+            part(&["a"], None),
+            part(&[], None),
+            part(&["b"], None),
+        ],
+    )
+    .await
+    .expect("two events and a condition that is met");
+    // The first condition decides: it is not met, though the one after it is.
+    let refused = append_tagged(&channel, vec![part(&[], Some(0)), part(&["c"], Some(2))])
+        .await
+        .expect_err("the context has events since the start");
+    assert_ne!(refusal(&refused).1, Some(APPEND_TOO_LARGE_CODE), "{refused:?}");
+    assert_eq!(head(&channel).await, 2);
+}
+
+#[tokio::test]
+async fn an_append_too_large_is_refused_by_whichever_node_gets_it() {
+    if common::embedded() {
+        return;
+    }
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    fixture.limit_clients(Limits {
+        append_events: 2,
+        ..Limits::default()
+    });
+    fixture.add_server().await;
+    fixture.add_server().await;
+    fixture.context("orders").await;
+    let payloads = |events: usize| (0..events).map(|number| number.to_string());
+    for server in 0..2 {
+        let channel = fixture.channel_to(server, "orders").await;
+        append(&channel, payloads(2)).await.unwrap();
+        assert_too_large(append(&channel, payloads(3)).await, &format!("server {server}"));
+    }
+    assert_eq!(head(&fixture.channel("orders").await).await, 4);
 }

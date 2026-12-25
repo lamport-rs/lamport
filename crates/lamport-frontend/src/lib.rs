@@ -128,6 +128,7 @@ pub fn grpc_routes(
             Arc::clone(&routing),
             Arc::clone(&gateway.commands),
             name.clone(),
+            limits,
         )
     };
     let routes = Routes::new(PlatformServiceServer::new(platform::Platform::new(

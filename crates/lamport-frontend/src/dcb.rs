@@ -15,11 +15,13 @@ use crate::proto::grpc::event::dcb::source_events_response::Result as SourceResu
 use crate::proto::{COMMAND_ID_MAX_LENGTH, COMMAND_ID_METADATA_KEY};
 use lamport_eventstore::EventStore;
 use lamport_persistence::{Criterion, NewDcbEvent, Store, Stored, Tag};
+use prost::Message as _;
 use tokio::sync::mpsc;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Extensions, Request, Response, Status, Streaming};
 use tracing::Instrument as _;
 
+use crate::limits::{AppendSize, Limits};
 use crate::metrics::{Delivery, Operation, delivered};
 use crate::record::{event_body, shown_event, shown_snapshot as shown, snapshot_body, stored_event, stored_snapshot};
 use crate::route::Routing;
@@ -36,15 +38,23 @@ pub(crate) struct Dcb {
     commands: Arc<Commands>,
     /// Name of this node, which labels the metrics it records.
     node: String,
+    limits: Limits,
 }
 
 impl Dcb {
-    pub(crate) fn new(store: Arc<EventStore>, routing: Arc<Routing>, commands: Arc<Commands>, node: String) -> Self {
+    pub(crate) fn new(
+        store: Arc<EventStore>,
+        routing: Arc<Routing>,
+        commands: Arc<Commands>,
+        node: String,
+        limits: Limits,
+    ) -> Self {
         Self {
             store,
             routing,
             commands,
             node,
+            limits,
         }
     }
 }
@@ -228,8 +238,22 @@ impl DcbEventStore for Dcb {
         let operation = Operation::start(&crate::metrics::APPEND, self.routing.leaders(), &context);
         let (mut metadata, extensions, mut inbound) = request.into_parts();
         let mut parts = Vec::new();
-        while let Some(part) = inbound.message().await? {
-            parts.push(part);
+        let mut size = AppendSize::new(self.limits);
+        let mut conditional = false;
+        while let Some(mut part) = inbound.message().await? {
+            if let Err(refusal) = size.add(part.event.len(), part.encoded_len()) {
+                operation.failed(&refusal);
+                return Err(refusal);
+            }
+            // Only the first condition counts, and what is left of a request without events
+            // is not kept: a client may send any number of those.
+            if conditional {
+                part.condition = None;
+            }
+            conditional |= part.condition.is_some();
+            if part.condition.is_some() || !part.event.is_empty() {
+                parts.push(part);
+            }
         }
         if crate::cancel::failed(&extensions) {
             return Err(Status::cancelled("the client cancelled the append"));

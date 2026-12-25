@@ -142,6 +142,9 @@ pub const UNSUPPORTED_INSTRUCTION_CODE: &str = "AXONIQ-1002";
 /// Error code for a failure that has no more specific code.
 pub const OTHER_ERROR_CODE: &str = "AXONIQ-0001";
 
+/// Error code for an append that is larger than the server takes.
+pub const APPEND_TOO_LARGE_CODE: &str = "AXONIQ-9200";
+
 /// Error code for a call to a context that has no leader to take it.
 pub const NO_LEADER_CODE: &str = "AXONIQ-2100";
 

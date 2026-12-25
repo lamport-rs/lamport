@@ -19,13 +19,14 @@ use crate::proto::grpc::event::{
 };
 use lamport_eventstore::EventStore as Store;
 use lamport_persistence::{Stored, Tag};
+use prost::Message as _;
 use tokio::sync::mpsc;
 use tonic::{Extensions, Request, Response, Status, Streaming};
 
 use crate::access::{Caller, READ};
 use crate::aggregate::{self, Numbering};
 use crate::expression::{self, Query, Record};
-use crate::limits::Limits;
+use crate::limits::{AppendSize, Limits};
 use crate::metrics::{Delivery, Open, Operation, delivered};
 use crate::record::{shown_metadata, stored_event, stored_snapshot, value_text};
 use crate::route::Routing;
@@ -564,7 +565,12 @@ impl EventStore for Events {
         let operation = Operation::start(&crate::metrics::APPEND, self.routing.leaders(), &context);
         let (metadata, extensions, mut inbound) = request.into_parts();
         let mut events = Vec::new();
+        let mut size = AppendSize::new(self.limits);
         while let Some(event) = inbound.message().await? {
+            if let Err(refusal) = size.add(1, event.encoded_len()) {
+                operation.failed(&refusal);
+                return Err(refusal);
+            }
             events.push(event);
         }
         if crate::cancel::failed(&extensions) {
@@ -623,7 +629,7 @@ impl EventStore for Events {
                     &aggregate::snapshot_key(&snapshot.aggregate_identifier),
                     snapshot.aggregate_sequence_number,
                     false,
-                    &prost::Message::encode_to_vec(&aggregate::keyed_snapshot(snapshot)),
+                    &aggregate::keyed_snapshot(snapshot).encode_to_vec(),
                 )
                 .await?;
             Ok(Confirmation { success: true })
