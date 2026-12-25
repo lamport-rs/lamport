@@ -13,11 +13,13 @@ use axum::http::HeaderValue;
 use axum::http::header::AUTHORIZATION;
 use axum::middleware::Next;
 use axum::response::Response;
+use lamport_security::audit::Entry;
 use lamport_security::authentication::{Authentication, Identified};
-use lamport_security::{Access, Scope};
+use lamport_security::{Access, Claims, Scope};
 use tonic::Status;
 
 use crate::proto::events_server::SERVICE_NAME as EVENTS;
+use crate::proto::subscriptions_server::SERVICE_NAME as SUBSCRIPTIONS;
 use crate::{CONTEXT_METADATA_KEY, DEFAULT_CONTEXT};
 
 /// The most bytes the name of a context has.
@@ -33,10 +35,16 @@ struct Context(String);
 /// A method of the contract that is not built yet is one it does not have.
 fn need(service: &str, method: &str) -> Option<Access> {
     match (service, method) {
-        (EVENTS, "Read" | "Find") => Some(Access::ReadOnly),
-        (EVENTS, "Append") => Some(Access::Write),
+        (EVENTS, "Read" | "Find") | (SUBSCRIPTIONS, "List") => Some(Access::ReadOnly),
+        (EVENTS, "Append") | (SUBSCRIPTIONS, "Create" | "Change" | "Reset" | "Delete") => Some(Access::Write),
         _ => None,
     }
+}
+
+/// Whether a call of `method` of the service `service` is written to the audit log: it changes
+/// how the system is set up.
+fn audited(service: &str, method: &str) -> bool {
+    service == SUBSCRIPTIONS && need(service, method) == Some(Access::Write)
 }
 
 /// Whether this server has the method `method` of the service `service`.
@@ -58,18 +66,36 @@ pub(crate) async fn check(State(access): State<Authentication>, mut request: Req
 
 /// Returns the context of a call its caller may make.
 fn context_allowed(access: &Authentication, request: &Request) -> Result<String, Status> {
-    let claims = match presented(access, request) {
-        Identified::Valid(claims) => claims,
-        Identified::Missing => return Err(Status::unauthenticated("the call needs a bearer token")),
-        Identified::Invalid => return Err(Status::unauthenticated("the bearer token is not accepted")),
-    };
     let path = request.uri().path().trim_start_matches('/');
     let (service, method) = path.split_once('/').unwrap_or((path, ""));
+    let audit = |caller: Option<&Claims>, context: &str, outcome: &str| {
+        if let Some(access) = need(service, method).filter(|_| audited(service, method)) {
+            let scope = Scope::Context(context);
+            let action = path;
+            Entry {
+                caller,
+                action,
+                scope,
+                access,
+            }
+            .record(outcome);
+        }
+    };
+    let unknown = |refusal: &str| {
+        audit(None, named_context(request).unwrap_or_default(), "denied");
+        Status::unauthenticated(refusal)
+    };
+    let claims = match presented(access, request) {
+        Identified::Valid(claims) => claims,
+        Identified::Missing => return Err(unknown("the call needs a bearer token")),
+        Identified::Invalid => return Err(unknown("the bearer token is not accepted")),
+    };
     let Some(level) = need(service, method) else {
         return Err(Status::unimplemented("this server does not have the method"));
     };
     let context = named_context(request)?;
     if !claims.allow(Scope::Context(context), level) {
+        audit(Some(&claims), context, "denied");
         tracing::info!(
             name: "access.denied",
             subject = claims.subject,
@@ -83,6 +109,7 @@ fn context_allowed(access: &Authentication, request: &Request) -> Result<String,
             "the call needs the role {level} in its context"
         )));
     }
+    audit(Some(&claims), context, "allowed");
     Ok(context.to_owned())
 }
 
@@ -139,7 +166,7 @@ pub(crate) fn context_of<T>(request: &tonic::Request<T>) -> Result<String, Statu
 mod tests {
     use lamport_security::Access;
 
-    use super::{need, serves};
+    use super::{audited, need, serves};
 
     #[test]
     fn reading_events_needs_the_role_to_read_and_appending_them_the_role_to_write() {
@@ -149,10 +176,24 @@ mod tests {
     }
 
     #[test]
+    fn listing_subscriptions_needs_the_role_to_read_and_the_rest_the_role_to_write_and_an_audit() {
+        let service = "lamport.v1.Subscriptions";
+        assert_eq!(need(service, "List"), Some(Access::ReadOnly));
+        assert!(!audited(service, "List"));
+        for method in ["Create", "Change", "Reset", "Delete"] {
+            assert_eq!(need(service, method), Some(Access::Write), "{method}");
+            assert!(audited(service, method), "{method}");
+        }
+        assert!(!audited("lamport.v1.Events", "Append"));
+        assert!(!audited(service, "MadeUp"));
+    }
+
+    #[test]
     fn a_method_that_is_not_built_is_one_the_server_does_not_have() {
         for (service, method) in [
             ("lamport.v1.Events", "IsHandled"),
             ("lamport.v1.Events", "read"),
+            ("lamport.v1.Subscriptions", "Consume"),
             ("lamport.v1.Other", "Read"),
             ("", ""),
         ] {

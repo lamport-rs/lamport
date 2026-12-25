@@ -17,6 +17,8 @@ A client of this protocol sees the events that clients of Axon Server's protocol
 | `Events.Read` with `snapshot` | Not yet: `UNIMPLEMENTED` |
 | `Events.Find` | The head, or the position at a time |
 | `Events.IsHandled` | Not yet: `UNIMPLEMENTED` |
+| `Subscriptions.Create`, `Change`, `Reset`, `Delete`, `List` | Subscriptions, whose place the server keeps |
+| Consuming a subscription | Not yet |
 
 ## Calling it
 
@@ -83,6 +85,21 @@ A read with `follow` does not end at the head. It has no end, so `before`, `limi
 - **Context deleted**: ends with `NOT_FOUND`
 - **With a replica of the database** (`LAMPORT_REPLICA_DATABASE_URL`), events come once the replica shows them
 
+## Subscriptions
+
+A subscription is a read of events whose place the server keeps. Its events are divided over segments, so that several instances of an application can share the work. Consuming one is not built yet; what is here makes it and looks after it.
+
+- **`Create`** at every start, by every instance. It makes the subscription, or answers `SAME` or `DIFFERENT` with the one there is, and never changes that. The number of segments and `next` do not count for this
+- **`next`** is required: 0 for every event from the first on. To start from now, or from a time, ask `Find` first. One beyond the head is `OUT_OF_RANGE`
+- **`order`** says which events are delivered one after the other: `everything`, which takes exactly one segment, or those with the same value of a `tag`. It cannot be changed
+- **`Change`** takes the `version` it was decided on. If the subscription has another by now, it is left as it is and returned
+  - New criteria count from each segment's `next` on. An event before it is not delivered, though it matches now
+  - Another number of segments moves events between segments, so all go on from the lowest `next`, and events come again. Stop the consumers first
+- **`Reset`** sets every segment to a position, with consumers or without
+- **`List`** shows the `next` of each segment, who has it, and what that consumer said of an event it cannot handle
+
+Persistent streams of Axon Server's clients share the names of a context with subscriptions. One cannot be used as the other: it is `FAILED_PRECONDITION` here, `CANCELLED` there. Their `ListStreams` and the web UI show both.
+
 ## Limits
 
 More than a limit is refused as `RESOURCE_EXHAUSTED`: what one request holds before it is decoded, and what waits when it is to be written.
@@ -90,12 +107,13 @@ More than a limit is refused as `RESOURCE_EXHAUSTED`: what one request holds bef
 | What | Limit |
 | --- | --- |
 | Events of an append | `LAMPORT_LIMIT_APPEND_EVENTS`, `LAMPORT_LIMIT_APPEND_BYTES`; each tag and entry of metadata counts 128 bytes more |
-| Tags and names in the criteria of a read or an append | `LAMPORT_LIMIT_CRITERIA_TERMS` |
+| Tags and names in the criteria of a read, an append or a subscription | `LAMPORT_LIMIT_CRITERIA_TERMS` |
+| Segments of a subscription | `LAMPORT_LIMIT_STREAM_SEGMENTS` |
 | Appends of all clients that wait to be written | `LAMPORT_LIMIT_WAITING_APPEND_BYTES`. Nothing of this call is stored; send the append again later, under its `write_id` if an earlier call went unanswered |
 | Conditions of an append, any other request | 4 MiB |
 
-The name of an event, and the key and value of a tag it carries together, have at most 2,048 bytes. More is `INVALID_ARGUMENT`.
+The name of an event, and the key and value of a tag it carries together, have at most 2,048 bytes, the name of a subscription 255. More is `INVALID_ARGUMENT`.
 
 ## Who may call
 
-Reading needs the role `read` in the context, appending the role `write`. A call without a valid token is `UNAUTHENTICATED`, one the caller's roles do not allow is `PERMISSION_DENIED`, and one to a method this server does not have is `UNIMPLEMENTED` to any known caller, so a client can tell an older server from a missing role.
+Reading needs the role `read` in the context, and so does listing subscriptions. Appending needs the role `write`, and so does making, changing, resetting or deleting a subscription. Those four are written to the audit log. A call without a valid token is `UNAUTHENTICATED`, one the caller's roles do not allow is `PERMISSION_DENIED`, and one to a method this server does not have is `UNIMPLEMENTED` to any known caller, so a client can tell an older server from a missing role.

@@ -105,3 +105,4 @@ jobs:
         run: >-
           cargo test -p lamport-tests --test event_handling --test dcb_end_to_end
           --test dcb_snapshot_channel --test event_transformation --test native --test native_follow --test native_backward
+          --test native_subscriptions

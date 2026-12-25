@@ -40,6 +40,12 @@ const APPEND: &str = "/lamport.v1.Events/Append";
 /// The path of a read.
 const READ: &str = "/lamport.v1.Events/Read";
 
+/// The path of making a subscription.
+const CREATE: &str = "/lamport.v1.Subscriptions/Create";
+
+/// The path of changing a subscription.
+const CHANGE: &str = "/lamport.v1.Subscriptions/Change";
+
 /// Whether the request of a call was decoded, and so got to the service.
 #[derive(Debug, Clone, Default)]
 struct Decoded(Arc<AtomicBool>);
@@ -171,6 +177,21 @@ fn measure(path: &str, message: &[u8], limits: Limits) -> Result<(), Status> {
                 }
             }
         }
+        CREATE | CHANGE => {
+            let criteria = if path == CREATE { 2 } else { 3 };
+            for field in Fields(message) {
+                match field? {
+                    (number, any) if number == criteria => {
+                        for part in Fields(any) {
+                            if let (1, criterion) = part? {
+                                terms.add(terms_of(criterion)?)?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         // The others hold nothing in any number.
         _ => {}
     }
@@ -270,15 +291,18 @@ mod tests {
     use prost::Message as _;
     use tonic::{Code, Status};
 
-    use super::{APPEND, ENTRY_BYTES, READ, measure, receive};
+    use super::{APPEND, CHANGE, CREATE, ENTRY_BYTES, READ, measure, receive};
     use crate::Limits;
     use crate::proto::value::Kind;
-    use crate::proto::{AppendRequest, Condition, Criterion, Event, ReadRequest, Tag, Value};
+    use crate::proto::{
+        AppendRequest, ChangeRequest, Condition, CreateRequest, Criteria, Criterion, Event, ReadRequest, Tag, Value,
+    };
 
     const LIMITS: Limits = Limits {
         criteria_terms: 4,
         append_events: 3,
         append_bytes: 1_000,
+        segments: 8,
     };
 
     fn code(outcome: Result<(), Status>) -> Code {
@@ -352,7 +376,19 @@ mod tests {
                 ..ReadRequest::default()
             };
             assert_eq!(code(measure(READ, &read.encode_to_vec(), LIMITS)), expected, "{read:?}");
-            assert_eq!(append(Vec::new(), vec![condition(criteria)]), expected);
+            assert_eq!(append(Vec::new(), vec![condition(criteria.clone())]), expected);
+            let create = CreateRequest {
+                name: "n".repeat(9),
+                criteria: Some(Criteria { any: criteria.clone() }),
+                ..CreateRequest::default()
+            };
+            assert_eq!(code(measure(CREATE, &create.encode_to_vec(), LIMITS)), expected);
+            let change = ChangeRequest {
+                version: "v".repeat(9),
+                criteria: Some(Criteria { any: criteria }),
+                ..ChangeRequest::default()
+            };
+            assert_eq!(code(measure(CHANGE, &change.encode_to_vec(), LIMITS)), expected);
         }
         assert_eq!(append(Vec::new(), vec![condition(Vec::new()); 4]), Code::Ok);
         assert_eq!(

@@ -147,6 +147,10 @@ name = "native_follow"
 path = "native_follow.rs"
 
 [[test]]
+name = "native_subscriptions"
+path = "native_subscriptions.rs"
+
+[[test]]
 name = "processors"
 path = "processors.rs"
 

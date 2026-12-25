@@ -2,6 +2,7 @@
 
 use lamport_frontend_native::CONTEXT_METADATA_KEY;
 use lamport_frontend_native::proto::events_client::EventsClient;
+use lamport_frontend_native::proto::subscriptions_client::SubscriptionsClient;
 use lamport_frontend_native::proto::{Criterion, Event, Tag};
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::service::Interceptor;
@@ -14,9 +15,19 @@ use crate::Fixture;
 /// A client whose calls carry the same metadata.
 pub type Events = EventsClient<InterceptedService<Channel, WithMetadata>>;
 
+/// A client for subscriptions whose calls carry the same metadata.
+pub type Subscriptions = SubscriptionsClient<InterceptedService<Channel, WithMetadata>>;
+
 /// Adds the context of a call and what its caller presents.
 #[derive(Debug, Clone)]
 pub struct WithMetadata(Vec<(&'static str, MetadataValue<Ascii>)>);
+
+impl WithMetadata {
+    fn new(metadata: &[(&'static str, &str)]) -> Self {
+        let value = |value| MetadataValue::try_from(value).expect("metadata is ASCII");
+        Self(metadata.iter().map(|(key, text)| (*key, value(*text))).collect())
+    }
+}
 
 impl Interceptor for WithMetadata {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
@@ -30,11 +41,18 @@ impl Interceptor for WithMetadata {
 /// Returns a client of `server` whose calls carry `metadata`.
 pub async fn client_with(fixture: &Fixture, server: usize, metadata: &[(&'static str, &str)]) -> Events {
     let channel = fixture.connect(&fixture.grpc(server)).await;
-    let metadata = metadata
-        .iter()
-        .map(|(key, value)| (*key, MetadataValue::try_from(*value).expect("metadata is ASCII")))
-        .collect();
-    EventsClient::with_interceptor(channel, WithMetadata(metadata))
+    EventsClient::with_interceptor(channel, WithMetadata::new(metadata))
+}
+
+/// Returns a client of `server` for subscriptions whose calls carry `metadata`.
+pub async fn subscriptions_with(fixture: &Fixture, server: usize, metadata: &[(&'static str, &str)]) -> Subscriptions {
+    let channel = fixture.connect(&fixture.grpc(server)).await;
+    SubscriptionsClient::with_interceptor(channel, WithMetadata::new(metadata))
+}
+
+/// Returns a client of `server` for the subscriptions of `context`.
+pub async fn subscriptions(fixture: &Fixture, server: usize, context: &str) -> Subscriptions {
+    subscriptions_with(fixture, server, &[(CONTEXT_METADATA_KEY, context)]).await
 }
 
 /// Returns a client of `server` for `context`.

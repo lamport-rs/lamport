@@ -16,7 +16,7 @@ use crate::proto::value::Kind;
 
 /// The most bytes in the name of an event, and in the key and the value of a tag together. An
 /// event is found by them, and the database takes no key longer than a third of its page.
-const LONGEST_KEY: usize = 2_048;
+pub(crate) const LONGEST_KEY: usize = 2_048;
 
 /// Refuses criteria that no event can match.
 pub(crate) fn check_names<'a>(criteria: impl IntoIterator<Item = &'a proto::Criterion>) -> Result<(), Status> {

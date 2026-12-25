@@ -1,0 +1,184 @@
+// Lamport's own protocol: subscriptions.
+//
+// Not stable yet: it may change until the first release that says otherwise.
+//
+// A subscription is a read of events whose place the server keeps. Its events are divided over
+// segments, and its consumers share the segments, on any node. Each event is delivered at least
+// once, and in order within its segment.
+//
+// What is said in `events.proto` about the context of a call, its token and its statuses holds
+// here too. Beside those:
+//
+//   FAILED_PRECONDITION  the name is that of a persistent stream, made through the protocol of
+//                        Axon Server's clients
+//   OUT_OF_RANGE         a `next` beyond the head
+syntax = "proto3";
+
+package lamport.v1;
+
+import "events.proto";
+
+service Subscriptions {
+  // Makes a subscription unless there is one of its name. Safe to repeat, by every instance of
+  // an application at every start: it never changes what is there.
+  rpc Create(CreateRequest) returns (CreateReply);
+
+  // Changes what a subscription selects, or its number of segments.
+  rpc Change(ChangeRequest) returns (ChangeReply);
+
+  // Sets every segment of a subscription to a position, whether it has consumers or not.
+  rpc Reset(ResetRequest) returns (ResetReply);
+
+  // Deletes a subscription and its place.
+  rpc Delete(DeleteRequest) returns (DeleteReply);
+
+  // Lists the subscriptions of the context, by name.
+  rpc List(ListRequest) returns (ListReply);
+}
+
+// Which events a subscription delivers: those that match one of the criteria, or every event if
+// there are none.
+message Criteria {
+  repeated Criterion any = 1;
+}
+
+// The events of a subscription, one after the other.
+message Everything {}
+
+// Which events are delivered in order. This cannot be changed: it is another subscription then.
+message Order {
+  oneof by {
+    // All of them. Such a subscription has one segment.
+    Everything everything = 1;
+
+    // Those with the same value of the tag with this key, 1 to 2048 bytes. An event that has
+    // several values goes by the one stored first, and those that have none go together.
+    bytes tag = 2;
+  }
+}
+
+message CreateRequest {
+  // 1 to 255 bytes, without a null character.
+  string name = 1;
+
+  Criteria criteria = 2;
+
+  // Required.
+  Order order = 3;
+
+  // The most consumers that can share the work: 1 or more.
+  int32 segments = 4;
+
+  // The first position to deliver, at most the head: 0 for the first event of all. To start from
+  // now, or from a time, ask `Find` first. Required, and of no effect if there is a subscription
+  // of the name.
+  optional int64 next = 5;
+}
+
+message CreateReply {
+  enum Outcome {
+    UNSPECIFIED = 0;
+
+    CREATED = 1;
+
+    // There is one with the same criteria, whatever the order they are given in, and the same
+    // order. Its number of segments may be another.
+    SAME = 2;
+
+    // There is one with other criteria or another order.
+    DIFFERENT = 3;
+  }
+  Outcome outcome = 1;
+
+  // The subscription as it is stored.
+  Subscription subscription = 2;
+}
+
+message Subscription {
+  string name = 1;
+  Criteria criteria = 2;
+  Order order = 3;
+
+  // Names these criteria and this order.
+  string version = 4;
+
+  // Ordered by their numbers, from 0.
+  repeated Segment segments = 5;
+}
+
+message Segment {
+  int32 segment = 1;
+
+  // Every event of the segment below this position is done.
+  int64 next = 2;
+
+  // The last consumer known to have it. None if that gave it back.
+  string consumer = 3;
+
+  // What the consumer said of an event it cannot handle. None once it confirmed one.
+  string failure = 4;
+}
+
+message ChangeRequest {
+  string name = 1;
+
+  // The version that the change was decided on.
+  string version = 2;
+
+  // From now on. Unchanged without it.
+  //
+  // They count from the `next` of each segment on: an event before it is not delivered, though
+  // it matches now. What consumers have not confirmed is delivered again.
+  Criteria criteria = 3;
+
+  // From now on. Unchanged without it.
+  //
+  // Another number moves events between segments, so all go on from the lowest `next` there is,
+  // and events are delivered again. One can be at two consumers at once, so stop them first.
+  optional int32 segments = 4;
+}
+
+message ChangeReply {
+  enum Outcome {
+    UNSPECIFIED = 0;
+
+    CHANGED = 1;
+
+    // The subscription has another version than the change was decided on. It is as it was.
+    DIFFERENT = 2;
+
+    // There is no subscription of the name.
+    MISSING = 3;
+  }
+  Outcome outcome = 1;
+
+  // The subscription as it is stored now, unless it is missing.
+  Subscription subscription = 2;
+}
+
+message ResetRequest {
+  string name = 1;
+
+  // The first position to deliver again, at most the head. Required.
+  optional int64 next = 2;
+}
+
+message ResetReply {
+  // Whether there is a subscription of the name.
+  bool reset = 1;
+}
+
+message DeleteRequest {
+  string name = 1;
+}
+
+message DeleteReply {
+  // Whether there was a subscription of the name.
+  bool deleted = 1;
+}
+
+message ListRequest {}
+
+message ListReply {
+  repeated Subscription subscriptions = 1;
+}
