@@ -12,6 +12,7 @@
 //   PERMISSION_DENIED   the caller's roles do not allow the call in this context
 //   NOT_FOUND           no such context
 //   INVALID_ARGUMENT    a request that makes no sense, whatever is stored, or cannot be decoded
+//   OUT_OF_RANGE        a read that follows from beyond the head: the context was made again
 //   RESOURCE_EXHAUSTED  a request larger than the server's limits, or too many appends that wait
 //   UNAVAILABLE         no node that leads the context answered in time
 //   INTERNAL            the server failed, or its database did
@@ -30,10 +31,10 @@ service Events {
   // Stores events in one transaction, if every condition holds.
   rpc Append(AppendRequest) returns (AppendReply);
 
-  // Reads events in the order of their positions.
+  // Reads events in the order of their positions, or the other way round.
   rpc Read(ReadRequest) returns (stream ReadReply);
 
-  // Finds a position.
+  // Finds a position: the head, or the one at a time.
   rpc Find(FindRequest) returns (FindReply);
 
   // Says whether an append that named this message has been stored.
@@ -219,7 +220,13 @@ message ReadRequest {
   // Only events below this position are returned.
   optional int64 before = 3;
 
-  // Return the events with the highest positions first.
+  // Return the events with the highest positions first, beginning at the head as it is now, or
+  // below `before`. Not together with `follow` or `snapshot`.
+  //
+  // To go on below what a read with a limit returned, name its last position as `before`, and
+  // keep the `next` of the first of these reads: that is where a condition starts, and where
+  // a read forward goes on. If a later one has a `next` below its `before`, the context was made
+  // again: forget what was read.
   bool backward = 4;
 
   // The most events to return; 0 for no limit.
@@ -228,7 +235,8 @@ message ReadRequest {
   // Return the events with their tags.
   bool tags = 6;
 
-  // Do not end at the head: go on with events as they are stored.
+  // Do not end at the head: go on with events as they are stored. Such a read has no end, so
+  // neither `before` nor `limit`. It is answered at once, also without an event.
   bool follow = 7;
 
   // Begin with the newest snapshot under this key, and go on with the events after it.
@@ -247,6 +255,17 @@ message ReadReply {
   // It is the position after the last event if the limit ended the read, and otherwise the
   // head, or `before` if that is lower. So it is never beyond the head, and can be below
   // `from`. It comes with the last reply. A read that broke off has none.
+  //
+  // A read that follows says it with every reply, and has a reply whenever it grew. After a
+  // break, follow from the last one: no event is missed, and none comes twice.
+  //
+  // Backward, it is the head as it was when the read began, or `before` if that is lower, and
+  // comes with the first reply: the reader has seen every event that matches between the last
+  // one it received and there. If the read breaks off with NOT_FOUND, forget what was read: the
+  // context was deleted.
+  //
+  // A context that is made again under its name while it is read, and comes as far as the old
+  // one was, is not told from it, in either direction.
   optional int64 next = 3;
 }
 
@@ -270,7 +289,16 @@ message FindRequest {
     Next next = 1;
 
     // The position of the last event that is not after this time, in milliseconds since the
-    // Unix epoch; the head for a time after every event.
+    // Unix epoch: the one with the latest `time`, and of several with the same the one stored
+    // last. The head for a time that no event is after, and 0 for one that every event is
+    // after.
+    //
+    // Events before the position may have this time too, as those of one append often do, or a
+    // later one, as a `time` is what the event's writer said. To read what happened from a time
+    // on, ask for one before it: a millisecond, or as much as the writers' clocks differ. An
+    // event that was stored long after its time, or without one, can still be the one that is
+    // found, with events to be read before it. To miss none at all, read from 0 and compare the
+    // times.
     int64 time = 2;
   }
 }

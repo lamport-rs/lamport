@@ -9,7 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Event store with DCB on PostgreSQL
 - Snapshots
 - Lamport's own protocol, `lamport.v1`, on the gRPC port. Not stable: it may change in any release. So far it
-  reads events, by criteria, positions and limit, and appends them under conditions, through any node
+  reads events forward and backward, by criteria, positions and limit, follows them as they are stored,
+  finds the position at a time, and appends events under conditions, through any node
   (`crates/lamport-frontend-native/README.md`)
 - Persistent streams. A segment whose client still has events it did not confirm goes to another client,
   or starts again after a reset, once its client is done with them, or after 30 seconds. A client that

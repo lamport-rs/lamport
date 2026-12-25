@@ -5,14 +5,18 @@ use std::time::Duration;
 
 use lamport_tests as common;
 
-use common::{EVENTUALLY, Fixture, QUIET, event, payload, subscribe};
+use common::native::{Events, client, order_event};
+use common::{EVENTUALLY, Fixture, QUIET, assert_quiet, event, next, payload, subscribe};
 use lamport_frontend::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
 use lamport_frontend::proto::grpc::event::dcb::{
     AppendEventsRequest, Event as TaggedBody, GetHeadRequest, StreamEventsRequest, TaggedEvent,
 };
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{GetAggregateEventsRequest, GetEventsRequest, GetLastTokenRequest};
+use lamport_frontend_native::proto::{AppendRequest, FindRequest, Next, ReadReply, ReadRequest, find_request};
+use lamport_persistence::Store;
 use tokio_stream::StreamExt as _;
+use tonic::{Code, Streaming};
 
 fn tracking(force_read_from_leader: bool) -> impl tokio_stream::Stream<Item = GetEventsRequest> {
     let request = GetEventsRequest {
@@ -39,6 +43,13 @@ async fn with_replica() -> Fixture {
     let mut fixture = Fixture::without_servers("node", lamport_server::Access::open()).await;
     fixture.add_replica().await;
     fixture.add_server().await;
+    // The server made the schema in the database, and the replica shows it a moment later. A
+    // test that pauses the replica before that would leave the server without its tables there.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while fixture.in_replica("SELECT to_regclass('contexts') IS NOT NULL").await != "t" {
+        assert!(tokio::time::Instant::now() < deadline, "the replica has no schema");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     fixture
 }
 
@@ -207,4 +218,133 @@ async fn a_stream_hears_of_an_append_nobody_announced_before_it_started() {
 
     fixture.resume_replica().await;
     assert_eq!(stream.next().await.token, 1);
+}
+
+/// Follows `orders` over Lamport's own protocol, from the position `from` on.
+async fn follow(client: &mut Events, from: i64) -> Result<Streaming<ReadReply>, tonic::Status> {
+    let request = ReadRequest {
+        from,
+        follow: true,
+        ..ReadRequest::default()
+    };
+    client.read(request).await.map(tonic::Response::into_inner)
+}
+
+/// The positions of the events of `reply`, and how far its reader has come.
+fn shown(reply: &ReadReply) -> (Vec<i64>, Option<i64>) {
+    (reply.events.iter().map(|event| event.position).collect(), reply.next)
+}
+
+#[tokio::test]
+async fn the_newest_event_and_the_head_come_from_the_database() {
+    let mut fixture = with_replica().await;
+    fixture.context("orders").await;
+    let mut writer = client(&fixture, 0, "orders").await;
+    let append = AppendRequest {
+        events: vec![order_event("Placed", "1")],
+        ..AppendRequest::default()
+    };
+    // Stored by the only node, which leads the context from then on.
+    writer.append(append.clone()).await.unwrap();
+    let second = fixture.add_server().await;
+    let mut reader = client(&fixture, second, "orders").await;
+    fixture.pause_replica().await;
+    writer.append(append).await.unwrap();
+
+    // A condition starts there: from the replica, it would be broken again and again.
+    let newest = ReadRequest {
+        backward: true,
+        limit: 1,
+        ..ReadRequest::default()
+    };
+    let mut replies = reader.read(newest).await.unwrap().into_inner();
+    assert_eq!(shown(&next(&mut replies).await), (vec![1], Some(2)));
+    for of in [find_request::Of::Next(Next {}), find_request::Of::Time(i64::MAX)] {
+        let found = reader.find(FindRequest { of: Some(of) }).await.unwrap();
+        assert_eq!(found.into_inner().position, 2);
+    }
+    fixture.resume_replica().await;
+}
+
+#[tokio::test]
+async fn a_follower_waits_for_a_replica_that_is_behind_and_misses_nothing() {
+    let mut fixture = with_replica().await;
+    fixture.context("orders").await;
+    let database = Store::connect(fixture.database_url()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + EVENTUALLY;
+    while database
+        .context_leader("orders")
+        .await
+        .unwrap()
+        .is_none_or(|leader| leader.node.is_none())
+    {
+        assert!(tokio::time::Instant::now() < deadline, "the only node leads");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The first node leads, so what is stored is in its memory. The second has only the replica.
+    let second = fixture.add_server().await;
+    let mut writer = client(&fixture, 0, "orders").await;
+    let mut reader = client(&fixture, second, "orders").await;
+    let mut append = async || {
+        let request = AppendRequest {
+            events: vec![order_event("Placed", "1")],
+            ..AppendRequest::default()
+        };
+        writer.append(request).await.unwrap();
+    };
+    append().await;
+    while fixture
+        .in_replica("SELECT next_token FROM contexts WHERE name = 'orders'")
+        .await
+        != "1"
+    {
+        assert!(tokio::time::Instant::now() < deadline, "the replica does not follow");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    fixture.pause_replica().await;
+    append().await;
+    let mut early = follow(&mut reader, 0).await.unwrap();
+    assert_eq!(shown(&next(&mut early).await), (vec![0], Some(1)));
+    // Where the database is and the replica is not: that is not beyond the head.
+    let mut late = follow(&mut reader, 2).await.unwrap();
+    assert_eq!(shown(&next(&mut late).await), (vec![], Some(2)));
+    let refusal = follow(&mut reader, 3).await.expect_err("it is beyond the head");
+    assert_eq!(refusal.code(), Code::OutOfRange, "{refusal}");
+    append().await;
+    assert_quiet(&mut late).await;
+
+    fixture.resume_replica().await;
+    let (mut positions, mut end) = (Vec::new(), None);
+    while end != Some(3) {
+        let (more, next) = shown(&next(&mut early).await);
+        positions.extend(more);
+        end = next;
+    }
+    assert_eq!(positions, [1, 2]);
+    assert_eq!(shown(&next(&mut late).await), (vec![2], Some(3)));
+}
+
+#[tokio::test]
+async fn a_context_the_replica_does_not_show_yet_can_be_followed() {
+    let fixture = with_replica().await;
+    fixture.pause_replica().await;
+    fixture.context("orders").await;
+    let mut reader = client(&fixture, 0, "orders").await;
+
+    let mut replies = follow(&mut reader, 0).await.expect("the context is there");
+    assert_eq!(shown(&next(&mut replies).await), (vec![], Some(0)));
+    let refusal = follow(&mut reader, 1).await.expect_err("it is beyond the head");
+    assert_eq!(refusal.code(), Code::OutOfRange, "{refusal}");
+    let mut nowhere = client(&fixture, 0, "nowhere").await;
+    let refusal = follow(&mut nowhere, 0).await.expect_err("there is no such context");
+    assert_eq!(refusal.code(), Code::NotFound, "{refusal}");
+
+    fixture.resume_replica().await;
+    let request = AppendRequest {
+        events: vec![order_event("Placed", "1")],
+        ..AppendRequest::default()
+    };
+    reader.append(request).await.unwrap();
+    assert_eq!(shown(&next(&mut replies).await), (vec![0], Some(1)));
 }

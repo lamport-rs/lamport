@@ -325,6 +325,12 @@ impl Fixture {
     /// Has the replica stop following the database: it keeps showing what it shows now.
     pub async fn pause_replica(&self) {
         self.in_replica("SELECT pg_wal_replay_pause()").await;
+        // That was a request: the replica may still show what it is about to.
+        let deadline = tokio::time::Instant::now() + EVENTUALLY;
+        while self.in_replica("SELECT pg_get_wal_replay_pause_state()").await != "paused" {
+            assert!(tokio::time::Instant::now() < deadline, "the replica does not pause");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Has the replica follow the database again.
