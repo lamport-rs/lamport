@@ -108,6 +108,26 @@ fn described(stream_id: &str, properties: InitializationProperties) -> Result<(S
     Ok((definition, properties.initial_position))
 }
 
+/// Refuses a subscription of Lamport's own protocol, which is kept among the persistent streams
+/// and is not one: it is held to a selection that nothing here reads, and its consumers rely on
+/// what only their own frontend sees to.
+fn check_kind(definition: &StreamDefinition) -> Result<(), Status> {
+    if definition.selection.is_some() {
+        return Err(cancelled(format!(
+            "{} is a subscription of Lamport's own protocol, not a persistent stream",
+            definition.stream_id
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses to change the stream `stream_id` if it is none of this protocol
+/// ([`check_kind`]). One that does not exist is for the change itself to refuse.
+pub(crate) async fn check_own(store: &EventStore, context: &str, stream_id: &str) -> Result<(), Status> {
+    let definition = store.store().stream(context, stream_id).await.map_err(status)?;
+    definition.as_ref().map_or(Ok(()), check_kind)
+}
+
 /// Refuses more segments than the node's limits allow.
 fn check_segments(segments: i32, limits: &Limits) -> Result<(), Status> {
     if usize::try_from(segments).is_ok_and(|segments| segments > limits.stream_segments) {
@@ -692,6 +712,7 @@ async fn run_connection(
         .await
         .map_err(status)?
         .ok_or_else(|| cancelled(format!("no persistent stream {context}/{}", open.stream_id)))?;
+    check_kind(&definition)?;
     let filter = Expression::stored(&definition.filter, DELIVERED_EVENT).map_err(cancelled)?;
 
     let id = Uuid::new_v4().to_string();
@@ -797,6 +818,7 @@ impl PersistentStreamService for Streams {
         request: Request<DeleteStreamRequest>,
     ) -> Result<Response<Self::DeleteStreamStream>, Status> {
         let context = context_of(&request);
+        check_own(&self.store, &context, &request.get_ref().stream_id).await?;
         self.store
             .store()
             .delete_stream(&context, &request.get_ref().stream_id)
@@ -814,6 +836,7 @@ impl PersistentStreamService for Streams {
         let request = request.into_inner();
         let segments = (request.segments > 0).then_some(request.segments);
         check_segments(request.segments, &self.limits)?;
+        check_own(&self.store, &context, &request.stream_id).await?;
         let name = (!request.stream_name.is_empty()).then_some(request.stream_name.as_str());
         self.store
             .store()
@@ -863,6 +886,7 @@ impl PersistentStreamService for Streams {
     ) -> Result<Response<Self::ResetStreamStream>, Status> {
         let context = context_of(&request);
         let request = request.into_inner();
+        check_own(&self.store, &context, &request.stream_id).await?;
         let store = self.store.store();
         let start = match request.options.and_then(|options| options.r#type) {
             Some(ResetTo::Head(())) => store.next_position(&context).await.map_err(status)?,
