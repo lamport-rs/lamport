@@ -1,10 +1,10 @@
 //! Queries: handlers subscribe on a stream and say how many queries they take,
 //! and a query reaches one handler of each application that handles its name and is
-//! answered through the server. Every test asserts what Axon Server answers, as the probe's
-//! `queries` scenario recorded it; run them against Axon Server with `LAMPORT_TEST_SERVER`.
+//! answered through the server. Every test asserts what Axon Server answers, as recorded
+//! from it; run them against Axon Server with `LAMPORT_TEST_SERVER`.
 //! The tests under "Queries between nodes" hold several nodes of Lamport to the same.
 //!
-//! The connector's query tests run unchanged in the connector harness.
+//! The connector's query tests are run unchanged against Lamport's image.
 
 use lamport_tests as common;
 

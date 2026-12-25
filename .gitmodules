@@ -1,4 +1,0 @@
-[submodule "tests/connector-acceptance/axonserver-connector-java"]
-	path = tests/connector-acceptance/axonserver-connector-java
-	url = https://github.com/AxonIQ/axonserver-connector-java.git
-	ignore = untracked

@@ -12,12 +12,6 @@ Axon Server API protocol definitions
   (io.axoniq:axon-server-api:2026.1.0), by AxonIQ B.V., licensed under the Apache
   License, Version 2.0. The text is unchanged; line endings were converted to LF.
 
-Axon Server Connector for Java
-  tests/connector-acceptance/axonserver-connector-java, a git submodule at release 2026.1.0
-  of https://github.com/AxonIQ/axonserver-connector-java, by AxonIQ B.V., licensed under the
-  Apache License, Version 2.0. Used only to run its tests; it is not part of any build of
-  Lamport.
-
 Trademarks
   AxonIQ is a registered trademark of AxonIQ B.V., and Axon Server and Axon Framework are
   products of AxonIQ B.V. Lamport is an independent project. It is not

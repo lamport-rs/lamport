@@ -6,7 +6,7 @@ Lamport serves the client protocol of Axon Server over PostgreSQL: Axon Framewor
 
 A Cargo workspace rooted at `Cargo.toml`. Shared dependency versions, lints, and package metadata live there; member crates inherit them. Add each new crate to this list.
 
-`crates/` holds the application: what ships. Test suites and tooling that are not part of the application live outside it, as workspace members in their own folders (`tests/`, `perf/`, `tools/`).
+`crates/` holds the application: what ships. The tests of the whole server live outside it, as a workspace member in `tests/`. Performance tests, and tools that compare Lamport with Axon Server, are kept outside this repository: only the product and its own tests belong here.
 
 | Path | Role |
 | --- | --- |
@@ -20,15 +20,12 @@ A Cargo workspace rooted at `Cargo.toml`. Shared dependency versions, lints, and
 | `crates/lamport-ui/` | The web UI: single-page app in `assets/` (no build step), embeddable router, sign-in with an OIDC identity provider (`sso.rs`), and the standalone `lamport-ui` binary |
 | `docker/` | `Dockerfile` with three targets (`dev`: a development server, `lamport start-dev`; `server`: Lamport alone; `ui`: the UI alone) and `cluster/compose.yaml` |
 | `tests/` | The integration tests (crate `lamport-tests`): the connector's scenarios one to one, and everything else a client can observe. See `tests/README.md` |
-| `tests/connector-acceptance/` | Runs the Java connector's own integration tests (the submodule `axonserver-connector-java`) against a server image, Lamport's or Axon Server's: `run.sh [IMAGE]`. See its `README.md` |
 | `tests/framework-acceptance/` | Plays an Axon Framework 5 application (a few lines of Java, `src/`) against a node of this checkout, to show that a command's events are stored once with nothing configured: `run.sh`. See its `README.md` |
-| `perf/` | Performance testing, kept apart from the application crates: the load generator (`perf/loadtest/`, crate `lamport-loadtest`), the stack (target, Prometheus, Grafana), target and profile files, recorded baselines. See `perf/README.md` |
-| `tools/probe/` | Characterization probe (crate `lamport-probe`): drives every event-side RPC, event processor administration, the command bus, and queries, and prints the responses, to compare two servers |
 
 **Axon Server's protocol lives in one crate only, and this is mandatory: `crates/lamport-frontend/`.** Its contracts, the types generated from them, its protocol literals, and all code that speaks its protocol or follows its client model live there and nowhere else. Outside that crate no source spells a wire type or a protocol literal. Other crates may depend on the crate by its name (the server assembles it), and do no more than that. Within it, refer to the constants in `src/proto/compat.rs` instead of spelling a protocol literal.
 
-- The exceptions are the test tooling that plays Axon Server's clients or measures Axon Server itself: the integration tests (`tests/`), the connector harness (`tests/connector-acceptance/`), `perf/` (whose target files, dashboard, and baselines name the server under test), and `tools/probe/`. They take the protocol's types from `lamport_frontend::proto`.
-- Compatibility is with Axon Server's clients, over its client protocol, and with nothing else of Axon Server. Everything Lamport matches must be observable from a client: a reply, a status, an error code, a header. Match the text of an error message only where a public client compares it (the consistency-condition refusal does); word every other message Lamport's own way. Where a choice is the server's to make (which segments move, which segment a split or merge picks), make it by Lamport's own rule. Do not design from how Axon Server works inside, only from what it answers. The server is configured through its own `LAMPORT_*` variables (and the standard `OTEL_*` ones) alone: it reads none of Axon Server's configuration variables, and none is to be added. The connector harness's image maps the few its fixture sets.
+- The exception is what plays Axon Server's clients: the integration tests (`tests/`). They take the protocol's types from `lamport_frontend::proto`, and so does the tooling outside this repository, which depends on that crate by its path.
+- Compatibility is with Axon Server's clients, over its client protocol, and with nothing else of Axon Server. Everything Lamport matches must be observable from a client: a reply, a status, an error code, a header. Match the text of an error message only where a public client compares it (the consistency-condition refusal does); word every other message Lamport's own way. Where a choice is the server's to make (which segments move, which segment a split or merge picks), make it by Lamport's own rule. Do not design from how Axon Server works inside, only from what it answers. The server is configured through its own `LAMPORT_*` variables (and the standard `OTEL_*` ones) alone: it reads none of Axon Server's configuration variables, and none is to be added. The image the connector's own tests run against maps the few their fixture sets.
 - Communication between Lamport's own nodes does not use Axon Server's contracts: it gets a protocol buffer of Lamport's own, owned by the crate that does the communicating. The forwarding of writes in `route.rs` still replays the client's call to the leader; it is to be replaced by that protocol.
 - A frontend for another protocol is a crate of its own, `crates/lamport-frontend-<protocol>/`, holding that protocol's contracts and literals the same way. Nothing below the frontends (`lamport-eventstore`, `lamport-persistence`) knows a wire type.
 
@@ -47,14 +44,14 @@ CI (`.github/workflows/ci.yml`) runs all four on every push to a branch and on p
 
 Protos compile with a vendored `protoc`, so no system `protoc` is needed.
 
-`cargo test --workspace` needs Docker: the tests in `tests/` start PostgreSQL with Testcontainers and run one or more servers in-process (`tests/support/lib.rs` is the fixture). Add a test there for every behavior a client can observe. The Rust suite needs no Java; only the connector harness does. The store's contract is in `crates/lamport-persistence/tests/store.rs`: every test there runs on both engines, on Turso in memory (`turso::`, which needs no Docker) and on PostgreSQL in a container (`postgres::`); add a store behavior there once, not per engine. `LAMPORT_TEST_ENGINE=turso` runs the fixture's servers on Turso, which the connector scenarios must pass on too:
+`cargo test --workspace` needs Docker: the tests in `tests/` start PostgreSQL with Testcontainers and run one or more servers in-process (`tests/support/lib.rs` is the fixture). Add a test there for every behavior a client can observe. The Rust suite needs no Java. The store's contract is in `crates/lamport-persistence/tests/store.rs`: every test there runs on both engines, on Turso in memory (`turso::`, which needs no Docker) and on PostgreSQL in a container (`postgres::`); add a store behavior there once, not per engine. `LAMPORT_TEST_ENGINE=turso` runs the fixture's servers on Turso, which the connector scenarios must pass on too:
 
 ```bash
 LAMPORT_TEST_ENGINE=turso cargo test -p lamport-tests --test event_handling \
   --test dcb_end_to_end --test dcb_snapshot_channel --test event_transformation
 ```
 
-The multi-node tests are part of the Rust suite and always run. The connector harness runs against one node only.
+The multi-node tests are part of the Rust suite and always run.
 
 **Tests in a container: the application and PostgreSQL always run in separate containers.** Where the tests are run inside a container (a Rust image, because the host has no toolchain or C linker), that container holds only the build and the test process, with the servers it runs in-process. Every PostgreSQL runs in a container of its own, which Testcontainers starts beside it through the host's Docker socket. Never install or start PostgreSQL inside the container the tests or the server run in, and never leave the socket out: without it the PostgreSQL half of the tests has no database and fails. `--network host` lets the test process reach the ports those containers publish:
 
@@ -65,7 +62,7 @@ docker run --rm --network host -v "$PWD:$PWD" -w "$PWD" \
   rust:1.99-bookworm cargo test --workspace     # the image's version is the one in rust-toolchain.toml
 ```
 
-The connector harness's image is the one exception: it runs Lamport and its PostgreSQL in one container, because the connector's fixture starts a single image.
+The image the Java connector's own tests run against is the one exception, and is built outside this repository: it runs Lamport and its PostgreSQL in one container, because the connector's fixture starts a single image.
 
 Run the server locally against a PostgreSQL container, run the UI on its own, and build the images:
 
@@ -129,7 +126,7 @@ docker compose -f docker/cluster/compose.yaml up                         # three
   - **The node a command was sent to picks its handler, and a node it is sent on to only delivers it** (`Handling::sent_on`, the `CommandHandlers` service, `Commands::deliver`). The handler is named by its connection, unique over all nodes; if it has left, the command is lost and goes to no other handler, so a command is passed on at most once. The delivery is held to the context the caller was let into.
   - The call carries the sender's token, and the second node authorizes it again, as a write in the context. It has no time limit: a command takes as long as its handler does, and a node that is gone is noticed by the connection's keep-alive. A call that fails is answered as a lost handler (`AXONIQ-4001`) and not made again, because the command may have been handled.
   - On the handler's node a remembered command is under way as well (`Visit`), because that is where its append arrives and takes its name from `causationId`. The delivery runs in a task of its own there: if the call breaks, the handler goes on, and its answer is recorded there.
-  - What the bus makes of a command is decided under one lock, without I/O, in `crates/lamport-gateway/src/commands.rs`. Change behavior there, with a unit test, and check it against Axon Server with the probe's `commands` scenario and `tests/commands.rs`.
+  - What the bus makes of a command is decided under one lock, without I/O, in `crates/lamport-gateway/src/commands.rs`. Change behavior there, with a unit test, and check it against Axon Server with `tests/commands.rs`, which passes against Axon Server too.
   - A command that cannot be handled is answered with an error code, never refused with a gRPC status: nobody handles it (`AXONIQ-4000`, with the message clients compare), its handler disconnected (`AXONIQ-4001`), too many wait for its handler (`AXONIQ-4003`, Lamport's own limit).
   - Where Lamport differs on purpose from what Axon Server's clients see: the handler's stream gets its response headers at once, not with the first message; a subscription is in effect when it is acknowledged; a command without an identifier whose sender stopped waiting before it was sent to the handler is not sent; and a command is remembered, as follows.
 - **A command is named by its message identifier, and one answered with success is remembered under it** (`commands`, an ordinary table; `Remembered` in `crates/lamport-frontend/src/commands.rs`). Sent again, it is answered from its record and given to no handler. Axon Server handles it again.
@@ -163,7 +160,7 @@ docker compose -f docker/cluster/compose.yaml up                         # three
   - A record stays for as long as its command is accepted, however old (`prune_commands`), and an accepted command past its deadline is removed only if no living node has it (`prune_accepted_commands`). What a deleted context accepted is removed with what it stored (`Store::reclaim`).
 - **Queries go through a bus in memory** (`lamport_gateway::Queries`, served by `crates/lamport-frontend/src/queries.rs`), which picks among the handlers of every node. Nothing about a query is stored.
   - A query is asked of one handler of each application (component) subscribed to its name, the instances of an application taking turns, or of one handler in all when it asks for one result (`NR_OF_RESULTS` of 1). It waits at each, by priority, for a permit. It ends when every handler asked has completed it, or left.
-  - What the bus makes of a query is decided under one lock, without I/O, in `crates/lamport-gateway/src/queries.rs`. Change behavior there, with a unit test, and check it against Axon Server with the probe's `queries` scenario and `tests/queries.rs`, which passes against Axon Server too.
+  - What the bus makes of a query is decided under one lock, without I/O, in `crates/lamport-gateway/src/queries.rs`. Change behavior there, with a unit test, and check it against Axon Server with `tests/queries.rs`, which passes against Axon Server too.
   - **An error is kept back until the query ends**, as Axon Server's clients see it: a response that carries an error code, a handler that left (`AXONIQ-4001`), a handler with too many queries waiting (`AXONIQ-5002`, Lamport's own limit). A handler's answer drops the error kept before it; of several errors the latest is kept; the one left when every handler is done is passed on last, also after answers. A query nobody handles is answered at once (`AXONIQ-5000`). None of these is a gRPC status.
   - The sender's stream is the query: the reply stream owns it (`Responses`), so a sender that leaves, before the first response or after, ends the query with no task in between, and every handler it was sent to is told (`QueryCancel`), also after a query that ended normally, as Axon Server does. A query still waiting for a permit is then never sent.
   - A handler is allowed 32 responses with each query and 16 more for every 16 the sender took (`QueryFlowControl`). Taking is counted when the sender's stream asks for the next response, so a slow sender slows its own query only.
@@ -208,7 +205,7 @@ docker compose -f docker/cluster/compose.yaml up                         # three
 - **Event processors are administered through the database.** Clients report their event processors over the platform channel; any node may be asked to pause, start, split, merge, move a segment, or balance, while the client is connected to another.
   - What a connection is and reports (`platform_clients`, `processor_instances`) and the instructions for its client (`processor_instructions`) are `UNLOGGED` tables that the connection rewrites every couple of seconds. They are empty after a database failover and refill within one refresh; do not keep anything there that must survive one.
   - An instruction is a row plus a notification. The node holding the connection sends it and writes back the client's answer; the node that was asked waits on the row (`Control::execute`, `crates/lamport-frontend/src/control.rs`). Notifications can be lost, so both sides also look periodically.
-  - What an operation comes down to is decided without I/O in `crates/lamport-frontend/src/processors.rs`. Change behavior there, with a unit test, and check it against Axon Server with the probe's `processors` scenario.
+  - What an operation comes down to is decided without I/O in `crates/lamport-frontend/src/processors.rs`. Change behavior there, with a unit test, and check it against what Axon Server answers.
   - Load balancing has no leader. A stored strategy (`processor_balancing`, an ordinary table) makes a run due when a processor's instances change; every node looks for due runs and `claim_due_balances` gives each to one node.
   - The surfaces are the gRPC `EventProcessorAdminService` and `/api/v1/contexts/{context}/processors` for the web UI, both thin over `Control`. Axon Server's own REST paths for processors are not served, and the other administration services answer `UNIMPLEMENTED`.
   - Where Lamport differs on purpose from what Axon Server's clients see: moving a segment to the client that already holds it succeeds; a one-off balance sends each release once; changes within the balancing delay share one run; status is only asked for when a strategy is stored.
@@ -230,31 +227,13 @@ docker compose -f docker/cluster/compose.yaml up                         # three
   - Every metric is Lamport's own, named `lamport_*` and labelled `node`, in `crates/lamport-frontend/src/metrics.rs`; none copies a name of Axon Server's. An operation clients ask for is a `Family` (duration, in progress, work done, errors by gRPC status). Publish counters and durations, not rates or maxima: Prometheus derives those. Overlaps between metrics (an append is also an RPC call) are expected.
   - Commands and queries are measured by the node they were sent to, by context and name, with their errors by the protocol's code (`Operation::answered`); how long one waits for its sender includes the wait for a handler. What waits for a permit, and the handlers, are counted by the node the handlers are connected to (`Commands::queues`, `Queries::queues`), and accepted commands by every node, at scrape time. **Only the name of something that has a handler is a label**, and only an error code of the protocol: a sender may send any name, and each would be a series. Those without are counted under an empty name, and under an empty context if there is no such context (`Operation::unhandled`); only the gauge of those in progress carries the context a sender made up, until it ages out. Accepted commands are the exception: the name says which handler is missing, and the series is gone soon after the commands are. A gauge by name that has no value any more is set to zero once, then ages out (`set_named`).
   - **What is open or in progress is counted by Lamport, and its gauge is only ever set** (`Open` in `metrics.rs`), when the count changes and at every scrape. The recorder drops a gauge that did not change for five minutes, and one that is then incremented or decremented starts again from zero. Do not increment or decrement a gauge.
-  - The perf dashboard (`perf/grafana/dashboards/load-test.json`) reads the same panels from both targets, Lamport's name `or` Axon Server's.
   - Do not add metrics for what PostgreSQL measures about itself (size, WAL, flushes, replication); that belongs to database monitoring.
   - The memory for bodies reports at scrape time how many bodies reads took from it (`held`), got from the database with the positions (`read`), and had to read after all (`missed`), and the bytes it holds.
   - Every gRPC call gets a span and call metrics in `crates/lamport-frontend/src/observe.rs`; storage writes have spans in `lamport-persistence`.
   - Metrics are process-wide and labelled by node, so a test that reads them starts its fixture with `Fixture::start_as` and a node prefix of its own.
 - **The UI talks only to `/api/v1`** (`crates/lamport-frontend/src/api.rs`). Keep it free of a build step and of third-party scripts.
 
-### Comparing behavior with Axon Server
-
-`lamport-probe <grpc-endpoint> <classic|dcb|streams|compat|markers|processors|commands|queries>` prints every response of a fixed scenario. Run it against Axon Server with an empty DCB `default` context and against Lamport, and diff the outputs. `compat` and `markers` exercise the aggregate API and the tagged API against each other. `processors` plays applications that report event processors and administers them; the two servers list processors and instances in different orders, and Axon Server also sends heartbeats and unprompted status requests. `commands` plays command handlers and dispatches commands at them; it stores nothing. `queries` plays query handlers and asks them queries and subscription queries. Its two outputs differ in the wording of errors, in which instance of an application is asked and whose response comes first, and in two places where the order of two messages decides: the query whose sender gives up as its handler gives permits (Lamport may send it and cancel it at once), and the application that fails while another answers (the error is passed on only when it came after the answer). `tests/queries.rs` holds those apart. Keep recorded Axon Server outputs under `target/`, untracked.
-
-### Performance baseline
-
-```bash
-cargo build --release -p lamport-loadtest
-perf/run.sh axonserver           # or lamport; then the profile and the number of runs (baseline, 3)
-```
-
-`perf/run.sh` starts the target anew with empty storage for every run, waits for a quiet machine, runs the load generator on cores of its own, and summarizes the runs (median and spread). Compare summaries, not single runs. Do not build or run tests on the machine while a baseline runs; it disturbs the measurements. Run `perf/run.sh <target> smoke 1` first after changing the stack. Grafana is on <http://localhost:3000>.
-
-Axon Server's terms do not allow publishing its benchmark results without AxonIQ's written consent. Keep baselines of the `axonserver` target out of the repository and out of anything shared.
-
 ### Acceptance tests
-
-There are two layers, and both have to pass:
 
 - **The Rust scenarios** in `tests/`: the event integration tests of the Java connector, rewritten in Rust scenario for scenario (`event_handling.rs`, `dcb_end_to_end.rs`, `dcb_snapshot_channel.rs`, `event_transformation.rs`). They run in `cargo test --workspace`, on both engines and with several nodes.
   - Every test of those files names its scenario as ``Connector scenario: `Class#method` ``. `tests/scenarios.rs` lists the connector's 66 scenarios and fails if one has no test. When the connector gains a scenario, add it to that list and write its test.
@@ -268,14 +247,7 @@ There are two layers, and both have to pass:
       --test event_handling --test dcb_end_to_end --test dcb_snapshot_channel --test event_transformation
     ```
 
-- **The Java connector's own tests**, unchanged, against a single node in a container (`tests/connector-acceptance/`). The connector is a submodule pinned at `2026.1.0`, the last release under the Apache License; check the licence before moving it. Build the image, then run:
-
-  ```bash
-  tests/connector-acceptance/server/build.sh
-  tests/connector-acceptance/run.sh
-  ```
-
-  It runs every test class of the connector, or those `CONNECTOR_TESTS` names. Pass `axoniq/axonserver:2026.1.6` to `run.sh` to run the same tests against Axon Server. The 14 tests that fail on Lamport are listed with their reasons in `tests/connector-acceptance/README.md`; a failure not listed there is a regression.
+- **The Java connector's own tests** are run unchanged against an image of Lamport, and of Axon Server to compare, outside this repository. CI here does not run them.
 
 ## Commits
 
@@ -284,15 +256,3 @@ Commit each time a functional step is green: the change works and its tests pass
 - Use Conventional Commits: `type(scope): summary`, with types such as `feat`, `fix`, `test`, `refactor`, `docs`, `build`, `chore`. The scope is the crate or area, for example `feat(eventstore): append events with gap-free tokens`.
 - The summary says what was achieved, so the log reads as a record of progress. Name the connector scenarios that turned green in the body when a commit makes them pass.
 - Work on a feature branch, not on `main`.
-
-## MCP servers
-
-Configured in `.mcp.json`.
-
-| Name | Transport | URL |
-| --- | --- | --- |
-| `rustrover` | Streamable HTTP | `http://127.0.0.1:64522/stream` |
-
-- Prefer the `rustrover` tools for symbol search, rename refactoring, inspections, and running IDE run configurations.
-- The server is RustRover's built-in MCP server (Settings → Tools → MCP Server → Enable MCP Server). RustRover must be running with this project open.
-- The IDE assigns the port, and it can change. If the tools stop connecting, re-check the URL in that settings page and update `.mcp.json`.

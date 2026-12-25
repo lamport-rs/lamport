@@ -201,13 +201,12 @@ handler how much time is left, and the sender decides how long to wait.
 
 ## Performance
 
-Not measured yet. [`perf/README.md`](perf/README.md) says how to run the tests.
+Not measured yet.
 
 ## Tests
 
-[`tests/README.md`](tests/README.md) covers the Rust tests, and
-[`tests/connector-acceptance/README.md`](tests/connector-acceptance/README.md) covers the Java
-connector's own tests, which run against Lamport.
+[`tests/README.md`](tests/README.md) says what the tests cover and how to run
+them. The Java connector's own tests are run against Lamport too, outside this repository.
 
 ## Acknowledgements
 

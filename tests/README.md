@@ -23,8 +23,7 @@ two, or does not exist.
 
 The connector drives a server through its client API. These tests make the calls the
 connector makes, including its translation of tokens, so no Java is needed to run them. The
-connector's own tests run against Lamport's image too, on one node, with
-`tests/connector-acceptance/run.sh` (see its README).
+connector's own tests are run against Lamport's image too, outside this repository.
 
 Lamport has only DCB contexts, so every scenario is held to what Axon Server does on
 a DCB context. For most scenarios that is what the connector asserts. Where it is not, the
@@ -67,8 +66,7 @@ node on its own database.
 
 ## Commands
 
-`commands.rs` holds the command bus to what Axon Server answers, case by case, as the probe's
-`commands` scenario recorded it. The tests pass against Axon Server too:
+`commands.rs` holds the command bus to what Axon Server answers, case by case, as recorded from it. The tests pass against Axon Server too:
 
 ```bash
 LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 cargo test -p lamport-tests --test commands
@@ -83,7 +81,7 @@ named, and return at once on Turso, which serves one node.
 of a played client. It needs Java and is run by hand.
 
 The connector's `CommandChannelIntegrationTest` is not rewritten here scenario for scenario: most
-of it tests how the connector itself reconnects. It runs unchanged in the connector harness, and
+of it tests how the connector itself reconnects. It is run unchanged against Lamport's image, and
 the tests here name the scenarios a server takes part in.
 
 `durable_commands.rs` holds what Lamport does in a context that accepts commands, which Axon Server
@@ -97,8 +95,7 @@ What the test files of commands share, a handler and a sender as a test drives t
 
 ## Queries
 
-`queries.rs` holds the query bus to what Axon Server answers, case by case, as the probe's
-`queries` scenario recorded it: who is asked, permits, responses and errors, the query's end, and
+`queries.rs` holds the query bus to what Axon Server answers, case by case, as recorded from it: who is asked, permits, responses and errors, the query's end, and
 subscription queries. The tests pass against Axon Server too:
 
 ```bash
@@ -113,7 +110,7 @@ answer), a test waits between them, because Axon Server passes messages of two s
 either order.
 
 The connector's `QueryChannelIntegrationTest`, `QueryChannelLegacyApiIntegrationTest`, and
-`StreamingQueryIntegrationTest` are not rewritten here. They run unchanged in the connector harness.
+`StreamingQueryIntegrationTest` are not rewritten here. They are run unchanged against Lamport's image.
 
 ## Everything else
 
@@ -131,7 +128,7 @@ administration (`processors.rs`).
 event processors and answers the server's instructions as the test tells it to. The
 connector has tests for this too (its control channel and admin channel tests); they are
 not among the scenarios above, and the instructions and statuses `processors.rs` asserts
-were checked against Axon Server with the probe's `processors` scenario. Which segments
+were checked against Axon Server. Which segments
 the `threadNumber` strategy moves, which segment a split or a merge picks, and the wording
 of error messages are Lamport's own, and are not checked against it. The fixture's servers wait two
 seconds for an instruction to be answered and rebalance one second after a change, so that

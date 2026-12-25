@@ -1,9 +1,8 @@
 //! The command bus on one node: handlers subscribe on a stream and say how many commands
 //! they take, and a dispatched command reaches one of them and is answered through the
-//! server. Every test asserts what Axon Server answers, as the probe's `commands` scenario
-//! recorded it; run them against Axon Server with `LAMPORT_TEST_SERVER`.
+//! server. Every test asserts what Axon Server answers, as recorded from it; run them against Axon Server with `LAMPORT_TEST_SERVER`.
 //!
-//! The connector's `CommandChannelIntegrationTest` runs unchanged in the connector harness.
+//! The connector's `CommandChannelIntegrationTest` is run unchanged against Lamport's image.
 //! Its scenarios that a server can be seen to take part in are named here.
 
 use lamport_tests as common;
