@@ -61,6 +61,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Leaders spread over the nodes that can lead. One without a session for it is left no group
 - Writes that wait for the next leader when a node's host vanishes or its process stands still, up to 8
   seconds (`LAMPORT_LEADER_WAIT_MS`), and are refused then, also if the database does not answer
+- A node that others cannot reach, or whose address leads to another node, named in their log with its
+  address and the cause, about once a minute, and once more when it answers again. Writes to a context it
+  leads are refused with that reason, and counted (`lamport_writes_unreached_total`)
+- Calls between nodes over TLS or not at all where a node has a certificate: one that is registered
+  without TLS is sent nothing. A `LAMPORT_TLS_INTERNODE_SERVER_NAME` that no certificate can carry is
+  refused at the start
 - Appends answered together when the database cannot be reached, after 30 seconds at most, instead of one
   after another. An append whose caller left while it waited is not stored
 - A database host that vanishes in the middle of a statement noticed within some 10 seconds, on the database

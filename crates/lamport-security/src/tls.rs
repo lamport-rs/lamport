@@ -19,7 +19,7 @@ use rustls::RootCertStore;
 use rustls::crypto::CryptoProvider;
 use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject as _;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -52,6 +52,9 @@ pub enum TlsError {
     /// Client certificates are required, but no authority to verify them is configured.
     #[error("client certificates are required, but no certificate authority to verify them is configured")]
     NoClientAuthority,
+    /// No certificate can carry the name asked of the servers' certificates.
+    #[error("{0:?} is not a name that a certificate can carry")]
+    ServerName(String),
     /// rustls refused the configuration.
     #[error("unusable TLS configuration: {0}")]
     Config(String),
@@ -240,8 +243,12 @@ impl ClientTls {
     ///
     /// # Errors
     ///
-    /// Returns an error if a file cannot be read or used.
+    /// Returns an error if a file cannot be read or used, or if no certificate can carry the
+    /// name asked of the server's.
     pub fn config(&self) -> Result<rustls::ClientConfig, TlsError> {
+        if let Some(name) = &self.server_name {
+            ServerName::try_from(name.as_str()).map_err(|_invalid| TlsError::ServerName(name.clone()))?;
+        }
         let roots = if self.root_cas.is_empty() {
             public_roots()
         } else {
@@ -471,6 +478,25 @@ mod tests {
         }
         let mut answer = [0; 5];
         stream.read_exact(&mut answer).await.is_ok() && &answer == b"hello"
+    }
+
+    /// Otherwise every call to another node fails, and the node starts as if it could make them.
+    #[test]
+    fn a_server_name_no_certificate_can_carry_is_refused() {
+        let named = |name: &str| ClientTls {
+            server_name: Some(name.to_owned()),
+            ..ClientTls::default()
+        };
+        for name in ["lamport.internal", "10.0.0.1"] {
+            named(name).config().unwrap();
+        }
+        for name in ["", "not a name", "https://lamport.internal"] {
+            let refused = named(name).config();
+            assert!(
+                matches!(&refused, Err(TlsError::ServerName(of)) if of == name),
+                "{name}: {refused:?}"
+            );
+        }
     }
 
     #[tokio::test]

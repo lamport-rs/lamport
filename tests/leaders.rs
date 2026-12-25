@@ -1073,7 +1073,10 @@ async fn an_append_is_refused_when_no_leader_takes_it_in_time() {
         .unwrap_err();
 
     assert_eq!(refusal.code(), Code::NotFound);
-    assert_eq!(refusal.message(), "no node leads the context orders");
+    assert_eq!(
+        refusal.message(),
+        "squatter, which leads the context orders, cannot be reached"
+    );
     assert_eq!(refusal.metadata().get(ERROR_CODE_METADATA_KEY).unwrap(), NO_LEADER_CODE);
     assert_eq!(store.next_position("orders").await.unwrap(), 0);
 

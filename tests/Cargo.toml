@@ -27,6 +27,8 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 tokio-stream = { workspace = true }
 tonic = { workspace = true, features = ["tls-ring", "transport"] }
 tonic-health = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 # local deps
@@ -43,8 +45,6 @@ lamport-eventstore = { path = "../crates/lamport-eventstore" }
 lamport-persistence = { path = "../crates/lamport-persistence" }
 prost = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 # ---- The scenarios of the client connector's integration tests, one to one ----------------
 
@@ -85,6 +85,10 @@ path = "access.rs"
 [[test]]
 name = "aggregate_api"
 path = "aggregate_api.rs"
+
+[[test]]
+name = "between_nodes"
+path = "between_nodes.rs"
 
 [[test]]
 name = "clients"
