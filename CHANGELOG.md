@@ -65,6 +65,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A database host that vanishes in the middle of a statement noticed within some 10 seconds, on the database
   and on a replica: what waits for its answer ends with an error, and the node goes on with the next host
 - Work that waits for the database goes on about a second after it is back, instead of up to 6
+- Confirmed writes kept, also when a call that shares their database connection is cancelled as its
+  transaction begins
 - Streams ended when their context is deleted while the node cannot hear of it. Those that read from a
   replica are woken in time when a context of that name is made anew, or the database lost its last commits
 - Readiness: a node whose replica has not received the schema yet does not serve
