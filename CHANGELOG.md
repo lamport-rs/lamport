@@ -28,7 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   contexts there are, and error codes of the protocol
 - Health checks for containers
 - Command bus: subscription, routing by key and load factor, permits, priorities. A command that waits
-  for a handler that leaves goes to another, on any node, in its old place
+  for a handler that leaves goes to another, on any node
 - Commands remembered by their identifier: a command answered with success and sent again gets the
   same answer and is not handled again (`LAMPORT_COMMAND_RETENTION_MS`, 24 hours)
 - A command's events appended once: the append a handler makes records its command in the same

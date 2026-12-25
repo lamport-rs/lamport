@@ -192,6 +192,63 @@ async fn a_command_whose_handler_leaves_is_given_to_another() {
     assert_eq!(text_of(answer_of(pending).await.payload.as_ref()), "handler-2");
 }
 
+/// Has a command wait for the first of two handlers, which gives no permit, and returns both
+/// with the sender's call.
+async fn waiting_for_the_first(
+    channel: &common::ContextChannel,
+    name: &str,
+) -> (
+    Handler,
+    Handler,
+    tokio::task::JoinHandle<Result<tonic::Response<CommandResponse>, tonic::Status>>,
+) {
+    let mut first = Handler::connect(channel.clone(), "handler-1");
+    first.subscribe(name).await;
+    let pending = start(channel, command("c-1", name));
+    tokio::time::sleep(SETTLE).await;
+    let mut second = Handler::connect(channel.clone(), "handler-2");
+    second.permit(10).await;
+    second.subscribe(name).await;
+    (first, second, pending)
+}
+
+#[tokio::test]
+async fn a_command_that_waited_for_a_handler_that_leaves_is_given_to_another_at_once() {
+    let fixture = accepting(HOUR).await;
+    let channel = fixture.channel("default").await;
+    let (mut first, mut second, pending) = waiting_for_the_first(&channel, "durable.waited").await;
+
+    first.hang_up();
+
+    // It was sent to nobody, so there is no lost handler to give time to.
+    let received = tokio::time::timeout(FIRST_PAUSE / 2, second.command())
+        .await
+        .expect("the command is given to the other handler without a pause");
+    second.answer(&received).await;
+    assert_eq!(text_of(answer_of(pending).await.payload.as_ref()), "handler-2");
+}
+
+#[tokio::test]
+async fn a_command_that_waited_is_given_to_no_other_handler_once_another_node_has_it() {
+    if common::embedded() {
+        return;
+    }
+    let fixture = accepting(HOUR).await;
+    let channel = fixture.channel("default").await;
+    let (mut first, mut second, pending) = waiting_for_the_first(&channel, "durable.taken").await;
+    // As a living node does that took this one for gone.
+    let another = "INSERT INTO nodes (name, host_name, grpc_port, http_port, seen_at) \
+                   VALUES ('another', 'another', 1, 1, now() + interval '1 hour')";
+    assert_eq!(fixture.in_database(another).await.trim(), "INSERT 0 1");
+    let taken = "UPDATE accepted_commands SET node = 'another', hold = hold + 1000 WHERE id = 'c-1'";
+    assert_eq!(fixture.in_database(taken).await.trim(), "UPDATE 1");
+
+    first.hang_up();
+
+    assert_eq!(answer_of(pending).await.error_code, NOT_DISPATCHED);
+    assert_eq!(second.command_soon().await, None);
+}
+
 #[tokio::test]
 async fn a_command_whose_events_are_stored_is_given_to_no_other_handler() {
     let fixture = accepting(HOUR).await;

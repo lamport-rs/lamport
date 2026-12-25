@@ -318,32 +318,26 @@ impl Handling {
         if self.bus.handles(context, name) { name } else { "" }
     }
 
-    /// Gives `command` to a handler of its name within `reach` and returns what became of it.
-    ///
-    /// `accepted` is given for a command that is stored until it ends: the deadline of its
-    /// hold, by which it is taken back from a handler that has not been sent it.
-    async fn tried(
+    /// Gives `command`, which is stored until it ends, to one handler of its name within
+    /// `reach` and returns what became of it. It is taken back from a handler that has not been
+    /// sent it by `deadline`, and returned if its handler leaves before it was sent it.
+    async fn offered(
         &self,
         context: &str,
         reach: &Reach,
         command: Command,
-        accepted: Option<Instant>,
-    ) -> Outcome<CommandResponse> {
-        let routed = lamport_gateway::Command {
-            id: command.message_identifier.clone(),
-            name: command.name.clone(),
-            routing_key: routing_key(&command),
-            priority: priority(&command),
-            body: command,
-            sent_by: accepted,
-        };
+        deadline: Instant,
+    ) -> Given<Command, CommandResponse> {
+        let command = routed(command, Some(deadline));
         match reach {
             Reach::Everywhere(call) => {
                 self.bus
-                    .dispatch(context, routed, |handler, command| self.sent_on(handler, call, command))
+                    .offer(context, command, |handler, command| {
+                        self.sent_on(handler, call, command)
+                    })
                     .await
             }
-            Reach::Here => self.bus.dispatch_here(context, routed).await,
+            Reach::Here => self.bus.offer_here(context, command).await,
         }
     }
 
@@ -385,7 +379,28 @@ impl Handling {
     /// Gives `command` to a handler of its name and returns the answer to it.
     async fn handled(&self, context: &str, reach: &Reach, command: Command) -> CommandResponse {
         let (id, name) = (command.message_identifier.clone(), command.name.clone());
-        let outcome = self.tried(context, reach, command, None).await;
+        let command = routed(command, None);
+        let outcome = match reach {
+            Reach::Everywhere(call) => {
+                self.bus
+                    .dispatch(context, command, |handler, command| {
+                        self.sent_on(handler, call, command)
+                    })
+                    .await
+            }
+            Reach::Here => match self.bus.offer_here(context, command).await {
+                Given::Over(outcome) => outcome,
+                Given::Returned(_) => Outcome::NoHandler,
+            },
+        };
+        if matches!(outcome, Outcome::NoHandler) && reach.refused() {
+            return failed(
+                id,
+                COMMAND_DISPATCH_ERROR_CODE,
+                format!("the node of the handler of the command {name} takes the token it was sent with no longer"),
+                &self.node,
+            );
+        }
         self.answer_for(id, &name, outcome)
     }
 
@@ -394,7 +409,9 @@ impl Handling {
     ///
     /// A call that fails says nothing of how far the command got, so its handler counts as
     /// lost, as one does that left this node. It is not sent again: it may have been
-    /// executed. A call the other node refused for its token is marked as refused in `call`.
+    /// executed. A call the other node refused for its token gave the handler nothing: the
+    /// command is returned, and `call` marked as refused. No other node is asked with that
+    /// token then.
     ///
     /// A command that names a time to be sent by is an accepted one. The other node is told
     /// so, and how long the handler has to take it.
@@ -404,6 +421,9 @@ impl Handling {
         call: &Call,
         command: lamport_gateway::Command<Command>,
     ) -> Given<Command, CommandResponse> {
+        if call.refused.load(Ordering::Acquire) {
+            return Given::Returned(command);
+        }
         let Elsewhere { endpoint, subscription } = handler;
         let lost = || {
             Given::Over(Outcome::HandlerLost {
@@ -462,7 +482,7 @@ impl Handling {
                     .is_some_and(|code| code.as_bytes() == INVALID_TOKEN_CODE.as_bytes()) =>
             {
                 call.refused.store(true, Ordering::Release);
-                lost()
+                Given::Returned(command)
             }
             Err(error) => failure(&error),
         }
@@ -616,6 +636,18 @@ fn routing_key(command: &Command) -> Option<String> {
         Data::TextValue(key) => Some(key.clone()),
         Data::NumberValue(key) => Some(key.to_string()),
         Data::BooleanValue(_) | Data::DoubleValue(_) | Data::BytesValue(_) => None,
+    }
+}
+
+/// Returns `command` as the bus takes it, to be sent to its handler by `sent_by` if given.
+fn routed(command: Command, sent_by: Option<Instant>) -> lamport_gateway::Command<Command> {
+    lamport_gateway::Command {
+        id: command.message_identifier.clone(),
+        name: command.name.clone(),
+        routing_key: routing_key(&command),
+        priority: priority(&command),
+        body: command,
+        sent_by,
     }
 }
 

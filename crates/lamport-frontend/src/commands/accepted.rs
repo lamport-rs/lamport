@@ -22,7 +22,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use lamport_gateway::Outcome;
+use lamport_gateway::{Given, Outcome};
 use lamport_persistence::{Accepted, AcceptedCommand, AcceptedState, Error, HeldCommand};
 use prost::Message as _;
 use tokio::sync::{OwnedSemaphorePermit, watch};
@@ -87,7 +87,8 @@ enum Wait {
     /// Some time, which grows with each wait.
     Pause,
     /// Whichever comes first. After the time its state is read: a handler that was given
-    /// the command and counts as lost may still record it.
+    /// the command and counts as lost may still record it, and this node may count a handler
+    /// as there that has left.
     Look,
 }
 
@@ -310,26 +311,27 @@ impl Remembered {
                 self.end(hold).await;
                 return Some(self.handling.answer_for(id.clone(), name, failure));
             } else {
-                let tried = self
+                let offered = self
                     .handling
-                    .tried(context, &self.reach, command.clone(), Some(hold.deadline));
-                match tried.await {
-                    Outcome::Answered(response) => return self.answered(name, response, hold).await,
+                    .offered(context, &self.reach, command.clone(), hold.deadline);
+                match offered.await {
+                    Given::Over(Outcome::Answered(response)) => return self.answered(name, response, hold).await,
                     // The node of its handler takes the token of its sender no longer, so this
                     // node cannot bring it there. That node claims it, and needs no token.
                     _ if self.reach.refused() => {
                         self.give_back(hold).await;
                         return None;
                     }
-                    // A handler that was lost before may have done part of its work. That is
-                    // what the sender is told then, not that this one never got the command.
-                    Outcome::NoHandler => {
+                    // Nobody was sent it: it had no handler, or its handler left before. A handler
+                    // that was lost earlier may have done part of its work, so that is what the
+                    // sender is told then. Its state is read again before another has it.
+                    Given::Over(Outcome::NoHandler) | Given::Returned(_) => {
                         if !lost {
                             failure = Outcome::NoHandler;
                         }
-                        Wait::Handler
+                        Wait::Look
                     }
-                    outcome => {
+                    Given::Over(outcome) => {
                         if matches!(outcome, Outcome::HandlerLost { .. }) {
                             lost = true;
                             failure = outcome;
