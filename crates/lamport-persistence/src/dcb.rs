@@ -39,6 +39,14 @@ pub struct NewDcbEvent {
     pub body: Vec<u8>,
 }
 
+impl NewDcbEvent {
+    /// Returns about how many bytes the event is on its way to the database.
+    pub(crate) fn size(&self) -> usize {
+        let tags = self.tags.iter().map(|tag| tag.key.len() + tag.value.len());
+        self.name.len() + self.body.len() + tags.sum::<usize>()
+    }
+}
+
 /// Outcome of a successful tagged append.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DcbAppend {

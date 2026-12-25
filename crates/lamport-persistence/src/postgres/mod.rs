@@ -63,9 +63,11 @@ fn pool_options(connections: u32) -> PgPoolOptions {
         })
 }
 
-/// How long a transaction may stand still, in milliseconds, before the database ends its
-/// session.
-const TRANSACTION_PATIENCE: &str = "5000";
+/// How long a transaction may stand still before the database ends its session.
+const TRANSACTION_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How many bytes a second reach the database at least.
+const SLOWEST_TRANSFER: usize = 1 << 20;
 
 /// Has the database end a session made with `options` whose transaction stands still.
 ///
@@ -73,12 +75,33 @@ const TRANSACTION_PATIENCE: &str = "5000";
 /// until TCP gives up, up to hours later, or for as long as it is frozen. Any user may set
 /// this for a session, on Amazon RDS too.
 ///
+/// A transaction also stands still while its next statement is on its way: before one that
+/// carries much, call [`allow_transfer`].
+///
 /// The database is not asked to give up on a connection that does not answer. It would close
 /// one that was cut off for a moment, and the node, which reads on it without a time limit,
 /// would never learn of it: not where it listens for changes, nor where it waits for the
 /// answer to a statement. The leader session asks for that, because each use of it is bounded.
+/// This limit leaves one such case: if the answer to a statement of a transaction is lost in a
+/// cut of minutes, the session is gone when the network is back, and the node waits on.
 fn without_idle_transactions(options: PgConnectOptions) -> PgConnectOptions {
-    options.options([("idle_in_transaction_session_timeout", TRANSACTION_PATIENCE)])
+    let patience = TRANSACTION_PATIENCE.as_millis().to_string();
+    options.options([("idle_in_transaction_session_timeout", patience)])
+}
+
+/// Gives the rest of the transaction on `connection` the time to send a statement of `bytes`
+/// over a slow network. Costs a round trip, unless `bytes` are few.
+async fn allow_transfer(connection: &mut PgConnection, bytes: usize) -> sqlx::Result<()> {
+    let seconds = bytes / SLOWEST_TRANSFER;
+    if seconds == 0 {
+        return Ok(());
+    }
+    let patience = TRANSACTION_PATIENCE.as_millis() + 1000 * seconds as u128;
+    sqlx::query("SELECT set_config('idle_in_transaction_session_timeout', $1, true)")
+        .bind(patience.to_string())
+        .execute(connection)
+        .await?;
+    Ok(())
 }
 
 /// Most connections the appends of a node use at once: one per context being appended to,

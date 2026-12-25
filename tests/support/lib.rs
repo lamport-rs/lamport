@@ -1033,6 +1033,8 @@ impl<T> Drop for Subscription<T> {
 enum Relay {
     /// Passes everything on.
     Open,
+    /// Passes everything on, what the client sends at 2 MiB a second at most.
+    Slow,
     /// Passes on what the client sends and drops what the server answers, as a network on
     /// which answers get lost.
     Mute,
@@ -1073,19 +1075,23 @@ async fn relay_connection(
                 let _changed_or_dropped = relay.changed().await;
                 return;
             }
-            Relay::Open | Relay::Mute => {
+            Relay::Open | Relay::Slow | Relay::Mute => {
                 tokio::select! {
                     read = from_client.read(&mut sent) => match read {
                         Ok(length) if length > 0 => {
                             if to_server.write_all(&sent[..length]).await.is_err() {
                                 return;
                             }
+                            if now == Relay::Slow {
+                                // A buffer of 16 KiB every 8 ms.
+                                tokio::time::sleep(Duration::from_millis(8)).await;
+                            }
                         }
                         _ => return,
                     },
                     read = from_server.read(&mut answered) => match read {
                         Ok(length) if length > 0 => {
-                            if now == Relay::Open && to_client.write_all(&answered[..length]).await.is_err() {
+                            if now != Relay::Mute && to_client.write_all(&answered[..length]).await.is_err() {
                                 return;
                             }
                         }
@@ -1162,6 +1168,11 @@ impl Proxy {
     /// Goes on passing to the server what clients send, and drops what the server answers.
     pub fn mute(&self) {
         self.relay.send_replace(Relay::Mute);
+    }
+
+    /// Passes on what clients send at 2 MiB a second at most, as a slow network does.
+    pub fn slow_down(&self) {
+        self.relay.send_replace(Relay::Slow);
     }
 
     /// Keeps every connection open, and those made from now on, but passes nothing on.

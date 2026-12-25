@@ -2773,3 +2773,32 @@ async fn the_database_frees_what_a_node_that_froze_had_locked() {
 
     vanish_holding_locks(&fixture, &node, async || relay.stall()).await;
 }
+
+/// To the database, a transaction stands still until it has received the next statement whole,
+/// and one append may hold megabytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_append_reaches_the_database_over_a_slow_network() {
+    let (fixture, _) = sessions("orders").await;
+    let (user, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let relay = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let node = Store::connect(&format!("{user}@127.0.0.1:{}/postgres", relay.port()))
+        .await
+        .unwrap();
+    relay.slow_down();
+
+    let started = tokio::time::Instant::now();
+    let large = NewDcbEvent {
+        body: vec![7; 14 << 20],
+        ..new_event("large")
+    };
+    // Under an identifier, as every append that another node sent on: written in a transaction.
+    node.append_dcb_events("orders", None, Some("id-1"), None, vec![large])
+        .await
+        .unwrap();
+
+    assert!(
+        started.elapsed() > Duration::from_secs(6),
+        "the append takes longer than a transaction may stand still: {:?}",
+        started.elapsed()
+    );
+}
