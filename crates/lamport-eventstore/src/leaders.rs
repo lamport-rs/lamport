@@ -272,8 +272,10 @@ impl Leaders {
         self.changed.send_modify(|count| *count += 1);
     }
 
-    /// Returns where the leader of `context` is according to the cache, if it is in there.
-    fn cached(&self, context: &str) -> Option<Located> {
+    /// Returns where the leader of `context` is as far as this node has heard, without asking
+    /// the database; `None` if it has heard of no such context.
+    #[must_use]
+    pub fn cached(&self, context: &str) -> Option<Located> {
         let state = self.state();
         let group = state.groups.get(context)?;
         self.located(&state, group)

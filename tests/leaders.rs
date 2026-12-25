@@ -1003,6 +1003,38 @@ async fn an_append_is_refused_when_no_leader_takes_it_in_time() {
     assert_eq!(name(&any_leader(&store, "orders").await), fixture.node(other));
 }
 
+/// How long a write waits for a leader holds for the looks at the registry too, which a
+/// database that went silent never answers.
+#[tokio::test]
+async fn an_append_is_refused_in_time_when_the_registry_does_not_answer() {
+    let mut fixture = Fixture::without_servers("mute", Access::open()).await;
+    let store = store(&fixture).await;
+    // Led at an endpoint nobody listens at, so that every write has to look again.
+    let mut squatter = store.leader_session("squatter", Duration::from_secs(60)).await.unwrap();
+    for context in ["orders", "invoices"] {
+        assert!(store.create_context(context).await.unwrap());
+        squatter.try_lead(context, "http://127.0.0.1:1").await.unwrap().unwrap();
+    }
+    fixture.add_server().await;
+    let mut holder = connection(&fixture).await;
+    sqlx::raw_sql("BEGIN; LOCK TABLE replication_groups IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+
+    // One context the node knows, and one it has never heard of.
+    for context in ["orders", "unheard"] {
+        let refused = tokio::time::timeout(
+            Duration::from_secs(7),
+            append(fixture.channel_to(0, context).await, "nowhere"),
+        )
+        .await
+        .expect("the append is refused in time")
+        .unwrap_err();
+        assert_eq!(refused.metadata().get(ERROR_CODE_METADATA_KEY).unwrap(), NO_LEADER_CODE);
+    }
+}
+
 // ---- Many appends at once ----------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

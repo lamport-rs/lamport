@@ -75,6 +75,10 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// none, so this is also how much longer than that a write can take.
 const LONGEST_RETRY_DELAY: Duration = Duration::from_millis(500);
 
+/// The least time a look at the registry gets, for a write that is made once more after its
+/// time to wait is up.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// How long connecting to another node may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -452,7 +456,7 @@ impl Routing {
     /// unknown context; or, if no leader accepted the write within the time writes wait for
     /// one, the status for a context without a leader, or the failure of the last attempt
     /// to reach one. A write that broke on its way is made once more even if that time is up,
-    /// so it takes at most that time and two calls.
+    /// so it takes at most that time, two calls, and a look at the registry.
     pub(crate) async fn write<T, L, LF, R, RF>(
         &self,
         context: &str,
@@ -479,10 +483,14 @@ impl Routing {
         // Whether the write is made again although its time to wait is up.
         let mut once_more = false;
         let mut pause = RETRY_DELAY;
-        let deadline = Instant::now() + self.leaders.settings().leader_wait;
-        let mut located = match self.leaders.locate(context).await {
-            Ok(located) => located,
-            Err(error) => return (Err(status(error)), Written::Here),
+        let wait = self.leaders.settings().leader_wait;
+        let deadline = Instant::now() + wait;
+        // The database may be silent, and then nothing would end a look at the registry.
+        let mut located = match tokio::time::timeout(wait.max(LOOK_TIMEOUT), self.leaders.locate(context)).await {
+            Ok(Ok(located)) => located,
+            Ok(Err(error)) => return (Err(status(error)), Written::Here),
+            Err(_) if forwarded => return (Err(not_leader(node, context)), Written::Here),
+            Err(_) => return (Err(no_leader(context)), Written::Here),
         };
         loop {
             match &located {
@@ -524,9 +532,21 @@ impl Routing {
             }
             self.leaders.changed_within(context, &located, pause).await;
             pause = (pause * 2).min(LONGEST_RETRY_DELAY);
-            located = match self.leaders.refresh(context).await {
-                Ok(located) => located,
-                Err(error) => return (Err(status(error)), Written::Here),
+            let left = deadline.saturating_duration_since(Instant::now()).max(LOOK_TIMEOUT);
+            located = tokio::select! {
+                biased;
+                looked = self.leaders.refresh(context) => match looked {
+                    Ok(located) => located,
+                    Err(error) => return (Err(status(error)), Written::Here),
+                },
+                // The node may hear of the next leader while it looks, on another connection.
+                () = self.leaders.changed_within(context, &located, left) => {
+                    let heard = self.leaders.cached(context).unwrap_or(Located::Unknown);
+                    if heard == located {
+                        return (Err(unanswered.unwrap_or_else(|| no_leader(context))), Written::Here);
+                    }
+                    heard
+                }
             };
         }
     }
