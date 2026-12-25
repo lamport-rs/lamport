@@ -13,7 +13,7 @@ use lamport_frontend::proto::grpc::event::dcb::{
 };
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{GetAggregateEventsRequest, GetEventsRequest, GetLastTokenRequest};
-use lamport_frontend_native::proto::{AppendRequest, ReadReply, ReadRequest};
+use lamport_frontend_native::proto::{AppendRequest, FindRequest, Next, ReadReply, ReadRequest, find_request};
 use lamport_persistence::Store;
 use tokio_stream::StreamExt as _;
 use tonic::{Code, Streaming};
@@ -233,6 +233,37 @@ async fn follow(client: &mut Events, from: i64) -> Result<Streaming<ReadReply>, 
 /// The positions of the events of `reply`, and how far its reader has come.
 fn shown(reply: &ReadReply) -> (Vec<i64>, Option<i64>) {
     (reply.events.iter().map(|event| event.position).collect(), reply.next)
+}
+
+#[tokio::test]
+async fn the_newest_event_and_the_head_come_from_the_database() {
+    let mut fixture = with_replica().await;
+    fixture.context("orders").await;
+    let mut writer = client(&fixture, 0, "orders").await;
+    let append = AppendRequest {
+        events: vec![order_event("Placed", "1")],
+        ..AppendRequest::default()
+    };
+    // Stored by the only node, which leads the context from then on.
+    writer.append(append.clone()).await.unwrap();
+    let second = fixture.add_server().await;
+    let mut reader = client(&fixture, second, "orders").await;
+    fixture.pause_replica().await;
+    writer.append(append).await.unwrap();
+
+    // A condition starts there: from the replica, it would be broken again and again.
+    let newest = ReadRequest {
+        backward: true,
+        limit: 1,
+        ..ReadRequest::default()
+    };
+    let mut replies = reader.read(newest).await.unwrap().into_inner();
+    assert_eq!(shown(&next(&mut replies).await), (vec![1], Some(2)));
+    for of in [find_request::Of::Next(Next {}), find_request::Of::Time(i64::MAX)] {
+        let found = reader.find(FindRequest { of: Some(of) }).await.unwrap();
+        assert_eq!(found.into_inner().position, 2);
+    }
+    fixture.resume_replica().await;
 }
 
 #[tokio::test]

@@ -104,4 +104,4 @@ jobs:
           LAMPORT_TEST_ENGINE: turso
         run: >-
           cargo test -p lamport-tests --test event_handling --test dcb_end_to_end
-          --test dcb_snapshot_channel --test event_transformation --test native --test native_follow
+          --test dcb_snapshot_channel --test event_transformation --test native --test native_follow --test native_backward

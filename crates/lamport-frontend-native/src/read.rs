@@ -1,4 +1,5 @@
 //! Reading events: forward, from a position to the head as it is when the read begins.
+//! Reading backward is in [`crate::backward`], and following in [`crate::follow`].
 //!
 //! A read goes a page at a time, and the next page is read once the client has taken most of
 //! the one before, so what a node holds for a read does not grow with what the read returns.
@@ -17,6 +18,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tracing::Instrument as _;
 
+use crate::backward::read_backward;
 use crate::event::{check_names, criteria, shown_event};
 use crate::follow::follow;
 use crate::proto::{ReadReply, ReadRequest, StoredEvent};
@@ -57,6 +59,9 @@ pub(crate) async fn read(store: &Arc<EventStore>, context: String, request: Read
     };
     if request.follow {
         return follow(store, selection, request.from).await;
+    }
+    if request.backward {
+        return read_backward(store, selection, request.from, request.before, request.limit).await;
     }
     let bound = request.before.unwrap_or(i64::MAX);
     let mut progress = Progress::new(request.from, bound, request.limit);
@@ -106,14 +111,15 @@ fn check(request: &ReadRequest) -> Result<(), Status> {
             "a read that follows has no end, so neither `before` nor `limit`",
         ));
     }
-    let unserved = [
-        ("`backward`", request.backward),
-        ("`snapshot`", request.snapshot.is_some()),
-    ];
-    match unserved.iter().find(|(_, asked)| *asked) {
-        Some((field, _)) => Err(unbuilt(field)),
-        None => Ok(()),
+    if request.backward && (request.follow || request.snapshot.is_some()) {
+        return Err(Status::invalid_argument(
+            "a read goes backward, or on from a snapshot or past the head, not both",
+        ));
     }
+    if request.snapshot.is_some() {
+        return Err(unbuilt("`snapshot`"));
+    }
+    Ok(())
 }
 
 /// What a read returns, and from where.
@@ -172,7 +178,7 @@ impl Selection {
     /// Pages read after the first find no events in a context that was deleted meanwhile, and
     /// the read would end as if it had seen them all. A context made anew under the name is
     /// told only by its head.
-    async fn still_there(&self, store: &Store, end: i64) -> Result<(), Status> {
+    pub(crate) async fn still_there(&self, store: &Store, end: i64) -> Result<(), Status> {
         let head = store.next_position(&self.context).await.map_err(status)?;
         if head < end {
             return Err(status(Error::UnknownContext(self.context.clone())));

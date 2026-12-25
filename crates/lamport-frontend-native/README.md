@@ -12,10 +12,11 @@ A client of this protocol sees the events that clients of Axon Server's protocol
 | --- | --- |
 | `Events.Append` | With conditions that start at one position, and `write_id`, through any node |
 | `Events.Append` with `handled`, `messages`, or conditions with different `next` | Not yet: `UNIMPLEMENTED` |
-| `Events.Read` | Forward, by criteria, positions and limit, with or without tags |
+| `Events.Read` | Forward or `backward`, by criteria, positions and limit, with or without tags |
 | `Events.Read` with `follow` | Goes on past the head, with events as they are stored |
-| `Events.Read` with `backward` or `snapshot` | Not yet: `UNIMPLEMENTED` |
-| `Events.Find`, `Events.IsHandled` | Not yet: `UNIMPLEMENTED` |
+| `Events.Read` with `snapshot` | Not yet: `UNIMPLEMENTED` |
+| `Events.Find` | The head, or the position at a time |
+| `Events.IsHandled` | Not yet: `UNIMPLEMENTED` |
 
 ## Calling it
 
@@ -53,9 +54,28 @@ An append that is answered `UNAVAILABLE` or `INTERNAL`, or not at all, may have 
 
 An event needs a name and a version, because Axon Framework cannot read one without. The server fills in neither, and no time.
 
+## Newest first
+
+A read with `backward` returns the events with the highest positions first. `from` and `before` mean what they mean forward: the lowest position to return, and the one to stay below.
+
+- **`next`** with the first reply: the head as it was when the read began, or `before` if that is lower. A client that has found what it looks for can leave, and append under a condition that starts there
+- **The newest event that matches**: `limit` of 1
+- **A page at a time**: a `limit`, and then the position of the last event as `before`. Keep the `next` of the first page: a condition starts there
+- **Context deleted during a read**: ends with `NOT_FOUND`. Forget what was read
+- **Context made again between two pages**: a `next` below the `before` that was asked for. Forget what was read
+
+## Finding a position
+
+| `Find` with | Position |
+| --- | --- |
+| `next` | The head |
+| `time` | The last event that is not after the time; the head if no event is after it, 0 if every event is |
+
+To read what happened from a time on, ask for a time a little before it, and read from the position. Events before the position can have the same time, as those of one append often do, or a later one, because their writers' clocks differ. An event that was stored long after its time, or without one, can still be the one that is found, and then newer events lie before it. Only a read from 0 that compares the times misses none.
+
 ## Following
 
-A read with `follow` does not end at the head. It has no end, so `before` and `limit` are refused with it.
+A read with `follow` does not end at the head. It has no end, so `before`, `limit` and `backward` are refused with it.
 
 - **First reply** at once, also without an event
 - **`next`** with every reply, and a reply whenever it grew, also when nothing that was stored matched. Keep it, and follow from there after a break: no event is missed, and none comes twice

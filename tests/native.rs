@@ -15,7 +15,7 @@ use lamport_frontend::proto::grpc::meta_data_value::Data;
 use lamport_frontend::proto::grpc::{MetaDataValue, SerializedObject};
 use lamport_frontend_native::proto::value::Kind;
 use lamport_frontend_native::proto::{
-    Binary, Criterion, Event, FindRequest, Handled, ReadReply, ReadRequest, StoredEvent, Tag, Value,
+    Binary, Criterion, Event, Handled, ReadReply, ReadRequest, StoredEvent, Tag, Value,
 };
 use lamport_frontend_native::{CONTEXT_METADATA_KEY, DEFAULT_CONTEXT};
 use lamport_server::{Access, Limits};
@@ -514,13 +514,6 @@ async fn what_makes_no_sense_and_what_is_not_built_is_refused() {
         ),
         (
             ReadRequest {
-                backward: true,
-                ..all()
-            },
-            Code::Unimplemented,
-        ),
-        (
-            ReadRequest {
                 snapshot: Some(b"o-1".to_vec()),
                 ..all()
             },
@@ -530,8 +523,6 @@ async fn what_makes_no_sense_and_what_is_not_built_is_refused() {
         let refusal = events.read(request.clone()).await.expect_err("the read is refused");
         assert_eq!(refusal.code(), expected, "{request:?}: {refusal}");
     }
-    let refusal = events.find(FindRequest::default()).await.unwrap_err();
-    assert_eq!(refusal.code(), Code::Unimplemented);
     let refusal = events.is_handled(Handled::default()).await.unwrap_err();
     assert_eq!(refusal.code(), Code::Unimplemented);
 

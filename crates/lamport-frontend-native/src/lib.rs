@@ -11,7 +11,9 @@ pub mod proto;
 
 mod access;
 mod append;
+mod backward;
 mod event;
+mod find;
 mod follow;
 mod read;
 mod request;
@@ -101,8 +103,12 @@ impl Events for Service {
             .map(Response::new)
     }
 
-    async fn find(&self, _request: Request<FindRequest>) -> Result<Response<FindReply>, Status> {
-        Err(unbuilt("Find"))
+    async fn find(&self, request: Request<FindRequest>) -> Result<Response<FindReply>, Status> {
+        request::decoded(&request);
+        let context = access::context_of(&request)?;
+        find::find(self.store.store(), &context, request.get_ref())
+            .await
+            .map(Response::new)
     }
 
     async fn is_handled(&self, _request: Request<Handled>) -> Result<Response<IsHandledReply>, Status> {
