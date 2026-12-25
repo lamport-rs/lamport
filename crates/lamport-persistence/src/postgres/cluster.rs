@@ -2,18 +2,17 @@
 //! one of the channels below, sent in the transaction that made it and delivered to every
 //! node when it commits.
 
-use std::time::Duration;
-
 use async_trait::async_trait;
-use sqlx::postgres::{PgListener, PgPool, PgPoolOptions, PgRow};
-use sqlx::{Acquire, Row};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPool, PgPoolOptions, PgRow};
+use sqlx::{Acquire, Connection as _, Row};
 
 use crate::cluster::{
     ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_FORGOTTEN_SECONDS, NODE_TIMEOUT_SECONDS,
     NodeRecord,
 };
 use crate::engine::Cluster;
-use crate::postgres::{Postgres, alive, answered_within};
+use crate::postgres::connections::{ANSWER, Connections, QUIET, is_host_gone};
+use crate::postgres::{ALIVE_TIMEOUT, Postgres, alive, answered_within};
 use crate::{Change, Result};
 
 /// Notification channel for appends. The payload is the position the appends left the
@@ -45,31 +44,45 @@ pub(crate) const LEADER_CHANNEL: &str = "lamport_leaders";
 /// node's name.
 pub(crate) const HANDLERS_CHANNEL: &str = "lamport_handlers";
 
-/// How long the feed hears nothing before it asks whether the database is still there.
-const QUIET: Duration = Duration::from_secs(5);
-
-/// How long the database may take to answer that, and to take a subscription.
-const ANSWER: Duration = Duration::from_secs(5);
-
 /// The notifications of every channel, on a connection of their own.
 ///
 /// It only reads, so it would never learn that the database's host vanished. It asks for a
-/// sign of life when it heard nothing for [`QUIET`], and ends without one.
+/// sign of life when it heard nothing for [`QUIET`], and ends without one. It ends for the whole
+/// node then: whatever else waits for the same host is given up with it.
 #[derive(Debug)]
-struct Listener(PgListener);
+struct Listener {
+    notifications: PgListener,
+    /// The other connections to the same host.
+    host: [Connections; 2],
+}
+
+impl Listener {
+    /// Ends the feed for `error`.
+    fn interrupted(&self, error: &sqlx::Error) -> Heard {
+        if is_host_gone(error) {
+            give_up(&self.host);
+        }
+        Change::Interrupted.into()
+    }
+}
+
+/// Lets go of every connection to a host.
+fn give_up(host: &[Connections]) {
+    host.iter().for_each(Connections::give_up);
+}
 
 #[async_trait]
 impl ChangeFeed for Listener {
     async fn next(&mut self) -> Heard {
         loop {
-            let Ok(received) = tokio::time::timeout(QUIET, self.0.try_recv()).await else {
+            let Ok(received) = tokio::time::timeout(QUIET, self.notifications.try_recv()).await else {
                 // What arrives while it waits for the answer is kept, and received next.
-                let answered = match self.0.acquire().await {
+                let answered = match self.notifications.acquire().await {
                     Ok(connection) => alive(connection, ANSWER).await,
                     Err(error) => Err(error),
                 };
-                if answered.is_err() {
-                    return Change::Interrupted.into();
+                if let Err(error) = answered {
+                    return self.interrupted(&error);
                 }
                 continue;
             };
@@ -89,14 +102,16 @@ impl ChangeFeed for Listener {
                     };
                     return change.into();
                 }
-                Ok(None) | Err(_) => return Change::Interrupted.into(),
+                // The database closed the connection.
+                Ok(None) => return Change::Interrupted.into(),
+                Err(error) => return self.interrupted(&error),
             }
         }
     }
 }
 
 /// Subscribes to the notifications of every channel, on a connection of `pool`.
-async fn listen(pool: &PgPool) -> sqlx::Result<Listener> {
+async fn listen(pool: &PgPool) -> sqlx::Result<PgListener> {
     let mut listener = PgListener::connect_with(pool).await?;
     // A listener that connects again by itself can be stopped halfway, and then forgets
     // that it was interrupted.
@@ -113,7 +128,16 @@ async fn listen(pool: &PgPool) -> sqlx::Result<Listener> {
             HANDLERS_CHANNEL,
         ])
         .await?;
-    Ok(Listener(listener))
+    Ok(listener)
+}
+
+/// Whether the database at `options` answers a connection with a refusal, as one that starts or
+/// has no connection left does. A pool doesn't tell: it tries again until its time is up.
+async fn refuses_connections(options: &PgConnectOptions) -> bool {
+    match answered_within(ALIVE_TIMEOUT, PgConnection::connect_with(options)).await {
+        Ok(_connection) => false,
+        Err(error) => !is_host_gone(&error),
+    }
 }
 
 /// Reads the payload of a notification on [`APPENDED_CHANNEL`].
@@ -154,12 +178,23 @@ impl Cluster for Postgres {
     async fn changes(&self) -> Result<Box<dyn ChangeFeed>> {
         // On a pool of its own: a listener whose database went silent returns its connection only
         // when TCP gives it up, and would keep one of the main pool until then.
+        let options = self.pool.options();
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .idle_timeout(None)
             .max_lifetime(None)
-            .connect_lazy_with((*self.pool.connect_options()).clone());
-        Ok(Box::new(answered_within(ANSWER, listen(&pool)).await?))
+            .connect_lazy_with(options.clone());
+        let host = [self.pool.clone(), self.append_pool.clone()];
+        match answered_within(ANSWER, listen(&pool)).await {
+            Ok(notifications) => Ok(Box::new(Listener { notifications, host })),
+            Err(error) => {
+                // Nothing would tell of a host that vanished while there is no subscription.
+                if is_host_gone(&error) && !refuses_connections(&options).await {
+                    give_up(&host);
+                }
+                Err(error.into())
+            }
+        }
     }
 
     async fn register_node(&self, name: &str, host_name: &str, grpc_port: i32, http_port: i32) -> Result<()> {

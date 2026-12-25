@@ -215,7 +215,7 @@ impl Platform for Postgres {
             .bind(&instruction.stream_id)
             .bind(&instruction.body)
             .bind(instruction.awaited)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         }
         let mut streams: Vec<&str> = instructions

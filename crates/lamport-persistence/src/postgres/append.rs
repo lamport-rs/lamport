@@ -22,7 +22,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::Row as _;
-use sqlx::postgres::PgPool;
 use tokio::sync::Notify;
 
 use crate::Error;
@@ -30,13 +29,14 @@ use crate::append::{self, Batch, Decision, Durability, Failure, Locked, Write, W
 use crate::dcb::NewDcbEvent;
 use crate::known::Known;
 use crate::postgres::cluster::APPENDED_CHANNEL;
+use crate::postgres::connections::{Connections, Session};
 use crate::postgres::dcb::conditions_violated;
 use crate::postgres::{allow_transfer, lock_context_for};
 
 /// Writes appends to PostgreSQL, confirmed as `durability` says.
 #[derive(Debug)]
 pub(crate) struct Writer {
-    pool: PgPool,
+    pool: Connections,
     durability: Durability,
     /// Where each context's positions stand, as this node's last append to it left them, and
     /// what it knows of the events from there back.
@@ -46,7 +46,7 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn new(pool: PgPool, durability: Durability, known: Arc<Known>) -> Self {
+    pub(crate) fn new(pool: Connections, durability: Durability, known: Arc<Known>) -> Self {
         Self {
             announcer: Announcer::new(pool.clone()),
             pool,
@@ -342,7 +342,7 @@ fn single_tag_conditions<'w>(writes: &[&'w Write]) -> Option<Checks<'w>> {
 /// Reads the positions of the appends that were written before under the identifiers that
 /// `writes` carry. Costs nothing for appends without identifiers, which is most of them.
 async fn written_before(
-    tx: &mut sqlx::PgConnection,
+    tx: &mut Session,
     context: &str,
     writes: &[&Write],
 ) -> sqlx::Result<HashMap<String, append::Appended>> {
@@ -371,7 +371,7 @@ async fn written_before(
 /// Reads which of the commands that `writes` name have a record. Costs nothing for appends
 /// that name none.
 async fn recorded_commands(
-    connection: &mut sqlx::PgConnection,
+    connection: &mut Session,
     context: &str,
     writes: &[&Write],
 ) -> sqlx::Result<HashSet<String>> {
@@ -414,7 +414,7 @@ async fn recorded_commands(
 /// at a moment the table may still be empty; a join planned then reads every tag of the
 /// context once the context has many.
 async fn store(
-    connection: &mut sqlx::PgConnection,
+    connection: &mut Session,
     context: &str,
     decision: &Decision<'_>,
     head: Locked,
@@ -515,7 +515,7 @@ type Due = BTreeMap<String, Option<i64>>;
 /// Announces the contexts that were appended to, after the appends are committed.
 #[derive(Debug)]
 struct Announcer {
-    pool: PgPool,
+    pool: Connections,
     due: Arc<Mutex<Due>>,
     /// Woken when a context is due.
     wake: Arc<Notify>,
@@ -528,7 +528,7 @@ struct Announcer {
 const ANNOUNCE_PAUSE: RangeInclusive<Duration> = Duration::from_millis(100)..=Duration::from_secs(1);
 
 impl Announcer {
-    fn new(pool: PgPool) -> Self {
+    fn new(pool: Connections) -> Self {
         Self {
             pool,
             due: Arc::default(),
@@ -572,7 +572,7 @@ fn owe(due: &mut Due, context: String, head: Option<i64>) {
 ///
 /// What could not be announced stays due until it is: the streams of the other nodes would
 /// not hear of the appends before the next one to the same context, which may never come.
-async fn announce_due(pool: PgPool, due: Arc<Mutex<Due>>, wake: Arc<Notify>) {
+async fn announce_due(pool: Connections, due: Arc<Mutex<Due>>, wake: Arc<Notify>) {
     let mut failures: u64 = 0;
     let mut pause = *ANNOUNCE_PAUSE.start();
     loop {

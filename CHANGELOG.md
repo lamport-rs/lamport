@@ -53,6 +53,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   seconds (`LAMPORT_LEADER_WAIT_MS`), and are refused then, also if the database does not answer
 - Appends answered together when the database cannot be reached, after 30 seconds at most, instead of one
   after another. An append whose caller left while it waited is not stored
+- A database host that vanishes in the middle of a statement noticed within some 10 seconds, on the database
+  and on a replica: what waits for its answer ends with an error, and the node goes on with the next host
 - Events a node holds in memory given up once the database went back, after a failover that lost its last
   commits or a restore, and other events were stored in their place
 - Commands and queries across nodes: handlers reached whichever node they are connected to

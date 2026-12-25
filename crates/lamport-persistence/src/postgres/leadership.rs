@@ -123,7 +123,7 @@ impl Leadership for Postgres {
     async fn leader_session(&self, node: &str, timeout: Duration) -> Result<Box<dyn LeaderLocks>> {
         let options = match &self.session {
             Some(options) => options.0.clone(),
-            None => (*self.pool.connect_options()).clone(),
+            None => self.pool.options(),
         };
         let mut connection = without_idle_transactions(options)
             .application_name(&format!("{LEADER_SESSION_PREFIX}{node}"))

@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use lamport_tests as common;
 
-use common::{EVENTUALLY, Fixture, Proxy};
+use common::{EVENTUALLY, Fixture, Proxy, native};
 use lamport_eventstore::{EventStore, Node};
-use lamport_persistence::{Change, Database, Store};
+use lamport_frontend_native::proto::AppendRequest;
+use lamport_persistence::{Change, Database, NewDcbEvent, Store};
 use lamport_server::Access;
+use sqlx::Connection as _;
 
 /// Longer than a node lets pass between two refreshes of its registration, three times over.
 const THREE_HEARTBEATS: Duration = Duration::from_secs(6);
@@ -19,8 +21,59 @@ const THREE_HEARTBEATS: Duration = Duration::from_secs(6);
 /// The event store of a node that reaches its database through a relay.
 struct Behind {
     events: Arc<EventStore>,
+    store: Store,
     relay: Proxy,
-    _fixture: Fixture,
+    fixture: Fixture,
+}
+
+/// Longer than a node takes to notice that its database went silent: 10 seconds.
+const NOTICED: Duration = Duration::from_secs(15);
+
+/// A transaction that keeps everybody else from some tables.
+struct Lock(sqlx::PgConnection);
+
+impl Lock {
+    async fn on(fixture: &Fixture, tables: &str) -> Self {
+        let mut holder = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+        let lock = format!("BEGIN; LOCK TABLE {tables} IN ACCESS EXCLUSIVE MODE");
+        sqlx::raw_sql(&lock).execute(&mut holder).await.unwrap();
+        Self(holder)
+    }
+
+    /// Returns once `statements` wait for the tables.
+    async fn holds_up(&mut self, statements: i64) {
+        tokio::time::timeout(EVENTUALLY, async {
+            let waiting = "SELECT count(*) FROM pg_locks WHERE NOT granted";
+            while sqlx::query_scalar::<_, i64>(waiting)
+                .fetch_one(&mut self.0)
+                .await
+                .unwrap()
+                < statements
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the statements wait");
+    }
+
+    async fn release(mut self) {
+        sqlx::raw_sql("ROLLBACK").execute(&mut self.0).await.unwrap();
+    }
+}
+
+/// Appends an event to `orders` under the identifier `receipt`.
+async fn append(store: &Store, receipt: &str) -> Result<(), lamport_persistence::Error> {
+    let event = NewDcbEvent {
+        timestamp: 1_000,
+        name: "OrderPlaced".to_owned(),
+        tags: Vec::new(),
+        body: Vec::new(),
+    };
+    store
+        .append_dcb_events("orders", None, Some(receipt), None, vec![event])
+        .await
+        .map(|_appended| ())
 }
 
 /// Starts a relay to the fixture's database, and returns the URL of the database behind it.
@@ -38,7 +91,8 @@ impl Behind {
     async fn start() -> Self {
         let fixture = Fixture::without_servers("node", Access::open()).await;
         let (relay, relayed) = relay_to(&fixture).await;
-        let events = Arc::new(EventStore::new(Store::connect(&relayed).await.unwrap()));
+        let store = Store::connect(&relayed).await.unwrap();
+        let events = Arc::new(EventStore::new(store.clone()));
         let running = Arc::clone(&events);
         tokio::spawn(async move {
             let node = Node {
@@ -51,8 +105,9 @@ impl Behind {
         });
         let behind = Self {
             events,
+            store,
             relay,
-            _fixture: fixture,
+            fixture,
         };
         behind.listens().await;
         behind
@@ -173,4 +228,204 @@ async fn an_idle_connection_that_went_silent_holds_nothing_up() {
         .await
         .expect("another connection is made")
         .unwrap();
+}
+
+/// Has `lose` take the database's host from a node while an append and every connection the node
+/// may have wait for an answer, and another host take over. The node must be itself again.
+async fn goes_on_with_the_next(lose: impl FnOnce(&Proxy)) {
+    let node = Behind::start().await;
+    node.store.create_context("orders").await.unwrap();
+    let mut lock = Lock::on(&node.fixture, "append_receipts, persistent_streams").await;
+    let appending = node.store.clone();
+    let appending = tokio::spawn(async move { append(&appending, "first").await });
+    let connections = Database::DEFAULT_CONNECTIONS;
+    let waiting: Vec<_> = (0..connections)
+        .map(|_| {
+            let reading = node.store.clone();
+            tokio::spawn(async move { reading.streams("orders").await })
+        })
+        .collect();
+    lock.holds_up(1 + i64::from(connections)).await;
+
+    // The answers come when nobody is there any more to pass them on.
+    lose(&node.relay);
+    lock.release().await;
+
+    tokio::time::timeout(NOTICED, async {
+        for waits in waiting {
+            waits.await.unwrap().expect_err("the answer was lost");
+        }
+    })
+    .await
+    .expect("nothing waits for a host that is gone");
+    // It was not sent to commit, so the node writes it again itself, once the database freed the
+    // context: when the transaction before stood still for 5 seconds.
+    tokio::time::timeout(EVENTUALLY, appending)
+        .await
+        .expect("the append does not wait for a host that is gone")
+        .unwrap()
+        .expect("it is stored through the next one");
+    tokio::time::timeout(Duration::from_secs(5), node.store.contexts())
+        .await
+        .expect("connections are free")
+        .unwrap();
+    append(&node.store, "second").await.unwrap();
+    assert_eq!(node.store.next_position("orders").await.unwrap(), 2);
+    node.listens().await;
+}
+
+#[tokio::test]
+async fn a_node_whose_database_went_silent_goes_on_with_the_next() {
+    goes_on_with_the_next(Proxy::strand).await;
+}
+
+/// A host that is back within seconds knows nothing of the connections. It says so to the one
+/// that is used, and not to those on which the node waits for an answer.
+#[tokio::test]
+async fn a_node_whose_database_came_back_at_once_does_not_wait_for_an_old_answer() {
+    goes_on_with_the_next(Proxy::forget).await;
+}
+
+/// The host may vanish while the node has no subscription that could go silent.
+#[tokio::test]
+async fn a_statement_ends_when_the_node_cannot_subscribe() {
+    let fixture = Fixture::without_servers("node", Access::open()).await;
+    let (relay, relayed) = relay_to(&fixture).await;
+    let store = Store::connect(&relayed).await.unwrap();
+    let mut lock = Lock::on(&fixture, "persistent_streams").await;
+    let reading = store.clone();
+    let waiting = tokio::spawn(async move { reading.streams("orders").await });
+    lock.holds_up(1).await;
+
+    relay.stall();
+    store.changes().await.map(|_feed| ()).unwrap_err();
+    tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("the statement is given up with the subscription")
+        .unwrap()
+        .unwrap_err();
+}
+
+/// The database closes a connection by itself only where it still runs.
+#[tokio::test]
+async fn a_subscription_that_was_closed_ends_no_statement() {
+    let fixture = Fixture::without_servers("node", Access::open()).await;
+    let store = Store::connect(fixture.database_url()).await.unwrap();
+    let mut changes = store.changes().await.unwrap();
+    let mut lock = Lock::on(&fixture, "persistent_streams").await;
+    let reading = store.clone();
+    let waiting = tokio::spawn(async move { reading.streams("orders").await });
+    lock.holds_up(1).await;
+
+    let closed =
+        fixture.in_database("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'");
+    assert_eq!(closed.await, "t");
+    let heard = tokio::time::timeout(EVENTUALLY, changes.next()).await.unwrap();
+    assert_eq!(heard, Change::Interrupted);
+    store.changes().await.unwrap();
+    lock.release().await;
+    let streams = waiting.await.unwrap().expect("the statement is answered");
+    assert_eq!(streams.len(), 0);
+}
+
+/// A database that starts, or has no connection left, is still the one that was asked.
+#[tokio::test]
+async fn a_database_that_takes_no_connection_ends_no_statement() {
+    let fixture = Fixture::without_servers("node", Access::open()).await;
+    let (relay, relayed) = relay_to(&fixture).await;
+    let store = Store::connect(&relayed).await.unwrap();
+    let mut lock = Lock::on(&fixture, "contexts").await;
+    let reading = store.clone();
+    let waiting = tokio::spawn(async move { reading.contexts().await });
+    lock.holds_up(1).await;
+
+    relay.refuse();
+    store.changes().await.map(|_feed| ()).unwrap_err();
+    lock.release().await;
+    let contexts = waiting.await.unwrap().expect("the statement is answered");
+    assert_eq!(contexts.len(), 0);
+}
+
+/// The replica has a host of its own, on which nobody listens.
+#[tokio::test]
+async fn a_node_whose_replica_went_silent_goes_on_with_the_next() {
+    let fixture = Fixture::without_servers("node", Access::open()).await;
+    // The database itself, by another way.
+    let (relay, relayed) = relay_to(&fixture).await;
+    let store = Store::open(&Database::Postgres {
+        url: fixture.database_url().to_owned(),
+        replica_url: Some(relayed),
+        session_url: None,
+        connections: Some(2),
+        event_cache: None,
+    })
+    .await
+    .unwrap();
+    store.create_context("orders").await.unwrap();
+    let mut lock = Lock::on(&fixture, "contexts").await;
+    let waiting = [(); 2].map(|()| {
+        let replica = store.reader();
+        tokio::spawn(async move { replica.next_position("orders").await })
+    });
+    lock.holds_up(2).await;
+
+    relay.strand();
+    lock.release().await;
+    tokio::time::timeout(NOTICED, async {
+        for waits in waiting {
+            waits.await.unwrap().expect_err("the answer was lost");
+        }
+    })
+    .await
+    .expect("nothing waits for a replica that is gone");
+    let replica = store.reader();
+    let position = tokio::time::timeout(Duration::from_secs(5), replica.next_position("orders"));
+    assert_eq!(position.await.expect("the next replica answers").unwrap(), 0);
+}
+
+/// What a client sees of it, from a node that leads.
+#[tokio::test]
+async fn a_client_is_answered_when_the_database_of_its_node_vanishes() {
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    let (relay, relayed) = relay_to(&fixture).await;
+    fixture.reach_database_at(relayed);
+    fixture.add_server().await;
+    fixture.context("orders").await;
+    let mut client = native::client(&fixture, 0, "orders").await;
+    let request = |order: &str| AppendRequest {
+        write_id: order.to_owned(),
+        events: vec![native::order_event("OrderPlaced", order)],
+        ..AppendRequest::default()
+    };
+    client.append(request("1")).await.unwrap();
+
+    let mut lock = Lock::on(&fixture, "append_receipts").await;
+    let mut waiting = client.clone();
+    let second = request("2");
+    let waiting = tokio::spawn(async move { waiting.append(second).await });
+    lock.holds_up(1).await;
+    relay.strand();
+    lock.release().await;
+    let answered = tokio::time::timeout(NOTICED + EVENTUALLY, waiting)
+        .await
+        .expect("the client is answered")
+        .unwrap();
+    // Made again on the next host by the node, or for the client to send again.
+    if answered.is_err() {
+        tokio::time::timeout(NOTICED, async {
+            while client.append(request("2")).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the node leads again");
+    }
+    client.append(request("3")).await.unwrap();
+    assert_eq!(
+        fixture
+            .in_database("SELECT next_token FROM contexts WHERE name = 'orders'")
+            .await,
+        "3",
+        "each append is stored once"
+    );
 }

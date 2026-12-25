@@ -132,6 +132,8 @@ pub struct Fixture {
     /// Where the servers started from now on open their leader sessions, if not at the
     /// database.
     session_url: Option<String>,
+    /// Where the servers started from now on reach the database, if not at its own URL.
+    relayed_url: Option<String>,
     /// The servers in the order they were started; `None` once stopped or crashed.
     servers: Vec<Option<Running>>,
     /// The gRPC, HTTP, and metrics addresses of every server that was started.
@@ -205,6 +207,7 @@ impl Fixture {
             limits: Limits::default(),
             replica: None,
             session_url: None,
+            relayed_url: None,
             servers: Vec::new(),
             addresses: Vec::new(),
             postgres,
@@ -241,6 +244,12 @@ impl Fixture {
     /// Has the servers started from now on refuse a client that sends more than `limits` allow.
     pub fn limit_clients(&mut self, limits: Limits) {
         self.limits = limits;
+    }
+
+    /// Has the servers started from now on reach the database at `url`, where a test has put
+    /// something between them.
+    pub fn reach_database_at(&mut self, url: String) {
+        self.relayed_url = Some(url);
     }
 
     /// Has the servers started from now on open their leader sessions at `url`, where a test
@@ -360,7 +369,7 @@ impl Fixture {
         let node_name = self.node(named_after);
         let database = if let Some(url) = &self.database_url {
             Database::Postgres {
-                url: url.clone(),
+                url: self.relayed_url.as_ref().unwrap_or(url).clone(),
                 replica_url: self.replica.as_ref().map(|replica| replica.url.clone()),
                 session_url: self.session_url.clone(),
                 connections: None,
@@ -1067,6 +1076,8 @@ enum Relay {
     Stalled,
     /// Does that to the connections there are, and passes on those made from now on.
     Stranded,
+    /// Does that too, but ends with a reset the connection a node hears of changes on.
+    Forgotten,
     /// Closes the connections and those made from now on.
     Cut,
 }
@@ -1093,16 +1104,23 @@ async fn relay_connection(
     let (mut from_server, mut to_server) = server.into_split();
     let (mut sent, mut answered) = (vec![0_u8; 16 * 1024], vec![0_u8; 16 * 1024]);
     let since = *relay.borrow();
+    let mut listens = false;
     loop {
         let now = match *relay.borrow_and_update() {
-            Relay::Stranded if since == Relay::Stranded => Relay::Open,
+            now @ (Relay::Stranded | Relay::Forgotten) if since == now => Relay::Open,
             now => now,
         };
         match now {
             Relay::Cut => return,
+            Relay::Forgotten if listens => {
+                // Dropped apart, the halves would end the connection in order first.
+                let client = from_client.reunite(to_client).expect("they are of one connection");
+                let _closed_already = client.set_zero_linger();
+                return;
+            }
             // Both ends stay open and unread until the relay changes; what was on its way
             // is lost, so the connection ends then.
-            Relay::Stalled | Relay::Stranded => {
+            Relay::Stalled | Relay::Stranded | Relay::Forgotten => {
                 let _changed_or_dropped = relay.changed().await;
                 return;
             }
@@ -1110,6 +1128,7 @@ async fn relay_connection(
                 tokio::select! {
                     read = from_client.read(&mut sent) => match read {
                         Ok(length) if length > 0 => {
+                            listens |= sent[..length].windows(6).any(|word| word == b"LISTEN");
                             if to_server.write_all(&sent[..length]).await.is_err() {
                                 return;
                             }
@@ -1215,6 +1234,18 @@ impl Proxy {
     /// now on, as when another server takes over the address of one that vanished.
     pub fn strand(&self) {
         self.relay.send_replace(Relay::Stranded);
+    }
+
+    /// Does what [`Proxy::strand`] does, but ends the connection a node hears of changes on
+    /// with a reset: the first to be used again after a host came back that knows none of them.
+    pub fn forget(&self) {
+        self.relay.send_replace(Relay::Forgotten);
+    }
+
+    /// Refuses the connections made from now on, for good, as a host does on which no database
+    /// runs. Those there are stay.
+    pub fn refuse(&self) {
+        self.task.abort();
     }
 
     /// Accepts connections again. The connections that were stalled are closed.

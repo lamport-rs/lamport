@@ -16,7 +16,8 @@ async-trait = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros", "tls-rustls-ring-native-roots"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-stream = { workspace = true }
 tracing = { workspace = true }
 turso = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }

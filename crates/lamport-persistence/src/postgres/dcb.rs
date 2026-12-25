@@ -2,11 +2,12 @@
 //! criteria, and the fenced writes of tags and snapshots.
 
 use async_trait::async_trait;
-use sqlx::{PgConnection, Postgres as Pg, QueryBuilder, Row};
+use sqlx::{Postgres as Pg, QueryBuilder, Row};
 
 use crate::append::{Appended, Write};
 use crate::dcb::{Range, selects_everything};
 use crate::engine::{Contexts as _, Events, Snapshots};
+use crate::postgres::connections::Session;
 use crate::postgres::{FENCED, Postgres, PushContext as _, check_term, stored, stored_with_tags, tags_of};
 use crate::{Criterion, Result, Stored, Tag};
 
@@ -134,7 +135,7 @@ fn push_violated<'a>(query: &mut QueryBuilder<'a, Pg>, context: ContextRef<'a>, 
 /// One statement for all of them, because they are checked while the context is locked:
 /// a round trip each would keep the appends that wait for the lock waiting longer.
 pub(crate) async fn conditions_violated(
-    tx: &mut PgConnection,
+    tx: &mut Session,
     context: &str,
     conditions: &[(i64, &[Criterion])],
 ) -> sqlx::Result<Vec<bool>> {

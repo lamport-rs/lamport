@@ -2,10 +2,11 @@
 //! divided, and its connections are told of changes by notification.
 
 use async_trait::async_trait;
-use sqlx::{PgConnection, Row};
+use sqlx::Row;
 
 use crate::engine::Streams;
 use crate::postgres::cluster::STREAM_CHANNEL;
+use crate::postgres::connections::Session;
 use crate::postgres::{Postgres, lock_context, notify};
 use crate::streams::{
     Assignment, CLOSE_TIMEOUT_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus, StreamDefinition, give_up,
@@ -14,7 +15,7 @@ use crate::streams::{
 use crate::{Error, Result};
 
 /// Locks a stream for the rest of the transaction and returns its segment count.
-async fn lock_stream(tx: &mut PgConnection, context: &str, stream_id: &str) -> Result<Option<i32>> {
+async fn lock_stream(tx: &mut Session, context: &str, stream_id: &str) -> Result<Option<i32>> {
     Ok(
         sqlx::query_scalar("SELECT segments FROM persistent_streams WHERE context = $1 AND stream_id = $2 FOR UPDATE")
             .bind(context)
@@ -26,7 +27,7 @@ async fn lock_stream(tx: &mut PgConnection, context: &str, stream_id: &str) -> R
 
 /// Replaces the segments of a stream with `segments` unowned ones like `like`.
 async fn recreate_segments(
-    tx: &mut PgConnection,
+    tx: &mut Session,
     context: &str,
     stream_id: &str,
     segments: i32,
@@ -55,7 +56,7 @@ async fn recreate_segments(
 /// Has `connection` hold its `share` of a stream's segments: it gives up what it has more, and
 /// takes what is free if it has less. Returns whether it left any for the others at once.
 async fn take_share(
-    tx: &mut PgConnection,
+    tx: &mut Session,
     context: &str,
     stream_id: &str,
     connection: &str,
@@ -114,7 +115,7 @@ impl Streams for Postgres {
         )
         .bind(context)
         .bind(&definition.stream_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut tx)
         .await?;
         if let Some(row) = existing {
             let (policy, parameters): (String, Vec<String>) = (row.try_get(0)?, row.try_get(1)?);
@@ -136,7 +137,7 @@ impl Streams for Postgres {
         .bind(&definition.policy)
         .bind(&definition.policy_parameters)
         .bind(&definition.filter)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
         let like = Claimed::first(position);
         recreate_segments(&mut tx, context, &definition.stream_id, definition.segments, like).await?;
@@ -191,7 +192,7 @@ impl Streams for Postgres {
         sqlx::query("DELETE FROM persistent_streams WHERE context = $1 AND stream_id = $2")
             .bind(context)
             .bind(stream_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         notify(&mut tx, STREAM_CHANNEL, &stream_key(context, stream_id)).await?;
         tx.commit().await?;
@@ -214,7 +215,7 @@ impl Streams for Postgres {
                 .bind(context)
                 .bind(stream_id)
                 .bind(name)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?;
         }
         if let Some(segments) = segments.filter(|segments| *segments != current) {
@@ -226,13 +227,13 @@ impl Streams for Postgres {
             )
             .bind(context)
             .bind(stream_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut tx)
             .await?;
             sqlx::query("UPDATE persistent_streams SET segments = $3 WHERE context = $1 AND stream_id = $2")
                 .bind(context)
                 .bind(stream_id)
                 .bind(segments)
-                .execute(&mut *tx)
+                .execute(&mut tx)
                 .await?;
             let like = Claimed {
                 position,
@@ -259,7 +260,7 @@ impl Streams for Postgres {
         .bind(context)
         .bind(stream_id)
         .bind(position)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
         notify(&mut tx, STREAM_CHANNEL, &stream_key(context, stream_id)).await?;
         tx.commit().await?;
@@ -275,7 +276,7 @@ impl Streams for Postgres {
         .bind(context)
         .bind(stream_id)
         .bind(client_id)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
         notify(&mut tx, STREAM_CHANNEL, &stream_key(context, stream_id)).await?;
         tx.commit().await?;
@@ -286,7 +287,7 @@ impl Streams for Postgres {
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM persistent_stream_connections WHERE id = $1")
             .bind(connection)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         notify(&mut tx, STREAM_CHANNEL, &stream_key(context, stream_id)).await?;
         tx.commit().await?;
@@ -314,7 +315,7 @@ impl Streams for Postgres {
         };
         let refreshed = sqlx::query("UPDATE persistent_stream_connections SET seen_at = now() WHERE id = $1")
             .bind(connection)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         if refreshed.rows_affected() == 0 {
             return Ok(None);
@@ -326,7 +327,7 @@ impl Streams for Postgres {
         .bind(context)
         .bind(stream_id)
         .bind(CONNECTION_TIMEOUT_SECONDS)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
         // The client that never said it was done may still do so, which must not count for the
         // segment as it is from here on.
@@ -338,7 +339,7 @@ impl Streams for Postgres {
         .bind(context)
         .bind(stream_id)
         .bind(CLOSE_TIMEOUT_SECONDS)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
         let mut freed = overdue.rows_affected() > 0;
 
@@ -347,7 +348,7 @@ impl Streams for Postgres {
         )
         .bind(context)
         .bind(stream_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut tx)
         .await?;
         let share = share(segments, &connections, connection);
 
@@ -360,7 +361,7 @@ impl Streams for Postgres {
         .bind(context)
         .bind(stream_id)
         .bind(connection)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut tx)
         .await?;
         if freed {
             notify(&mut tx, STREAM_CHANNEL, &stream_key(context, stream_id)).await?;
@@ -399,7 +400,7 @@ impl Streams for Postgres {
         .bind(stream_id)
         .bind(segment)
         .bind(connection)
-        .execute(&mut *tx)
+        .execute(&mut tx)
         .await?;
         if released.rows_affected() > 0 {
             notify(&mut tx, STREAM_CHANNEL, &stream_key(context, stream_id)).await?;
