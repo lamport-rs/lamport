@@ -418,8 +418,9 @@ impl Line {
                 return None;
             }
         };
-        let client = QueryHandlersClient::new(connection.channel.clone()).max_decoding_message_size(MAX_BETWEEN_NODES);
-        match connection.answered(make(client)).await {
+
+        let call = |channel| make(QueryHandlersClient::new(channel).max_decoding_message_size(MAX_BETWEEN_NODES));
+        match connection.call(call).await {
             Ok(replies) => Some(replies.into_inner()),
             Err(error) => {
                 self.broken(endpoint, &error);

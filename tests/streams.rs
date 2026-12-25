@@ -653,6 +653,82 @@ async fn a_stream_hears_of_a_reset_while_it_scans_for_what_its_filter_matches() 
     assert_eq!(scanning.events(1).await[0].1, PASSED_OVER);
 }
 
+/// One segment that is far behind does not keep the events of the others back.
+#[tokio::test]
+async fn the_segments_of_a_connection_take_turns() {
+    let mut fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel.clone());
+    let mut client = PersistentStreamServiceClient::new(channel);
+
+    // Which of the two segments an aggregate is in is seen with a stream of its own.
+    let aggregates: Vec<String> = (0..8).map(|number| format!("order-{number}")).collect();
+    for aggregate in &aggregates {
+        let first = domain_event("first", aggregate, 0);
+        store.append_event(tokio_stream::iter(vec![first])).await.unwrap();
+    }
+    let mut seen = Connection::open(&mut client, "seen", "worker", Some(properties(2, PER_AGGREGATE, 0))).await;
+    seen.opened(2, 100).await;
+    let segments: Vec<(i32, i64)> = seen
+        .events(8)
+        .await
+        .iter()
+        .map(|(segment, token, ..)| (*segment, *token))
+        .collect();
+    let in_segment = |wanted: i32| {
+        let (_, token) = segments
+            .iter()
+            .find(|(segment, _)| *segment == wanted)
+            .expect("both segments have an event");
+        aggregates[usize::try_from(*token).unwrap()].clone()
+    };
+    let (near, far) = (in_segment(1), in_segment(0));
+
+    // After these the segment 1 has its event at once, and the segment 0 after many batches.
+    let start = i64::try_from(aggregates.len()).unwrap();
+    store
+        .append_event(tokio_stream::iter(vec![domain_event("near", &near, start)]))
+        .await
+        .unwrap();
+    let passed_over = (0..PASSED_OVER).map(|number| event(&number.to_string(), 0));
+    store
+        .append_event(tokio_stream::iter(passed_over.collect::<Vec<_>>()))
+        .await
+        .unwrap();
+    store
+        .append_event(tokio_stream::iter(vec![domain_event(
+            "far",
+            &far,
+            start + 1 + PASSED_OVER,
+        )]))
+        .await
+        .unwrap();
+
+    let wanted = InitializationProperties {
+        filter: format!(r#"aggregateIdentifier = "{near}" or aggregateIdentifier = "{far}""#),
+        ..properties(2, PER_AGGREGATE, start)
+    };
+    // A server that has none of the events in memory, whose scan for the segment 0 is held
+    // until it has the permits for the other.
+    let server = fixture.add_server().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let mut locked = Locked::events(&fixture).await;
+    let mut connection = Connection::open(&mut client, "turns", "worker", Some(wanted)).await;
+    connection.opened(2, 0).await;
+    let permits = |segment| Action::Requests(Requests { segment, requests: 100 });
+    connection.send(permits(0)).await;
+    locked.until_waited_for().await;
+    connection.send(permits(1)).await;
+    tokio::time::sleep(QUIET).await;
+    locked.release().await;
+
+    let delivered = connection.events(2).await;
+    assert_eq!(
+        delivered.iter().map(|(segment, ..)| *segment).collect::<Vec<_>>(),
+        [1, 0]
+    );
+}
+
 #[tokio::test]
 async fn a_stream_takes_in_what_its_client_confirmed_while_it_scans() {
     let (fixture, server) = one_event_far_from_the_start().await;

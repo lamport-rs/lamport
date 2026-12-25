@@ -165,7 +165,7 @@ impl AsyncWrite for Watched {
 #[derive(Debug, Clone)]
 pub(crate) struct Connection {
     /// Makes calls on the connection. It does not connect again once that has ended.
-    pub(crate) channel: Channel,
+    channel: Channel,
     /// Closed once the connection has ended.
     open: watch::Receiver<()>,
 }
@@ -175,13 +175,17 @@ impl Connection {
         self.open.has_changed().is_err()
     }
 
-    /// Waits for the answer to `call`, which was made on this connection, or for the end of
-    /// the connection.
+    /// Makes a call on this connection, and waits for its answer or for the end of the
+    /// connection.
     ///
     /// The transport loses a call that is made in the moment its connection ends: nobody
     /// answers it or fails it, so without this it would wait for ever. It may have been
     /// received, as far as this node can tell.
-    pub(crate) async fn answered<T>(&self, call: impl Future<Output = Result<T, Status>>) -> Result<T, Status> {
+    pub(crate) async fn call<T, C>(&self, make: impl FnOnce(Channel) -> C) -> Result<T, Status>
+    where
+        C: Future<Output = Result<T, Status>>,
+    {
+        let call = make(self.channel.clone());
         let mut open = self.open.clone();
         let lost = async {
             while open.changed().await.is_ok() {}
@@ -394,10 +398,10 @@ impl Routing {
             }
         };
         let id = id.get_or_insert_with(|| Uuid::new_v4().to_string());
-        let call = remote(connection.channel.clone(), self.outbound(inbound, id));
+        let metadata = self.outbound(inbound, id);
         let answer = tokio::select! {
             biased;
-            answer = connection.answered(call) => answer,
+            answer = connection.call(|channel| remote(channel, metadata)) => answer,
             () = &mut succeeded => {
                 return Sent::Broken(Status::unavailable("another node leads the context before the call was answered"));
             }
@@ -556,7 +560,7 @@ mod tests {
     use tonic::transport::ClientTlsConfig;
     use tonic::{Code, Status};
 
-    use super::{NOT_LEADER_KEY, Nodes, dial, in_transit, named, never_sent, not_leader, relayed};
+    use super::{NOT_LEADER_KEY, Nodes, caused_by, dial, in_transit, named, never_sent, not_leader, relayed};
 
     #[test]
     fn a_write_is_named_by_what_its_caller_sent_or_not_at_all() {
@@ -618,6 +622,25 @@ mod tests {
         connected.expect("the node is given up").unwrap_err();
     }
 
+    /// A leader that had its time to answer is not sent the write once more, which would let
+    /// its client wait as long again.
+    #[tokio::test]
+    async fn a_call_that_took_too_long_is_told_from_one_that_broke() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+        let nodes = Nodes::new(None, Some(Duration::from_millis(100)));
+        let connection = nodes.connection(&endpoint).await.unwrap();
+        let call = async |channel| {
+            EventStoreClient::new(channel)
+                .get_last_token(GetLastTokenRequest {})
+                .await
+        };
+        let failure = connection.call(call).await.unwrap_err();
+        assert!(caused_by::<tonic::TimeoutExpired>(&failure), "{failure:?}");
+        assert!(in_transit(&failure) && !never_sent(&failure), "{failure:?}");
+    }
+
     /// The handshake comes before the call, so a write whose connection fails in it was not made.
     #[tokio::test]
     async fn a_call_whose_connection_fails_in_the_handshake_was_never_sent() {
@@ -658,7 +681,7 @@ mod tests {
         let nodes = Nodes::new(None, None);
         let connection = nodes.connection(&endpoint).await.unwrap();
 
-        let call = connection.answered(std::future::pending::<Result<(), Status>>());
+        let call = connection.call(|_| std::future::pending::<Result<(), Status>>());
         let answer = tokio::time::timeout(Duration::from_secs(3), call).await;
         let failure = answer.expect("the call ends").unwrap_err();
         assert!(in_transit(&failure) && !never_sent(&failure), "{failure:?}");
@@ -693,8 +716,11 @@ mod tests {
                         let Ok(connection) = nodes.connection(&endpoint).await else {
                             continue;
                         };
-                        let mut client = EventStoreClient::new(connection.channel.clone());
-                        let call = connection.answered(client.get_last_token(GetLastTokenRequest {}));
+                        let call = connection.call(async |channel| {
+                            EventStoreClient::new(channel)
+                                .get_last_token(GetLastTokenRequest {})
+                                .await
+                        });
                         calls += 1;
                         lost += i32::from(tokio::time::timeout(Duration::from_secs(5), call).await.is_err());
                     }
