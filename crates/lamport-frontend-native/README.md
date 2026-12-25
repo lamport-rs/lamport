@@ -18,7 +18,7 @@ A client of this protocol sees the events that clients of Axon Server's protocol
 | `Events.Find` | The head, or the position at a time |
 | `Events.IsHandled` | Not yet: `UNIMPLEMENTED` |
 | `Subscriptions.Create`, `Change`, `Reset`, `Delete`, `List` | Subscriptions, whose place the server keeps |
-| Consuming a subscription | Not yet |
+| `Subscriptions.Consume` | The events of a subscription, shared between its consumers on any node |
 
 ## Calling it
 
@@ -87,7 +87,7 @@ A read with `follow` does not end at the head. It has no end, so `before`, `limi
 
 ## Subscriptions
 
-A subscription is a read of events whose place the server keeps. Its events are divided over segments, so that several instances of an application can share the work. Consuming one is not built yet; what is here makes it and looks after it.
+A subscription is a read of events whose place the server keeps. Its events are divided over segments, so that several instances of an application can share the work.
 
 - **`Create`** at every start, by every instance. It makes the subscription, or answers `SAME` or `DIFFERENT` with the one there is, and never changes that. The number of segments and `next` do not count for this
 - **`next`** is required: 0 for every event from the first on. To start from now, or from a time, ask `Find` first. One beyond the head is `OUT_OF_RANGE`
@@ -97,6 +97,43 @@ A subscription is a read of events whose place the server keeps. Its events are 
   - Another number of segments moves events between segments, so all go on from the lowest `next`, and events come again. Stop the consumers first
 - **`Reset`** sets every segment to a position, with consumers or without
 - **`List`** shows the `next` of each segment, who has it, and what that consumer said of an event it cannot handle
+
+### Consuming
+
+`Consume` is a stream in both directions. The first message opens a subscription in the `version` the application has handlers for, with a `window`: how many events of a segment may be on their way or at work.
+
+| Message | From | Meaning |
+| --- | --- | --- |
+| `Opened` | Server | Takes part, perhaps without a segment for now |
+| `Granted` | Server | Has a segment, from `next` on. `grant` names this one hand-out of it |
+| `Delivery` | Server | Events of a grant, in order |
+| `Confirm`, `Confirmed` | Both | Every event of the grant below `next` is done; stored |
+| `Failed` | Client | Cannot handle an event. Shown in `List`, no other effect |
+| `Revoking` | Server | The segment is to go. Finish what was started, confirm, release |
+| `Release` | Client | Done with a grant that is being revoked |
+| `Ended` | Server | The grant is over |
+| `Closed` | Server | The last message: subscription `MISSING`, `CHANGED` or `DELETED` |
+
+What a client can count on:
+
+- **Every event at least once**. One that was handled and not confirmed comes again, perhaps to another consumer
+- **In order** within a segment, so all events with one value of the tag are
+- **One consumer at a time** for a segment, as long as a client answers `Revoking` within 30 seconds. After that the segment goes to the next one, and what the first confirms does not count
+- **No event passed over by a change** of the criteria. A consumer of the old version confirms nothing after the change, and those events come to the new one
+- **`source`** with a grant tells an event that comes again (the same) from one to be handled anew after a reset (another)
+
+What a client has to do:
+
+- **Read all the time**, also while its handlers run. One that takes nothing for 30 seconds loses its segments, and its stream ends with `RESOURCE_EXHAUSTED`
+- **Start events of a grant** only once its handlers are done with those of an earlier grant of the same segment. The end of a grant stops no handler
+- **Ping the connection** when it is idle, or it never learns that the network was cut
+- **Take messages of more than 1 MiB**: a delivery has at most that, unless one event is larger
+- **Stop** by confirming what is done and ending its side of the stream. Its segments are free at once, not after 10 seconds
+- **Open again after a pause** when a stream ends without `Closed`, on any node
+
+An event that cannot be handled holds up its segment until it is confirmed. The server skips none: the application tries again, or puts the event aside and confirms it.
+
+A handler may take as long as it likes while its segment is not to go. While events that match nothing are stored, the position of a segment moves on without the client.
 
 Persistent streams of Axon Server's clients share the names of a context with subscriptions. One cannot be used as the other: it is `FAILED_PRECONDITION` here, `CANCELLED` there. Their `ListStreams` and the web UI show both.
 
@@ -116,4 +153,4 @@ The name of an event, and the key and value of a tag it carries together, have a
 
 ## Who may call
 
-Reading needs the role `read` in the context, and so does listing subscriptions. Appending needs the role `write`, and so does making, changing, resetting or deleting a subscription. Those four are written to the audit log. A call without a valid token is `UNAUTHENTICATED`, one the caller's roles do not allow is `PERMISSION_DENIED`, and one to a method this server does not have is `UNIMPLEMENTED` to any known caller, so a client can tell an older server from a missing role.
+Reading needs the role `read` in the context, and so does listing or consuming subscriptions. Appending needs the role `write`, and so does making, changing, resetting or deleting a subscription. Those four are written to the audit log. A call without a valid token is `UNAUTHENTICATED`, one the caller's roles do not allow is `PERMISSION_DENIED`, and one to a method this server does not have is `UNIMPLEMENTED` to any known caller, so a client can tell an older server from a missing role.

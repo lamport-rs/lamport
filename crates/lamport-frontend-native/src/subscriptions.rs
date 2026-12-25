@@ -2,23 +2,25 @@
 //!
 //! They are kept among the persistent streams of the store, told from those of other protocols
 //! by their selection, which only this frontend gives them ([`settings`]). Here is what is asked
-//! of them beside their events. The store keeps the last position that was confirmed; this
+//! of them beside their events, which are in [`consume`]. The store keeps the last position that was confirmed; this
 //! protocol says the one after it, `next`.
 
+mod consume;
 mod settings;
 
 use std::sync::Arc;
 
 use lamport_eventstore::EventStore;
+use lamport_eventstore::delivery::Order;
 use lamport_persistence::{Error, SegmentStatus, SelectionChange, Store, StreamDefinition};
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
 use crate::proto::subscriptions_server::Subscriptions;
 use crate::proto::{
-    ChangeReply, ChangeRequest, CreateReply, CreateRequest, DeleteReply, DeleteRequest, ListReply, ListRequest,
-    ResetReply, ResetRequest, Segment, Subscription, change_reply, create_reply,
+    ChangeReply, ChangeRequest, ConsumerMessage, CreateReply, CreateRequest, DeleteReply, DeleteRequest, ListReply,
+    ListRequest, ResetReply, ResetRequest, Segment, Subscription, change_reply, create_reply,
 };
-use crate::subscriptions::settings::{Order, Settings, version};
+use crate::subscriptions::settings::{Settings, asked_order, version};
 use crate::{Limits, access, request, status};
 
 /// The most bytes in the name of a subscription.
@@ -39,12 +41,14 @@ struct Stored {
 
 #[tonic::async_trait]
 impl Subscriptions for Service {
+    type ConsumeStream = consume::Messages;
+
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<CreateReply>, Status> {
         request::decoded(&request);
         let context = access::context_of(&request)?;
         let request = request.into_inner();
         check_name(&request.name)?;
-        let settings = Settings::new(request.criteria, Order::asked(request.order)?)?;
+        let settings = Settings::new(request.criteria, asked_order(request.order)?)?;
         self.check_segments(request.segments, settings.order())?;
         let next = self.position(&context, request.next).await?;
         let selection = settings.encoded();
@@ -182,6 +186,15 @@ impl Subscriptions for Service {
             subscriptions: subscriptions.collect::<Result<_, _>>()?,
         }))
     }
+
+    async fn consume(
+        &self,
+        request: Request<Streaming<ConsumerMessage>>,
+    ) -> Result<Response<Self::ConsumeStream>, Status> {
+        let context = access::context_of(&request)?;
+        let messages = consume::consume(Arc::clone(&self.store), context, request.into_inner());
+        Ok(Response::new(messages))
+    }
 }
 
 impl Service {
@@ -195,25 +208,8 @@ impl Service {
         self.store().next_position(context).await.map_err(status)
     }
 
-    /// Returns the subscription `name`, if there is one.
-    ///
-    /// # Errors
-    ///
-    /// Fails if a persistent stream of another protocol has the name.
     async fn stored(&self, context: &str, name: &str) -> Result<Option<Stored>, Status> {
-        let streams = self.store().streams(context).await.map_err(status)?;
-        let found = streams.into_iter().find(|(definition, _)| definition.stream_id == name);
-        let Some((definition, segments)) = found else {
-            // The store finds none in a context there is none of either.
-            self.head(context).await?;
-            return Ok(None);
-        };
-        let Some(selection) = definition.selection else {
-            return Err(Status::failed_precondition(format!(
-                "{name} is a persistent stream of another protocol, not a subscription"
-            )));
-        };
-        Ok(Some(Stored { selection, segments }))
+        stored(self.store(), context, name).await
     }
 
     /// Returns the position a request asks for, if the context has come that far. One beyond the
@@ -271,6 +267,27 @@ impl Stored {
             segments: segments.collect(),
         })
     }
+}
+
+/// Returns the subscription `name`, if there is one.
+///
+/// # Errors
+///
+/// Fails if a persistent stream of another protocol has the name.
+async fn stored(store: &Store, context: &str, name: &str) -> Result<Option<Stored>, Status> {
+    let streams = store.streams(context).await.map_err(status)?;
+    let found = streams.into_iter().find(|(definition, _)| definition.stream_id == name);
+    let Some((definition, segments)) = found else {
+        // The store finds none in a context there is none of either.
+        store.next_position(context).await.map_err(status)?;
+        return Ok(None);
+    };
+    let Some(selection) = definition.selection else {
+        return Err(Status::failed_precondition(format!(
+            "{name} is a persistent stream of another protocol, not a subscription"
+        )));
+    };
+    Ok(Some(Stored { selection, segments }))
 }
 
 /// Refuses a name that no subscription has.

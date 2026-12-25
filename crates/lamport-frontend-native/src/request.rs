@@ -18,7 +18,7 @@ use crate::{Limits, unbuilt};
 
 /// The most bytes in a request beside the events of an append: what gRPC allows a message
 /// unless told otherwise.
-const REQUEST_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bytes an append may have beside those that are counted: its name, and what tells the
 /// fields of the request apart.
@@ -46,6 +46,10 @@ const CREATE: &str = "/lamport.v1.Subscriptions/Create";
 /// The path of changing a subscription.
 const CHANGE: &str = "/lamport.v1.Subscriptions/Change";
 
+/// The path of consuming a subscription: the one call with a stream of requests. None of them
+/// holds anything in any number, so each is held to its bytes only, where it is decoded.
+const CONSUME: &str = "/lamport.v1.Subscriptions/Consume";
+
 /// Whether the request of a call was decoded, and so got to the service.
 #[derive(Debug, Clone, Default)]
 struct Decoded(Arc<AtomicBool>);
@@ -62,6 +66,9 @@ pub(crate) fn decoded<T>(request: &tonic::Request<T>) {
 /// A request that cannot be decoded is `INVALID_ARGUMENT`. The transport calls it a fault of
 /// the server, after which a client would send its append again.
 pub(crate) async fn check(State(limits): State<Limits>, request: Request, next: Next) -> Response {
+    if request.uri().path() == CONSUME {
+        return next.run(request).await;
+    }
     let (mut parts, body) = request.into_parts();
     let received = match receive(parts.uri.path(), body, limits).await {
         Ok(received) => received,

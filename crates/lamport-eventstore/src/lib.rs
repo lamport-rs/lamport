@@ -17,9 +17,13 @@
 //!
 //! Whether the node can serve, and which checks decide it, is [`health`].
 //!
+//! What a consumer of a subscription gets, and when a segment moves from one to another, is
+//! [`delivery`].
+//!
 //! What the body of a stored event or snapshot holds is [`record`]: every frontend writes
 //! and reads bodies in that form.
 
+pub mod delivery;
 mod followed;
 pub mod health;
 mod leaders;

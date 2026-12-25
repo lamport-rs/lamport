@@ -34,6 +34,18 @@ service Subscriptions {
 
   // Lists the subscriptions of the context, by name.
   rpc List(ListRequest) returns (ListReply);
+
+  // Delivers the events of a subscription for as long as the stream is open.
+  //
+  // A client has to read all the time, also while its handlers run: one that does not never
+  // hears that a segment is to go, and one that takes nothing for 30 seconds loses its segments.
+  // It has to ping the connection when that is idle, or it waits for ever after the network was
+  // cut. And it has to allow messages of more than 1 MiB.
+  //
+  // To stop, a client confirms what is done and ends its side of the stream. The server answers
+  // what was confirmed, frees the segments and ends the stream. If the stream ends in another
+  // way, without `Closed`, the client opens another one after a pause.
+  rpc Consume(stream ConsumerMessage) returns (stream SubscriptionMessage);
 }
 
 // Which events a subscription delivers: those that match one of the criteria, or every event if
@@ -181,4 +193,156 @@ message ListRequest {}
 
 message ListReply {
   repeated Subscription subscriptions = 1;
+}
+
+message ConsumerMessage {
+  oneof kind {
+    // The first message, and only that.
+    Open open = 1;
+
+    Confirm confirm = 2;
+    Failed failed = 3;
+    Release release = 4;
+  }
+}
+
+message Open {
+  string name = 1;
+
+  // The version of the subscription that the consumer has handlers for.
+  string version = 2;
+
+  // Who consumes, for `List`: 1 to 255 bytes, without a null character.
+  string consumer = 3;
+
+  // How many events of a segment may be sent and not confirmed: 1 or more. The server may keep to
+  // fewer than 10000. A consumer that wants a pause stops confirming, for as long as it likes.
+  int32 window = 4;
+
+  // Whether events come with their tags.
+  bool tags = 5;
+}
+
+// Every event of the grant below a position is done. It makes room for more.
+//
+// Each is answered with a `Confirmed` once it is stored; several may share one. What was not
+// answered when the grant ends was not stored, and its events come again.
+message Confirm {
+  int64 grant = 1;
+
+  // The position after the last event that is done, as `next` is everywhere in this protocol.
+  // Required, and not beyond what was sent.
+  optional int64 next = 2;
+}
+
+// The consumer cannot handle the first event it has not confirmed. Shown in `List` until it
+// confirms an event, and of no other effect.
+message Failed {
+  int64 grant = 1;
+
+  // Why. The server keeps the first 8 KiB.
+  string failure = 2;
+}
+
+// The consumer is done with a grant that is being revoked. What it has not confirmed is given to
+// the next one. It may follow the last `Confirm` at once.
+message Release {
+  int64 grant = 1;
+}
+
+message SubscriptionMessage {
+  oneof kind {
+    Opened opened = 1;
+    Granted granted = 2;
+    Delivery delivery = 3;
+    Confirmed confirmed = 4;
+    Revoking revoking = 5;
+    Ended ended = 6;
+
+    // The last message.
+    Closed closed = 7;
+  }
+}
+
+// The consumer takes part, though there may be no segment for it.
+message Opened {}
+
+// The consumer has a segment, until `Ended` or the end of the stream.
+//
+// It starts events of a grant only once its own handlers are done with those of an earlier grant
+// of the same segment: the end of a grant does not stop a handler.
+message Granted {
+  // Names this one hand-out of the segment. A number is used once on a stream. A message of the
+  // consumer for a grant that has ended is ignored.
+  int64 grant = 1;
+
+  int32 segment = 2;
+
+  // The first position that is not done. Its event may have been handled and not confirmed.
+  int64 next = 3;
+
+  // Names the subscription, and changes with a reset. An event that comes again under the same
+  // source is one that comes again; under another it is to be handled anew.
+  string source = 4;
+}
+
+// Events of a grant, ordered by position. They have at most 1 MiB, unless a single one is larger.
+message Delivery {
+  int64 grant = 1;
+  repeated StoredEvent events = 2;
+}
+
+// Every event of the grant below `next` is done, and that is stored.
+message Confirmed {
+  int64 grant = 1;
+
+  // At least what the consumer confirmed.
+  int64 next = 2;
+}
+
+// The segment is about to go. No more events of it are sent. The consumer drops those it has not
+// started, finishes the others, and sends `Confirm` and `Release`.
+message Revoking {
+  int64 grant = 1;
+  Ended.Reason reason = 2;
+
+  // How long the segment waits for that.
+  int64 milliseconds_left = 3;
+}
+
+// The grant is over. It comes without a `Revoking` if every event of it was confirmed.
+message Ended {
+  enum Reason {
+    UNSPECIFIED = 0;
+
+    // Another consumer gets the segment. What is confirmed until the end counts.
+    MOVED = 1;
+
+    // The subscription was reset, or has another number of segments, or the database lost its last
+    // events. Nothing that is confirmed counts any more. The segment may be granted again.
+    RESTARTED = 2;
+
+    // The subscription has other criteria. Nothing that is confirmed counts any more. `Closed`
+    // follows once every grant has ended.
+    CHANGED = 3;
+  }
+  int64 grant = 1;
+  Reason reason = 2;
+}
+
+// Why the server ends the stream. What was not confirmed comes again, to whoever consumes next.
+message Closed {
+  enum Reason {
+    UNSPECIFIED = 0;
+
+    // There is no subscription of the name.
+    MISSING = 1;
+
+    // The subscription has another version than the one opened.
+    CHANGED = 2;
+
+    // The subscription was deleted, or its context.
+    DELETED = 3;
+  }
+  Reason reason = 1;
 }

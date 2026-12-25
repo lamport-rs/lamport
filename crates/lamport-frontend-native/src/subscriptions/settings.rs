@@ -5,6 +5,7 @@
 //! subscription's version names them. So they are made in one way only, whatever the order a
 //! client gives its criteria in ([`Settings::new`]).
 
+use lamport_eventstore::delivery::{Order, stable_hash};
 use lamport_eventstore::record;
 use lamport_eventstore::record::selection;
 use lamport_persistence::{Criterion, Tag};
@@ -23,26 +24,15 @@ pub(crate) struct Settings {
     order: Order,
 }
 
-/// Which events a subscription delivers in order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Order {
-    /// All of them.
-    Everything,
-    /// Those with the same value of the tag with this key.
-    Tag(Vec<u8>),
-}
-
-impl Order {
-    /// Returns the order that a request asks for.
-    pub(crate) fn asked(order: Option<proto::Order>) -> Result<Self, Status> {
-        match order.and_then(|order| order.by) {
-            Some(By::Everything(proto::Everything {})) => Ok(Self::Everything),
-            Some(By::Tag(key)) if (1..=LONGEST_KEY).contains(&key.len()) => Ok(Self::Tag(key)),
-            Some(By::Tag(_)) => Err(Status::invalid_argument(format!(
-                "the key of the tag that keeps the order has no byte, or more than {LONGEST_KEY}"
-            ))),
-            None => Err(Status::invalid_argument("a subscription needs an `order`")),
-        }
+/// Returns the order that a request asks for.
+pub(crate) fn asked_order(order: Option<proto::Order>) -> Result<Order, Status> {
+    match order.and_then(|order| order.by) {
+        Some(By::Everything(proto::Everything {})) => Ok(Order::Everything),
+        Some(By::Tag(key)) if (1..=LONGEST_KEY).contains(&key.len()) => Ok(Order::Tag(key)),
+        Some(By::Tag(_)) => Err(Status::invalid_argument(format!(
+            "the key of the tag that keeps the order has no byte, or more than {LONGEST_KEY}"
+        ))),
+        None => Err(Status::invalid_argument("a subscription needs an `order`")),
     }
 }
 
@@ -115,6 +105,11 @@ impl Settings {
         &self.order
     }
 
+    /// Returns what the events match one of, and what keeps them in order.
+    pub(crate) fn into_parts(self) -> (Vec<Criterion>, Order) {
+        (self.criteria, self.order)
+    }
+
     /// Returns the settings as they are replied.
     pub(crate) fn shown(&self) -> (proto::Criteria, proto::Order) {
         let any = self.criteria.iter().map(|criterion| proto::Criterion {
@@ -149,11 +144,9 @@ impl Settings {
     }
 }
 
-/// Returns the version that names settings by their stored bytes: a hash (FNV-1a) of them.
+/// Returns the version that names settings by their stored bytes: a hash of them.
 pub(crate) fn version(stored: &[u8]) -> String {
-    let hash = stored.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
+    let hash = stable_hash(stored);
     format!("{hash:016x}")
 }
 

@@ -70,12 +70,12 @@ pub fn router(
     access: Authentication,
     limits: Limits,
 ) -> axum::Router {
-    // What a request may have depends on its method, and is decided before it gets here.
     let subscriptions = SubscriptionsServer::new(subscriptions::Service {
         store: Arc::clone(events),
         limits,
     })
-    .max_decoding_message_size(usize::MAX);
+    .max_decoding_message_size(request::REQUEST_BYTES);
+    // What a request may have depends on its method, and is decided before it gets here.
     let events = EventsServer::new(Service {
         store: Arc::clone(events),
         leader,
@@ -137,6 +137,9 @@ fn unbuilt(what: &str) -> Status {
 fn status(error: Error) -> Status {
     if let Error::UnknownContext(_) = error {
         return Status::not_found(error.to_string());
+    }
+    if let Error::StartAhead { .. } = error {
+        return Status::out_of_range(error.to_string());
     }
     tracing::error!(name: "native.storage.failed", error = %error, "storage operation failed");
     Status::internal("storage operation failed")

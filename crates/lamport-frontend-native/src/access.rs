@@ -35,7 +35,7 @@ struct Context(String);
 /// A method of the contract that is not built yet is one it does not have.
 fn need(service: &str, method: &str) -> Option<Access> {
     match (service, method) {
-        (EVENTS, "Read" | "Find") | (SUBSCRIPTIONS, "List") => Some(Access::ReadOnly),
+        (EVENTS, "Read" | "Find") | (SUBSCRIPTIONS, "List" | "Consume") => Some(Access::ReadOnly),
         (EVENTS, "Append") | (SUBSCRIPTIONS, "Create" | "Change" | "Reset" | "Delete") => Some(Access::Write),
         _ => None,
     }
@@ -176,10 +176,12 @@ mod tests {
     }
 
     #[test]
-    fn listing_subscriptions_needs_the_role_to_read_and_the_rest_the_role_to_write_and_an_audit() {
+    fn using_subscriptions_needs_the_role_to_read_and_changing_them_the_role_to_write_and_an_audit() {
         let service = "lamport.v1.Subscriptions";
-        assert_eq!(need(service, "List"), Some(Access::ReadOnly));
-        assert!(!audited(service, "List"));
+        for method in ["List", "Consume"] {
+            assert_eq!(need(service, method), Some(Access::ReadOnly), "{method}");
+            assert!(!audited(service, method), "{method}");
+        }
         for method in ["Create", "Change", "Reset", "Delete"] {
             assert_eq!(need(service, method), Some(Access::Write), "{method}");
             assert!(audited(service, method), "{method}");
@@ -193,7 +195,7 @@ mod tests {
         for (service, method) in [
             ("lamport.v1.Events", "IsHandled"),
             ("lamport.v1.Events", "read"),
-            ("lamport.v1.Subscriptions", "Consume"),
+            ("lamport.v1.Subscriptions", "MadeUp"),
             ("lamport.v1.Other", "Read"),
             ("", ""),
         ] {

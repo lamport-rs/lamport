@@ -55,6 +55,17 @@ pub async fn subscriptions(fixture: &Fixture, server: usize, context: &str) -> S
     subscriptions_with(fixture, server, &[(CONTEXT_METADATA_KEY, context)]).await
 }
 
+/// Returns a client of the first server for the subscriptions of `context`, over a connection with
+/// little room for what is on its way.
+pub async fn narrow_subscriptions(fixture: &Fixture, context: &str) -> Subscriptions {
+    let endpoint = Channel::from_shared(fixture.grpc(0)).expect("valid endpoint");
+    let narrow = endpoint
+        .initial_stream_window_size(65_535)
+        .initial_connection_window_size(65_535);
+    let channel = narrow.connect().await.expect("server accepts");
+    SubscriptionsClient::with_interceptor(channel, WithMetadata::new(&[(CONTEXT_METADATA_KEY, context)]))
+}
+
 /// Returns a client of `server` for `context`.
 pub async fn client(fixture: &Fixture, server: usize, context: &str) -> Events {
     client_with(fixture, server, &[(CONTEXT_METADATA_KEY, context)]).await

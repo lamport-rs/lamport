@@ -11,7 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Lamport's own protocol, `lamport.v1`, on the gRPC port. Not stable: it may change in any release. So far it
   reads events forward and backward, by criteria, positions and limit, follows them as they are stored,
   finds the position at a time, appends events under conditions, through any node, and makes, changes,
-  resets, deletes and lists subscriptions, which cannot be consumed yet
+  resets, deletes and lists subscriptions. The consumers of a subscription, on any node, share its
+  segments; an event comes at least once, in order within its segment
   (`crates/lamport-frontend-native/README.md`)
 - Persistent streams. A segment whose client still has events it did not confirm goes to another client,
   or starts again after a reset, once its client is done with them, or after 30 seconds. A client that
