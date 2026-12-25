@@ -59,7 +59,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   streamed responses with permits, subscription queries
 - Clients that go silent without closing their connection are given up after 15 seconds: the commands and
   queries they were sent are answered with `AXONIQ-4001`, and their segments go to others
-- Leaders spread over the nodes that can lead. One without a session for it is left no group
+- Leaders spread over the nodes that can lead. One without a session for it is left no group. The groups of
+  a node that stops are led again within some 200 ms
 - Writes that wait for the next leader when a node's host vanishes or its process stands still, up to 8
   seconds (`LAMPORT_LEADER_WAIT_MS`), and are refused then, also if the database does not answer
 - A node that others cannot reach, or whose address leads to another node, named in their log with its

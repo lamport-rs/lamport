@@ -33,6 +33,12 @@ const NODE_LIVE_SECONDS: i64 = 5;
 /// leads what, so that a cluster that is changing settles before more is moved.
 const SHED_EVERY: u32 = 5;
 
+/// How long a node that leads its share leaves a group that was given up to the others, if the
+/// election interval is not shorter. One that leads less takes it some milliseconds after it
+/// hears of it. Which node has room is a guess, as one that is gone is counted for a while, so
+/// this is also how long the group waits when none has.
+const COURTESY: Duration = Duration::from_millis(200);
+
 /// How long the record of an append that was sent on between nodes is kept. Far longer than
 /// an append can be on its way.
 const RECEIPT_RETENTION: Duration = Duration::from_secs(600);
@@ -512,6 +518,7 @@ impl Leaders {
             session: None,
             paused: HashMap::new(),
             vacant: HashMap::new(),
+            left_until: None,
             serving: Vec::new(),
             shed_at: None,
             pruned_at: Instant::now(),
@@ -538,6 +545,7 @@ impl Leaders {
                 // Before the announcements, of which there may be no end.
                 _ = using.tick() => elector.use_session().await,
                 _ = tick.tick() => elector.reconcile().await,
+                () = until(elector.left_until) => elector.stand_after_all().await,
                 announced = announcements.recv() => match announced {
                     Ok(name) if !name.is_empty() => elector.observe(&name).await,
                     Ok(_) | Err(RecvError::Lagged(_)) => elector.reconcile().await,
@@ -546,6 +554,14 @@ impl Leaders {
             }
         }
         elector.close().await;
+    }
+}
+
+/// Waits until `instant`, or for ever if there is none.
+async fn until(instant: Option<Instant>) {
+    match instant {
+        Some(instant) => tokio::time::sleep_until(instant).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -558,6 +574,9 @@ struct Elector<'a> {
     paused: HashMap<String, Instant>,
     /// Groups seen without a leader, and since when.
     vacant: HashMap<String, Instant>,
+    /// When to stand for the first of the groups that this node leaves to the others, if there
+    /// is one.
+    left_until: Option<Instant>,
     /// Names of the nodes that were serving and could lead at the last look, this one
     /// included.
     serving: Vec<String>,
@@ -722,7 +741,9 @@ impl Elector<'_> {
             // nodes that lead fewer, and takes it only if none of them did.
             let since = *self.vacant.entry(group.to_owned()).or_insert(now);
             let full = leaders.groups_led() >= self.share();
-            if full && now.duration_since(since) < leaders.settings.election_interval {
+            let until = since + COURTESY.min(leaders.settings.election_interval);
+            if full && now < until {
+                self.left_until = Some(self.left_until.map_or(until, |first| first.min(until)));
                 return;
             }
         }
@@ -752,6 +773,18 @@ impl Elector<'_> {
             }
             Ok(None) => {}
             Err(error) => self.lost(&error),
+        }
+    }
+
+    /// Stands for the groups this node left to the others, which none of them took in time.
+    async fn stand_after_all(&mut self) {
+        // Set again by those whose time is not up yet.
+        self.left_until = None;
+        let left: Vec<String> = self.vacant.keys().cloned().collect();
+        for group in left {
+            if matches!(self.leaders.group(&group), Some(Located::Vacant { .. })) {
+                self.stand(&group).await;
+            }
         }
     }
 
@@ -891,7 +924,7 @@ impl Elector<'_> {
     ///
     /// Nobody decides for the cluster who leads what. Each node gives up what it has too
     /// much of, the nodes that lead less than their share take what was given up at once,
-    /// and the others leave it to them for an election interval. `registered` is the node
+    /// and the others leave it to them for a moment ([`COURTESY`]). `registered` is the node
     /// each group is registered to.
     async fn even_out(&mut self, registered: &HashMap<String, Option<String>>) {
         let leaders = self.leaders;

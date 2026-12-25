@@ -2147,6 +2147,53 @@ async fn nodes_that_even_out_end_up_leading_the_same_number_of_contexts() {
     }
 }
 
+/// The nodes that remain still count the one that stops, so each has its share and leaves the
+/// groups to the other. They must not do that for a whole election interval.
+#[tokio::test]
+async fn the_groups_of_a_node_that_stops_are_led_again_long_before_the_next_election() {
+    let settings = || LeaderSettings {
+        balance: true,
+        election_interval: Duration::from_secs(3),
+        ..Fixture::leader_settings()
+    };
+    let mut fixture = Fixture::without_servers("courteous", Access::open()).await;
+    for _ in 0..3 {
+        fixture.add_server_with(settings(), None).await;
+    }
+    // Every node has looked at which nodes there are.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let store = store(&fixture).await;
+    let contexts = ["a", "b", "c", "d", "e", "f"];
+    for context in contexts {
+        fixture.context(context).await;
+        any_leader(&store, context).await;
+    }
+    let led_by = |leaders: &[ContextLeader], server: usize| {
+        let node = format!("courteous-{server}");
+        leaders
+            .iter()
+            .filter(|leader| leader.node.as_deref() == Some(&node))
+            .count()
+    };
+    let leaders = store.context_leaders().await.unwrap();
+    assert_eq!([0, 1, 2].map(|server| led_by(&leaders, server)), [2, 2, 2]);
+
+    fixture.stop(2).await;
+
+    let stopped = tokio::time::Instant::now();
+    loop {
+        let leaders = store.context_leaders().await.unwrap();
+        if led_by(&leaders, 0) + led_by(&leaders, 1) == contexts.len() {
+            break;
+        }
+        assert!(
+            stopped.elapsed() < Duration::from_secs(1),
+            "every context is led again soon: {leaders:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A node serves and registers without a leader session, but cannot take what it is given.
 #[tokio::test]
 async fn a_group_is_not_handed_to_a_node_that_cannot_lead() {
