@@ -64,6 +64,9 @@ pub enum Error {
     /// A server task panicked.
     #[error("a server task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+    /// A server task ended while the server was still to run.
+    #[error("a server task ended before the server was asked to stop")]
+    Ended,
 }
 
 /// What a server needs to start.
@@ -141,15 +144,49 @@ impl Running {
         let _ignored = self.stop.send(true);
     }
 
+    /// Runs the server until `stop` completes or one of its tasks ends, then stops it and
+    /// waits as [`Running::wait`] does.
+    ///
+    /// Every task runs for as long as the server does. Without one of them the server would
+    /// go on with a part missing, and might still report that it serves. So it stops as a
+    /// whole, and whoever runs it starts it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure of a server task, or [`Error::Ended`] if one ended without
+    /// a failure before `stop` completed.
+    pub async fn run_until(mut self, stop: impl Future<Output = ()>) -> Result<(), Error> {
+        let ended = tokio::select! {
+            () = stop => {
+                tracing::info!(name: "server.stopping", "stop requested");
+                None
+            }
+            ended = self.tasks.join_next() => {
+                let failure = ended.map_or(Ok(()), outcome).err().unwrap_or(Error::Ended);
+                tracing::error!(name: "server.task.ended", error = %failure, "a server task ended; stopping the server");
+                Some(failure)
+            }
+        };
+        self.stop();
+        let stopped = self.wait().await;
+        match ended {
+            // A task that fails can end others, and those may be heard of first.
+            None | Some(Error::Ended) if stopped.is_err() => stopped,
+            Some(failure) => Err(failure),
+            None => stopped,
+        }
+    }
+
     /// Waits until every server task has ended.
     ///
     /// Once the server has stopped taking calls, it waits no longer than
     /// [`Config::shutdown_drain`] for clients to finish theirs. The connections of those that
-    /// have not are left open; they close when the process ends.
+    /// have not are left open; they close when the process ends. A task that fails meanwhile
+    /// leaves the others their time to finish.
     ///
     /// # Errors
     ///
-    /// Returns the first failure of a server task.
+    /// Returns the first failure of a server task. Every failure is logged.
     pub async fn wait(mut self) -> Result<(), Error> {
         let (draining, drain) = (self.draining, self.shutdown_drain);
         let expired = async move {
@@ -157,11 +194,16 @@ impl Running {
             tokio::time::sleep(drain).await;
         };
         tokio::pin!(expired);
+        let mut stopped = Ok(());
         loop {
             tokio::select! {
-                ended = self.tasks.join_next() => match ended {
-                    Some(ended) => ended??,
-                    None => return Ok(()),
+                ended = self.tasks.join_next() => match ended.map(outcome) {
+                    Some(Ok(())) => {}
+                    Some(Err(failure)) => {
+                        tracing::error!(name: "server.task.failed", error = %failure, "a server task failed");
+                        stopped = stopped.and(Err(failure));
+                    }
+                    None => return stopped,
                 },
                 () = &mut expired => {
                     tracing::info!(
@@ -170,11 +212,16 @@ impl Running {
                         "clients are still connected after {{drain_ms}} ms; stopping without them",
                     );
                     self.tasks.shutdown().await;
-                    return Ok(());
+                    return stopped;
                 }
             }
         }
     }
+}
+
+/// What came of a server task that ended.
+fn outcome(ended: Result<Result<(), Error>, tokio::task::JoinError>) -> Result<(), Error> {
+    ended?
 }
 
 /// Completes when `stopping` has been set.
@@ -437,4 +484,106 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         shutdown_drain: config.shutdown_drain,
         tasks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    /// How long a server may take to end once one of its tasks has.
+    const SOON: Duration = Duration::from_secs(5);
+
+    /// A server of two tasks: `task`, and one that ends when it is asked to, as `then` says.
+    fn running(
+        task: impl Future<Output = Result<(), Error>> + Send + 'static,
+        then: impl FnOnce() -> Result<(), Error> + Send + 'static,
+    ) -> Running {
+        let (stop, stopping) = watch::channel(false);
+        let (drain, draining) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        tasks.spawn(task);
+        tasks.spawn(async move {
+            stopped(stopping).await;
+            let _ignored = drain.send(true);
+            then()
+        });
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        Running {
+            grpc_addr: addr,
+            http_addr: addr,
+            metrics_addr: addr,
+            stop,
+            draining,
+            shutdown_drain: Duration::from_secs(1),
+            tasks,
+        }
+    }
+
+    async fn ended(running: Running) -> Result<(), Error> {
+        tokio::time::timeout(SOON, running.run_until(pending()))
+            .await
+            .expect("the server ends with its task")
+    }
+
+    fn broken() -> Error {
+        Error::Bind(std::io::Error::other("broken"))
+    }
+
+    #[tokio::test]
+    async fn a_task_that_panics_ends_the_server() {
+        let failure = ended(running(async { panic!("a fault") }, || Ok(()))).await;
+        assert!(
+            matches!(&failure, Err(Error::Task(task)) if task.is_panic()),
+            "{failure:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_that_fails_ends_the_server() {
+        let failure = ended(running(ready(Err(broken())), || Ok(()))).await;
+        assert!(matches!(failure, Err(Error::Bind(_))), "{failure:?}");
+    }
+
+    #[tokio::test]
+    async fn a_task_that_ends_before_it_is_asked_to_ends_the_server() {
+        let failure = ended(running(ready(Ok(())), || Ok(()))).await;
+        assert!(matches!(failure, Err(Error::Ended)), "{failure:?}");
+    }
+
+    #[tokio::test]
+    async fn the_failure_behind_a_task_that_ended_is_the_one_told() {
+        let failure = ended(running(ready(Ok(())), || Err(broken()))).await;
+        assert!(matches!(failure, Err(Error::Bind(_))), "{failure:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failure_while_stopping_leaves_the_other_tasks_their_time() {
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let slow = async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ignored = done.send(());
+            Ok(())
+        };
+        let failure = running(slow, || Err(broken())).run_until(ready(())).await;
+        assert!(matches!(failure, Err(Error::Bind(_))), "{failure:?}");
+        assert!(finished.await.is_ok(), "the slower task was left to finish");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_asked_to_stop_ends_well() {
+        let (stop, stopping) = watch::channel(false);
+        let task = async move {
+            stopped(stopping).await;
+            Ok(())
+        };
+        let stopped = running(task, || Ok(()))
+            .run_until(async move {
+                let _ignored = stop.send(true);
+            })
+            .await;
+        assert!(stopped.is_ok(), "{stopped:?}");
+    }
 }

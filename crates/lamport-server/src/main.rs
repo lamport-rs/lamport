@@ -598,10 +598,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ..config
     };
     let running = lamport_server::start(config).await?;
-    stop_signal().await;
-    tracing::info!(name: "server.stopping", "stop requested");
-    running.stop();
-    let stopped = running.wait().await;
+    let stopped = running.run_until(stop_signal()).await;
     telemetry.shutdown();
     stopped?;
     Ok(())

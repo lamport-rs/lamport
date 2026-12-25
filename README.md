@@ -50,6 +50,9 @@ docker run -d --name lamport --network lamport --restart on-failure \
   lamport
 ```
 
+Keep a restart policy, there or in your orchestrator: a node that loses a part of itself to a fault
+stops with an error, so that a whole one takes its place.
+
 Either way, create the `default` context once the server is up:
 
 ```bash
