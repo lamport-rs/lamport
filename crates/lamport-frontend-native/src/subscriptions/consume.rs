@@ -5,9 +5,12 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use lamport_eventstore::EventStore;
 use lamport_eventstore::delivery::{self, Asked, Consumer, End, Reason, Said, Source};
+use lamport_persistence::CLOSE_TIMEOUT;
+use prost::Message as _;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_stream::Stream;
@@ -26,8 +29,13 @@ use crate::proto::{
 use crate::read::replies;
 use crate::status;
 
-/// Messages kept for a consumer that has not taken them, each of a page of events at the most.
-const BUFFER: usize = 2;
+/// What is kept for a consumer that has not taken it: a page of events at the most, beside the
+/// one that is being sent.
+const BUFFER: usize = 1;
+
+/// The least a client takes of what is under way to it, in bytes a millisecond: 1 Mbit/s. One
+/// that is this slow is not taken for one that takes nothing.
+const SLOWEST: usize = 128;
 
 /// The most bytes of a failure that are kept.
 const LONGEST_FAILURE: usize = 8 * 1024;
@@ -52,6 +60,8 @@ pub(crate) fn consume(store: Arc<EventStore>, context: String, inbound: Streamin
         ready: VecDeque::new(),
         last: Some(last),
         taking,
+        given: 0,
+        asked: true,
     }
 }
 
@@ -85,6 +95,9 @@ async fn serve(
         ))),
         End::Lost => Some(Err(Status::unavailable(
             "the server did not reach its database for a while; open the subscription again",
+        ))),
+        End::Stopping => Some(Err(Status::unavailable(
+            "the server stops; open the subscription again, on any node",
         ))),
         End::Misuse(misuse) => Some(Err(Status::invalid_argument(misuse.to_string()))),
         End::Broken(refusal) => Some(Err(refusal)),
@@ -187,9 +200,17 @@ pub(crate) struct Messages {
     ready: VecDeque<Result<SubscriptionMessage, Status>>,
     /// How the stream ends, once nothing more is said.
     last: Option<oneshot::Receiver<Last>>,
-    /// When the last message was given to the transport, until that asks for the next. It does so
-    /// only once there is room for more on the way to the client.
+    /// By when the client is to have taken what the transport was given. Nothing if it waits.
+    ///
+    /// The transport takes a message whole once there is room for its first byte, so this tells
+    /// of a client only when a second one waits. Until then nothing more is there for it, and a
+    /// consumer may keep what it has for as long as it likes.
     taking: watch::Sender<Option<Instant>>,
+    /// Bytes of the last message, and whether the transport asked for another since. It has not
+    /// sent the last one yet when it first does: it collects small ones, and asks until there is
+    /// none. It asks again only once there is room for more on the way to the client.
+    given: usize,
+    asked: bool,
 }
 
 impl Stream for Messages {
@@ -198,8 +219,24 @@ impl Stream for Messages {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         let next = this.next(cx);
-        let given = matches!(next, Poll::Ready(Some(_))).then(Instant::now);
-        this.taking.send_replace(given);
+        match &next {
+            Poll::Ready(Some(message)) => {
+                let bytes = message.as_ref().map_or(0, SubscriptionMessage::encoded_len);
+                // The one before may still be under way as well.
+                let sending = u64::try_from((this.given + bytes) / SLOWEST).unwrap_or(u64::MAX);
+                let until = Instant::now() + CLOSE_TIMEOUT + Duration::from_millis(sending);
+                this.taking.send_replace(Some(until));
+                this.given = bytes;
+                this.asked = false;
+            }
+            Poll::Pending if !this.asked => {
+                this.asked = true;
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending | Poll::Ready(None) => {
+                this.taking.send_replace(None);
+            }
+        }
         next
     }
 }
@@ -271,11 +308,15 @@ fn shown(said: Said) -> VecDeque<Result<SubscriptionMessage, Status>> {
             };
         }
         Said::Confirmed { grant, next } => Kind::Confirmed(Confirmed { grant, next }),
-        Said::Revoking { grant, reason, left } => Kind::Revoking(Revoking {
-            grant,
-            reason: shown_reason(reason).into(),
-            milliseconds_left: i64::try_from(left.as_millis()).unwrap_or(i64::MAX),
-        }),
+        Said::Revoking { grant, reason, until } => {
+            // It may have waited behind events.
+            let left = until.saturating_duration_since(Instant::now());
+            Kind::Revoking(Revoking {
+                grant,
+                reason: shown_reason(reason).into(),
+                milliseconds_left: i64::try_from(left.as_millis()).unwrap_or(i64::MAX),
+            })
+        }
         Said::Ended { grant, reason } => Kind::Ended(Ended {
             grant,
             reason: shown_reason(reason).into(),
@@ -289,5 +330,64 @@ fn shown_reason(reason: Reason) -> ended::Reason {
         Reason::Moved => ended::Reason::Moved,
         Reason::Restarted => ended::Reason::Restarted,
         Reason::Changed => ended::Reason::Changed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use super::*;
+
+    /// Returns what a client is sent, whose stream has nothing more to say for now than `ready`.
+    fn messages(ready: Vec<SubscriptionMessage>) -> (Messages, mpsc::Sender<Said>, watch::Receiver<Option<Instant>>) {
+        let (sender, said) = mpsc::channel(BUFFER);
+        let (taking, taken) = watch::channel(None);
+        let messages = Messages {
+            said,
+            ready: ready.into_iter().map(Ok).collect(),
+            last: Some(oneshot::channel().1),
+            taking,
+            given: 0,
+            asked: true,
+        };
+        (messages, sender, taken)
+    }
+
+    fn poll(messages: &mut Messages) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        Pin::new(messages).poll_next(&mut cx).is_ready()
+    }
+
+    #[test]
+    fn a_message_counts_as_taken_once_the_transport_asks_twice_in_vain() {
+        let (mut messages, _sender, taken) = messages(vec![message(Kind::Opened(Opened {}))]);
+        assert!(poll(&mut messages));
+        assert!(taken.borrow().is_some());
+        assert!(!poll(&mut messages), "it collects what it sends together");
+        assert!(taken.borrow().is_some(), "it has not sent it yet");
+        assert!(!poll(&mut messages));
+        assert_eq!(*taken.borrow(), None, "it has room for more");
+    }
+
+    #[test]
+    fn a_client_has_the_time_that_what_is_under_way_takes_on_a_slow_link() {
+        let large = |bytes| {
+            message(Kind::Granted(Granted {
+                source: "x".repeat(bytes),
+                ..Granted::default()
+            }))
+        };
+        let (mut messages, _sender, taken) = messages(vec![large(1_280_000), large(1_280_000), large(1)]);
+        for seconds in [10, 20, 10] {
+            let before = Instant::now();
+            assert!(poll(&mut messages));
+            let given = taken.borrow().unwrap() - before;
+            let expected = CLOSE_TIMEOUT + Duration::from_secs(seconds);
+            assert!(
+                given >= expected && given < expected + Duration::from_secs(5),
+                "{given:?}"
+            );
+        }
     }
 }

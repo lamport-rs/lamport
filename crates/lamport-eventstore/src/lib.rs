@@ -111,6 +111,8 @@ pub struct EventStore {
     registered_at: Mutex<Option<Instant>>,
     /// Told when a context is deleted, here or on another node, for the reclaimer.
     deletions: Notify,
+    /// Set once this node no longer hears of changes because it stops.
+    stopping: watch::Sender<bool>,
 }
 
 impl EventStore {
@@ -135,6 +137,7 @@ impl EventStore {
             listening: AtomicBool::new(false),
             registered_at: Mutex::new(None),
             deletions: Notify::new(),
+            stopping: watch::Sender::new(false),
         }
     }
 
@@ -377,6 +380,7 @@ impl EventStore {
             () = self.end_deleted() => {}
             () = self.keep_registered(node, shutdown) => {}
         }
+        self.stopping.send_replace(true);
         if let Err(error) = self.store.remove_node(&node.name).await {
             tracing::warn!(name: "eventstore.deregister.failed", error = %error, "cannot remove the node registration");
         }

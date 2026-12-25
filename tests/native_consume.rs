@@ -149,6 +149,26 @@ impl Consumer {
         self.next_within(EVENTUALLY).await
     }
 
+    /// Reads again after having taken nothing `since`, and expects to be told what came of that.
+    ///
+    /// Its segment may have moved before, as segments do when another consumer comes, and a client
+    /// that reads again in time would go on without one. So this waits until it is too late.
+    async fn was_given_up(&mut self, since: Instant) {
+        // What is on its way has its time as well: 1 MiB takes 8 seconds on the slowest link.
+        let late = LIMIT + Duration::from_secs(16);
+        tokio::time::sleep(late.saturating_sub(since.elapsed())).await;
+        let told = async {
+            loop {
+                match self.messages.message().await {
+                    Ok(message) => assert!(message.is_some(), "it is told that it lost them"),
+                    Err(refusal) => break refusal,
+                }
+            }
+        };
+        let refusal = tokio::time::timeout(EVENTUALLY, told).await.expect("its stream ends");
+        assert_eq!(refusal.code(), Code::ResourceExhausted);
+    }
+
     async fn granted(&mut self) -> Granted {
         match self.next().await {
             Kind::Granted(granted) => granted,
@@ -854,7 +874,8 @@ async fn large_events_come_in_messages_a_client_takes() {
     assert_eq!(deliveries, [1, 1, 1, 1, 1, 1, 2]);
 }
 
-/// Its connection lives, and what it was not sent yet fits into the server.
+/// Its connection lives, and what it was not sent yet fits into the server: a message on the way
+/// to it, and a second one that waits for the first.
 #[tokio::test]
 async fn a_client_that_takes_nothing_gives_up_its_segments_but_not_at_once() {
     let fixture = Fixture::start().await;
@@ -863,9 +884,7 @@ async fn a_client_that_takes_nothing_gives_up_its_segments_but_not_at_once() {
         payload: vec![7; 64 * 1_024],
         ..order_event("Placed", "1")
     };
-    for _ in 0..4 {
-        append(&fixture, (0..32).map(large).collect()).await;
-    }
+    append(&fixture, (0..20).map(large).collect()).await;
     let mut client = subscriptions(&fixture, 0, "orders").await;
     let mails = everything(&mut client, "mails").await;
     let mut narrow = narrow_subscriptions(&fixture, "orders").await;
@@ -887,13 +906,7 @@ async fn a_client_that_takes_nothing_gives_up_its_segments_but_not_at_once() {
     );
     let waited = since.elapsed();
     assert!(waited + Duration::from_secs(1) > LIMIT, "{waited:?}");
-    let refusal = loop {
-        match stuck.messages.message().await {
-            Ok(message) => assert!(message.is_some(), "it is told that it lost them"),
-            Err(refusal) => break refusal,
-        }
-    };
-    assert_eq!(refusal.code(), Code::ResourceExhausted);
+    stuck.was_given_up(since).await;
 }
 
 /// The old instances of an application finish what they have begun. What they have not begun is
@@ -1217,4 +1230,137 @@ async fn consuming_needs_the_role_to_read() {
     assert_eq!(consume("default:read").await, Code::NotFound);
     assert_eq!(consume("default:worker").await, Code::PermissionDenied);
     assert_eq!(consume("orders:read").await, Code::PermissionDenied);
+}
+
+/// Other events come to the positions of those that were lost, faster than a consumer looks at
+/// its segments.
+#[tokio::test]
+async fn what_replaces_events_the_database_lost_is_not_passed_over() {
+    if common::embedded() {
+        return;
+    }
+    let fixture = Fixture::start().await;
+    fixture.context("orders").await;
+    let mut client = subscriptions(&fixture, 0, "orders").await;
+    append(&fixture, vec![order_event("Placed", "1"); 40]).await;
+    let mails = everything(&mut client, "mails").await;
+    let mut consumer = Consumer::open(&mut client, &mails, "mailer", 1_000).await;
+    consumer.granted().await;
+    consumer.delivered(1, 40).await;
+    consumer.confirm(1, 5).await;
+    consumer.confirmed().await;
+    fixture
+        .in_database(
+            "DELETE FROM dcb_events WHERE sequence >= 5; UPDATE contexts SET next_token = 5 WHERE name = 'orders'; \
+             SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'",
+        )
+        .await;
+    for _ in 0..50 {
+        append(&fixture, events("Shipped", &["9"])).await;
+    }
+    let mut grant = 1;
+    let mut shipped = Vec::new();
+    while shipped.last() != Some(&54) {
+        match consumer.next().await {
+            Kind::Delivery(delivery) => {
+                assert_eq!(delivery.grant, grant);
+                shipped.extend(delivery.events.iter().map(|event| event.position));
+            }
+            Kind::Revoking(revoking) => consumer.release(revoking.grant).await,
+            Kind::Ended(ended) => assert_eq!(ended.reason(), RESTARTED),
+            Kind::Granted(granted) => {
+                assert_eq!(granted.next, 5);
+                grant = granted.grant;
+                shipped.clear();
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(shipped, (5..55).collect::<Vec<_>>());
+}
+
+/// The others need not wait until they take the consumers of the node for gone.
+#[tokio::test]
+async fn a_node_that_stops_gives_its_segments_back() {
+    if common::embedded() {
+        return;
+    }
+    let (mut fixture, mut one, mut other) = two_nodes().await;
+    append(&fixture, events("Placed", &["1", "2"])).await;
+    let mails = everything(&mut one, "mails").await;
+    let mut leaving = Consumer::open(&mut other, &mails, "leaving", 10).await;
+    leaving.granted().await;
+    leaving.delivered(1, 2).await;
+    leaving.confirm(1, 1).await;
+    leaving.confirmed().await;
+
+    fixture.stop(1).await;
+    assert_eq!(leaving.end().await.unwrap_err().code(), Code::Unavailable);
+    let left = listed(&mut one, "mails").await.segments.remove(0);
+    assert_eq!((left.next, left.consumer.as_str()), (1, ""));
+    let mut staying = Consumer::open(&mut one, &mails, "staying", 10).await;
+    assert_eq!(staying.granted().await.next, 1);
+}
+
+/// A consumer that waits long for the database to answer a read is there all the same.
+#[tokio::test]
+async fn a_slow_read_costs_a_consumer_no_segment() {
+    if common::embedded() {
+        return;
+    }
+    let (fixture, mut one, mut other) = two_nodes().await;
+    append(&fixture, events("Placed", &["1", "2", "3", "4", "5", "6"])).await;
+    let mails = create(&mut one, "mails", &[], by_order(), 2).await;
+    let mut first = Consumer::open(&mut one, &mails, "first", 1).await;
+    first.granted().await;
+    first.granted().await;
+    // It has as much of both as it may, and so has nothing to read.
+    first.delivered(1, 1).await;
+    first.delivered(2, 1).await;
+    // Longer than a consumer waits before it takes others for gone.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let locked = "BEGIN; LOCK TABLE dcb_events; SELECT pg_sleep(14); COMMIT";
+    let lock = fixture.in_database(locked);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut second = Consumer::open(&mut other, &mails, "second", 1).await;
+        let (grant, _, _) = first.revoking().await;
+        first.release(grant).await;
+        assert_eq!(first.ended().await, (grant, MOVED));
+        assert_eq!(second.granted().await.next, 0);
+        second
+    };
+    let (_, mut second) = tokio::join!(lock, second);
+    second.delivered(1, 1).await;
+    first.quiet().await;
+}
+
+/// Small events leave the node together, so that the last one is on its way when the client's
+/// window is full: that it was handed over does not say that it was taken.
+#[tokio::test]
+async fn a_client_that_takes_no_small_events_gives_up_its_segments_too() {
+    let fixture = Fixture::start().await;
+    fixture.context("orders").await;
+    let mut client = subscriptions(&fixture, 0, "orders").await;
+    let mails = everything(&mut client, "mails").await;
+    let mut narrow = narrow_subscriptions(&fixture, "orders").await;
+    let mut stuck = Consumer::open(&mut narrow, &mails, "stuck", 10_000).await;
+    becomes(&mut client, "mails", |listed| listed.segments[0].consumer == "stuck").await;
+    let small = || Event {
+        payload: vec![7; 2_000],
+        ..order_event("Placed", "1")
+    };
+    // One by one, as they are stored, and more than fits on the way to the client.
+    for _ in 0..100 {
+        append(&fixture, vec![small()]).await;
+    }
+    let since = Instant::now();
+    let mut other = Consumer::open(&mut client, &mails, "other", 1).await;
+    let granted = other.next_within(LIMIT + EVENTUALLY).await;
+    assert!(
+        matches!(&granted, Kind::Granted(granted) if granted.next == 0),
+        "{granted:?}"
+    );
+    stuck.was_given_up(since).await;
 }

@@ -12,7 +12,8 @@
 //   PERMISSION_DENIED   the caller's roles do not allow the call in this context
 //   NOT_FOUND           no such context
 //   INVALID_ARGUMENT    a request that makes no sense, whatever is stored, or cannot be decoded
-//   OUT_OF_RANGE        a read that follows from beyond the head: the context was made again
+//   OUT_OF_RANGE        a read that follows from beyond the head: the context was made again, or
+//                       its database lost its last events
 //   RESOURCE_EXHAUSTED  a request larger than the server's limits, or too many appends that wait
 //   UNAVAILABLE         no node that leads the context answered in time
 //   INTERNAL            the server failed, or its database did

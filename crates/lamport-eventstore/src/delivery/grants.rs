@@ -152,7 +152,7 @@ impl Grants {
             said.push(Said::Revoking {
                 grant: *number,
                 reason,
-                left: until.saturating_duration_since(Instant::now()),
+                until,
             });
             true
         });
@@ -324,13 +324,17 @@ impl Grants {
         self.given.values().any(|grant| grant.wants(self.window))
     }
 
-    /// Returns the position to read from next, if a grant wants events. The grants take turns.
-    pub(super) fn next_turn(&mut self) -> Option<i64> {
+    /// Returns the position to read from next, if a grant wants events, and how many events are
+    /// worth reading: what the grant has room for, and as many for each of the segments the
+    /// events are divided over. The grants take turns.
+    pub(super) fn next_turn(&mut self) -> Option<(i64, i64)> {
         let after = self.given.range((Bound::Excluded(self.turn), Bound::Unbounded));
         let mut from_there = after.chain(self.given.range(..=self.turn));
         let (number, grant) = from_there.find(|(_, grant)| grant.wants(self.window))?;
         self.turn = *number;
-        Some(grant.next)
+        let room = i64::try_from(self.window - grant.waiting.len()).unwrap_or(i64::MAX);
+        let segments = self.division.map_or(1, |(segments, _)| i64::from(segments));
+        Some((grant.next, room.saturating_mul(segments)))
     }
 
     /// Divides `events` over the grants: all that match from the position `from` to below
@@ -472,7 +476,8 @@ mod tests {
     fn at_work() -> Grants {
         let mut grants = Grants::new(10);
         grants.take(&assignment(&[claim(0, -1, 4)]), SELECTION, Instant::now());
-        let from = grants.next_turn().unwrap();
+        let (from, room) = grants.next_turn().unwrap();
+        assert_eq!((from, room), (0, 20), "10 for each of two segments");
         let said = grants.deliver(&Order::Everything, from, 3, 3, events(0..3));
         assert_eq!(sent(said), [(1, vec![0, 1, 2])]);
         grants
@@ -491,7 +496,7 @@ mod tests {
     fn a_window_stops_before_the_first_event_without_room_and_goes_on_there() {
         let mut grants = Grants::new(2);
         grants.take(&assignment(&[claim(0, 9, 0)]), SELECTION, Instant::now());
-        assert_eq!(grants.next_turn(), Some(10));
+        assert_eq!(grants.next_turn(), Some((10, 4)));
         let said = grants.deliver(&Order::Everything, 10, 20, 20, events([11, 13, 17, 18]));
         assert_eq!(sent(said), [(1, vec![11, 13])]);
         assert_eq!((grants.next_turn(), grants.wants_any()), (None, false));
@@ -501,7 +506,7 @@ mod tests {
             grants.settle(1),
             Some(Settled::Store(Storing { next: 12, .. }))
         ));
-        assert_eq!(grants.next_turn(), Some(17));
+        assert_eq!(grants.next_turn(), Some((17, 2)));
         let said = grants.deliver(&Order::Everything, 17, 20, 20, events([17, 18]));
         assert_eq!(sent(said), [(1, vec![17])]);
     }
@@ -529,7 +534,7 @@ mod tests {
             Instant::now(),
         );
         let read = vec![tagged(0, zero), tagged(1, one), tagged(3, one), tagged(4, zero)];
-        assert_eq!(grants.next_turn(), Some(0));
+        assert_eq!(grants.next_turn(), Some((0, 20)));
         let said = grants.deliver(&order, 0, 5, 5, read);
         assert_eq!(sent(said), [(1, vec![0, 4]), (2, vec![3])]);
         assert!(!grants.wants_any(), "both looked at everything there is");
@@ -574,7 +579,7 @@ mod tests {
 
         // Events 3 to 8 are for nobody here. Once 2 is done, they are too.
         grants.wake();
-        assert_eq!(grants.next_turn(), Some(3));
+        assert_eq!(grants.next_turn(), Some((3, 18)), "one of its 10 is out");
         grants.deliver(&Order::Everything, 3, 9, 9, Vec::new());
         assert_eq!(grants.passed(), [], "the consumer is still at one");
         grants.confirm(1, 3).unwrap();
@@ -613,13 +618,13 @@ mod tests {
                 Said::Revoking {
                     grant: 1,
                     reason: Reason::Moved,
-                    left,
+                    until,
                 },
             ] = said[..]
             else {
                 panic!("{said:?}")
             };
-            assert!(left <= CLOSE_TIMEOUT);
+            assert_eq!(until, asked + CLOSE_TIMEOUT);
             assert!(!grants.wants_any(), "no more events of it");
             assert_eq!(
                 grants.read()[0].token,
@@ -745,7 +750,7 @@ mod tests {
         grants.take(&assignment(&held), SELECTION, Instant::now());
         let mut turns = Vec::new();
         for _ in 0..4 {
-            let from = grants.next_turn().unwrap();
+            let (from, _) = grants.next_turn().unwrap();
             turns.push(from);
             grants.deliver(&Order::Tag(vec![1]), from, from + 5, 10_000, Vec::new());
         }

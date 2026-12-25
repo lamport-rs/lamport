@@ -19,12 +19,13 @@
 mod grants;
 
 use std::fmt;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use lamport_persistence::{CLOSE_TIMEOUT, Criterion, Error, Stored};
+use lamport_persistence::{Criterion, Error, Stored};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_stream::Stream;
@@ -41,8 +42,15 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// What is lost of it with a consumer costs a read, so this need not be often.
 const STORE_PASSED: Duration = Duration::from_secs(5);
 
-/// Events read from the database at a time.
+/// The most events read from the database at a time.
 const PAGE: i64 = 256;
+
+/// Events read at first, when nothing is known of their size.
+const FIRST_PAGE: i64 = 32;
+
+/// About how many bytes a page is to have, however large the events are. Pages wait in memory
+/// for a client that is slow, and what it is told of its segments waits behind them.
+const PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The most messages of a consumer that are taken in before what it confirmed is stored.
 const TAKEN_IN: usize = 256;
@@ -142,8 +150,8 @@ pub enum Said {
         grant: i64,
         /// Why.
         reason: Reason,
-        /// For how long.
-        left: Duration,
+        /// Until when.
+        until: Instant,
     },
     /// A grant is over.
     Ended {
@@ -207,6 +215,8 @@ pub enum End<E> {
     Deleted,
     /// The others took the consumer for gone, because this node did not reach the database.
     Lost,
+    /// This node stops.
+    Stopping,
     /// The consumer sent what makes no sense.
     Misuse(Misuse),
     /// What the consumer sent could not be read.
@@ -230,8 +240,9 @@ impl<E> From<Misuse> for End<E> {
 /// Returns the segment, of `segments`, that `event` is for. Every node has to come to the same
 /// one, in every version.
 ///
-/// By a tag, an event goes by the first value it has of it, and those without go together. The
-/// first stays the first, as tags that are added later come after it.
+/// By a tag, an event goes by the first value it has of it, and those without go together. A
+/// tag that is added to an event that has a value comes after it. Given its first value or
+/// losing it once it is stored, an event may be for a segment that is past it already.
 fn segment_of(order: &Order, event: &Stored, segments: i32) -> i32 {
     let Order::Tag(key) = order else { return 0 };
     let mut tags = event.tags.iter().flatten();
@@ -254,8 +265,8 @@ pub fn stable_hash(bytes: &[u8]) -> u64 {
 /// how a consumer stops: what it confirmed before is still answered. By the time this returns its
 /// segments are free for others.
 ///
-/// `taking` says since when the consumer has not taken the last message it was given, and nothing
-/// while it waits for one. Only the caller knows: what the consumer left may fit into `replies`.
+/// `taking` says by when the consumer is to have taken what it was given last, and nothing while
+/// it waits for something. Only the caller knows: what the consumer left may fit into `replies`.
 pub async fn consume<E>(
     store: Arc<EventStore>,
     consumer: Consumer,
@@ -282,8 +293,9 @@ pub async fn consume<E>(
     let mut service = Service {
         store: Arc::clone(&store),
         grants: Grants::new(consumer.window.clamp(1, LARGEST_WINDOW)),
-        consumer,
+        consumer: Arc::new(consumer),
         connection,
+        page: FIRST_PAGE,
         renewed: Instant::now(),
         stored_passed: Instant::now(),
         replies,
@@ -303,16 +315,18 @@ pub async fn consume<E>(
 /// The service of one consumer.
 struct Service {
     store: Arc<EventStore>,
-    consumer: Consumer,
+    consumer: Arc<Consumer>,
     /// Names the consumer in the database.
     connection: String,
     grants: Grants,
-    /// When the claim on the segments was last renewed.
+    /// How many events to read at a time, by the size of those that were.
+    page: i64,
+    /// When the claim on the segments was last renewed, or was to be.
     renewed: Instant,
     /// When positions were last stored of segments that events were passed over for.
     stored_passed: Instant,
     replies: mpsc::Sender<Said>,
-    /// Since when the consumer has not taken what it was given last.
+    /// By when the consumer is to have taken what it was given last.
     taking: watch::Receiver<Option<Instant>>,
 }
 
@@ -339,6 +353,8 @@ impl Service {
         let first = self.claims().await?;
         self.say(Said::Opened).await?;
         self.tell(first).await?;
+        let store = Arc::clone(&self.store);
+        let mut stopping = store.stopping.subscribe();
         let mut refresh = tokio::time::interval(REFRESH);
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -367,6 +383,11 @@ impl Service {
                 }
                 () = tokio::time::sleep_until(deadline) => self.settle().await?,
                 () = self.replies.closed() => return Err(End::Left),
+                () = stopped(&mut stopping) => {
+                    self.settle().await?;
+                    self.store_passed().await?;
+                    return Err(End::Stopping);
+                }
                 // Is not ready at once, so whatever else is goes first.
                 () = tokio::task::yield_now(), if more => {}
             }
@@ -375,27 +396,71 @@ impl Service {
 
     /// Whether the consumer took nothing for so long that others are to have its segments.
     fn is_stuck(&self) -> bool {
-        self.taking
-            .borrow()
-            .is_some_and(|since| since.elapsed() >= CLOSE_TIMEOUT)
+        self.taking.borrow().is_some_and(|until| until <= Instant::now())
     }
 
-    /// Tells the consumer something, and renews the claim on the segments while it leaves no
-    /// room for that: one that is slow is not gone.
-    async fn say<E>(&mut self, said: Said) -> Result<(), End<E>> {
-        let mut sent = std::pin::pin!(self.replies.send(said));
+    /// Waits for `work`, and renews the claim on the segments meanwhile: a consumer that waits
+    /// for the database is not gone, nor one that is slow to take what it is sent.
+    ///
+    /// The two run side by side, because both may need a connection to the database, and `work`
+    /// may have the last. A renewal that has begun is waited for, also when `work` is done: given
+    /// up, it would keep its connection until the database is through with it.
+    async fn holding<T, E>(&mut self, work: impl Future<Output = T>) -> Result<T, End<E>> {
+        let mut work = pin!(work);
         loop {
-            match tokio::time::timeout_at(self.renewed + REFRESH, &mut sent).await {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(_gone)) => return Err(End::Left),
-                Err(_) if self.is_stuck() => return Err(End::Stuck),
-                Err(_) => match self.store.store().renew_stream_connection(&self.connection).await {
-                    Ok(false) => return Err(End::Lost),
-                    // What keeps the database from answering shows at the next look.
-                    Ok(true) | Err(_) => self.renewed = Instant::now(),
-                },
+            tokio::select! {
+                biased;
+                done = &mut work => return Ok(done),
+                () = self.replies.closed() => return Err(End::Left),
+                () = tokio::time::sleep_until(self.renewed + REFRESH) => {}
+            }
+            if self.is_stuck() {
+                return Err(End::Stuck);
+            }
+            self.renewed = Instant::now();
+            let mut renewing = pin!(self.store.store().renew_stream_connection(&self.connection));
+            let mut done = None;
+            let renewed = loop {
+                tokio::select! {
+                    biased;
+                    renewed = &mut renewing => break renewed,
+                    outcome = &mut work, if done.is_none() => done = Some(outcome),
+                    () = self.replies.closed() => return Err(End::Left),
+                }
+            };
+            // What keeps the database from answering shows at the next look.
+            if matches!(renewed, Ok(false)) {
+                return Err(End::Lost);
+            }
+            if let Some(done) = done {
+                return Ok(done);
             }
         }
+    }
+
+    /// Renews the claim on the segments if that is due. Called between statements of which there
+    /// may be one for each segment.
+    async fn stay<E>(&mut self) -> Result<(), End<E>> {
+        if self.renewed.elapsed() < REFRESH {
+            return Ok(());
+        }
+        self.renewed = Instant::now();
+        match self.store.store().renew_stream_connection(&self.connection).await {
+            Ok(false) => Err(End::Lost),
+            Ok(true) | Err(_) => Ok(()),
+        }
+    }
+
+    /// Tells the consumer something, as soon as it leaves room for that.
+    async fn say<E>(&mut self, said: Said) -> Result<(), End<E>> {
+        let said = match self.replies.try_send(said) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Closed(_)) => return Err(End::Left),
+            Err(TrySendError::Full(said)) => said,
+        };
+        let replies = self.replies.clone();
+        let sent = self.holding(replies.send(said)).await?;
+        sent.map_err(|_gone| End::Left)
     }
 
     async fn tell<E>(&mut self, said: Vec<Said>) -> Result<(), End<E>> {
@@ -410,7 +475,7 @@ impl Service {
         let asked = Instant::now();
         let Consumer {
             context, subscription, ..
-        } = &self.consumer;
+        } = &*self.consumer;
         let assignment = self
             .store
             .store()
@@ -482,7 +547,7 @@ impl Service {
     async fn report<E>(&self, segment: i32, epoch: i64, failure: &str) -> Result<(), End<E>> {
         let Consumer {
             context, subscription, ..
-        } = &self.consumer;
+        } = &*self.consumer;
         self.store
             .store()
             .report_stream_error(context, subscription, &self.connection, segment, epoch, failure)
@@ -509,9 +574,10 @@ impl Service {
             }
         }
         while let Some((segment, ended)) = self.grants.end(Instant::now()) {
+            self.stay().await?;
             let Consumer {
                 context, subscription, ..
-            } = &self.consumer;
+            } = &*self.consumer;
             self.store
                 .store()
                 .release_stream_segment(context, subscription, &self.connection, segment)
@@ -524,9 +590,10 @@ impl Service {
 
     /// Stores a position. Returns whether the database took it.
     async fn store_position<E>(&mut self, storing: Storing) -> Result<bool, End<E>> {
+        self.stay().await?;
         let Consumer {
             context, subscription, ..
-        } = &self.consumer;
+        } = &*self.consumer;
         // The store keeps the last position that is done.
         let last = storing.next - 1;
         let stored = self
@@ -560,22 +627,24 @@ impl Service {
     /// Reads a page of events and sends the consumer those that are for its segments. Returns
     /// whether there may be more to send.
     async fn deliver<E>(&mut self, appended: &watch::Receiver<u64>) -> Result<bool, End<E>> {
-        let Some(from) = self.grants.next_turn() else {
+        let Some((from, room)) = self.grants.next_turn() else {
             return Ok(false);
         };
+        let consumer = Arc::clone(&self.consumer);
         let Consumer {
             context,
             criteria,
             order,
             tags,
             ..
-        } = &self.consumer;
+        } = &*consumer;
         let with_tags = *tags || *order != Order::Everything;
-        let read = self
-            .store
+        let limit = room.min(self.page);
+        let store = Arc::clone(&self.store);
+        let reading = store
             .store()
-            .read_dcb_head_and_events(context, from, criteria, PAGE, with_tags)
-            .await;
+            .read_dcb_head_and_events(context, from, criteria, limit, with_tags);
+        let read = self.holding(reading).await?;
         // What was found may be of a context made anew under the name.
         if appended.has_changed().is_err() {
             return Err(End::Deleted);
@@ -585,9 +654,8 @@ impl Service {
             Err(Error::UnknownContext(_)) => return Err(End::Deleted),
             Err(error) => return Err(End::Failed(error)),
         };
-        let full = i64::try_from(events.len()).is_ok_and(|count| count >= PAGE);
-        // The head is below where the segment is if the database lost its last events. The next
-        // look at the segments has them start again.
+        let full = i64::try_from(events.len()).is_ok_and(|count| count >= limit);
+        self.page = next_page(self.page, &events);
         let covered = match events.last() {
             Some(last) if full => last.position + 1,
             _ => head.max(from),
@@ -603,8 +671,35 @@ impl Service {
             }
         }
         self.tell(said).await?;
+        if head < from {
+            // The database lost its last events, and the segments have to start again. That shows
+            // only until as many others are stored.
+            self.rebalance().await?;
+        }
         Ok(self.grants.wants_any())
     }
+}
+
+/// Returns how many events to read at a time after a page of `page` brought `events`: about
+/// [`PAGE_BYTES`] of the like, and at most twice as many as before, as the next may be larger.
+fn next_page(page: i64, events: &[Stored]) -> i64 {
+    let size = |event: &Stored| {
+        let tags = event.tags.iter().flatten();
+        event.body.len() + tags.map(|tag| tag.key.len() + tag.value.len()).sum::<usize>()
+    };
+    let bytes: usize = events.iter().map(size).sum();
+    if events.is_empty() {
+        return page;
+    }
+    let fitting = PAGE_BYTES.saturating_mul(events.len()) / bytes.max(1);
+    let fitting = i64::try_from(fitting).unwrap_or(i64::MAX);
+    fitting.min(page * 2).clamp(1, PAGE)
+}
+
+/// Waits until the node stops.
+async fn stopped(stopping: &mut watch::Receiver<bool>) {
+    // The store it is told by is held by whoever waits, so it is there.
+    let _told = stopping.wait_for(|stopping| *stopping).await;
 }
 
 /// Waits for the next item of `stream`.
@@ -625,7 +720,7 @@ async fn ready<S: Stream + Unpin>(stream: &mut S) -> Option<Option<S::Item>> {
 mod tests {
     use lamport_persistence::{Stored, Tag};
 
-    use super::{Order, segment_of, stable_hash};
+    use super::{FIRST_PAGE, Order, PAGE, PAGE_BYTES, next_page, segment_of, stable_hash};
 
     fn event(tags: &[(&str, &str)]) -> Stored {
         let tags = tags.iter().map(|(key, value)| Tag {
@@ -637,6 +732,23 @@ mod tests {
             body: Vec::new(),
             tags: Some(tags.collect()),
         }
+    }
+
+    #[test]
+    fn a_page_is_as_long_as_the_size_of_the_events_allows() {
+        let of = |count: usize, bytes: usize| {
+            let event = Stored {
+                body: vec![0; bytes],
+                ..event(&[])
+            };
+            vec![event; count]
+        };
+        assert_eq!(next_page(FIRST_PAGE, &of(32, 100)), 64, "it grows step by step");
+        assert_eq!(next_page(PAGE, &of(256, 100)), PAGE);
+        assert_eq!(next_page(PAGE, &of(4, PAGE_BYTES / 2)), 2);
+        assert_eq!(next_page(2, &of(1, PAGE_BYTES * 3)), 1);
+        assert_eq!(next_page(1, &of(1, 0)), 2);
+        assert_eq!(next_page(7, &[]), 7);
     }
 
     #[test]

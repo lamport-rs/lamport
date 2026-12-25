@@ -38,13 +38,24 @@ service Subscriptions {
   // Delivers the events of a subscription for as long as the stream is open.
   //
   // A client has to read all the time, also while its handlers run: one that does not never
-  // hears that a segment is to go, and one that takes nothing for 30 seconds loses its segments.
+  // hears that a segment is to go, and one that takes nothing for 30 seconds loses its segments,
+  // once more waits for it than fits on the way.
   // It has to ping the connection when that is idle, or it waits for ever after the network was
   // cut. And it has to allow messages of more than 1 MiB.
   //
   // To stop, a client confirms what is done and ends its side of the stream. The server answers
   // what was confirmed, frees the segments and ends the stream. If the stream ends in another
   // way, without `Closed`, the client opens another one after a pause.
+  //
+  // A segment is with one consumer at a time, and two can be at its events nevertheless: once a
+  // stream has ended, for whatever reason, while its handlers go on; when the network is cut, for
+  // up to 15 seconds before the server gives the client up; when the node of a client does not
+  // reach the database for 10 seconds; after a new number of segments; and when a handler takes
+  // longer than `Revoking` allows. So a handler has to bear an event that comes twice.
+  //
+  // An event is delivered as it is when its segment comes to it. One that starts to match later,
+  // or whose tag for the order is added or removed later, may be behind the segment it is for,
+  // and is not delivered then.
   rpc Consume(stream ConsumerMessage) returns (stream SubscriptionMessage);
 }
 
@@ -281,8 +292,9 @@ message Granted {
   // The first position that is not done. Its event may have been handled and not confirmed.
   int64 next = 3;
 
-  // Names the subscription, and changes with a reset. An event that comes again under the same
-  // source is one that comes again; under another it is to be handled anew.
+  // Names the subscription, and changes with a reset. An event with the same `identifier`
+  // under the same source is one that comes again; under another source it is to be handled anew.
+  // A position does not tell: a database that lost its last events gives theirs to others.
   string source = 4;
 }
 
@@ -306,7 +318,7 @@ message Revoking {
   int64 grant = 1;
   Ended.Reason reason = 2;
 
-  // How long the segment waits for that.
+  // How long the segment waits for that, from when the server sent this.
   int64 milliseconds_left = 3;
 }
 

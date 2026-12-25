@@ -81,7 +81,7 @@ A read with `follow` does not end at the head. It has no end, so `before`, `limi
 
 - **First reply** at once, also without an event
 - **`next`** with every reply, and a reply whenever it grew, also when nothing that was stored matched. Keep it, and follow from there after a break: no event is missed, and none comes twice
-- **From beyond the head**: `OUT_OF_RANGE`. The context was deleted and made again under its name, so start over
+- **From beyond the head**: `OUT_OF_RANGE`. The context was deleted and made again under its name, or the database lost its last events, so start over
 - **Context deleted**: ends with `NOT_FOUND`
 - **With a replica of the database** (`LAMPORT_REPLICA_DATABASE_URL`), events come once the replica shows them
 
@@ -117,19 +117,31 @@ A subscription is a read of events whose place the server keeps. Its events are 
 What a client can count on:
 
 - **Every event at least once**. One that was handled and not confirmed comes again, perhaps to another consumer
-- **In order** within a segment, so all events with one value of the tag are
+- **In order** within a segment, so all events with one value of the tag are. An event with several values goes by the first
 - **One consumer at a time** for a segment, as long as a client answers `Revoking` within 30 seconds. After that the segment goes to the next one, and what the first confirms does not count
 - **No event passed over by a change** of the criteria. A consumer of the old version confirms nothing after the change, and those events come to the new one
-- **`source`** with a grant tells an event that comes again (the same) from one to be handled anew after a reset (another)
+- **`source`** with a grant tells an event that comes again (the same) from one to be handled anew after a reset (another). Keep it with the event's `identifier`, not with its position: after the database lost its last events, others have theirs
 
 What a client has to do:
 
-- **Read all the time**, also while its handlers run. One that takes nothing for 30 seconds loses its segments, and its stream ends with `RESOURCE_EXHAUSTED`
+- **Read all the time**, also while its handlers run. One that takes nothing for 30 seconds loses its segments, once more waits for it than fits on the way, and its stream ends with `RESOURCE_EXHAUSTED`
 - **Start events of a grant** only once its handlers are done with those of an earlier grant of the same segment. The end of a grant stops no handler
 - **Ping the connection** when it is idle, or it never learns that the network was cut
 - **Take messages of more than 1 MiB**: a delivery has at most that, unless one event is larger
 - **Stop** by confirming what is done and ending its side of the stream. Its segments are free at once, not after 10 seconds
 - **Open again after a pause** when a stream ends without `Closed`, on any node
+
+Two consumers can be at the same events all the same, so a handler has to bear an event that comes twice:
+
+| Cause | For how long |
+| --- | --- |
+| Stream ended for any reason, handlers still at work | Until they are done |
+| Network cut | Until the client's own ping notices. The segments move after up to 15 seconds |
+| Node without its database for 10 seconds | Until the node reaches it again |
+| New number of segments | Until the handlers are done |
+| Handler slower than 30 seconds after `Revoking` | Until it is done |
+
+An event is delivered as it is when its segment comes to it. One that starts to match later, or whose tag for the `order` is added or removed later, may be behind the segment it is for, and is not delivered then.
 
 An event that cannot be handled holds up its segment until it is confirmed. The server skips none: the application tries again, or puts the event aside and confirms it.
 
