@@ -299,9 +299,13 @@ fn before_commit(error: sqlx::Error) -> Failure {
 
 /// The failure to get a connection for a transaction.
 fn without_connection(error: sqlx::Error) -> Failure {
-    let link = match error {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+
+    let link = match &error {
         sqlx::Error::PoolTimedOut => Link::Down,
         sqlx::Error::Database(_) => Link::Up,
+        // One that the database closed. The next may be as good as new.
+        sqlx::Error::Io(broken) if matches!(broken.kind(), UnexpectedEof | ConnectionReset | BrokenPipe) => Link::Up,
         _ => Link::Lost,
     };
     Failure::Unavailable {
@@ -657,6 +661,28 @@ mod tests {
             }
         }
         assert_eq!(refusal(None), Refusal::Unknown);
+    }
+
+    #[test]
+    fn a_connection_that_breaks_was_there() {
+        use std::io::ErrorKind::{
+            BrokenPipe, ConnectionAborted, ConnectionReset, HostUnreachable, TimedOut, UnexpectedEof,
+        };
+
+        for (kinds, expected) in [
+            // A pooled connection that the database closed, or one that it did not accept yet.
+            ([UnexpectedEof, ConnectionReset, BrokenPipe], Link::Up),
+            // One that was given up, and no host.
+            ([ConnectionAborted, HostUnreachable, TimedOut], Link::Lost),
+        ] {
+            for kind in kinds {
+                let failure = without_connection(sqlx::Error::Io(kind.into()));
+                assert!(
+                    matches!(failure, Failure::Unavailable { link, .. } if link == expected),
+                    "{kind}: {failure:?}"
+                );
+            }
+        }
     }
 
     #[test]

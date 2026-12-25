@@ -865,10 +865,43 @@ async fn a_node_whose_clients_take_every_connection_still_takes_over() {
     fixture.context("orders").await;
     let first = any_leader(&store, "orders").await;
     let leading = fixture.server_named(&name(&first));
-    let channel = fixture.channel_to(1 - leading, "orders").await;
+    let (mut holder, readers) = take_every_connection(&fixture, 1 - leading).await;
 
+    fixture.crash(leading);
+    let second = leader(&store, "orders", |leader| leader.node != first.node).await;
+    assert!(second.epoch > first.epoch);
+
+    sqlx::raw_sql("ROLLBACK").execute(&mut holder).await.unwrap();
+    readers.join_all().await;
+}
+
+/// The node hears of the context on the connection of its leader session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_hears_of_a_new_context_while_clients_take_every_connection() {
+    let fixture = cluster("heard", 2).await;
+    fixture.context("orders").await;
+    any_leader(&store(&fixture).await, "orders").await;
+    let (mut holder, readers) = take_every_connection(&fixture, 1).await;
+
+    let channel = fixture.channel_to(1, "new").await;
+    let writing = tokio::spawn(append(channel, "early"));
+    // It looks for the context by then.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fixture.context("new").await;
+    // It waits for the events' table once it is with the leader, as everything else does.
+    let mut looking = connection(&fixture).await;
+    while !writing.is_finished() && waiting_for_locks(&mut looking).await <= i64::from(Database::DEFAULT_CONNECTIONS) {}
+    sqlx::raw_sql("ROLLBACK").execute(&mut holder).await.unwrap();
+    writing.await.unwrap().expect("the context has a leader");
+    readers.join_all().await;
+}
+
+/// Has clients take every connection of `server` that they read through, until the transaction
+/// on the connection that is returned ends.
+async fn take_every_connection(fixture: &Fixture, server: usize) -> (sqlx::PgConnection, tokio::task::JoinSet<()>) {
+    let channel = fixture.channel_to(server, "orders").await;
     // Nobody gets to read an event, and each who tries keeps a connection.
-    let mut holder = connection(&fixture).await;
+    let mut holder = connection(fixture).await;
     sqlx::raw_sql("BEGIN; LOCK TABLE dcb_events")
         .execute(&mut holder)
         .await
@@ -889,24 +922,20 @@ async fn a_node_whose_clients_take_every_connection_still_takes_over() {
             while source.next().await.transpose().unwrap().is_some() {}
         });
     }
-    let blocked = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'";
-    let mut looking = connection(&fixture).await;
+    let mut looking = connection(fixture).await;
     let asked = tokio::time::Instant::now();
-    while sqlx::query_scalar::<_, i64>(blocked)
-        .fetch_one(&mut looking)
-        .await
-        .unwrap()
-        < i64::from(Database::DEFAULT_CONNECTIONS)
-    {
+    while waiting_for_locks(&mut looking).await < i64::from(Database::DEFAULT_CONNECTIONS) {
         assert!(asked.elapsed() < EVENTUALLY, "the clients take every connection");
     }
+    (holder, readers)
+}
 
-    fixture.crash(leading);
-    let second = leader(&store, "orders", |leader| leader.node != first.node).await;
-    assert!(second.epoch > first.epoch);
-
-    sqlx::raw_sql("ROLLBACK").execute(&mut holder).await.unwrap();
-    readers.join_all().await;
+/// Returns how many sessions of the database wait for a lock.
+async fn waiting_for_locks(looking: &mut sqlx::PgConnection) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
+        .fetch_one(looking)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1992,6 +2021,32 @@ async fn a_leader_notices_the_end_of_its_session_without_waiting_for_an_election
     leader(&store, "orders", |leader| leader.epoch > first.epoch).await;
 }
 
+/// What it does for an announcement may be the first use of a session that ended.
+#[tokio::test]
+async fn a_leader_that_finds_its_session_ended_by_an_announcement_takes_its_groups_back() {
+    let mut fixture = Fixture::without_servers("announced", Access::open()).await;
+    fixture
+        .add_server_with(
+            LeaderSettings {
+                election_interval: Duration::from_secs(3600),
+                session_timeout: Duration::from_secs(60),
+                ..Fixture::leader_settings()
+            },
+            None,
+        )
+        .await;
+    let store = store(&fixture).await;
+    fixture.context("orders").await;
+    let first = any_leader(&store, "orders").await;
+    let mut announcing = connection(&fixture).await;
+    assert_eq!(end_leader_session(&fixture, "announced-0").await, 1);
+    sqlx::query("SELECT pg_notify('lamport_deleted', 'nothing')")
+        .execute(&mut announcing)
+        .await
+        .unwrap();
+    leader(&store, "orders", |leader| leader.epoch > first.epoch).await;
+}
+
 // ---- Leaders spread over the nodes -------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3033,6 +3088,9 @@ async fn a_session_gives_up_on_a_locked_context_and_keeps_what_it_leads() {
     let resigned = tokio::time::timeout(Duration::from_secs(4), first.resign("orders")).await;
     assert!(!resigned.expect("the session gives up in time").unwrap());
     assert!(first.leads("orders"));
+    // The database ends a session whose transaction stands still.
+    let state = "SELECT state FROM pg_stat_activity WHERE application_name = 'lamport-leader/first'";
+    assert_eq!(fixture.in_database(state).await, "idle");
     assert_eq!(second.free(&groups).await.unwrap(), Vec::<&str>::new());
     sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
     store
@@ -3041,6 +3099,50 @@ async fn a_session_gives_up_on_a_locked_context_and_keeps_what_it_leads() {
         .unwrap();
     assert!(first.resign("orders").await.unwrap());
     assert_eq!(second.free(&groups).await.unwrap(), ["orders"]);
+}
+
+/// Returns a store with a group `sales` of `contexts` contexts, each of which takes half a
+/// second to mark, and its fixture.
+async fn slow_sales(contexts: usize) -> (Fixture, Store) {
+    let (fixture, store) = sessions("orders").await;
+    for number in 0..contexts {
+        store
+            .create_context_in(&format!("sales-{number}"), "sales")
+            .await
+            .unwrap();
+    }
+    fixture
+        .in_database(
+            "CREATE FUNCTION slowly() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$; \
+             CREATE TRIGGER slowly BEFORE UPDATE ON contexts FOR EACH ROW \
+             WHEN (NEW.name LIKE 'sales-%') EXECUTE FUNCTION slowly()",
+        )
+        .await;
+    (fixture, store)
+}
+
+/// The limit of the wait is not one for the work: a group with many contexts takes its time.
+#[tokio::test]
+async fn a_session_leads_a_group_whose_contexts_take_long_to_mark() {
+    let (_fixture, store) = slow_sales(3).await;
+    let mut session = store.leader_session("node", Duration::from_secs(3)).await.unwrap();
+    let elected = session.try_lead("sales", "http://node").await.unwrap();
+    assert!(elected.is_some(), "nobody holds the contexts");
+    assert!(session.resign("sales").await.unwrap());
+}
+
+/// A node gives up a session that does not answer in time, and with it its other groups.
+#[tokio::test]
+async fn a_session_gives_up_on_a_group_that_takes_too_long_to_mark() {
+    let (_fixture, store) = slow_sales(8).await;
+    let timeout = Duration::from_secs(3);
+    let mut session = store.leader_session("node", timeout).await.unwrap();
+    session.try_lead("orders", "http://node").await.unwrap().unwrap();
+    let elected = tokio::time::timeout(timeout, session.try_lead("sales", "http://node")).await;
+    assert_eq!(elected.expect("the session gives up in time").unwrap(), None);
+    assert!(session.leads("orders"));
+    session.check().await.unwrap();
 }
 
 /// The time a change of leader waits is for all the contexts of a group together. Each is

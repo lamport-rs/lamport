@@ -3,7 +3,9 @@
 //! The node's event store runs here by itself, on a database behind a relay.
 
 use std::future::pending;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use lamport_tests as common;
@@ -77,12 +79,17 @@ async fn append(store: &Store, receipt: &str) -> Result<(), lamport_persistence:
         .map(|_appended| ())
 }
 
+/// Returns the address and the name of the fixture's database.
+fn address_of(fixture: &Fixture) -> (String, String) {
+    let (_, address) = fixture.database_url().rsplit_once('@').expect("the URL names a user");
+    let (address, database) = address.split_once('/').expect("the URL names a database");
+    (address.to_owned(), database.to_owned())
+}
+
 /// Starts a relay to the fixture's database, and returns the URL of the database behind it.
 async fn relay_to(fixture: &Fixture) -> (Proxy, String) {
-    let url = fixture.database_url();
-    let (_, address) = url.rsplit_once('@').expect("the URL names a user");
-    let (address, database) = address.split_once('/').expect("the URL names a database");
-    let relay = Proxy::start(address).await;
+    let (address, database) = address_of(fixture);
+    let relay = Proxy::start(&address).await;
     let relayed = format!("postgres://postgres:postgres@127.0.0.1:{}/{database}", relay.port());
     (relay, relayed)
 }
@@ -347,6 +354,48 @@ async fn a_database_that_takes_no_connection_ends_no_statement() {
 
     relay.refuse();
     store.changes().await.map(|_feed| ()).unwrap_err();
+    lock.release().await;
+    let contexts = waiting.await.unwrap().expect("the statement is answered");
+    assert_eq!(contexts.len(), 0);
+}
+
+/// Relays `connections` to the database of `fixture`, and takes every other without a word, as
+/// a database does whose connections the others were faster to take. Returns the store's URL.
+async fn relay_only(fixture: &Fixture, connections: Arc<AtomicUsize>) -> String {
+    let (address, database) = address_of(fixture);
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut unheard = Vec::new();
+        while let Ok((mut client, _)) = listener.accept().await {
+            let left = connections.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1));
+            if left.is_err() {
+                unheard.push(client);
+                continue;
+            }
+            let mut server = tokio::net::TcpStream::connect(&address).await.unwrap();
+            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut client, &mut server).await });
+        }
+    });
+    format!("postgres://postgres:postgres@127.0.0.1:{port}/{database}")
+}
+
+/// That it took a connection a moment ago says that it is there.
+#[tokio::test]
+async fn a_database_whose_next_connection_goes_to_another_ends_no_statement() {
+    let fixture = Fixture::without_servers("node", Access::open()).await;
+    let connections = Arc::new(AtomicUsize::new(100));
+    let store = Store::connect(&relay_only(&fixture, Arc::clone(&connections)).await)
+        .await
+        .unwrap();
+    let mut lock = Lock::on(&fixture, "contexts").await;
+    let reading = store.clone();
+    let waiting = tokio::spawn(async move { reading.contexts().await });
+    lock.holds_up(1).await;
+
+    connections.store(1, Ordering::Relaxed);
+    store.changes().await.map(|_feed| ()).unwrap_err();
+    assert_eq!(connections.load(Ordering::Relaxed), 0);
     lock.release().await;
     let contexts = waiting.await.unwrap().expect("the statement is answered");
     assert_eq!(contexts.len(), 0);

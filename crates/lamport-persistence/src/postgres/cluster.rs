@@ -216,19 +216,18 @@ impl Cluster for Postgres {
             .connect_lazy_with(options.clone());
         let host = [self.pool.clone(), self.append_pool.clone()];
         let subscribed = match answered_within(ANSWER, admitted(&options)).await {
+            // A host that took a connection a moment ago is there, whatever comes of the next.
             Ok(()) => answered_within(ANSWER, listen(&pool)).await,
-            Err(error) => Err(error),
-        };
-        match subscribed {
-            Ok(notifications) => Ok(Box::new(Listener { notifications, host })),
             Err(error) => {
                 // Nothing would tell of a host that vanished while there is no subscription.
                 if is_host_gone(&error) {
                     give_up(&host);
                 }
-                Err(error.into())
+                Err(error)
             }
-        }
+        };
+        let notifications = subscribed?;
+        Ok(Box::new(Listener { notifications, host }))
     }
 
     async fn register_node(&self, name: &str, host_name: &str, grpc_port: i32, http_port: i32) -> Result<()> {

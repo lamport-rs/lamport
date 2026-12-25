@@ -9,7 +9,7 @@ use crate::postgres::cluster::STREAM_CHANNEL;
 use crate::postgres::connections::Session;
 use crate::postgres::{Postgres, lock_context, notify};
 use crate::streams::{
-    Assignment, CLOSE_TIMEOUT, CONNECTION_GAP_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus,
+    Assignment, CLOSE_TIMEOUT, CONNECTION_GAP_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, ReadTo, SegmentStatus,
     SelectionChange, StreamDefinition, check_start, give_up, new_incarnation, read_past, share, stream_key,
 };
 use crate::{Error, Result};
@@ -398,7 +398,7 @@ impl Streams for Postgres {
         stream_id: &str,
         connection: &str,
         unconfirmed: &[i32],
-        read: &[(i32, i64)],
+        read: &[ReadTo],
     ) -> Result<Option<Assignment>> {
         let mut tx = self.pool.begin().await?;
         let Some(stream) = lock_stream(&mut tx, context, stream_id).await? else {
@@ -424,17 +424,23 @@ impl Streams for Postgres {
         }
         if !read.is_empty() {
             let head = head_of(&mut tx, context).await?;
-            let lost = read_past(read, head);
+            let (lost, epochs): (Vec<i32>, Vec<i64>) = read_past(read, head)
+                .iter()
+                .map(|read| (read.segment, read.epoch))
+                .unzip();
             if !lost.is_empty() {
+                // Whoever has them now: the connection may have been taken for gone.
                 sqlx::query(
-                    "UPDATE persistent_stream_segments SET epoch = epoch + 1, \
-                     replay_until = LEAST(replay_until, $5 - 1) \
-                     WHERE context = $1 AND stream_id = $2 AND owner = $3 AND segment = ANY($4)",
+                    "UPDATE persistent_stream_segments s SET epoch = lost.epoch + 1, \
+                     replay_until = LEAST(s.replay_until, $5 - 1) \
+                     FROM unnest($3::int[], $4::bigint[]) AS lost (segment, epoch) \
+                     WHERE s.context = $1 AND s.stream_id = $2 AND s.segment = lost.segment \
+                     AND s.epoch <= lost.epoch",
                 )
                 .bind(context)
                 .bind(stream_id)
-                .bind(connection)
                 .bind(lost)
+                .bind(epochs)
                 .bind(head)
                 .execute(&mut tx)
                 .await?;

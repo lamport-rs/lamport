@@ -24,7 +24,7 @@ use crate::processors::{
     ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
-use crate::streams::{Assignment, SegmentStatus, SelectionChange, StreamDefinition};
+use crate::streams::{Assignment, ReadTo, SegmentStatus, SelectionChange, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
     AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, ContextHead, ContextSummary, EventCacheUsage,
@@ -190,7 +190,7 @@ pub(crate) trait Streams {
         stream_id: &str,
         connection: &str,
         unconfirmed: &[i32],
-        read: &[(i32, i64)],
+        read: &[ReadTo],
     ) -> Result<Option<Assignment>>;
     async fn release_stream_segment(
         &self,

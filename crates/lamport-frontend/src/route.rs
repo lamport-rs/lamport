@@ -491,12 +491,19 @@ impl Routing {
         let mut pause = RETRY_DELAY;
         let wait = self.leaders.settings().leader_wait;
         let deadline = Instant::now() + wait;
-        // The database may be silent, and then nothing would end a look at the registry.
-        let mut located = match tokio::time::timeout(wait.max(LOOK_TIMEOUT), self.leaders.locate(context)).await {
-            Ok(Ok(located)) => located,
-            Ok(Err(error)) => return (Err(status(error)), Written::Here),
-            Err(_) if forwarded => return (Err(not_leader(node, context)), Written::Here),
-            Err(_) => return (Err(no_leader(context)), Written::Here),
+        // The database may be silent, and then nothing would end a look at the registry. Of a
+        // context that is new the node may hear while it looks, on another connection.
+        let mut located = tokio::select! {
+            biased;
+            looked = self.leaders.locate(context) => match looked {
+                Ok(located) => located,
+                Err(error) => return (Err(status(error)), Written::Here),
+            },
+            heard = self.leaders.heard_within(context, &Located::Unknown, wait.max(LOOK_TIMEOUT)) => match heard {
+                Some(heard) => heard,
+                None if forwarded => return (Err(not_leader(node, context)), Written::Here),
+                None => return (Err(no_leader(context)), Written::Here),
+            },
         };
         loop {
             match &located {

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::time::Duration;
 
-use lamport_persistence::{Assignment, CLOSE_TIMEOUT, Claimed, Stored};
+use lamport_persistence::{Assignment, CLOSE_TIMEOUT, Claimed, ReadTo, Stored};
 use tokio::time::Instant;
 
 use super::{Misuse, Order, Reason, Said, Source, segment_of};
@@ -101,13 +101,16 @@ impl Grants {
         at_work.map(|grant| grant.segment).collect()
     }
 
-    /// The segments that were read for, with the last position that was looked at.
-    pub(super) fn read(&self) -> Vec<(i32, i64)> {
-        let read = self
-            .given
-            .values()
-            .filter(|grant| grant.revoked.is_none() && grant.next > grant.claimed);
-        read.map(|grant| (grant.segment, grant.next - 1)).collect()
+    /// How far the segments were read for, also those that are to go: what the consumer confirms
+    /// of events the database lost must not count for the ones in their place.
+    pub(super) fn read(&self) -> Vec<ReadTo> {
+        let read = self.given.values().filter(|grant| grant.next > grant.claimed);
+        let read = read.map(|grant| ReadTo {
+            segment: grant.segment,
+            epoch: grant.epoch,
+            token: grant.next - 1,
+        });
+        read.collect()
     }
 
     /// Takes in what the database gives the consumer, which was asked at `asked`, and returns
@@ -539,7 +542,12 @@ mod tests {
             Instant::now(),
         );
         grants.deliver(&order, 0, 5, 200, vec![tagged(0, one)]);
-        assert_eq!(grants.read(), [(0, 4)]);
+        let read = ReadTo {
+            segment: 0,
+            epoch: 0,
+            token: 4,
+        };
+        assert_eq!(grants.read(), [read]);
         assert!(grants.wants_any());
     }
 
@@ -612,7 +620,12 @@ mod tests {
                 panic!("{said:?}")
             };
             assert!(left <= CLOSE_TIMEOUT);
-            assert!(!grants.wants_any() && grants.read().is_empty(), "no more events of it");
+            assert!(!grants.wants_any(), "no more events of it");
+            assert_eq!(
+                grants.read()[0].token,
+                2,
+                "the database is asked whether it has them still"
+            );
             assert_eq!(grants.unconfirmed(), [0]);
             assert_eq!(grants.take(&assignment(&[]), SELECTION, asked), [], "it is told once");
             assert_eq!(grants.end(asked), None);

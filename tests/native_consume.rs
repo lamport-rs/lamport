@@ -439,40 +439,41 @@ async fn a_segment_moves_once_its_consumer_is_done() {
 #[tokio::test]
 async fn a_segment_waits_for_a_handler_only_while_it_moves_and_not_for_ever() {
     let (fixture, mut one, mut other) = two_nodes().await;
-    append(&fixture, events("Placed", &["1", "2"])).await;
-    let moved = create(&mut one, "moved", &[], by_order(), 1).await;
+    let orders: Vec<String> = (0..20).map(|order| order.to_string()).collect();
+    let orders: Vec<&str> = orders.iter().map(String::as_str).collect();
+    append(&fixture, events("Placed", &orders)).await;
+    let moved = create(&mut one, "moved", &[], by_order(), 2).await;
     let kept = everything(&mut one, "kept").await;
     let mut slow = Consumer::open(&mut one, &kept, "slow", 1).await;
     slow.granted().await;
     slow.delivered(1, 1).await;
 
-    let mut stuck = Consumer::open(&mut one, &moved, "z", 10).await;
+    let mut stuck = Consumer::open(&mut one, &moved, "stuck", 100).await;
     stuck.granted().await;
-    stuck.delivered(1, 2).await;
-    // One segment goes to the consumer whose connection sorts first, so another joins until one does.
-    let mut joined = Vec::new();
-    let since = loop {
-        joined.push(Consumer::open(&mut other, &moved, "joined", 10).await);
-        let message = tokio::time::timeout(QUIET, stuck.messages.message()).await;
-        if let Ok(message) = message {
-            assert!(matches!(message.unwrap().unwrap().kind, Some(Kind::Revoking(_))));
-            break Instant::now();
+    stuck.granted().await;
+    let mut delivered = 0;
+    while delivered < orders.len() {
+        match stuck.next().await {
+            Kind::Delivery(delivery) => delivered += delivery.events.len(),
+            other => panic!("{other:?}"),
         }
-        assert!(joined.len() < 40, "none of them sorts first");
-    };
+    }
+    let mut joined = Consumer::open(&mut other, &moved, "joined", 1).await;
+    let (grant, reason, _) = stuck.revoking().await;
+    assert_eq!((grant, reason), (2, MOVED));
+    let since = Instant::now();
     let ended = stuck.next_within(LIMIT + EVENTUALLY).await;
-    assert!(matches!(ended, Kind::Ended(ended) if ended.reason() == MOVED));
+    assert!(matches!(ended, Kind::Ended(ended) if (ended.grant, ended.reason()) == (2, MOVED)));
     let waited = since.elapsed();
     assert!(waited + Duration::from_secs(3) > LIMIT, "{waited:?}");
-    // It comes to its senses.
-    stuck.confirm(1, 2).await;
-    becomes(&mut one, "moved", |listed| listed.segments[0].consumer == "joined").await;
-    tokio::time::sleep(QUIET).await;
-    assert_eq!(
-        listed(&mut one, "moved").await.segments[0].next,
-        0,
-        "it is too late to count"
-    );
+    let granted = joined.granted().await;
+    assert_eq!((granted.segment, granted.next), (1, 0));
+    // The first comes to its senses, too late to count.
+    stuck.confirm(2, 1).await;
+    stuck.release(2).await;
+    stuck.confirm(1, 1).await;
+    assert_eq!(stuck.confirmed().await.0, 1);
+    assert_eq!(listed(&mut one, "moved").await.segments[1].next, 0);
 
     // A handler may take as long as it likes while nobody else is there.
     slow.confirm(1, 1).await;
