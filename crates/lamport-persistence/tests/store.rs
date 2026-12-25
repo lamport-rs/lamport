@@ -791,6 +791,43 @@ async fn an_append_of_a_recorded_command_is_refused_for_its_record_before_its_co
     assert_eq!(store.next_position("c").await.unwrap(), 3);
 }
 
+/// Appends made at the same time share a transaction, and none is told anything else for it:
+/// one of a recorded command is refused beside another that stores its event, whether it has
+/// events of its own or a condition that is not met.
+async fn an_append_of_a_recorded_command_is_refused_whatever_shares_its_transaction(subject: Subject) {
+    let store = subject.store().await;
+    let violated = Some((
+        0,
+        vec![Criterion {
+            names: vec!["a".to_owned()],
+            tags: Vec::new(),
+        }],
+    ));
+    let append = |command: &'static str, condition: Option<(i64, Vec<Criterion>)>, events| {
+        store.append_dcb_events_of("c", None, None, command, condition, events)
+    };
+    append("done", None, vec![event("a", &[])]).await.unwrap();
+    let (stored, empty, stale, new) = tokio::join!(
+        store.append_dcb_events("c", None, None, None, vec![event("b", &[])]),
+        append("done", None, Vec::new()),
+        append("done", violated.clone(), vec![event("a", &[])]),
+        append("new", violated, vec![event("a", &[])]),
+    );
+    stored.unwrap();
+    assert_eq!(store.next_position("c").await.unwrap(), 2);
+    assert!(matches!(empty, Err(Error::CommandRecorded { .. })), "{empty:?}");
+    assert!(matches!(stale, Err(Error::CommandRecorded { .. })), "{stale:?}");
+    assert!(matches!(new, Err(Error::ConditionNotMet)), "{new:?}");
+
+    let (stored, empty) = tokio::join!(
+        store.append_dcb_events("c", None, None, None, vec![event("b", &[])]),
+        append("done", None, Vec::new()),
+    );
+    stored.unwrap();
+    assert_eq!(store.next_position("c").await.unwrap(), 3);
+    assert!(matches!(empty, Err(Error::CommandRecorded { .. })), "{empty:?}");
+}
+
 async fn the_events_of_a_command_are_appended_once_and_recorded_with_it(subject: Subject) {
     let store = subject.store().await;
     let of = |command: &'static str, receipt: Option<&'static str>, name: &'static str| {
@@ -1853,6 +1890,7 @@ on_every_engine!(
     the_handlers_of_a_context_are_listed_whatever_node_they_are_connected_to,
     the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another,
     an_append_of_a_recorded_command_is_refused_for_its_record_before_its_condition,
+    an_append_of_a_recorded_command_is_refused_whatever_shares_its_transaction,
     the_events_of_a_command_are_appended_once_and_recorded_with_it,
     events_are_found_by_name_and_tags_and_read_with_their_tags,
     an_event_holds_each_of_its_tags_once_in_the_order_given,

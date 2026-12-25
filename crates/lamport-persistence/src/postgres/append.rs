@@ -58,8 +58,8 @@ impl Writer {
     /// Returns `None`, having stored nothing, when the context is no longer where this node
     /// left it, when an append would be refused for a reason that a head this node does not
     /// know may have caused, when the appends accepted have no events, or when an append's
-    /// command may have a record that decides instead: then the appends must be written
-    /// under the lock.
+    /// command has a record that decides instead: then the appends must be written under
+    /// the lock.
     async fn write_from<'a>(
         &self,
         context: &str,
@@ -87,18 +87,30 @@ impl Writer {
             append::with_proven(&proven, append::stored_violations(&unproven, answers))
         };
         let decision = append::decide(context, head, append::Before::default(), &violated, writes);
+        let unsure = decision
+            .outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, Err(Error::NotLeader { .. } | Error::MarkerAhead { .. })));
+        if unsure {
+            return Ok(None);
+        }
         // The statement asks for records of the commands whose events it stores, and of no
-        // others. An append of any other command is not told what it was decided here: it may
-        // have been made before, and be refused for the events it stored then.
-        let unsure = writes
+        // others. The other appends may have been made before, and be refused for the events
+        // they stored then. Those events were committed with the record, so a condition that
+        // saw them was read before the record is looked for here, and finds it.
+        let unasked: Vec<&Write> = writes
             .iter()
             .zip(&decision.outcomes)
-            .any(|(write, outcome)| match outcome {
-                Ok(_) => write.command.is_some() && write.events.is_empty(),
-                Err(Error::ConditionNotMet) => write.command.is_some(),
-                Err(error) => matches!(error, Error::NotLeader { .. } | Error::MarkerAhead { .. }),
-            });
-        if unsure {
+            .filter(|(write, outcome)| match outcome {
+                Ok(_) => write.events.is_empty(),
+                Err(error) => matches!(error, Error::ConditionNotMet),
+            })
+            .map(|(write, _)| *write)
+            .collect();
+        let recorded = recorded_commands(&mut connection, context, &unasked)
+            .await
+            .map_err(before)?;
+        if !recorded.is_empty() {
             return Ok(None);
         }
         if !decision.stores {
@@ -286,7 +298,7 @@ async fn written_before(
 /// Reads which of the commands that `writes` name have a record. Costs nothing for appends
 /// that name none.
 async fn recorded_commands(
-    tx: &mut sqlx::PgConnection,
+    connection: &mut sqlx::PgConnection,
     context: &str,
     writes: &[&Write],
 ) -> sqlx::Result<HashSet<String>> {
@@ -299,7 +311,7 @@ async fn recorded_commands(
     )
     .bind(context)
     .bind(&ids)
-    .fetch_all(tx)
+    .fetch_all(connection)
     .await?;
     Ok(recorded.into_iter().collect())
 }
