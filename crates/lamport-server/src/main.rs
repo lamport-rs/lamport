@@ -64,6 +64,7 @@
 //! | `LAMPORT_LIMIT_FILTER_TERMS` | Most conditions in such a filter; each value in the list of an `in` counts as one | 1024 |
 //! | `LAMPORT_LIMIT_APPEND_EVENTS` | Most events in one append | 10000 |
 //! | `LAMPORT_LIMIT_APPEND_BYTES` | Most bytes in the events of one append | 67108864 |
+//! | `LAMPORT_LIMIT_WAITING_APPEND_BYTES` | Most bytes of the appends of all clients that wait to be written, counted as the node holds them. More pile up only while the database is slow or away | 268435456 |
 //! | `LAMPORT_LIMIT_SUBSCRIPTIONS` | Most names of commands, or of queries, that one connection of a handler is subscribed to | 10000 |
 //! | `LAMPORT_LIMIT_SUBSCRIPTION_NAME_BYTES` | Most bytes in such a name, and in the names of a client, its application, version, event processors and their token stores, 2048 at the highest | 1024 |
 //! | `LAMPORT_LIMIT_UNREAD_BYTES` | Most bytes of what handlers sent for one query or subscription query and its sender has not read yet, counted as the node holds them | 67108864 |
@@ -196,6 +197,11 @@ fn limits() -> Result<Limits, Box<dyn Error>> {
         filter_terms: read("LAMPORT_LIMIT_FILTER_TERMS", defaults.filter_terms, highest)?,
         append_events: read("LAMPORT_LIMIT_APPEND_EVENTS", defaults.append_events, highest)?,
         append_bytes: read("LAMPORT_LIMIT_APPEND_BYTES", defaults.append_bytes, highest)?,
+        waiting_append_bytes: read(
+            "LAMPORT_LIMIT_WAITING_APPEND_BYTES",
+            defaults.waiting_append_bytes,
+            highest,
+        )?,
         subscriptions: read("LAMPORT_LIMIT_SUBSCRIPTIONS", defaults.subscriptions, highest)?,
         subscription_name_bytes: read(
             "LAMPORT_LIMIT_SUBSCRIPTION_NAME_BYTES",

@@ -23,7 +23,7 @@ use ::turso::Connection;
 use async_trait::async_trait;
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 
-use crate::append::{self, Appends, Batch, Durability, Failure, Locked, Write, Written};
+use crate::append::{self, Appends, Batch, Durability, Failure, Locked, Room, Write, Written};
 use crate::cluster::Heard;
 use crate::engine::{Contexts, Engine, Health, from_millis};
 use crate::tail::Tail;
@@ -198,6 +198,8 @@ pub(crate) struct Turso {
     appends: Appends<Writer>,
     /// The last events appended to each context.
     tail: Arc<Tail>,
+    /// What the appends that wait may take.
+    room: Arc<Room>,
 }
 
 impl Turso {
@@ -226,9 +228,11 @@ impl Turso {
             _owner: owner,
         });
         let tail = Arc::new(Tail::default());
+        let room = Arc::new(Room::default());
         Ok(Self {
-            appends: Appends::new(Writer { db: Arc::clone(&db) }, Arc::clone(&tail)),
+            appends: Appends::new(Writer { db: Arc::clone(&db) }, Arc::clone(&tail), Arc::clone(&room)),
             tail,
+            room,
             db,
         })
     }
@@ -301,6 +305,10 @@ impl Engine for Turso {
 
     fn tail(&self) -> &Arc<Tail> {
         &self.tail
+    }
+
+    fn room(&self) -> &Arc<Room> {
+        &self.room
     }
 
     fn pool_usage(&self) -> (u32, u32) {

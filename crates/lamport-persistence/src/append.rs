@@ -18,13 +18,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use tokio::sync::oneshot;
 
 use crate::dcb::{Criterion, NewDcbEvent};
-use crate::tail::Tail;
+use crate::tail::{self, Tail};
 use crate::{DatabaseError, Error, Result};
 
 /// Most appends committed in one transaction.
@@ -64,6 +65,64 @@ impl Write {
     /// Returns about how many bytes the append is on its way to the database.
     fn size(&self) -> usize {
         self.events.iter().map(NewDcbEvent::size).sum()
+    }
+
+    /// Returns about how many bytes the append takes in memory.
+    fn cost(&self) -> usize {
+        self.events.iter().map(tail::cost).sum()
+    }
+}
+
+/// How many bytes the appends of a node may take in memory while they wait to be written, or
+/// are written. Shared by every handle of an engine.
+#[derive(Debug)]
+pub(crate) struct Room {
+    limit: AtomicUsize,
+    taken: AtomicUsize,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self {
+            limit: AtomicUsize::new(usize::MAX),
+            taken: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Room {
+    /// Holds the appends from now on to `bytes` together.
+    pub(crate) fn limit_to(&self, bytes: usize) {
+        self.limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Takes room for an append of `bytes`, if there is enough. One append is taken whatever
+    /// its size when nothing else waits.
+    fn take(self: &Arc<Self>, bytes: usize) -> Option<Taken> {
+        let limit = self.limit.load(Ordering::Relaxed);
+        self.taken
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
+                let with_it = taken.saturating_add(bytes);
+                (taken == 0 || with_it <= limit).then_some(with_it)
+            })
+            .ok()?;
+        Some(Taken {
+            room: Arc::clone(self),
+            bytes,
+        })
+    }
+}
+
+/// Room an append takes, until this is dropped.
+#[derive(Debug)]
+struct Taken {
+    room: Arc<Room>,
+    bytes: usize,
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.room.taken.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -189,7 +248,19 @@ struct Job {
     write: Write,
     /// The size of `write`, counted before the queues are locked.
     size: usize,
+    room: Taken,
     reply: oneshot::Sender<Result<Appended>>,
+}
+
+impl Job {
+    /// Answers the caller. What the append took is given back before, so that a caller finds
+    /// room for its next one.
+    fn answer(self, outcome: Result<Appended>) {
+        let Self { write, room, reply, .. } = self;
+        drop((write, room));
+        // A caller that stopped waiting has no use for the outcome.
+        let _ignored = reply.send(outcome);
+    }
 }
 
 /// The appends waiting for one context. It exists only while something is draining it.
@@ -205,6 +276,7 @@ pub(crate) struct Appends<B> {
     batch: Arc<B>,
     /// Where what is committed goes.
     tail: Arc<Tail>,
+    room: Arc<Room>,
 }
 
 impl<B> Clone for Appends<B> {
@@ -213,18 +285,20 @@ impl<B> Clone for Appends<B> {
             queues: Arc::clone(&self.queues),
             batch: Arc::clone(&self.batch),
             tail: Arc::clone(&self.tail),
+            room: Arc::clone(&self.room),
         }
     }
 }
 
 impl<B: Batch> Appends<B> {
     /// Returns empty queues whose appends `batch` writes, and whose events, once committed,
-    /// go into `tail`.
-    pub(crate) fn new(batch: B, tail: Arc<Tail>) -> Self {
+    /// go into `tail`. While they wait they take `room`.
+    pub(crate) fn new(batch: B, tail: Arc<Tail>, room: Arc<Room>) -> Self {
         Self {
             queues: Arc::default(),
             batch: Arc::new(batch),
             tail,
+            room,
         }
     }
 
@@ -239,9 +313,11 @@ impl<B: Batch> Appends<B> {
         if B::IN_PROCESS {
             tokio::task::yield_now().await;
         }
+        let room = self.room.take(write.cost()).ok_or(Error::TooManyAppends)?;
         let (reply, outcome) = oneshot::channel();
         let job = Job {
             size: write.size(),
+            room,
             write,
             reply,
         };
@@ -304,14 +380,13 @@ impl<B: Batch> Drain<B> {
             drop(committed);
             drop(writes);
             for (job, outcome) in jobs.into_iter().zip(outcomes) {
-                // A caller that stopped waiting has no use for the outcome.
-                let _ignored = job.reply.send(outcome);
+                job.answer(outcome);
             }
             if let Some(error) = unreachable {
                 // What waited meanwhile has waited as long as what was tried, and would wait
                 // as long again.
                 for job in self.take_waiting() {
-                    let _ignored = job.reply.send(Err(Error::SharedTransaction(Arc::clone(&error))));
+                    job.answer(Err(Error::SharedTransaction(Arc::clone(&error))));
                 }
             }
         }
@@ -669,12 +744,13 @@ fn violated_by_accepted(accepted: &[(i64, &NewDcbEvent)], marker: i64, criteria:
 mod tests {
     use std::collections::{HashMap, HashSet};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use tokio::sync::Semaphore;
 
     use super::{
-        Appended, Appends, Batch, Before, Failure, Locked, Queue, QueueGuard, Write, Written, decide,
+        Appended, Appends, Batch, Before, Failure, Locked, Queue, QueueGuard, Room, Write, Written, decide,
         stored_violations, unproven, violated_by_accepted, with_proven,
     };
     use crate::dcb::{Criterion, NewDcbEvent, Tag};
@@ -921,7 +997,7 @@ mod tests {
                 fails,
             };
             let mut waiting = Self {
-                appends: Appends::new(engine, Arc::new(Tail::default())),
+                appends: Appends::new(engine, Arc::new(Tail::default()), Arc::default()),
                 callers: Vec::new(),
             };
             waiting.submit(first);
@@ -1102,6 +1178,42 @@ mod tests {
         let (calls, outcomes) = waiting.settle().await;
         assert_eq!(calls, [vec!["1"], vec!["2"], vec!["3", "4"], vec!["5"]]);
         assert!(outcomes.iter().all(Result::is_ok));
+    }
+
+    #[test]
+    fn there_is_room_up_to_the_limit_and_for_one_append_of_any_size() {
+        let room = Arc::new(Room::default());
+        room.limit_to(100);
+        let first = room.take(60).unwrap();
+        let second = room.take(40).unwrap();
+        assert!(room.take(1).is_none(), "the limit is reached");
+        drop(first);
+        assert!(room.take(61).is_none(), "one byte more than is free");
+        let third = room.take(60).unwrap();
+        drop((second, third));
+
+        let large = room.take(1_000).unwrap();
+        assert!(room.take(1).is_none());
+        drop(large);
+        assert!(room.take(100).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_append_there_is_no_room_for_is_refused_while_the_others_wait() {
+        let mut waiting = Waiting::behind(|_, _| None, named("1"), vec![named("2")]).await;
+        // Room for what waits, and no more.
+        waiting.appends.room.limit_to(2 * named("1").cost());
+        let refused = tokio::time::timeout(Duration::from_secs(5), waiting.appends.submit("other", named("3")))
+            .await
+            .expect("the append is refused at once");
+        assert!(matches!(refused, Err(Error::TooManyAppends)), "{refused:?}");
+
+        waiting.appends.batch.released.add_permits(1);
+        for caller in waiting.callers.drain(..) {
+            caller.await.unwrap().unwrap();
+        }
+        // Whoever was answered finds what its append took given back.
+        waiting.appends.submit("c", named("4")).await.unwrap();
     }
 
     fn queued(queues: &QueueGuard) -> bool {

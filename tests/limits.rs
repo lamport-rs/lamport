@@ -1,5 +1,7 @@
 //! What a client may send before the server refuses it, each limit just reached and just passed.
 
+use std::time::Duration;
+
 use lamport_tests as common;
 
 use common::{ContextChannel, Fixture, commands, drain, event, queries};
@@ -30,6 +32,7 @@ use lamport_frontend::proto::grpc::streams::{
 };
 use lamport_server::{Access, Limits};
 use prost::Message as _;
+use sqlx::Connection as _;
 use tokio_stream::StreamExt as _;
 use tonic::{Code, Status};
 
@@ -397,6 +400,66 @@ async fn an_append_too_large_is_refused_by_whichever_node_gets_it() {
         assert_too_large(append(&channel, payloads(3)).await, &format!("server {server}"));
     }
     assert_eq!(head(&fixture.channel("orders").await).await, 4);
+}
+
+#[tokio::test]
+async fn appends_that_wait_for_the_database_take_no_more_than_the_limit() {
+    if common::embedded() {
+        return;
+    }
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    fixture.limit_clients(Limits {
+        waiting_append_bytes: 10_000,
+        ..Limits::default()
+    });
+    fixture.add_server().await;
+    let (orders, invoices) = (fixture.context("orders").await, fixture.context("invoices").await);
+    append(&orders, ["the leader is known".to_owned()]).await.unwrap();
+    append(&invoices, ["here too".to_owned()]).await.unwrap();
+
+    // The database does not get to one context, as when it is slow or away.
+    let mut holder = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+    sqlx::raw_sql("BEGIN; SELECT 1 FROM contexts WHERE name = 'orders' FOR UPDATE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    // The payload counts twice: it is in the event's identifier as well.
+    let waiting = tokio::spawn({
+        let orders = orders.clone();
+        async move { append(&orders, ["x".repeat(4_000)]).await }
+    });
+    let mut looking = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+    tokio::time::timeout(common::EVENTUALLY, async {
+        let blocked = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'";
+        while sqlx::query_scalar::<_, i64>(blocked)
+            .fetch_one(&mut looking)
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the append waits for the context");
+
+    let refused = tokio::time::timeout(common::EVENTUALLY, append(&orders, ["y".repeat(2_000)]))
+        .await
+        .expect("the append is refused at once")
+        .expect_err("there is no room for the append");
+    assert_eq!(
+        refusal(&refused),
+        (Code::Cancelled, Some(OTHER_ERROR_CODE)),
+        "{refused:?}"
+    );
+    // The limit is the node's, and one that fits is written.
+    append(&invoices, ["y".repeat(2_000)]).await.unwrap_err();
+    append(&invoices, ["small".to_owned()]).await.unwrap();
+
+    sqlx::raw_sql("ROLLBACK").execute(&mut holder).await.unwrap();
+    waiting.await.unwrap().expect("the append that waited is stored");
+    append(&orders, ["y".repeat(2_000)]).await.expect("there is room again");
+    assert_eq!((head(&orders).await, head(&invoices).await), (3, 2));
 }
 
 /// Asserts that a handler was refused `asked`, with the code of an instruction that failed.

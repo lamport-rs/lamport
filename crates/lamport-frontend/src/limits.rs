@@ -28,6 +28,9 @@ pub struct Limits {
     pub append_events: usize,
     /// Bytes of the events in one append, as the client sends them.
     pub append_bytes: usize,
+    /// Bytes of the appends of all clients that wait to be written, as the node holds them. One
+    /// append is taken whatever its size when no other waits.
+    pub waiting_append_bytes: usize,
     /// Names of commands, or of queries, that one connection of a handler is subscribed to.
     pub subscriptions: usize,
     /// Bytes in such a name, and in the names a client gives itself, its application, its
@@ -62,6 +65,7 @@ impl Default for Limits {
             filter_terms: 1_024,
             append_events: 10_000,
             append_bytes: 64 * 1_024 * 1_024,
+            waiting_append_bytes: 256 * 1_024 * 1_024,
             subscriptions: 10_000,
             subscription_name_bytes: 1_024,
             unread_bytes: 64 * 1_024 * 1_024,

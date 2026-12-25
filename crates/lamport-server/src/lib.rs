@@ -401,7 +401,8 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     let internode_tls = config.tls.internode_config()?;
     let store = Store::open(&config.database)
         .await?
-        .with_durability(config.append_durability);
+        .with_durability(config.append_durability)
+        .with_waiting_appends(config.limits.waiting_append_bytes);
     let events = Arc::new(EventStore::new(store));
     let grpc_listener = TcpListener::bind(config.grpc_addr).await?;
     let http_listener = TcpListener::bind(config.http_addr).await?;

@@ -20,11 +20,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Opening a persistent stream that does not exist needs the `write` role, as creating one does
 - Names of contexts and replication groups: 1 to 255 ASCII letters, digits, `-`, `_`, `.` and `@`, and
   not `lamport-system`. A call whose context name is not ASCII is refused
-- Limits on what a client sends (`LAMPORT_LIMIT_*`): the segments of a persistent stream, the length, depth
-  and conditions of a filter, the events and bytes of an append, the names a handler subscribes to, the
-  reports of an application's event processors, and what handlers send for a query while its sender does
-  not read. More is refused as `CANCELLED`, an instruction by its acknowledgement, and a query ends with
-  `AXONIQ-5002`
+- Limits on what a client sends (`LAMPORT_LIMIT_*`): the segments of a persistent stream, the length,
+  depth and conditions of a filter, the events and bytes of an append, the bytes of the appends that wait
+  to be written, the names a handler subscribes to, the reports of an application's event processors, and
+  what handlers send for a query while its sender does not read. More is refused as `CANCELLED`, an
+  instruction by its acknowledgement, and a query ends with `AXONIQ-5002`
 - Long replies read and sent in pages: the events of an aggregate, its snapshots, and
   `GET /api/v1/contexts/{context}/aggregates/{id}` (`from`, `limit`, `next`)
 - Prometheus metrics and OpenTelemetry export. Counters and durations name only methods the node serves,
@@ -45,8 +45,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Clients that go silent without closing their connection are given up after 15 seconds: the commands and
   queries they were sent are answered with `AXONIQ-4001`, and their segments go to others
 - Leaders spread over the nodes that can lead. One without a session for it is left no group
-- Writes that wait for the next leader when a node's host vanishes or its process stands still, up to 8 seconds (`LAMPORT_LEADER_WAIT_MS`),
-  and are refused then, also if the database does not answer
+- Writes that wait for the next leader when a node's host vanishes or its process stands still, up to 8
+  seconds (`LAMPORT_LEADER_WAIT_MS`), and are refused then, also if the database does not answer
 - Appends answered together when the database cannot be reached, after 30 seconds at most, instead of one
   after another. An append whose caller left while it waited is not stored
 - Events a node holds in memory given up once the database went back, after a failover that lost its last

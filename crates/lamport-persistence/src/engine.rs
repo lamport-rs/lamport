@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::append::{Appended, Durability, Write};
+use crate::append::{Appended, Durability, Room, Write};
 use crate::cluster::ChangeFeed;
 use crate::dcb::{Criterion, Tag};
 use crate::leadership::{ContextLeader, LeaderLocks};
@@ -69,6 +69,10 @@ pub(crate) trait Engine:
     /// Returns the last events this node appended to each context, which its appends fill,
     /// shared by every handle of the engine.
     fn tail(&self) -> &Arc<Tail>;
+
+    /// Returns the room the appends that wait to be written may take, shared by every handle
+    /// of the engine.
+    fn room(&self) -> &Arc<Room>;
 }
 
 /// Whether the database, and its replica, answer.

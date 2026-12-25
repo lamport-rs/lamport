@@ -215,6 +215,9 @@ pub enum Error {
         /// Identifier of the command.
         id: String,
     },
+    /// The appends that wait to be written take as much memory as they may. Nothing was stored.
+    #[error("too many appends wait for the database")]
+    TooManyAppends,
     /// The write was accepted under a term of leadership that has ended. Nothing was stored.
     #[error("the term with epoch {epoch} of the leader of context {context} has ended")]
     NotLeader {
@@ -454,6 +457,17 @@ impl Store {
         Self {
             engine: self.engine.with_durability(durability),
         }
+    }
+
+    /// Returns this store with an append refused if the appends of the node that wait to be
+    /// written would take more than `bytes` of memory with it.
+    ///
+    /// An append is taken whatever its size when no other waits. Without a call to this, any
+    /// number may wait.
+    #[must_use]
+    pub fn with_waiting_appends(self, bytes: usize) -> Self {
+        self.engine.room().limit_to(bytes);
+        self
     }
 
     /// Returns whether the store has a replica to read events from.

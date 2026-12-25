@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::{PgConnection, Row};
 
-use crate::append::{Appends, Durability, Locked};
+use crate::append::{Appends, Durability, Locked, Room};
 use crate::engine::{Contexts, Engine, Health, from_millis};
 use crate::histories::Histories;
 use crate::known::Known;
@@ -166,6 +166,8 @@ pub(crate) struct Postgres {
     known: Arc<Known>,
     /// The last events this node appended to each context, whatever handle appends.
     tail: Arc<Tail>,
+    /// What the appends that wait may take, whatever handle appends.
+    room: Arc<Room>,
     /// The bodies of the events this node read, by the criteria they were read with,
     /// whatever handle reads: the replica's reader too, as a replica holds the same bodies.
     histories: Arc<Histories>,
@@ -205,15 +207,18 @@ impl Postgres {
         };
         let known = Arc::new(Known::default());
         let tail = Arc::new(Tail::default());
+        let room = Arc::new(Room::default());
         Ok(Self {
             histories: Arc::new(Histories::new(event_cache)),
             reads: pool.clone(),
             appends: Appends::new(
                 append::Writer::new(append_pool.clone(), Durability::default(), Arc::clone(&known)),
                 Arc::clone(&tail),
+                Arc::clone(&room),
             ),
             known,
             tail,
+            room,
             append_pool,
             pool,
             replica,
@@ -228,6 +233,7 @@ impl Engine for Postgres {
             appends: Appends::new(
                 append::Writer::new(self.append_pool.clone(), durability, Arc::clone(&self.known)),
                 Arc::clone(&self.tail),
+                Arc::clone(&self.room),
             ),
             ..self.clone()
         })
@@ -246,6 +252,10 @@ impl Engine for Postgres {
 
     fn tail(&self) -> &Arc<Tail> {
         &self.tail
+    }
+
+    fn room(&self) -> &Arc<Room> {
+        &self.room
     }
 
     fn event_cache_usage(&self) -> crate::EventCacheUsage {

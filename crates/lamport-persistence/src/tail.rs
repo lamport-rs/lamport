@@ -114,7 +114,7 @@ impl Ring {
 }
 
 /// What holding `event` costs.
-fn cost(event: &NewDcbEvent) -> usize {
+pub(crate) fn cost(event: &NewDcbEvent) -> usize {
     let tags: usize = event
         .tags
         .iter()
