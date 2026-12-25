@@ -69,8 +69,7 @@ impl Writer {
         head: Locked,
         writes: &[&'a Write],
     ) -> std::result::Result<Option<Written<'a>>, Failure> {
-        let before = |error: sqlx::Error| Failure::BeforeCommit(error.into());
-        let mut connection = self.pool.acquire().await.map_err(before)?;
+        let mut connection = self.pool.acquire().await.map_err(before_commit)?;
         // Conditions this node knows to be met from the events it wrote are asked about no
         // further: the statement that stores finds the position where this node left it, or
         // stores nothing. Of the rest, conditions of one tag each, as an aggregate's are, are
@@ -86,7 +85,7 @@ impl Writer {
         } else {
             let answers = conditions_violated(&mut connection, context, &append::conditions(&unproven))
                 .await
-                .map_err(before)?;
+                .map_err(before_commit)?;
             append::with_proven(&proven, append::stored_violations(&unproven, answers))
         };
         let decision = append::decide(context, head, append::Before::default(), &violated, writes);
@@ -112,7 +111,7 @@ impl Writer {
             .collect();
         let recorded = recorded_commands(&mut connection, context, &unasked)
             .await
-            .map_err(before)?;
+            .map_err(before_commit)?;
         if !recorded.is_empty() {
             return Ok(None);
         }
@@ -131,12 +130,7 @@ impl Writer {
             self.durability,
         )
         .await
-        .map_err(|error| match error {
-            // The database refused the statement, which stores nothing.
-            sqlx::Error::Database(_) => Failure::BeforeCommit(error.into()),
-            // The statement may have been carried out before the connection broke.
-            other => Failure::Commit(other.into()),
-        })?;
+        .map_err(while_committing)?;
         if !moved {
             return Ok(None);
         }
@@ -146,15 +140,19 @@ impl Writer {
 
     /// Writes `writes` to `context` in a transaction that locks the context first.
     async fn write_locked<'a>(&self, context: &str, writes: &[&'a Write]) -> std::result::Result<Written<'a>, Failure> {
-        let before = Failure::BeforeCommit;
-        let mut tx = self.pool.begin().await.map_err(|error| before(error.into()))?;
+        let mut tx = self.pool.begin().await.map_err(before_commit)?;
         let events = writes.iter().flat_map(|write| &write.events);
         allow_transfer(&mut tx, events.map(NewDcbEvent::size).sum())
             .await
-            .map_err(|error| before(error.into()))?;
+            .map_err(before_commit)?;
         let locked = match lock_context_for(&mut tx, context, self.durability).await {
             Ok(locked) => locked,
-            Err(error @ Error::Database(_)) => return Err(before(error)),
+            Err(error @ Error::Database(_)) => {
+                return Err(Failure::Unavailable {
+                    error,
+                    unreachable: false,
+                });
+            }
             Err(_) => {
                 return Ok(Written::outcomes(
                     writes
@@ -168,9 +166,7 @@ impl Writer {
         // What became of the appends that were made before under the identifiers these
         // carry. Read under the lock: an append still on its way when this one was sent has
         // either been written by now, or will find this one written.
-        let receipts = written_before(&mut tx, context, writes)
-            .await
-            .map_err(|error| before(error.into()))?;
+        let receipts = written_before(&mut tx, context, writes).await.map_err(before_commit)?;
         // What is stored does not change while the context is locked, so whether the stored
         // events violate a condition can be asked for all appends at once, up front, of those
         // this node does not know to be met.
@@ -178,13 +174,13 @@ impl Writer {
         let unproven = append::unproven(writes, &proven);
         let answers = conditions_violated(&mut tx, context, &append::conditions(&unproven))
             .await
-            .map_err(|error| before(error.into()))?;
+            .map_err(before_commit)?;
         let violated = append::with_proven(&proven, append::stored_violations(&unproven, answers));
         let held = append::Before {
             receipts,
             commands: recorded_commands(&mut tx, context, writes)
                 .await
-                .map_err(|error| before(error.into()))?,
+                .map_err(before_commit)?,
         };
         let decision = append::decide(context, locked, held, &violated, writes);
         if !decision.stores {
@@ -193,7 +189,7 @@ impl Writer {
         }
         store(&mut tx, context, &decision, None, self.durability)
             .await
-            .map_err(|error| before(error.into()))?;
+            .map_err(before_commit)?;
         tx.commit().await.map_err(|error| Failure::Commit(error.into()))?;
         self.known.appended(context, locked, &decision.accepted, decision.next);
         Ok(Written::stored(locked, decision))
@@ -240,9 +236,72 @@ impl Batch for Writer {
                 self.known.forget(context);
                 self.announcer.announce(context, None);
             }
-            Err(Failure::BeforeCommit(_)) => self.known.forget(context),
+            Err(Failure::Unavailable { .. }) => self.known.forget(context),
+            // What was refused for an append's data leaves the context where it was.
+            Err(Failure::BeforeCommit(_)) => {}
         }
         outcome
+    }
+}
+
+/// Whose fault it is that the database refused a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// It may be that of one append: its data, a constraint, or a limit it passes.
+    Append,
+    /// No append's: PostgreSQL rolled the statement back for the state it is in.
+    Statement,
+    /// Not known, nor whether the statement was carried out: the database was stopping, or
+    /// something between it and this node answered.
+    Unknown,
+}
+
+/// Reads from a SQLSTATE whose fault a refusal is.
+fn refusal(code: Option<&str>) -> Refusal {
+    let Some(code) = code else { return Refusal::Unknown };
+    match code.get(..2) {
+        // Data, constraints, limits of a program.
+        Some("22" | "23" | "54") => Refusal::Append,
+        // The state of the transaction, a deadlock, resources, an object in use.
+        Some("25" | "40" | "53" | "55") => Refusal::Statement,
+        // Cancelled, by an operator or a timeout.
+        _ if code == "57014" => Refusal::Statement,
+        _ => Refusal::Unknown,
+    }
+}
+
+/// Returns whose fault `error` is.
+fn fault(error: &sqlx::Error) -> Refusal {
+    match error {
+        sqlx::Error::Encode(_) => Refusal::Append,
+        sqlx::Error::Database(refused) => refusal(refused.code().as_deref()),
+        _ => Refusal::Unknown,
+    }
+}
+
+/// The failure of a statement that commits nothing, of a transaction that will not be
+/// committed now.
+fn before_commit(error: sqlx::Error) -> Failure {
+    if fault(&error) == Refusal::Append {
+        return Failure::BeforeCommit(error.into());
+    }
+    let unreachable = matches!(error, sqlx::Error::PoolTimedOut);
+    Failure::Unavailable {
+        error: error.into(),
+        unreachable,
+    }
+}
+
+/// The failure of a statement that commits by itself: unless PostgreSQL said that it refused
+/// the statement, it may have been carried out before the connection broke.
+fn while_committing(error: sqlx::Error) -> Failure {
+    match fault(&error) {
+        Refusal::Append => Failure::BeforeCommit(error.into()),
+        Refusal::Statement => Failure::Unavailable {
+            error: error.into(),
+            unreachable: false,
+        },
+        Refusal::Unknown => Failure::Commit(error.into()),
     }
 }
 
@@ -553,7 +612,41 @@ async fn announce_due(pool: PgPool, due: Arc<Mutex<Due>>, wake: Arc<Notify>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Due, owe};
+    use super::{Due, Refusal, before_commit, owe, refusal, while_committing};
+    use crate::append::Failure;
+
+    #[test]
+    fn a_refusal_is_one_appends_only_for_what_an_append_can_cause() {
+        for (codes, expected) in [
+            // Text the database does not take, a constraint, too many columns.
+            (["22021", "23505", "54000"], Refusal::Append),
+            // A deadlock, a transaction left idle, a lock that was not to be had.
+            (["40P01", "25P03", "55P03"], Refusal::Statement),
+            // No connections left, a full disk, a statement that was cancelled.
+            (["53300", "53100", "57014"], Refusal::Statement),
+            // A pooler that lost the server, a database that stops or was restarted.
+            (["08006", "57P01", "57P02"], Refusal::Unknown),
+        ] {
+            for code in codes {
+                assert_eq!(refusal(Some(code)), expected, "{code}");
+            }
+        }
+        assert_eq!(refusal(None), Refusal::Unknown);
+    }
+
+    #[test]
+    fn what_was_not_sent_to_commit_stored_nothing() {
+        let broken = || sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into());
+        assert!(matches!(
+            before_commit(broken()),
+            Failure::Unavailable { unreachable: false, .. }
+        ));
+        assert!(matches!(
+            before_commit(sqlx::Error::PoolTimedOut),
+            Failure::Unavailable { unreachable: true, .. }
+        ));
+        assert!(matches!(while_committing(broken()), Failure::Commit(_)));
+    }
 
     #[test]
     fn the_furthest_position_is_announced_unless_one_is_not_known() {

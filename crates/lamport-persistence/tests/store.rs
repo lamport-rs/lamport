@@ -2173,6 +2173,24 @@ async fn postgres_an_append_without_events_sees_what_another_node_appended_since
     assert!(matches!(refused, Err(Error::ConditionNotMet)), "{refused:?}");
 }
 
+/// Appends that arrive together share a transaction, and one the database does not take
+/// fails alone, whether or not the node knows where the context stands.
+#[tokio::test]
+async fn postgres_an_append_the_database_does_not_take_fails_alone() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    for round in 0..3 {
+        let append = |name: &str| store.append_dcb_events("c", None, None, None, vec![event(name, &[])]);
+        let (first, bad, second, third) = tokio::join!(append("a"), append("b\0"), append("c"), append("d"));
+        assert!(bad.is_err(), "round {round}");
+        for good in [first, second, third] {
+            good.unwrap();
+        }
+    }
+    let (head, _) = store.read_dcb_head_and_events("c", 0, &[], 100, false).await.unwrap();
+    assert_eq!(head, 9);
+}
+
 /// What a node holds in memory of the events it appended last is no longer read past its end
 /// once it hears that another node appended beyond it, and it reads that node's events from
 /// the database; a read inside it still comes from memory.

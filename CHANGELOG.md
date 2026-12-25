@@ -45,4 +45,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Leaders spread over the nodes that can lead. One without a session for it is left no group
 - Writes that wait for the next leader when a node's host vanishes or its process stands still, up to 8 seconds (`LAMPORT_LEADER_WAIT_MS`),
   and are refused then, also if the database does not answer
+- Appends answered together when the database cannot be reached, after 30 seconds at most, instead of one
+  after another. An append whose caller left while it waited is not stored
 - Commands and queries across nodes: handlers reached whichever node they are connected to
