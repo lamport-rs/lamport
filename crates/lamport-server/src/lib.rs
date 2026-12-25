@@ -10,13 +10,15 @@
 //!
 //! A node reports its health at `GET /health` and over the gRPC health service
 //! ([`health`]). Asked to stop, it first reports that it does not serve, for
-//! [`Config::shutdown_delay`], and only then stops taking calls. Clients that have not left
-//! [`Config::shutdown_drain`] later are left behind.
+//! [`Config::shutdown_delay`], and only then closes its listeners and asks its clients to
+//! leave. Those that have not left [`Config::shutdown_drain`] later are left behind.
 
 mod appends;
 mod health;
 mod tls;
 
+use std::convert::Infallible;
+use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +26,8 @@ use std::time::Duration;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
+use axum::serve::{Listener as _, ListenerExt as _};
+use futures_util::Stream;
 pub use lamport_eventstore::ReclaimSettings;
 use lamport_eventstore::health::Health;
 use lamport_eventstore::{EventStore, Leaders};
@@ -37,11 +41,10 @@ pub use lamport_security as security;
 pub use lamport_security::authentication::Authentication as Access;
 use lamport_security::jwt::KeyProvider;
 use lamport_security::tls::{TlsError, TlsListener};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tonic::service::Routes;
-use tonic::transport::server::TcpIncoming;
 use tonic::transport::{ClientTlsConfig, Server, ServerTlsConfig};
 use tonic_health::pb::health_server::{Health as HealthService, HealthServer};
 use tonic_health::server::HealthReporter;
@@ -247,6 +250,33 @@ async fn stopped(mut stopping: watch::Receiver<bool>) {
     let _ignored = stopping.wait_for(|stop| *stop).await;
 }
 
+/// Returns the connections made to `listener` until `draining` is set, and closes it then.
+///
+/// A client that is told to leave connects anew at once, to the same address. The kernel would
+/// take that connection for as long as the listener is there, and nobody would answer on it.
+///
+/// Failing to take a connection, as with too many files open, is logged and paused after
+/// ([`axum::serve::Listener::accept`]).
+fn connections(
+    listener: TcpListener,
+    draining: &watch::Receiver<bool>,
+) -> impl Stream<Item = Result<TcpStream, Infallible>> + Send + 'static {
+    // Replies are small frames written one after another. Left to coalesce them, the kernel
+    // holds each one back until the client acknowledges the one before, which a client that
+    // delays its acknowledgements turns into tens of milliseconds per call.
+    let listener = listener.tap_io(|connection| {
+        let _ignored = connection.set_nodelay(true);
+    });
+    let done = Box::pin(stopped(draining.clone()));
+    futures_util::stream::unfold((listener, done), async |(mut listener, mut done)| {
+        tokio::select! {
+            biased;
+            () = &mut done => None,
+            (connection, _peer) = listener.accept() => Some((Ok(connection), (listener, done))),
+        }
+    })
+}
+
 /// Serves `routes` on `listener` until `draining` is set, over TLS with `tls` if given.
 ///
 /// The connection of a client that went silent is given up, which ends its calls: a
@@ -258,11 +288,7 @@ fn serve_grpc(
     routes: Routes,
     draining: &watch::Receiver<bool>,
 ) -> Result<(), Error> {
-    let done = stopped(draining.clone());
-    // Replies are small frames written one after another. Left to coalesce them, the kernel
-    // holds each one back until the client acknowledges the one before, which a client that
-    // delays its acknowledgements turns into tens of milliseconds per call.
-    let connections = TcpIncoming::from(listener).with_nodelay(Some(true));
+    let connections = connections(listener, draining);
     let mut server = Server::builder()
         .http2_keepalive_interval(Some(KEEP_ALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEP_ALIVE_TIMEOUT));
@@ -272,7 +298,9 @@ fn serve_grpc(
     tasks.spawn(async move {
         server
             .add_routes(routes)
-            .serve_with_incoming_shutdown(connections, done)
+            // The end of the connections is what begins the shutdown. Without a signal beside
+            // it, the clients that are left would neither be told nor waited for.
+            .serve_with_incoming_shutdown(connections, pending())
             .await?;
         Ok(())
     });
@@ -561,7 +589,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::future::{pending, ready};
+    use std::future::ready;
     use std::net::Ipv4Addr;
 
     use super::*;

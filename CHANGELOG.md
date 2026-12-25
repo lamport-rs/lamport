@@ -37,6 +37,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   contexts there are, and error codes of the protocol
 - Health checks for containers
 - A node whose background work or listener fails stops with an error, instead of running on without it
+- A node that stops refuses connections while it waits for its clients to leave, so that they go to
+  another node at once
+- A node that waits for its database at the start stops when it is asked to
+- As many connections to a node as its hard limit of open files allows, not its soft one. A node that
+  reached the limit logs so once a second
 - A node whose reads hold all their connections to the main database still serves, and still counts as there
 - Command bus: subscription, routing by key and load factor, permits, priorities. A command that waits
   for a handler that leaves goes to another, on any node

@@ -331,20 +331,14 @@ impl TlsListener {
     /// # Errors
     ///
     /// Returns an error if the listener's address cannot be read.
-    pub fn new(listener: TcpListener, config: Arc<rustls::ServerConfig>) -> io::Result<Self> {
+    pub fn new(mut listener: TcpListener, config: Arc<rustls::ServerConfig>) -> io::Result<Self> {
         let local = listener.local_addr()?;
         let (sender, accepted) = mpsc::channel(ACCEPTED_BACKLOG);
         let acceptor = TlsAcceptor::from(config);
         let accepting = tokio::spawn(async move {
             loop {
-                let (stream, peer) = match listener.accept().await {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        tracing::debug!(name: "tls.accept.failed", error = %error, "cannot accept a connection");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                };
+                // Not the listener's own `accept`: this one logs a failure, and pauses after it.
+                let (stream, peer) = axum::serve::Listener::accept(&mut listener).await;
                 let _ignored = stream.set_nodelay(true);
                 let (acceptor, sender) = (acceptor.clone(), sender.clone());
                 tokio::spawn(async move {
