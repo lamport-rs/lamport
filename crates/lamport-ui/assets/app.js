@@ -12,7 +12,7 @@
     aggregates: "M12 3v18M12 7h6M12 12h8M12 17h5M6 7a1 1 0 1 0 0 .01M6 12a1 1 0 1 0 0 .01M6 17a1 1 0 1 0 0 .01",
     streams: "M3 7c4 0 4 4 8 4s4-4 8-4M3 13c4 0 4 4 8 4s4-4 8-4",
     processors: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4",
-    requests: "M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4",
+    messaging: "M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4",
     contexts: "M4 5h7v6H4zM13 5h7v6h-7zM4 13h7v6H4zM13 13h7v6h-7z",
     cluster: "M12 4a2 2 0 1 0 0 .01M5 18a2 2 0 1 0 0 .01M19 18a2 2 0 1 0 0 .01M12 6v5M12 11l-6 5M12 11l6 5",
   };
@@ -22,7 +22,7 @@
     ["aggregates", "Aggregates"],
     ["streams", "Streams"],
     ["processors", "Processors"],
-    ["requests", "Commands & queries"],
+    ["messaging", "Messaging"],
     ["contexts", "Contexts"],
     ["cluster", "Cluster"],
   ];
@@ -644,7 +644,7 @@
     return [pageHead("Processors", `Event processors of the applications connected to ${context.name}, and the segments each instance holds`), list];
   }
 
-  // ---- Commands and queries ---------------------------------------------------------
+  // ---- Messaging: commands and queries ---------------------------------------------------------
 
   // Says how long `ms` milliseconds are, in the largest unit that has at least one of them
   // and the one below it.
@@ -657,7 +657,7 @@
     return `${Math.floor(ms / size)} ${unit}${rest ? ` ${rest} ${below[0]}` : ""}`;
   }
 
-  function requestsPage() {
+  function messagingPage() {
     const context = currentContext();
     if (!context) return noContext();
     const body = h("div");
@@ -720,7 +720,7 @@
 
     load();
     state.timer = setInterval(load, 3000);
-    return [pageHead("Commands & queries", `Who handles the commands and queries of ${context.name}, and the accepted commands that have not ended`), body];
+    return [pageHead("Messaging", `Who handles the commands and queries of ${context.name}, and the accepted commands that have not ended`), body];
   }
 
   // ---- Contexts ---------------------------------------------------------------------
@@ -867,7 +867,7 @@
     const [page, argument] = location.hash.replace(/^#\/?/, "").split("/");
     const name = PAGES.some(([id]) => id === page) ? page : "events";
     for (const link of document.querySelectorAll("#nav a")) link.setAttribute("aria-current", link.dataset.page === name ? "page" : "false");
-    const pages = { events: eventsPage, aggregates: () => aggregatesPage(argument ? decodeURIComponent(argument) : ""), streams: streamsPage, processors: processorsPage, requests: requestsPage, contexts: contextsPage, cluster: clusterPage };
+    const pages = { events: eventsPage, aggregates: () => aggregatesPage(argument ? decodeURIComponent(argument) : ""), streams: streamsPage, processors: processorsPage, messaging: messagingPage, contexts: contextsPage, cluster: clusterPage };
     view.replaceChildren(...pages[name]());
     document.title = `${PAGES.find(([id]) => id === name)[1]} · lamport`;
   }
