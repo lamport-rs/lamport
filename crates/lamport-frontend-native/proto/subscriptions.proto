@@ -47,6 +47,11 @@ service Subscriptions {
   // what was confirmed, frees the segments and ends the stream. If the stream ends in another
   // way, without `Closed`, the client opens another one after a pause.
   //
+  // A node that stops asks for its segments back with `Revoking`, which leaves less time then:
+  // three quarters of what the node waits for its clients (by default that makes 750
+  // milliseconds), and 30 seconds at most. The stream ends with `UNAVAILABLE` once every grant
+  // has ended, and the client opens another one, on another node.
+  //
   // A segment is with one consumer at a time, and two can be at its events nevertheless: once a
   // stream has ended, for whatever reason, while its handlers go on; when the network is cut, for
   // up to 15 seconds before the server gives the client up; when the node of a client does not
@@ -313,7 +318,8 @@ message Confirmed {
 }
 
 // The segment is about to go. No more events of it are sent. The consumer drops those it has not
-// started, finishes the others, and sends `Confirm` and `Release`.
+// started, finishes the others, and sends `Confirm` and `Release`. It comes a second time for a
+// grant if there is less time than the first said, because the node stops.
 message Revoking {
   int64 grant = 1;
   Ended.Reason reason = 2;
@@ -327,7 +333,8 @@ message Ended {
   enum Reason {
     UNSPECIFIED = 0;
 
-    // Another consumer gets the segment. What is confirmed until the end counts.
+    // Another consumer gets the segment, or the node stops. What is confirmed until the end
+    // counts.
     MOVED = 1;
 
     // The subscription was reset, or has another number of segments, or the database lost its last

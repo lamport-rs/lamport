@@ -127,6 +127,8 @@ pub struct Fixture {
     commands: CommandSettings,
     /// How much a client of the servers started from now on may send.
     limits: Limits,
+    /// How long the servers started from now on wait for their clients to leave.
+    shutdown_drain: Duration,
     /// The replica of the database the servers started from now on read streams from.
     replica: Option<Replica>,
     /// Where the servers started from now on open their leader sessions, if not at the
@@ -205,6 +207,7 @@ impl Fixture {
             },
             commands: CommandSettings::default(),
             limits: Limits::default(),
+            shutdown_drain: Duration::from_secs(1),
             replica: None,
             session_url: None,
             relayed_url: None,
@@ -351,6 +354,12 @@ impl Fixture {
         self.add_server().await
     }
 
+    /// Has the servers started from now on wait this long for their clients to leave when they
+    /// are stopped, instead of a second.
+    pub fn drain_for(&mut self, drain: Duration) {
+        self.shutdown_drain = drain;
+    }
+
     /// Has the web UI of the servers started from now on sign its users in as `sso` says.
     pub fn sign_in_with(&mut self, sso: SsoSettings) {
         self.sso = Some(sso);
@@ -408,7 +417,7 @@ impl Fixture {
             append_durability: append_durability(),
             reclaim: RECLAIM,
             shutdown_delay: Duration::ZERO,
-            shutdown_drain: Duration::from_secs(1),
+            shutdown_drain: self.shutdown_drain,
         };
         let server = lamport_server::start(config).await.expect("server starts");
         self.addresses

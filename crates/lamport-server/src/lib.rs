@@ -390,6 +390,8 @@ struct Background {
     leaders: Arc<Leaders>,
     /// The identity provider's keys, if calls are authorized by its tokens.
     keys: Option<Arc<KeyProvider>>,
+    /// How long the server waits for its clients to leave.
+    drain: Duration,
 }
 
 impl Background {
@@ -404,6 +406,7 @@ impl Background {
             gateway,
             leaders,
             keys,
+            drain,
         } = self;
         let done = stopped(draining.clone());
         tasks.spawn(async move {
@@ -417,7 +420,7 @@ impl Background {
         });
         let done = stopped(draining.clone());
         tasks.spawn(async move {
-            events.run(&node, done).await;
+            events.run(&node, done, drain).await;
             Ok(())
         });
         let done = stopped(draining.clone());
@@ -542,13 +545,8 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         config.limits,
     )
     .add_service(health_service);
-    serve_grpc(
-        &mut tasks,
-        grpc_listener,
-        grpc_tls,
-        with_native(routes, native),
-        &draining,
-    )?;
+    let routes = with_native(routes, native);
+    serve_grpc(&mut tasks, grpc_listener, grpc_tls, routes, &draining)?;
     let router = http_router(Arc::clone(&events), &control, &leaders, config.access.clone())
         .merge(health::router(Arc::clone(&health), &node.name));
     #[cfg(feature = "ui")]
@@ -568,6 +566,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         gateway,
         leaders,
         keys: config.access.keys(),
+        drain: config.shutdown_drain,
     };
     background.spawn(&mut tasks, &draining);
     tasks.spawn(async move {
