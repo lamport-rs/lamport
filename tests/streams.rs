@@ -15,6 +15,7 @@ use lamport_frontend::proto::grpc::streams::{
     StreamRequest, StreamSignal, StreamStatus, UpdateStreamRequest,
 };
 use sqlx::Connection as _;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Streaming};
@@ -695,6 +696,64 @@ async fn a_segment_does_not_wait_for_a_client_that_never_answers() {
     assert_eq!(second.opened(2, 0).await, released.map(|(segment, _)| segment));
 }
 
+/// A connection is taken for gone when its node does not renew it, not when its client is slow.
+#[tokio::test]
+async fn a_client_that_reads_slowly_keeps_its_segments() {
+    const EVENTS: usize = 256;
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel.clone());
+    let mut client = PersistentStreamServiceClient::new(channel);
+    let mut slow_client = PersistentStreamServiceClient::new(fixture.narrow_channel("orders").await);
+    let concurrent = properties(2, "FullConcurrencyPolicy", 0);
+    let mut slow = Connection::open(&mut slow_client, "shared", "slow", Some(concurrent)).await;
+    slow.opened(2, 0).await;
+    let mut other = Connection::open(&mut client, "shared", "other", None).await;
+    slow.closed(1).await;
+    other.opened(1, 0).await;
+    let holders = async |client: &mut Client| {
+        let listed = status(client, "shared").await;
+        let mut holders: Vec<String> = listed.segments.into_iter().map(|segment| segment.client_id).collect();
+        holders.sort_unstable();
+        holders
+    };
+    assert_eq!(holders(&mut client).await, ["other", "slow"]);
+
+    // About 8 MiB for each segment, far more than there is room for on the way to a client.
+    let body = "x".repeat(64 * 1_024);
+    for start in (0..EVENTS).step_by(32) {
+        let events = (start..start + 32).map(|number| event(&format!("{number} {body}"), 0));
+        store
+            .append_event(tokio_stream::iter(events.collect::<Vec<_>>()))
+            .await
+            .unwrap();
+    }
+    let listed = status(&mut client, "shared").await;
+    let segment = listed.segments.iter().find(|segment| segment.client_id == "slow");
+    let permits = Action::Requests(Requests {
+        segment: segment.expect("the slow client has a segment").segment,
+        requests: 1_000,
+    });
+    slow.send(permits).await;
+    // Longer than a connection counts for that is not renewed, and than one looks for others.
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert_eq!(holders(&mut client).await, ["other", "slow"]);
+
+    // What it was not sent in the meantime comes once it reads.
+    let mut tokens = Vec::new();
+    while let Ok(signal) = tokio::time::timeout(QUIET * 4, slow.signals.message()).await {
+        let signal = signal.unwrap().expect("the stream goes on");
+        let Some(Signal::Event(delivered)) = signal.r#type else {
+            panic!("expected an event, got {signal:?}")
+        };
+        tokens.push(delivered.event.unwrap().token);
+    }
+    let sent: std::collections::BTreeSet<i64> = tokens.iter().copied().collect();
+    assert!(tokens.is_sorted());
+    assert_eq!(tokens.len(), sent.len(), "every event is sent once");
+    assert!(tokens.len() > 80, "{} events of about 128", tokens.len());
+}
+
 #[tokio::test]
 async fn a_filter_limits_what_a_stream_delivers() {
     let fixture = Fixture::start().await;
@@ -771,7 +830,7 @@ impl Locked {
                 .await
                 .unwrap()
             {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await

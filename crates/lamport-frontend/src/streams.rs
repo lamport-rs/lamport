@@ -303,18 +303,33 @@ struct Connection {
     closing: BTreeMap<i32, Closing>,
     /// The segment that was read for last.
     read: i32,
+    /// When the claim on the segments was last renewed.
+    renewed: Instant,
     replies: mpsc::Sender<Result<StreamSignal, Status>>,
 }
 
 impl Connection {
-    async fn signal(&self, segment: i32, signal: Signal) -> bool {
-        self.replies
-            .send(Ok(StreamSignal {
-                segment,
-                r#type: Some(signal),
-            }))
-            .await
-            .is_ok()
+    /// Sends the client a signal, and renews the claim on the segments for as long as the
+    /// client leaves no room for it: a client that is slow is not gone.
+    ///
+    /// Returns `false` when the client has gone away, or the others took this connection for
+    /// gone.
+    async fn signal(&mut self, segment: i32, signal: Signal) -> bool {
+        let signal = StreamSignal {
+            segment,
+            r#type: Some(signal),
+        };
+        let mut sent = std::pin::pin!(self.replies.send(Ok(signal)));
+        loop {
+            match tokio::time::timeout_at(self.renewed + REFRESH_INTERVAL, &mut sent).await {
+                Ok(sent) => return sent.is_ok(),
+                Err(_) => match self.store.store().renew_stream_connection(&self.id).await {
+                    Ok(false) => return false,
+                    // What keeps the database from answering shows at the next look.
+                    Ok(true) | Err(_) => self.renewed = Instant::now(),
+                },
+            }
+        }
     }
 
     /// Recomputes this connection's segments and tells the client what changed.
@@ -322,6 +337,7 @@ impl Connection {
     /// Returns `false` when the stream is gone or the client has gone away.
     async fn rebalance(&mut self) -> Result<bool, Status> {
         let now = Instant::now();
+        self.renewed = now;
         self.closing.retain(|_, closing| closing.until > now);
         let unconfirmed: Vec<i32> = self
             .held
@@ -406,7 +422,7 @@ impl Connection {
     }
 
     /// Sends the held segments events they have permits for, until about a batch of stored
-    /// events has been considered or none wants more.
+    /// events has been considered, the time for another look is there, or none wants more.
     ///
     /// A filter that matches little, or a segment that few events fall into, has this read
     /// far more than it sends. What it leaves is for the next call, so that the connection
@@ -414,11 +430,12 @@ impl Connection {
     ///
     /// Returns `false` when the client has gone away.
     async fn deliver(&mut self) -> Result<bool, Status> {
+        let until = Instant::now() + REFRESH_INTERVAL;
         let mut considered = 0;
-        while considered < READ_BATCH {
+        while considered < READ_BATCH && Instant::now() < until {
             let Some(number) = self.next_wanting() else { break };
             self.read = number;
-            let Some(read) = self.deliver_batch(number).await? else {
+            let Some(read) = self.deliver_batch(number, until).await? else {
                 return Ok(false);
             };
             // A read that finds nothing costs one all the same.
@@ -427,10 +444,11 @@ impl Connection {
         Ok(true)
     }
 
-    /// Reads a batch of events for the segment `number` and sends it those that are its own.
+    /// Reads a batch of events for the segment `number` and sends it those that are its own,
+    /// as far as the client takes them before `until`.
     ///
     /// Returns how many were read, or `None` when the client has gone away.
-    async fn deliver_batch(&mut self, number: i32) -> Result<Option<i64>, Status> {
+    async fn deliver_batch(&mut self, number: i32, until: Instant) -> Result<Option<i64>, Status> {
         let segments = u64::try_from(self.definition.segments.max(1)).unwrap_or(1);
         let Some(next) = self.held.get(&number).map(|held| held.next) else {
             return Ok(Some(0));
@@ -442,7 +460,7 @@ impl Connection {
             .await
             .map_err(status)?;
         let read = i64::try_from(batch.len()).unwrap_or(i64::MAX);
-        let mut out_of_permits = false;
+        let mut cut_short = false;
         for loaded in load(self.store.reads(false), &self.context, batch).await? {
             let position = loaded.sequence;
             let event = loaded.classic(Numbering::Zero);
@@ -457,8 +475,8 @@ impl Connection {
                 held.next = position + 1;
                 continue;
             }
-            if held.permits <= 0 {
-                out_of_permits = true;
+            if held.permits <= 0 || Instant::now() >= until {
+                cut_short = true;
                 break;
             }
             held.permits -= 1;
@@ -479,7 +497,7 @@ impl Connection {
             }
         }
         if let Some(held) = self.held.get_mut(&number) {
-            held.caught_up = read < READ_BATCH && !out_of_permits;
+            held.caught_up = read < READ_BATCH && !cut_short;
         }
         Ok(Some(read))
     }
@@ -637,6 +655,7 @@ async fn run_connection(
         held: BTreeMap::new(),
         closing: BTreeMap::new(),
         read: -1,
+        renewed: Instant::now(),
         replies,
     };
 
@@ -645,9 +664,7 @@ async fn run_connection(
         Ok(false) => Ok(()),
         Err(error) => Err(error),
     };
-    for segment in connection.held.keys() {
-        let _ignored = connection.signal(*segment, Signal::Closed(true)).await;
-    }
+    // Before the client is told, who may take long to read it: the segments are free by now.
     let stream_id = &connection.definition.stream_id;
     if let Err(error) = store
         .store()
@@ -655,6 +672,13 @@ async fn run_connection(
         .await
     {
         tracing::warn!(name: "streams.disconnect.failed", error = %error, "cannot remove a stream connection");
+    }
+    for segment in connection.held.keys() {
+        let closed = StreamSignal {
+            segment: *segment,
+            r#type: Some(Signal::Closed(true)),
+        };
+        let _ignored = connection.replies.send(Ok(closed)).await;
     }
     served
 }

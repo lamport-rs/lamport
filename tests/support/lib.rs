@@ -43,7 +43,7 @@ use tokio_stream::StreamExt;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Channel, ClientTlsConfig};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 
 /// How long a stream may stay silent before a test concludes nothing more is coming.
@@ -591,7 +591,21 @@ impl Fixture {
     /// Returns a channel through `endpoint`, such as a [`Proxy`] in front of a server, whose
     /// calls apply to `context`.
     pub async fn channel_through(&self, endpoint: &str, context: &str) -> ContextChannel {
-        let mut endpoint = Channel::from_shared(endpoint.to_owned()).expect("valid endpoint");
+        let endpoint = Channel::from_shared(endpoint.to_owned()).expect("valid endpoint");
+        self.connect(endpoint, context).await
+    }
+
+    /// Returns a channel to the first server whose client holds little of what it did not
+    /// read yet: 64 KiB, where the transport's default is megabytes.
+    pub async fn narrow_channel(&self, context: &str) -> ContextChannel {
+        let endpoint = Channel::from_shared(self.grpc(0)).expect("valid endpoint");
+        let narrow = endpoint
+            .initial_stream_window_size(65_535)
+            .initial_connection_window_size(65_535);
+        self.connect(narrow, context).await
+    }
+
+    async fn connect(&self, mut endpoint: Endpoint, context: &str) -> ContextChannel {
         if let Some(tls) = &self.client_tls {
             endpoint = endpoint.tls_config(tls.clone()).expect("usable TLS settings");
         }

@@ -372,6 +372,12 @@ impl Streams for Turso {
         tx.commit().await
     }
 
+    async fn renew_stream_connection(&self, connection: &str) -> Result<bool> {
+        let mut sql = Sql::new("UPDATE persistent_stream_connections SET seen_at = ");
+        sql.bind(now()).push(" WHERE id = ").bind(connection);
+        Ok(self.db.execute(&sql).await? > 0)
+    }
+
     async fn rebalance_stream(
         &self,
         context: &str,

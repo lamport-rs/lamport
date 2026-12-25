@@ -293,6 +293,14 @@ impl Streams for Postgres {
         Ok(())
     }
 
+    async fn renew_stream_connection(&self, connection: &str) -> Result<bool> {
+        let renewed = sqlx::query("UPDATE persistent_stream_connections SET seen_at = now() WHERE id = $1")
+            .bind(connection)
+            .execute(&self.pool)
+            .await?;
+        Ok(renewed.rows_affected() > 0)
+    }
+
     async fn rebalance_stream(
         &self,
         context: &str,

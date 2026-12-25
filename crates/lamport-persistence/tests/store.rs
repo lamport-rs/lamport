@@ -1356,7 +1356,9 @@ async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject
     assert_eq!(divided.segments, 2);
     assert_eq!(divided.held[0].epoch, 2);
 
+    assert!(store.renew_stream_connection("two").await.unwrap());
     store.disconnect_from_stream("c", "s", "two").await.unwrap();
+    assert!(!store.renew_stream_connection("two").await.unwrap());
     assert!(store.rebalance_stream("c", "s", "two", &[]).await.unwrap().is_none());
     store.delete_stream("c", "s").await.unwrap();
     assert!(store.rebalance_stream("c", "s", "one", &[]).await.unwrap().is_none());

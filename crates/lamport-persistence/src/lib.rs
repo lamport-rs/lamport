@@ -1038,6 +1038,17 @@ impl Store {
         self.engine.disconnect_from_stream(context, stream_id, connection).await
     }
 
+    /// Refreshes a connection and nothing else, for one that cannot look at its segments yet.
+    ///
+    /// Returns `false` if the connection no longer exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn renew_stream_connection(&self, connection: &str) -> Result<bool> {
+        self.engine.renew_stream_connection(connection).await
+    }
+
     /// Refreshes a connection and recomputes which segments it holds.
     ///
     /// Connections that stopped refreshing are removed first. The live connections, ordered
