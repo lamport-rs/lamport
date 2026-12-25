@@ -63,6 +63,31 @@ fn pool_options(connections: u32) -> PgPoolOptions {
         })
 }
 
+/// How long a connection of the pools may go unanswered, and a transaction on it stand still,
+/// before the database ends its session.
+const SESSION_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Has the database end a session made with `options` once its node has not answered for
+/// `patience`, in whole seconds and at least one.
+///
+/// Without this the database keeps the session of a host that vanished until TCP gives up,
+/// which takes hours if nothing is under way, and with it what a transaction had locked. The
+/// database probes a session that is idle for a third of the time, twice, a third apart. A
+/// process that froze is not found out so, as its host answers for it, but its transaction
+/// stands still. Any user may set these for a session, on Amazon RDS too.
+fn given_up_after(options: PgConnectOptions, patience: Duration) -> PgConnectOptions {
+    let seconds = patience.as_secs().max(1) + u64::from(patience.subsec_nanos() > 0);
+    let third = seconds.div_ceil(3).to_string();
+    let milliseconds = (seconds * 1000).to_string();
+    options.options([
+        ("tcp_keepalives_idle", third.as_str()),
+        ("tcp_keepalives_interval", third.as_str()),
+        ("tcp_keepalives_count", "2"),
+        ("tcp_user_timeout", milliseconds.as_str()),
+        ("idle_in_transaction_session_timeout", milliseconds.as_str()),
+    ])
+}
+
 /// Most connections the appends of a node use at once: one per context being appended to,
 /// and one that announces appends.
 const APPEND_CONNECTIONS: u32 = 16;
@@ -134,7 +159,7 @@ impl Postgres {
     ) -> Result<Self> {
         // Read before anything connects, so that a URL that is not one fails at the start.
         let session = session_url.map(|url| url.parse().map(SessionOptions)).transpose()?;
-        let options: PgConnectOptions = url.parse()?;
+        let options = given_up_after(url.parse()?, SESSION_PATIENCE);
         let pool = pool_options(connections).connect_with(options.clone()).await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         let append_pool = pool_options(APPEND_CONNECTIONS).connect_lazy_with(append_options(&options));

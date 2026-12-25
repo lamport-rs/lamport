@@ -15,8 +15,8 @@ use sqlx::{ConnectOptions as _, Connection as _, Either, PgConnection, Row};
 use crate::Result;
 use crate::engine::Leadership;
 use crate::leadership::{ContextLeader, LeaderLocks};
-use crate::postgres::Postgres;
 use crate::postgres::cluster::LEADER_CHANNEL;
+use crate::postgres::{Postgres, given_up_after};
 
 /// Prefix of the text an advisory lock key is derived from, followed by the group name.
 const LOCK_PREFIX: &str = "lamport/group-leader/";
@@ -109,20 +109,9 @@ impl Leadership for Postgres {
             Some(options) => options.0.clone(),
             None => (*self.pool.connect_options()).clone(),
         };
-        // The server probes an idle session and gives up on one that does not acknowledge
-        // what it was sent, so that a node that vanished without closing its connection
-        // loses its locks after `timeout` rather than after hours. Any user may set these
-        // for a session. A third of the time idle, then two probes a third apart.
-        let seconds = timeout.as_secs().max(1) + u64::from(timeout.subsec_nanos() > 0);
-        let third = seconds.div_ceil(3).to_string();
-        let connection = options
+        // So a node that vanished without closing its connection loses its locks.
+        let connection = given_up_after(options, timeout)
             .application_name(&format!("{LEADER_SESSION_PREFIX}{node}"))
-            .options([
-                ("tcp_keepalives_idle", third.as_str()),
-                ("tcp_keepalives_interval", third.as_str()),
-                ("tcp_keepalives_count", "2"),
-                ("tcp_user_timeout", (seconds * 1000).to_string().as_str()),
-            ])
             .connect()
             .await?;
         Ok(Box::new(Session { connection }))

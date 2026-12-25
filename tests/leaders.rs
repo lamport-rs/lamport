@@ -30,7 +30,7 @@ use lamport_frontend::proto::grpc::event::dcb::{
 };
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{GetEventsRequest, GetLastTokenRequest};
-use lamport_persistence::{ContextLeader, Error, NewDcbEvent, Store};
+use lamport_persistence::{ContextLeader, Error, NewDcbEvent, Store, StreamDefinition};
 use lamport_server::{Access, LeaderSettings};
 use prost::Message as _;
 use sqlx::Connection as _;
@@ -2598,4 +2598,105 @@ async fn the_database_ends_the_session_of_a_node_that_vanished() {
     assert_eq!(fixture.in_database(ordinary_locks).await, "1");
     // The node, for its part, has not been told anything; that is what the fence is for.
     assert!(vanishing.leads("orders"));
+}
+
+/// Counts which of the rows of the context `orders` and of its stream `s` nobody has locked.
+const UNLOCKED: &str = "SELECT \
+     (SELECT count(*) FROM (SELECT 1 FROM contexts WHERE name = 'orders' FOR UPDATE SKIP LOCKED) c) + \
+     (SELECT count(*) FROM (SELECT 1 FROM persistent_streams WHERE stream_id = 's' FOR UPDATE SKIP LOCKED) s)";
+
+/// Has `node` go away, as `vanish` says, in the middle of an append to `orders` and in the
+/// middle of dividing the segments of its stream `s`, and waits until neither row is locked.
+///
+/// Both are held where they are by a lock on a table that each uses once it has its row.
+async fn vanish_holding_locks(fixture: &Fixture, node: &Store, vanish: impl AsyncFnOnce()) {
+    let definition = StreamDefinition {
+        stream_id: "s".to_owned(),
+        name: "s".to_owned(),
+        filter: String::new(),
+        policy: String::new(),
+        policy_parameters: Vec::new(),
+        segments: 1,
+    };
+    node.create_stream("orders", &definition, -1).await.unwrap();
+    node.connect_to_stream("orders", "s", "one", "client").await.unwrap();
+    assert_eq!(fixture.in_database(UNLOCKED).await, "2");
+
+    let hold = fixture.in_database(
+        "LOCK TABLE append_receipts, persistent_stream_connections IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(4)",
+    );
+    let waiting = async |granted: bool| {
+        let locks = format!(
+            "SELECT count(*) FROM pg_locks WHERE granted = {granted} AND relation IN \
+             ('append_receipts'::regclass, 'persistent_stream_connections'::regclass) \
+             AND (mode = 'AccessExclusiveLock') = {granted}"
+        );
+        while fixture.in_database(&locks).await != "2" {}
+    };
+    let leave = async {
+        waiting(true).await;
+        let (appending, dividing) = (node.clone(), node.clone());
+        tokio::spawn(async move {
+            appending
+                .append_dcb_events("orders", None, Some("id-1"), None, vec![new_event("e")])
+                .await
+        });
+        tokio::spawn(async move { dividing.rebalance_stream("orders", "s", "one").await });
+        waiting(false).await;
+        assert_eq!(fixture.in_database(UNLOCKED).await, "0");
+        vanish().await;
+    };
+    tokio::join!(hold, leave);
+
+    let vanished = tokio::time::Instant::now();
+    while fixture.in_database(UNLOCKED).await != "2" {
+        assert!(
+            vanished.elapsed() < Duration::from_secs(12),
+            "the database ends the transactions of a node that vanished"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// What a node had locked would otherwise keep its successor out: a change of leader waits
+/// for the rows of the group's contexts, and the other connections of a stream for its row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_database_frees_what_a_node_that_vanished_had_locked() {
+    let (fixture, _) = sessions("orders").await;
+    let direct = fixture.direct_database_url().await;
+    let node = Store::connect(&format!("{direct}?application_name=vanishing"))
+        .await
+        .unwrap();
+    let _ordinary = sqlx::PgConnection::connect(&format!("{direct}?application_name=ordinary"))
+        .await
+        .unwrap();
+    let sessions_of = |node: &str| format!("SELECT count(*) FROM pg_stat_activity WHERE application_name = '{node}'");
+
+    vanish_holding_locks(&fixture, &node, async || fixture.isolate_database().await).await;
+
+    // Nor do its idle connections stay, which count against the most the database allows.
+    let vanished = tokio::time::Instant::now();
+    while fixture.in_database(&sessions_of("vanishing")).await != "0" {
+        assert!(
+            vanished.elapsed() < Duration::from_secs(12),
+            "the database ends the sessions of a node that vanished"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The node's own settings did it: a session that asked for nothing is still there.
+    assert_eq!(fixture.in_database(&sessions_of("ordinary")).await, "1");
+}
+
+/// The host of a process that froze still answers for its connections, so only the
+/// transaction standing still tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_database_frees_what_a_node_that_froze_had_locked() {
+    let (fixture, _) = sessions("orders").await;
+    let (user, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let relay = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let node = Store::connect(&format!("{user}@127.0.0.1:{}/postgres", relay.port()))
+        .await
+        .unwrap();
+
+    vanish_holding_locks(&fixture, &node, async || relay.stall()).await;
 }
