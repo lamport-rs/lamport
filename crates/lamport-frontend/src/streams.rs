@@ -787,7 +787,9 @@ async fn run_connection(
     {
         // It may be stored all the same, if only the answer was lost, and would have a share of
         // the segments then.
-        store.leave_stream(&context, &open.stream_id, &id).await;
+        if !error.is_refusal() {
+            store.leave_stream(&context, &open.stream_id, &id).await;
+        }
         return Err(stream_status(&context, &open.stream_id, error));
     }
     let _open = Open::stream_connection(&node, &context);

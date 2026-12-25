@@ -848,6 +848,46 @@ async fn a_connection_that_ended_while_the_database_was_away_keeps_no_segment() 
     );
 }
 
+/// Nothing is there to remove, and a database that refuses one refuses the other, for as long as
+/// it takes no writes.
+#[tokio::test]
+async fn a_connection_that_the_database_refused_is_not_removed() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(properties(1, PER_AGGREGATE, 0))).await;
+    connection.opened(1, 0).await;
+    connection.hang_up();
+    let there = "SELECT count(*) FROM persistent_stream_connections";
+    tokio::time::timeout(EVENTUALLY, async {
+        while fixture.in_database(there).await != "0" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the connection leaves");
+    let mut database = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE removals (); \
+         CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'no writes' USING ERRCODE = 'read_only_sql_transaction'; END $$; \
+         CREATE FUNCTION count_removal() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN INSERT INTO removals DEFAULT VALUES; RETURN NULL; END $$; \
+         CREATE TRIGGER refuse BEFORE INSERT ON persistent_stream_connections EXECUTE FUNCTION refuse(); \
+         CREATE TRIGGER removal AFTER DELETE ON persistent_stream_connections EXECUTE FUNCTION count_removal()",
+    )
+    .execute(&mut database)
+    .await
+    .unwrap();
+
+    let mut refused = Connection::open(&mut client, "s", "worker", None).await;
+    let refusal = tokio::time::timeout(EVENTUALLY, refused.signals.message())
+        .await
+        .unwrap();
+    refusal.expect_err("the database refused");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fixture.in_database("SELECT count(*) FROM removals").await, "0");
+}
+
 /// Whatever changes the segments of a stream holds the stream's row, or two would wait for each
 /// other.
 #[tokio::test]

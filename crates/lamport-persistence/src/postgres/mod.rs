@@ -6,6 +6,7 @@
 //! offer.
 
 mod append;
+pub(crate) use append::is_refusal;
 mod cluster;
 mod commands;
 mod connections;
