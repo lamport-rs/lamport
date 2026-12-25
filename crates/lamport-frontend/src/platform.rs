@@ -33,7 +33,7 @@ use crate::control::ProcessorSettings;
 use crate::gateway::acknowledgement;
 use crate::limits::{Limits, Names, refused};
 use crate::metrics::Application;
-use crate::processors::reports_results;
+use crate::processors::{changes_balance, reports_results};
 use crate::{Node, ReplyStream, context_of, decode, reply_channel};
 
 /// How often a connection writes what its client reported and refreshes its registration.
@@ -226,8 +226,8 @@ struct Connection {
     awaited: HashMap<String, Instant>,
     /// The processors whose status the client was asked for and has not reported since.
     status_requested: HashSet<String>,
-    /// The processors that gained an instance here or whose instance here changed how many
-    /// segments it processes: the ones to rebalance.
+    /// The processors that gained an instance here or whose instance here changed in what
+    /// balancing goes by ([`changes_balance`]): the ones to rebalance.
     rebalance: HashSet<String>,
     /// How long after such a change a processor is rebalanced.
     balance_delay: Duration,
@@ -441,7 +441,7 @@ impl Connection {
             }
             let shape = shape(&info);
             let reshaped = reported.shape != shape;
-            if reported.shape.active_threads != shape.active_threads {
+            if changes_balance(&reported.shape, &shape) {
                 self.rebalance.insert(info.processor_name);
             }
             reported.size = size;

@@ -1216,6 +1216,55 @@ async fn a_change_the_database_did_not_take_is_rebalanced_later() {
     assert_eq!(released(&mut loaded).await.0, 3);
 }
 
+/// Connects two instances of which the first holds every segment and the second, which
+/// reports `status`, can take none, and gives the processor a strategy.
+async fn one_that_cannot_help(fixture: &Fixture, status: EventProcessorInfo) -> (Client, Client) {
+    let mut admin = Admin::new(fixture.context("orders").await);
+    let mut loaded = Client::connect(fixture.channel("orders").await, "billing-1", "billing").await;
+    let mut idle = Client::connect(fixture.channel("orders").await, "billing-2", "billing").await;
+    loaded
+        .report(processor("invoices", &[(0, 4), (1, 4), (2, 4), (3, 4)]))
+        .await;
+    idle.report(status).await;
+    listed_until(&mut admin, |processors| {
+        processors.len() == 1 && processors[0].client_instance.len() == 2
+    })
+    .await;
+    set_strategy(&mut admin, "threadNumber").await.unwrap();
+    tokio::time::sleep(common::AUTO_BALANCE_DELAY).await;
+    loaded.assert_no_instruction().await;
+    idle.assert_no_instruction().await;
+    (loaded, idle)
+}
+
+/// Has the second instance of [`one_that_cannot_help`] report that it can take segments, and
+/// expects it to be given its share.
+async fn helps_out(mut loaded: Client, mut idle: Client) {
+    idle.report(processor("invoices", &[])).await;
+    report_when_asked(&mut loaded, processor("invoices", &[(0, 4), (1, 4), (2, 4), (3, 4)])).await;
+    report_when_asked(&mut idle, processor("invoices", &[])).await;
+    assert_eq!(released(&mut loaded).await.0, 3);
+    assert_eq!(released(&mut loaded).await.0, 2);
+}
+
+#[tokio::test]
+async fn an_instance_that_gets_threads_to_spare_is_given_segments() {
+    let fixture = Fixture::start().await;
+    let mut busy = processor("invoices", &[]);
+    busy.available_threads = 0;
+    let (loaded, idle) = one_that_cannot_help(&fixture, busy).await;
+    helps_out(loaded, idle).await;
+}
+
+#[tokio::test]
+async fn an_instance_that_starts_is_given_segments() {
+    let fixture = Fixture::start().await;
+    let mut stopped = processor("invoices", &[]);
+    stopped.running = false;
+    let (loaded, idle) = one_that_cannot_help(&fixture, stopped).await;
+    helps_out(loaded, idle).await;
+}
+
 #[tokio::test]
 async fn segments_are_rebalanced_when_a_client_leaves() {
     let fixture = Fixture::start().await;

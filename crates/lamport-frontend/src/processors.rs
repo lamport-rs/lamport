@@ -404,6 +404,21 @@ pub(crate) fn balancing_moves(strategy: &str, instances: &[Instance]) -> Vec<Mov
     }
 }
 
+/// Returns whether a processor may be balanced differently now that one of its instances,
+/// which reported `before`, reports `now`: whether anything [`thread_number_moves`] goes by
+/// changed, or which processor it is an instance of.
+pub(crate) fn changes_balance(before: &EventProcessorInfo, now: &EventProcessorInfo) -> bool {
+    let decisive = |info: &EventProcessorInfo| {
+        (
+            info.running,
+            info.active_threads,
+            info.available_threads,
+            info.segment_status.len(),
+        )
+    };
+    decisive(before) != decisive(now) || before.token_store_identifier != now.token_store_identifier
+}
+
 /// Returns whether the load balancing strategy named `strategy` ever moves a segment.
 pub(crate) fn moves_segments(strategy: &str) -> bool {
     strategy == STRATEGY_THREAD_NUMBER.0
@@ -588,6 +603,26 @@ pub(crate) mod tests {
                 ..EventProcessorInfo::default()
             },
         }
+    }
+
+    #[test]
+    fn a_processor_is_balanced_anew_when_what_decides_it_changes() {
+        let before = instance("a", "orders", &[(0, 2), (1, 2)]).info;
+        assert!(!changes_balance(&before, &before));
+        let changed = |change: fn(&mut EventProcessorInfo)| {
+            let mut now = before.clone();
+            change(&mut now);
+            changes_balance(&before, &now)
+        };
+        assert!(changed(|now| now.running = false), "stopped");
+        assert!(changed(|now| now.active_threads = 1), "works on fewer segments");
+        assert!(changed(|now| now.available_threads = 0), "has no thread to spare");
+        assert!(changed(|now| now.token_store_identifier = "other".to_owned()));
+        assert!(changed(|now| now.segment_status.truncate(1)), "holds fewer segments");
+
+        assert!(!changed(|now| now.segment_status[0].token_position = 99));
+        assert!(!changed(|now| now.segment_status[0].caught_up = true));
+        assert!(!changed(|now| now.segment_status[0].replaying = true));
     }
 
     #[test]
