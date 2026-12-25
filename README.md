@@ -93,8 +93,9 @@ One node at a time writes a context, and the others send their writes on to it.
 
 - **Node's process dies**: another node takes over about a second later. Writes through the other nodes
   wait for it
-- **Node's host vanishes**: another node takes over 5 to 6 seconds later, and writes wait for that too. An
-  append whose answer was lost is sent again and stored once
+- **Node's host vanishes**: another node takes over 5 to 6 seconds later, and writes wait for that too. In
+  the middle of an append of many MiB it takes longer. An append whose answer was lost is sent again and
+  stored once
 - **Node's process stands still** for more than 5 seconds (`LAMPORT_LEADER_SESSION_TIMEOUT_MS`): the same.
   What it still tries to write once it goes on is refused
 - **No node takes over** within 8 seconds (`LAMPORT_LEADER_WAIT_MS`): the write is refused with

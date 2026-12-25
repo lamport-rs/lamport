@@ -550,13 +550,10 @@ impl Routing {
                     Err(error) => return (Err(status(error)), Written::Here),
                 },
                 // The node may hear of the next leader while it looks, on another connection.
-                () = self.leaders.changed_within(context, &located, left) => {
-                    let heard = self.leaders.cached(context).unwrap_or(Located::Unknown);
-                    if heard == located {
-                        return (Err(unanswered.unwrap_or_else(|| no_leader(context))), Written::Here);
-                    }
-                    heard
-                }
+                heard = self.leaders.heard_within(context, &located, left) => match heard {
+                    Some(heard) => heard,
+                    None => return (Err(unanswered.unwrap_or_else(|| no_leader(context))), Written::Here),
+                },
             };
         }
     }

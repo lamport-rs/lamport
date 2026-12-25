@@ -48,8 +48,8 @@
 //! | `LAMPORT_INTERNAL_GRPC_PORT` | Port the other nodes of a cluster reach this node's gRPC services at | the gRPC port |
 //! | `LAMPORT_INSTRUCTION_TIMEOUT_MS` | How long an event processor operation waits for the clients to answer | 10000 |
 //! | `LAMPORT_ELECTION_INTERVAL_MS` | How often the node stands for the contexts it does not lead; a leader that dies is replaced within this time | 1000 |
-//! | `LAMPORT_LEADER_WAIT_MS` | How long an append waits for its context to get a leader before it is refused. Replacing a leader whose host vanished takes the session timeout, rounded up to a multiple of 3 seconds at most, and the election interval; writes that wait less fail then | 8000 |
-//! | `LAMPORT_LEADER_SESSION_TIMEOUT_MS` | How long the session holding the context locks may go unanswered; a node cut off from the database is replaced this much later | 5000 |
+//! | `LAMPORT_LEADER_WAIT_MS` | How long an append waits for its context to get a leader before it is refused. Replacing a leader whose host vanished, or whose process stands still, takes the session timeout and the election interval; writes that wait less fail then | 8000 |
+//! | `LAMPORT_LEADER_SESSION_TIMEOUT_MS` | How long the session holding the context locks may go unanswered; a node that is cut off from the database, or whose process stands still, is replaced this much later | 5000 |
 //! | `LAMPORT_LEADER_BALANCING` | Whether the node hands contexts over to nodes that lead fewer: `true` or `false` | `true` |
 //! | `LAMPORT_LEADER_DATABASE_URL` | PostgreSQL connection URL of the session the node holds its context locks on; set it when `LAMPORT_DATABASE_URL` goes through a connection pooler, and point it at PostgreSQL itself | `LAMPORT_DATABASE_URL` |
 //! | `LAMPORT_AUTO_BALANCING` | Whether the node sends clients to the node that holds fewest of their application, when they ask where to connect and by asking one to connect again when it holds too many: `true` or `false`. Clients are sent to `LAMPORT_HOST_NAME` and the gRPC port of a node, so turn it off where clients reach the nodes at other addresses | `true` |

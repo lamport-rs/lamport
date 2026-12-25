@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 
-use crate::Result;
+use crate::{NodeRecord, Result};
 
 /// What the registry says about the leadership of one context, which is that of its
 /// replication group.
@@ -59,6 +59,13 @@ pub(crate) trait LeaderLocks: std::fmt::Debug + Send + Sync {
 
     /// Tells for each of `nodes` whether it has a leader session open.
     async fn present(&mut self, nodes: &[String]) -> Result<Vec<bool>>;
+
+    /// Reads the registry: what it says of every context, or of the context `name` and those
+    /// of the group `name`.
+    async fn registry(&mut self, name: Option<&str>) -> Result<Vec<ContextLeader>>;
+
+    /// Reads the nodes that are registered.
+    async fn nodes(&mut self) -> Result<Vec<NodeRecord>>;
 
     /// Checks that the session still holds what it took.
     async fn check(&mut self) -> Result<()>;
@@ -154,6 +161,37 @@ impl LeaderSession {
             .collect())
     }
 
+    /// Reads from the registry who leads every context, as
+    /// [`Store::context_leaders`](crate::Store::context_leaders) does.
+    ///
+    /// On the session, which waits for nobody: the connections of the store may all be taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails; the session should then be given up.
+    pub async fn context_leaders(&mut self) -> Result<Vec<ContextLeader>> {
+        self.locks.registry(None).await
+    }
+
+    /// Reads from the registry who leads the context `name` and the contexts of the
+    /// replication group `name`, as [`Store::leaders_named`](crate::Store::leaders_named) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails; the session should then be given up.
+    pub async fn leaders_named(&mut self, name: &str) -> Result<Vec<ContextLeader>> {
+        self.locks.registry(Some(name)).await
+    }
+
+    /// Reads the nodes that are registered, as [`Store::nodes`](crate::Store::nodes) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails; the session should then be given up.
+    pub async fn nodes(&mut self) -> Result<Vec<NodeRecord>> {
+        self.locks.nodes().await
+    }
+
     /// Checks that the session is still there.
     ///
     /// # Errors
@@ -167,7 +205,7 @@ impl LeaderSession {
     ///
     /// Returns `None` if another session leads the group, or if the group does not exist,
     /// which is to say no context belongs to it. A session that already leads the group is
-    /// told so with `None` as well: its term has an epoch already. So is one that a write in
+    /// told so with `None` as well: its term has an epoch already. So is one that the writes in
     /// flight kept waiting for a third of the time the session may go unanswered: the group
     /// is then left as it was, for this session or another to stand for again.
     ///
@@ -213,7 +251,7 @@ impl LeaderSession {
     /// queued for them is refused, and the lock is released for another session to take.
     /// Does nothing if this session does not lead the group.
     ///
-    /// It is `false` if a write in flight kept it waiting for a third of the time the session
+    /// It is `false` if the writes in flight kept it waiting for a third of the time the session
     /// may go unanswered. The term then goes on, and nothing has changed.
     ///
     /// # Errors

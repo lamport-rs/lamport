@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 
 use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPool, PgPoolOptions, PgRow};
-use sqlx::{Acquire, Connection as _, Row};
+use sqlx::{Acquire, Connection as _, PgExecutor, Row};
 
 use crate::cluster::{
     ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_FORGOTTEN_SECONDS, NODE_TIMEOUT_SECONDS,
@@ -182,6 +182,27 @@ fn connected(row: &PgRow) -> Result<HandlerElsewhere> {
     })
 }
 
+/// Reads the nodes that are registered.
+pub(super) async fn nodes(connection: impl PgExecutor<'_>) -> Result<Vec<NodeRecord>> {
+    let rows = sqlx::query(
+        "SELECT name, host_name, grpc_port, http_port, \
+         EXTRACT(EPOCH FROM now() - seen_at)::bigint FROM nodes ORDER BY name",
+    )
+    .fetch_all(connection)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(NodeRecord {
+                name: row.try_get(0)?,
+                host_name: row.try_get(1)?,
+                grpc_port: row.try_get(2)?,
+                http_port: row.try_get(3)?,
+                seconds_since_seen: row.try_get(4)?,
+            })
+        })
+        .collect()
+}
+
 #[async_trait]
 impl Cluster for Postgres {
     async fn changes(&self) -> Result<Box<dyn ChangeFeed>> {
@@ -234,23 +255,7 @@ impl Cluster for Postgres {
     }
 
     async fn nodes(&self) -> Result<Vec<NodeRecord>> {
-        let rows = sqlx::query(
-            "SELECT name, host_name, grpc_port, http_port, \
-             EXTRACT(EPOCH FROM now() - seen_at)::bigint FROM nodes ORDER BY name",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(NodeRecord {
-                    name: row.try_get(0)?,
-                    host_name: row.try_get(1)?,
-                    grpc_port: row.try_get(2)?,
-                    http_port: row.try_get(3)?,
-                    seconds_since_seen: row.try_get(4)?,
-                })
-            })
-            .collect()
+        nodes(&self.pool).await
     }
 
     async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()> {

@@ -103,6 +103,9 @@ const NODE_PATIENCE: [(&str, &str); 4] = [
     ("tcp_user_timeout", "30000"),
 ];
 
+/// How long a node is cut off before the database ends its idle sessions, by [`NODE_PATIENCE`].
+const NODE_CUT_OFF: Duration = Duration::from_secs(30);
+
 /// Has the database end a session made with `options` when its node is gone.
 ///
 /// Otherwise a node that vanished or froze in the middle of a transaction keeps the rows it

@@ -26,11 +26,11 @@ use lamport_frontend::proto::grpc::event::dcb::dcb_snapshot_store_client::DcbSna
 use lamport_frontend::proto::grpc::event::dcb::{
     AddSnapshotRequest, AddTagsRequest, AppendEventsRequest, AppendEventsResponse, ConsistencyCondition, Criterion,
     DeleteSnapshotsRequest, Event as TaggedBody, GetHeadRequest, GetLastSnapshotRequest, GetTagsRequest,
-    RemoveTagsRequest, Snapshot, StreamEventsRequest, Tag, TaggedEvent, TagsAndNamesCriterion,
+    RemoveTagsRequest, Snapshot, SourceEventsRequest, StreamEventsRequest, Tag, TaggedEvent, TagsAndNamesCriterion,
 };
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{GetEventsRequest, GetLastTokenRequest};
-use lamport_persistence::{ContextLeader, Error, NewDcbEvent, Store, StreamDefinition};
+use lamport_persistence::{ContextLeader, Database, Error, NewDcbEvent, Store, StreamDefinition};
 use lamport_server::{Access, LeaderSettings, Limits};
 use prost::Message as _;
 use sqlx::Connection as _;
@@ -854,6 +854,59 @@ async fn a_leader_that_dies_is_replaced_and_appends_wait_for_its_successor() {
     let identifiers = stored(&store, "orders").await;
     assert_eq!(identifiers.len(), 4);
     assert_eq!(identifiers.iter().collect::<HashSet<_>>().len(), 4);
+}
+
+/// A node reads the registry on the connection of its leader session. Those its clients read
+/// through may all be taken for longer than the session may go unused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_clients_take_every_connection_still_takes_over() {
+    let mut fixture = cluster("crowded", 2).await;
+    let store = store(&fixture).await;
+    fixture.context("orders").await;
+    let first = any_leader(&store, "orders").await;
+    let leading = fixture.server_named(&name(&first));
+    let channel = fixture.channel_to(1 - leading, "orders").await;
+
+    // Nobody gets to read an event, and each who tries keeps a connection.
+    let mut holder = connection(&fixture).await;
+    sqlx::raw_sql("BEGIN; LOCK TABLE dcb_events")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let mut readers = tokio::task::JoinSet::new();
+    for _ in 0..3 * Database::DEFAULT_CONNECTIONS {
+        let channel = channel.clone();
+        readers.spawn(async move {
+            let everything = SourceEventsRequest {
+                from_sequence: 0,
+                criterion: Vec::new(),
+            };
+            let mut source = DcbEventStoreClient::new(channel)
+                .source(everything)
+                .await
+                .unwrap()
+                .into_inner();
+            while source.next().await.transpose().unwrap().is_some() {}
+        });
+    }
+    let blocked = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'";
+    let mut looking = connection(&fixture).await;
+    let asked = tokio::time::Instant::now();
+    while sqlx::query_scalar::<_, i64>(blocked)
+        .fetch_one(&mut looking)
+        .await
+        .unwrap()
+        < i64::from(Database::DEFAULT_CONNECTIONS)
+    {
+        assert!(asked.elapsed() < EVENTUALLY, "the clients take every connection");
+    }
+
+    fixture.crash(leading);
+    let second = leader(&store, "orders", |leader| leader.node != first.node).await;
+    assert!(second.epoch > first.epoch);
+
+    sqlx::raw_sql("ROLLBACK").execute(&mut holder).await.unwrap();
+    readers.join_all().await;
 }
 
 #[tokio::test]
@@ -2988,6 +3041,42 @@ async fn a_session_gives_up_on_a_locked_context_and_keeps_what_it_leads() {
         .unwrap();
     assert!(first.resign("orders").await.unwrap());
     assert_eq!(second.free(&groups).await.unwrap(), ["orders"]);
+}
+
+/// The time a change of leader waits is for all the contexts of a group together. Each is
+/// soon free here, and all of them only after the session would have been given up.
+#[tokio::test]
+async fn a_session_gives_up_on_a_group_whose_contexts_are_freed_one_after_another() {
+    let (fixture, store) = sessions("orders").await;
+    let contexts = ["sales-1", "sales-2", "sales-3", "sales-4"];
+    for context in contexts {
+        store.create_context_in(context, "sales").await.unwrap();
+    }
+    let mut session = store.leader_session("node", Duration::from_secs(5)).await.unwrap();
+    session.try_lead("orders", "http://node").await.unwrap().unwrap();
+
+    let hold_them = async || {
+        let mut holders = tokio::task::JoinSet::new();
+        for (context, held) in contexts.into_iter().zip([1_500, 3_000, 4_500, 6_000]) {
+            let holder = hold(&fixture, context).await;
+            holders.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(held)).await;
+                holder.close().await.unwrap();
+            });
+        }
+        holders
+    };
+    let holders = hold_them().await;
+    let elected = tokio::time::timeout(Duration::from_secs(3), session.try_lead("sales", "http://node")).await;
+    assert_eq!(elected.expect("the session gives up in time").unwrap(), None);
+    holders.join_all().await;
+    session.try_lead("sales", "http://node").await.unwrap().unwrap();
+
+    let _holders = hold_them().await;
+    let resigned = tokio::time::timeout(Duration::from_secs(3), session.resign("sales")).await;
+    assert!(!resigned.expect("the session gives up in time").unwrap());
+    assert!(session.leads("sales") && session.leads("orders"));
+    session.check().await.unwrap();
 }
 
 #[tokio::test]

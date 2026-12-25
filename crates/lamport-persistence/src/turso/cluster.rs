@@ -10,7 +10,7 @@ use crate::cluster::{
 };
 use crate::engine::Cluster;
 use crate::turso::sql::{Row, Sql};
-use crate::turso::{Turso, now};
+use crate::turso::{Db, Turso, now};
 use crate::{Change, Result};
 
 /// A subscription to the process's channel of changes.
@@ -51,6 +51,28 @@ fn connected(row: &Row) -> Result<HandlerElsewhere> {
     })
 }
 
+/// Reads the nodes that are registered.
+pub(super) async fn nodes(db: &Db) -> Result<Vec<NodeRecord>> {
+    let at = now();
+    db.query(&Sql::new(
+        "SELECT name, host_name, grpc_port, http_port, seen_at FROM nodes ORDER BY name",
+    ))
+    .await?
+    .iter()
+    .map(|row| {
+        #[allow(clippy::cast_possible_truncation, reason = "whole seconds, as PostgreSQL gives them")]
+        let seconds_since_seen = (at - row.real(4)?).round() as i64;
+        Ok(NodeRecord {
+            name: row.text(0)?,
+            host_name: row.text(1)?,
+            grpc_port: row.int32(2)?,
+            http_port: row.int32(3)?,
+            seconds_since_seen,
+        })
+    })
+    .collect()
+}
+
 #[async_trait]
 impl Cluster for Turso {
     async fn changes(&self) -> Result<Box<dyn ChangeFeed>> {
@@ -87,25 +109,7 @@ impl Cluster for Turso {
     }
 
     async fn nodes(&self) -> Result<Vec<NodeRecord>> {
-        let at = now();
-        self.db
-            .query(&Sql::new(
-                "SELECT name, host_name, grpc_port, http_port, seen_at FROM nodes ORDER BY name",
-            ))
-            .await?
-            .iter()
-            .map(|row| {
-                #[allow(clippy::cast_possible_truncation, reason = "whole seconds, as PostgreSQL gives them")]
-                let seconds_since_seen = (at - row.real(4)?).round() as i64;
-                Ok(NodeRecord {
-                    name: row.text(0)?,
-                    host_name: row.text(1)?,
-                    grpc_port: row.int32(2)?,
-                    http_port: row.int32(3)?,
-                    seconds_since_seen,
-                })
-            })
-            .collect()
+        nodes(&self.db).await
     }
 
     async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()> {

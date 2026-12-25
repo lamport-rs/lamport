@@ -13,7 +13,7 @@
 //! the term this node believes it is in, and the database refuses it if that term has
 //! ended.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -356,6 +356,24 @@ impl Leaders {
         let _timed_out = tokio::time::timeout(wait, different).await;
     }
 
+    /// Waits until this node hears of a leadership of `context` other than what `seen` says,
+    /// for at most `wait`, and returns it.
+    ///
+    /// Not until it hears of none: a context that was created a moment ago may not be known
+    /// here, and that there is no such context only the registry says.
+    pub async fn heard_within(&self, context: &str, seen: &Located, wait: Duration) -> Option<Located> {
+        let mut changed = self.changed.subscribe();
+        let other = async {
+            loop {
+                match self.cached(context) {
+                    Some(heard) if heard != *seen => return Some(heard),
+                    _ => changed.changed().await.ok()?,
+                }
+            }
+        };
+        tokio::time::timeout(wait, other).await.ok().flatten()
+    }
+
     /// Waits until a node leads `context` in a later term than the one with `epoch`, or until
     /// there is no such context.
     ///
@@ -596,10 +614,38 @@ impl Elector<'_> {
         }
     }
 
-    /// Reads something that is not on the session, for no longer than the session may go
+    /// Does something that is not on the session, for no longer than the session may go
     /// unused meanwhile.
-    async fn read<T>(&self, operation: impl Future<Output = Result<T>>) -> std::result::Result<T, SessionFailure> {
+    async fn beside<T>(&self, operation: impl Future<Output = Result<T>>) -> std::result::Result<T, SessionFailure> {
         bounded(self.leaders.settings.patience(), operation).await
+    }
+
+    /// Reads the registry: what it says of the context or group `name`, or of every context.
+    ///
+    /// On the session, if there is one. The connections that clients read through may all be
+    /// taken, and a node that waited for one of those would stand for nothing meanwhile.
+    async fn registry(&mut self, name: Option<&str>) -> std::result::Result<Vec<ContextLeader>, SessionFailure> {
+        let limit = self.limit();
+        if let Some(session) = self.session.as_mut() {
+            let registry = async {
+                match name {
+                    Some(name) => session.leaders_named(name).await,
+                    None => session.context_leaders().await,
+                }
+            };
+            match bounded(limit, registry).await {
+                Ok(registry) => return Ok(registry),
+                Err(error) => self.lost(&error),
+            }
+        }
+        let store = self.leaders.events.store();
+        self.beside(async {
+            match name {
+                Some(name) => store.leaders_named(name).await,
+                None => store.context_leaders().await,
+            }
+        })
+        .await
     }
 
     /// Gives up the session after a failure, and with it every term of this node.
@@ -739,7 +785,7 @@ impl Elector<'_> {
     /// replication group whose leader changed.
     async fn observe(&mut self, name: &str) {
         let leaders = self.leaders;
-        let registry = match self.read(leaders.events.store().leaders_named(name)).await {
+        let registry = match self.registry(Some(name)).await {
             Ok(registry) => registry,
             Err(error) => {
                 tracing::warn!(name: "leaders.registry.unreadable", name, error = %error, "cannot read the leader registry");
@@ -773,24 +819,18 @@ impl Elector<'_> {
     async fn reconcile(&mut self) {
         let connected = self.connected().await;
         let leaders = self.leaders;
-        let registry = match self.read(leaders.events.store().context_leaders()).await {
+        // A context this node hears of from now on may be missing from what it reads.
+        let before: Vec<String> = leaders.state().groups.keys().cloned().collect();
+        let registry = match self.registry(None).await {
             Ok(registry) => registry,
             Err(error) => {
                 tracing::warn!(name: "leaders.registry.unreadable", error = %error, "cannot read the leader registry");
                 return;
             }
         };
-        let gone: Vec<String> = {
-            let state = leaders.state();
-            state
-                .groups
-                .keys()
-                .filter(|known| !registry.iter().any(|registered| registered.context == **known))
-                .cloned()
-                .collect()
-        };
-        for context in gone {
-            leaders.forget(&context);
+        let there: HashSet<&str> = registry.iter().map(|registered| registered.context.as_str()).collect();
+        for context in before.iter().filter(|known| !there.contains(known.as_str())) {
+            leaders.forget(context);
         }
         // The node each group is registered to: one entry per group, however many contexts.
         let mut registered: HashMap<String, Option<String>> = HashMap::new();
@@ -848,19 +888,19 @@ impl Elector<'_> {
     /// each group is registered to.
     async fn even_out(&mut self, registered: &HashMap<String, Option<String>>) {
         let leaders = self.leaders;
-        let others: Vec<String> = match self.read(leaders.events.store().nodes()).await {
+        let limit = self.limit();
+        let Some(session) = self.session.as_mut() else { return };
+        let others: Vec<String> = match bounded(limit, session.nodes()).await {
             Ok(nodes) => nodes
                 .into_iter()
                 .filter(|node| node.name != leaders.node && node.seconds_since_seen < NODE_LIVE_SECONDS)
                 .map(|node| node.name)
                 .collect(),
             Err(error) => {
-                tracing::warn!(name: "leaders.nodes.unreadable", error = %error, "cannot read the node registry");
+                self.lost(&error);
                 return;
             }
         };
-        let limit = self.limit();
-        let Some(session) = self.session.as_mut() else { return };
         self.serving = match bounded(limit, session.present(&others)).await {
             Ok(present) => present.into_iter().map(str::to_owned).collect(),
             Err(error) => {
@@ -911,7 +951,7 @@ impl Elector<'_> {
         }
         self.pruned_at = Instant::now();
         let store = self.leaders.events.store();
-        if let Err(error) = self.read(store.prune_append_receipts(RECEIPT_RETENTION)).await {
+        if let Err(error) = self.beside(store.prune_append_receipts(RECEIPT_RETENTION)).await {
             tracing::warn!(name: "leaders.receipts.unpruned", error = %error, "cannot remove old append receipts");
         }
     }
@@ -971,6 +1011,34 @@ impl Elector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lamport_persistence::{Database, Store};
+
+    /// A context may be created, and its first append be on its way, while this node reads a
+    /// registry that does not have it yet.
+    #[tokio::test]
+    async fn a_context_that_is_not_known_here_is_not_heard_to_be_gone() {
+        let store = Store::open(&Database::Embedded { path: None }).await.unwrap();
+        let events = Arc::new(EventStore::new(store));
+        let leaders = Leaders::new(events, "node".to_owned(), String::new(), LeaderSettings::default());
+        let led = |epoch| ContextLeader {
+            context: "orders".to_owned(),
+            group: "orders".to_owned(),
+            epoch,
+            node: Some("other".to_owned()),
+            endpoint: Some("http://other".to_owned()),
+        };
+        leaders.learn(led(1));
+        let seen = leaders.cached("orders").unwrap();
+
+        leaders.forget("orders");
+        let moment = Duration::from_millis(50);
+        assert_eq!(leaders.heard_within("orders", &seen, moment).await, None);
+        let (heard, ()) = tokio::join!(leaders.heard_within("orders", &seen, Duration::from_secs(5)), async {
+            tokio::time::sleep(moment).await;
+            leaders.learn(led(2));
+        });
+        assert_eq!(heard.map(|heard| heard.epoch()), Some(2));
+    }
 
     #[test]
     fn writes_wait_for_a_successor_unless_the_settings_say_otherwise() {

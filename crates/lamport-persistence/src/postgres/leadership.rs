@@ -12,14 +12,14 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::postgres::PgAdvisoryLock;
-use sqlx::{ConnectOptions as _, Connection as _, Either, PgConnection, Row};
+use sqlx::postgres::{PgAdvisoryLock, PgConnectOptions};
+use sqlx::{ConnectOptions as _, Connection as _, Either, PgConnection, PgExecutor, Row};
 
-use crate::Result;
 use crate::engine::Leadership;
 use crate::leadership::{ContextLeader, LeaderLocks, Term};
-use crate::postgres::cluster::LEADER_CHANNEL;
-use crate::postgres::{Postgres, session_options};
+use crate::postgres::cluster::{LEADER_CHANNEL, nodes};
+use crate::postgres::{NODE_CUT_OFF, Postgres, session_options};
+use crate::{NodeRecord, Result};
 
 /// Prefix of the text an advisory lock key is derived from, followed by the group name.
 const LOCK_PREFIX: &str = "lamport/group-leader/";
@@ -41,9 +41,51 @@ fn lock_of_node(node: &str) -> PgAdvisoryLock {
     PgAdvisoryLock::new(format!("{NODE_LOCK_PREFIX}{node}"))
 }
 
-/// Whether `error` says that a lock was not to be had within the session's `lock_timeout`.
+/// How long, in milliseconds, a change of term waits for the writes in flight, on a session that
+/// may go unanswered for `timeout`. Never zero, which would be no limit.
+fn term_patience(timeout: Duration) -> u128 {
+    (timeout.as_millis() / 3).max(1)
+}
+
+/// Returns the options of the leader session of `node`, which may go unanswered for `timeout`.
+fn leader_options(options: PgConnectOptions, node: &str, timeout: Duration) -> PgConnectOptions {
+    let cut_off = timeout.max(NODE_CUT_OFF).as_millis().to_string();
+    session_options(options)
+        .application_name(&format!("{LEADER_SESSION_PREFIX}{node}"))
+        .options([
+            // Of a setting that is given twice the last counts. The node may be cut off for as
+            // long as it may leave the session unused.
+            ("tcp_user_timeout", cut_off.as_str()),
+            // The server ends a session that nobody used for `timeout`, and with it the
+            // locks: the node vanished, or its process stands still, and its host may
+            // still answer for the connection. A node that runs uses its session more
+            // often than that. Any user may set this for a session.
+            ("idle_session_timeout", timeout.as_millis().max(1).to_string().as_str()),
+            // A change of term waits for the group's row and then for the rows of its
+            // contexts, which a write in flight may hold for longer than the session may
+            // go unanswered. Given up then, the session would hold the locks of all its
+            // groups until its wait is over.
+            ("lock_timeout", term_patience(timeout).to_string().as_str()),
+        ])
+}
+
+/// Whether `error` says that a lock was not to be had within the session's `lock_timeout`, or
+/// all of them within the `statement_timeout` of the transaction.
 fn waited_in_vain(error: &sqlx::Error) -> bool {
-    matches!(error, sqlx::Error::Database(refused) if refused.code().as_deref() == Some("55P03"))
+    matches!(error, sqlx::Error::Database(refused) if matches!(refused.code().as_deref(), Some("55P03" | "57014")))
+}
+
+/// Reads the registry: what it says of every context, or of the context `name` and those of
+/// the group `name`.
+async fn registry(connection: impl PgExecutor<'_>, name: Option<&str>) -> Result<Vec<ContextLeader>> {
+    let which = name.map_or("", |_| "WHERE c.name = $1 OR c.replication_group = $1");
+    let statement = format!("{SELECT_LEADERS} {which} ORDER BY c.name");
+    let mut query = sqlx::query(&statement);
+    if let Some(name) = name {
+        query = query.bind(name);
+    }
+    let rows = query.fetch_all(connection).await?;
+    rows.iter().map(context_leader).collect()
 }
 
 fn context_leader(row: &sqlx::postgres::PgRow) -> Result<ContextLeader> {
@@ -88,10 +130,7 @@ async fn mark_term(connection: &mut PgConnection, group: &str, epoch: i64) -> sq
 #[async_trait]
 impl Leadership for Postgres {
     async fn context_leaders(&self) -> Result<Vec<ContextLeader>> {
-        let rows = sqlx::query(&format!("{SELECT_LEADERS} ORDER BY c.name"))
-            .fetch_all(&self.pool)
-            .await?;
-        rows.iter().map(context_leader).collect()
+        registry(&self.pool, None).await
     }
 
     async fn context_leader(&self, context: &str) -> Result<Option<ContextLeader>> {
@@ -103,13 +142,7 @@ impl Leadership for Postgres {
     }
 
     async fn leaders_named(&self, name: &str) -> Result<Vec<ContextLeader>> {
-        let rows = sqlx::query(&format!(
-            "{SELECT_LEADERS} WHERE c.name = $1 OR c.replication_group = $1 ORDER BY c.name"
-        ))
-        .bind(name)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(context_leader).collect()
+        registry(&self.pool, Some(name)).await
     }
 
     async fn prune_append_receipts(&self, age: Duration) -> Result<u64> {
@@ -125,29 +158,17 @@ impl Leadership for Postgres {
             Some(options) => options.0.clone(),
             None => self.pool.options(),
         };
-        let mut connection = session_options(options)
-            .application_name(&format!("{LEADER_SESSION_PREFIX}{node}"))
-            .options([
-                // The server ends a session that nobody used for `timeout`, and with it the
-                // locks: the node vanished, or its process stands still, and its host may
-                // still answer for the connection. A node that runs uses its session more
-                // often than that. Any user may set this for a session.
-                ("idle_session_timeout", timeout.as_millis().max(1).to_string().as_str()),
-                // A change of term waits for the group's row and then for the rows of its
-                // contexts, which a write in flight may hold for longer than the session may
-                // go unanswered. Given up then, the session would hold the locks of all its
-                // groups until its wait is over. Zero would be no limit.
-                ("lock_timeout", (timeout.as_millis() / 3).max(1).to_string().as_str()),
-            ])
-            .connect()
-            .await?;
+        let mut connection = leader_options(options, node, timeout).connect().await?;
         // Shared, so that a node that starts again does not wait for what is left of its
         // last session. SQLx takes a lock by its name in exclusive mode only.
         sqlx::query("SELECT pg_advisory_lock_shared($1)")
             .bind(lock_of_node(node).key().as_bigint())
             .execute(&mut connection)
             .await?;
-        Ok(Box::new(Session { connection }))
+        Ok(Box::new(Session {
+            connection,
+            patience: term_patience(timeout).to_string(),
+        }))
     }
 }
 
@@ -155,6 +176,8 @@ impl Leadership for Postgres {
 #[derive(Debug)]
 struct Session {
     connection: PgConnection,
+    /// How long a change of term waits for all the contexts of its group, in milliseconds.
+    patience: String,
 }
 
 impl Session {
@@ -175,16 +198,18 @@ impl Session {
     /// group.
     async fn start_term(&mut self, group: &str, node: &str, endpoint: &str) -> sqlx::Result<Option<i64>> {
         // Two statements: the second must see a context that joined the group while the
-        // first waited for the group's row.
+        // first waited for the group's row. `lock_timeout` holds for each row the second waits
+        // for, so it gets a limit for all of them.
         let mut term = self.connection.begin().await?;
         let epoch: Option<i64> = sqlx::query_scalar(
             "UPDATE replication_groups SET epoch = nextval('replication_group_epochs'), \
                  node_id = $2, endpoint = $3, elected_at = now() \
-             WHERE name = $1 RETURNING epoch",
+             WHERE name = $1 RETURNING epoch, set_config('statement_timeout', $4, true)",
         )
         .bind(group)
         .bind(node)
         .bind(endpoint)
+        .bind(&self.patience)
         .fetch_optional(&mut *term)
         .await?;
         let Some(epoch) = epoch else {
@@ -202,10 +227,11 @@ impl Session {
         let vacated: Option<i64> = sqlx::query_scalar(
             "UPDATE replication_groups SET epoch = nextval('replication_group_epochs'), \
                  node_id = NULL, endpoint = NULL \
-             WHERE name = $1 AND epoch = $2 RETURNING epoch",
+             WHERE name = $1 AND epoch = $2 RETURNING epoch, set_config('statement_timeout', $3, true)",
         )
         .bind(group)
         .bind(epoch)
+        .bind(&self.patience)
         .fetch_optional(&mut *term)
         .await?;
         if let Some(vacated) = vacated {
@@ -236,6 +262,14 @@ impl LeaderLocks for Session {
                     .is_some_and(|key| held.contains(&key))
             })
             .collect())
+    }
+
+    async fn registry(&mut self, name: Option<&str>) -> Result<Vec<ContextLeader>> {
+        registry(&mut self.connection, name).await
+    }
+
+    async fn nodes(&mut self) -> Result<Vec<NodeRecord>> {
+        nodes(&mut self.connection).await
     }
 
     async fn check(&mut self) -> Result<()> {
@@ -280,5 +314,28 @@ impl LeaderLocks for Session {
     async fn close(self: Box<Self>) -> Result<()> {
         self.connection.close().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns what the session made with `options` has for `setting`: the last value given.
+    fn setting(options: &PgConnectOptions, setting: &str) -> u128 {
+        let given = options.get_options().unwrap();
+        let last = given.rsplit_once(&format!("{setting}=")).unwrap().1;
+        last.split_whitespace().next().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn the_database_keeps_a_leader_session_for_as_long_as_its_node_counts_on_it() {
+        for seconds in [5, 30, 31, 90] {
+            let timeout = Duration::from_secs(seconds);
+            let options = leader_options(PgConnectOptions::new_without_pgpass(), "node", timeout);
+            assert_eq!(setting(&options, "idle_session_timeout"), timeout.as_millis());
+            let cut_off = setting(&options, "tcp_user_timeout");
+            assert!(cut_off >= timeout.as_millis(), "{seconds} s: {cut_off} ms");
+        }
     }
 }

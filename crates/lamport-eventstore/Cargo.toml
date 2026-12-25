@@ -20,6 +20,9 @@ tracing = { workspace = true }
 # local deps
 lamport-persistence = { path = "../lamport-persistence" }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }
 tonic-prost-build = { workspace = true }

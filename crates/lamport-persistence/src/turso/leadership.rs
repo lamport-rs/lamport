@@ -10,9 +10,10 @@ use async_trait::async_trait;
 
 use crate::engine::Leadership;
 use crate::leadership::{ContextLeader, LeaderLocks, Term};
+use crate::turso::cluster::nodes;
 use crate::turso::sql::{Row, Sql};
 use crate::turso::{Db, Turso, Tx, now};
-use crate::{Change, Result};
+use crate::{Change, NodeRecord, Result};
 
 /// The registry columns of every context.
 const SELECT_LEADERS: &str = "SELECT c.name, g.name, g.epoch, g.node_id, g.endpoint \
@@ -43,15 +44,28 @@ async fn mark_term(tx: &mut Tx<'_>, group: &str, epoch: i64) -> Result<()> {
     Ok(())
 }
 
+/// Reads the registry: what it says of every context, or of the context `name` and those of
+/// the group `name`.
+async fn registry(db: &Db, name: Option<&str>) -> Result<Vec<ContextLeader>> {
+    let mut query = Sql::new(SELECT_LEADERS);
+    if let Some(name) = name {
+        query
+            .push(" WHERE c.name = ")
+            .bind(name)
+            .push(" OR c.replication_group = ")
+            .bind(name);
+    }
+    db.query(query.push(" ORDER BY c.name"))
+        .await?
+        .iter()
+        .map(context_leader)
+        .collect()
+}
+
 #[async_trait]
 impl Leadership for Turso {
     async fn context_leaders(&self) -> Result<Vec<ContextLeader>> {
-        self.db
-            .query(&Sql::new(&format!("{SELECT_LEADERS} ORDER BY c.name")))
-            .await?
-            .iter()
-            .map(context_leader)
-            .collect()
+        registry(&self.db, None).await
     }
 
     async fn context_leader(&self, context: &str) -> Result<Option<ContextLeader>> {
@@ -64,18 +78,7 @@ impl Leadership for Turso {
     }
 
     async fn leaders_named(&self, name: &str) -> Result<Vec<ContextLeader>> {
-        self.db
-            .query(
-                Sql::new(&format!("{SELECT_LEADERS} WHERE c.name = "))
-                    .bind(name)
-                    .push(" OR c.replication_group = ")
-                    .bind(name)
-                    .push(" ORDER BY c.name"),
-            )
-            .await?
-            .iter()
-            .map(context_leader)
-            .collect()
+        registry(&self.db, Some(name)).await
     }
 
     async fn prune_append_receipts(&self, age: Duration) -> Result<u64> {
@@ -134,6 +137,14 @@ impl LeaderLocks for Session {
     async fn present(&mut self, nodes: &[String]) -> Result<Vec<bool>> {
         // The process that has the database is the only node, and leads in it.
         Ok(vec![true; nodes.len()])
+    }
+
+    async fn registry(&mut self, name: Option<&str>) -> Result<Vec<ContextLeader>> {
+        registry(&self.db, name).await
+    }
+
+    async fn nodes(&mut self) -> Result<Vec<NodeRecord>> {
+        nodes(&self.db).await
     }
 
     async fn check(&mut self) -> Result<()> {
