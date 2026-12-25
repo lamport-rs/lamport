@@ -1095,6 +1095,8 @@ pub struct Proxy {
     relay: tokio::sync::watch::Sender<Relay>,
     upstream: tokio::sync::watch::Sender<String>,
     task: tokio::task::JoinHandle<()>,
+    /// Holds the relay's port while it refuses connections, or another test could get it.
+    reserved: Option<tokio::net::TcpSocket>,
 }
 
 /// Relays one connection until either end closes it or the relay is cut.
@@ -1202,6 +1204,7 @@ impl Proxy {
             relay,
             upstream,
             task,
+            reserved: None,
         }
     }
 
@@ -1256,18 +1259,21 @@ impl Proxy {
 
     /// Refuses the connections made from now on, as a host does on which no database runs.
     /// Those there are stay.
-    pub fn refuse(&self) {
+    pub async fn refuse(&mut self) {
         self.task.abort();
-    }
-
-    /// Takes connections again after [`Proxy::refuse`].
-    pub async fn admit(&mut self) {
         while !self.task.is_finished() {
             tokio::task::yield_now().await;
         }
-        let listener = tokio::net::TcpListener::bind(self.address)
-            .await
-            .expect("the relay binds again");
+        let socket = tokio::net::TcpSocket::new_v4().expect("there is a socket");
+        socket.set_reuseaddr(true).expect("the port may be taken again");
+        socket.bind(self.address).expect("the port is free");
+        self.reserved = Some(socket);
+    }
+
+    /// Takes connections again after [`Proxy::refuse`].
+    pub fn admit(&mut self) {
+        let reserved = self.reserved.take().expect("the relay refuses connections");
+        let listener = reserved.listen(1024).expect("the relay listens again");
         self.task = tokio::spawn(accept(listener, self.relay.clone(), self.upstream.clone()));
     }
 

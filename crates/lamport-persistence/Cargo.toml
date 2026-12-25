@@ -12,6 +12,7 @@ keywords = ["event-sourcing", "postgresql", "sqlite"]
 categories = ["database"]
 
 [dependencies]
+async-stream = { workspace = true }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate", "macros", "tls-rustls-ring-native-roots"] }

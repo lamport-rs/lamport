@@ -8,6 +8,10 @@
 //! every wait on the old one, with an error. A statement has no time limit of its own: one that
 //! is slow on a database that answers goes on.
 //!
+//! While the database refuses connections, whatever waits for one tries less and less often. That
+//! is the pool's way, and the next try may come 6 seconds after the database is back. So once the
+//! node knows that it is, [`Connections::start_over`] has all of them try at once.
+//!
 //! A statement by itself runs on `&Connections`, several on one connection on a [`Session`].
 //! Both are [`Executor`]s, so a statement cannot be written without this.
 
@@ -21,8 +25,8 @@ use std::time::Duration;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo};
 use sqlx::{Connection as _, Describe, Either, Execute, Executor, Postgres, Transaction};
-use tokio::sync::watch;
-use tokio_stream::Stream;
+use tokio::sync::{Notify, watch};
+use tokio_stream::{Stream, StreamExt};
 
 use crate::postgres::{alive, answered_within};
 
@@ -32,27 +36,36 @@ type Rows<'e> = Pin<Box<dyn Stream<Item = sqlx::Result<Either<PgQueryResult, PgR
 /// The pool of connections to a database host, which another takes the place of when the host is
 /// gone. Cloning is cheap and shares it.
 #[derive(Clone)]
-pub(super) struct Connections(Arc<watch::Sender<PgPool>>);
+pub(super) struct Connections(Arc<Shared>);
+
+struct Shared {
+    pool: watch::Sender<PgPool>,
+    /// Told when the database is there again, for those that wait for a connection.
+    back: Notify,
+}
 
 impl fmt::Debug for Connections {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Connections").field(&*self.0.borrow()).finish()
+        f.debug_tuple("Connections").field(&*self.0.pool.borrow()).finish()
     }
 }
 
 impl Connections {
     pub(super) fn new(pool: PgPool) -> Self {
-        Self(Arc::new(watch::Sender::new(pool)))
+        Self(Arc::new(Shared {
+            pool: watch::Sender::new(pool),
+            back: Notify::new(),
+        }))
     }
 
     /// How the connections are made.
     pub(super) fn options(&self) -> PgConnectOptions {
-        (*self.0.borrow().connect_options()).clone()
+        (*self.0.pool.borrow().connect_options()).clone()
     }
 
     /// How many connections are in use, and how many are idle.
     pub(super) fn usage(&self) -> (u32, u32) {
-        let pool = self.0.borrow();
+        let pool = self.0.pool.borrow();
         let idle = u32::try_from(pool.num_idle()).unwrap_or(u32::MAX);
         (pool.size().saturating_sub(idle), idle)
     }
@@ -67,24 +80,42 @@ impl Connections {
             port = options.get_port(),
             "the database stopped answering; letting go of the connections to it"
         );
-        let next = self.0.borrow().options().clone().connect_lazy_with(options);
-        let gone = self.0.send_replace(next);
+        let next = self.0.pool.borrow().options().clone().connect_lazy_with(options);
+        let gone = self.0.pool.send_replace(next);
         // Closing says goodbye to a host that may not answer, and takes until TCP gives up then.
         tokio::spawn(async move { gone.close().await });
     }
 
+    /// Begins every wait for a connection anew, because the database is known to take connections
+    /// again. Those that wait lose their places in the queue.
+    pub(super) fn start_over(&self) {
+        self.0.back.notify_waiters();
+    }
+
     /// Starts a transaction.
     pub(super) async fn begin(&self) -> sqlx::Result<Session> {
-        let (mut host, pool) = self.current();
-        let on = On::Transaction(unless_lost(&mut host, pool.begin()).await?);
-        Ok(Session { on, host })
+        self.session(|pool| async move { pool.begin().await.map(On::Transaction) })
+            .await
     }
 
     /// Takes a connection, for several statements that each commit by themselves.
     pub(super) async fn acquire(&self) -> sqlx::Result<Session> {
-        let (mut host, pool) = self.current();
-        let on = On::Connection(unless_lost(&mut host, pool.acquire()).await?);
-        Ok(Session { on, host })
+        self.session(|pool| async move { pool.acquire().await.map(On::Connection) })
+            .await
+    }
+
+    /// Waits for what `take` gets of the pool.
+    async fn session<T: Future<Output = sqlx::Result<On>>>(&self, take: impl Fn(PgPool) -> T) -> sqlx::Result<Session> {
+        loop {
+            // Before the pool is asked, so that nothing is missed in between.
+            let back = self.0.back.notified();
+            let (mut host, pool) = self.current();
+            tokio::select! {
+                biased;
+                on = unless_lost(&mut host, take(pool)) => return Ok(Session { on: on?, host }),
+                () = back => {}
+            }
+        }
     }
 
     /// Returns what refers to the connections and does not keep them.
@@ -95,7 +126,7 @@ impl Connections {
     /// Returns the pool with what tells that it was given up, both as of one moment: a pool
     /// that is given up after it was taken is never missed.
     fn current(&self) -> (Host, PgPool) {
-        let mut host = self.0.subscribe();
+        let mut host = self.0.pool.subscribe();
         let pool = host.borrow_and_update().clone();
         (Host(host), pool)
     }
@@ -103,7 +134,7 @@ impl Connections {
 
 /// [`Connections`] that somebody else keeps.
 #[derive(Debug)]
-pub(super) struct WeakConnections(Weak<watch::Sender<PgPool>>);
+pub(super) struct WeakConnections(Weak<Shared>);
 
 impl WeakConnections {
     pub(super) fn upgrade(&self) -> Option<Connections> {
@@ -165,7 +196,8 @@ impl Stream for RowsUnlessLost<'_> {
     }
 }
 
-impl<'c> Executor<'c> for &Connections {
+/// Each statement on a connection of its own.
+impl<'c> Executor<'c> for &'c Connections {
     type Database = Postgres;
 
     fn fetch_many<'e, 'q: 'e, E>(self, query: E) -> Rows<'e>
@@ -173,10 +205,12 @@ impl<'c> Executor<'c> for &Connections {
         'c: 'e,
         E: 'q + Execute<'q, Postgres>,
     {
-        let (mut host, pool) = self.current();
-        Box::pin(RowsUnlessLost {
-            lost: Box::pin(async move { host.lost().await }),
-            rows: Some(pool.fetch_many(query)),
+        Box::pin(async_stream::try_stream! {
+            let mut session = self.acquire().await?;
+            let mut rows = (&mut session).fetch_many(query);
+            while let Some(row) = rows.next().await {
+                yield row?;
+            }
         })
     }
 
@@ -185,24 +219,21 @@ impl<'c> Executor<'c> for &Connections {
         'c: 'e,
         E: 'q + Execute<'q, Postgres>,
     {
-        let (mut host, pool) = self.current();
-        Box::pin(async move { unless_lost(&mut host, pool.fetch_optional(query)).await })
+        Box::pin(async move { (&mut self.acquire().await?).fetch_optional(query).await })
     }
 
     fn prepare_with<'e, 'q: 'e>(self, sql: &'q str, parameters: &'e [PgTypeInfo]) -> Waiting<'e, PgStatement<'q>>
     where
         'c: 'e,
     {
-        let (mut host, pool) = self.current();
-        Box::pin(async move { unless_lost(&mut host, pool.prepare_with(sql, parameters)).await })
+        Box::pin(async move { (&mut self.acquire().await?).prepare_with(sql, parameters).await })
     }
 
     fn describe<'e, 'q: 'e>(self, sql: &'q str) -> Waiting<'e, Describe<Postgres>>
     where
         'c: 'e,
     {
-        let (mut host, pool) = self.current();
-        Box::pin(async move { unless_lost(&mut host, pool.describe(sql)).await })
+        Box::pin(async move { (&mut self.acquire().await?).describe(sql).await })
     }
 }
 
