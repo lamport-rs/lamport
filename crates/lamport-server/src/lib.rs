@@ -230,7 +230,7 @@ impl Running {
                     tracing::info!(
                         name: "server.drain.expired",
                         drain_ms = u64::try_from(drain.as_millis()).unwrap_or(u64::MAX),
-                        "clients are still connected after {{drain_ms}} ms; stopping without them",
+                        "clients or background work are not done after {{drain_ms}} ms; stopping without them",
                     );
                     self.tasks.shutdown().await;
                     return stopped;

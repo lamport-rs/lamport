@@ -42,7 +42,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A node whose background work or listener fails stops with an error, instead of running on without it
 - A node that stops refuses connections while it waits for its clients to leave, so that they go to
   another node at once
-- A node that waits for its database at the start stops when it is asked to
+- A node that waits for its database at the start stops when it is asked to. One whose database does not
+  answer stops without waiting for the health check under way
 - As many connections to a node as its hard limit of open files allows, not its soft one. A node that
   reached the limit logs so once a second
 - A node whose reads hold all their connections to the main database still serves, and still counts as there
