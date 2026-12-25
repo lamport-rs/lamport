@@ -44,7 +44,7 @@ pub use crate::processors::{
     ApplicationLoad, BalancingStrategy, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
-pub use crate::streams::{Assignment, Claimed, SegmentStatus, StreamDefinition};
+pub use crate::streams::{Assignment, CLOSE_TIMEOUT_SECONDS, Claimed, SegmentStatus, StreamDefinition};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -1045,6 +1045,11 @@ impl Store {
     /// remainder. A connection above its share gives up its highest segments; one below it
     /// takes free segments.
     ///
+    /// `unconfirmed` are the segments of which the connection's client was sent events that it
+    /// did not confirm. One of those that is given up stays the connection's, though no longer
+    /// among what it holds, until [`release_stream_segment`](Self::release_stream_segment) or
+    /// [`CLOSE_TIMEOUT_SECONDS`] later, so that two clients are not at the same events.
+    ///
     /// Returns `None` if the stream or the connection no longer exists.
     ///
     /// # Errors
@@ -1061,13 +1066,36 @@ impl Store {
         context: &str,
         stream_id: &str,
         connection: &str,
+        unconfirmed: &[i32],
     ) -> Result<Option<Assignment>> {
-        self.engine.rebalance_stream(context, stream_id, connection).await
+        self.engine
+            .rebalance_stream(context, stream_id, connection, unconfirmed)
+            .await
     }
 
-    /// Stores the position a connection confirmed for a segment it holds.
+    /// Frees a segment the connection was told to give up, once its client is done with it.
     ///
-    /// A confirmation for a segment the connection no longer holds is ignored.
+    /// Does nothing if the segment is not the connection's to give up any more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn release_stream_segment(
+        &self,
+        context: &str,
+        stream_id: &str,
+        connection: &str,
+        segment: i32,
+    ) -> Result<()> {
+        self.engine
+            .release_stream_segment(context, stream_id, connection, segment)
+            .await
+    }
+
+    /// Stores the position a connection confirmed for a segment it holds or is giving up.
+    ///
+    /// A confirmation is ignored if the segment is no longer the connection's, or if it is of
+    /// an earlier delivery than the one of `epoch` ([`Claimed::epoch`]).
     ///
     /// # Errors
     ///
@@ -1078,14 +1106,16 @@ impl Store {
         stream_id: &str,
         connection: &str,
         segment: i32,
+        epoch: i64,
         position: i64,
     ) -> Result<()> {
         self.engine
-            .confirm_stream_position(context, stream_id, connection, segment, position)
+            .confirm_stream_position(context, stream_id, connection, segment, epoch, position)
             .await
     }
 
-    /// Stores an error a connection reported for a segment it holds.
+    /// Stores an error a connection reported for a segment, under the conditions of
+    /// [`confirm_stream_position`](Self::confirm_stream_position).
     ///
     /// # Errors
     ///
@@ -1096,10 +1126,11 @@ impl Store {
         stream_id: &str,
         connection: &str,
         segment: i32,
+        epoch: i64,
         error: &str,
     ) -> Result<()> {
         self.engine
-            .report_stream_error(context, stream_id, connection, segment, error)
+            .report_stream_error(context, stream_id, connection, segment, epoch, error)
             .await
     }
 }

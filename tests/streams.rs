@@ -23,6 +23,9 @@ type Client = PersistentStreamServiceClient<ContextChannel>;
 
 const PER_AGGREGATE: &str = "SequentialPerAggregatePolicy";
 
+/// Position a client confirms to say it is done with a segment it was told is closed.
+const DONE: i64 = -45;
+
 fn properties(segments: i32, policy: &str, position: i64) -> InitializationProperties {
     InitializationProperties {
         segments,
@@ -478,6 +481,7 @@ async fn a_reset_reopens_segments_and_marks_what_was_confirmed_as_replay() {
     )
     .await;
     assert_eq!(connection.closed(1).await, [0]);
+    connection.confirm(0, DONE).await;
     connection.opened(1, 100).await;
     let replayed = connection.events(6).await;
     assert_eq!(
@@ -497,6 +501,7 @@ async fn a_reset_reopens_segments_and_marks_what_was_confirmed_as_replay() {
     )
     .await;
     connection.closed(1).await;
+    connection.confirm(0, DONE).await;
     connection.opened(1, 100).await;
     assert_eq!(
         connection
@@ -517,6 +522,7 @@ async fn a_reset_reopens_segments_and_marks_what_was_confirmed_as_replay() {
     )
     .await;
     connection.closed(1).await;
+    connection.confirm(0, DONE).await;
     connection.opened(1, 100).await;
     assert_quiet(&mut connection.signals).await;
     assert_eq!(status(&mut client, "replayed").await.segments[0].position, 5);
@@ -533,6 +539,160 @@ async fn a_reset_reopens_segments_and_marks_what_was_confirmed_as_replay() {
         (rejected.code(), rejected.message()),
         (Code::Cancelled, "no persistent stream orders/nope")
     );
+}
+
+/// Asks for the reset of a stream to its first event.
+async fn reset_to_tail(client: &mut Client, id: &str) {
+    let reset = ResetStreamRequest {
+        stream_id: id.to_owned(),
+        options: Some(ResetStreamConfiguration {
+            r#type: Some(ResetTo::Tail(())),
+        }),
+    };
+    assert_ends(&mut client.reset_stream(reset).await.unwrap().into_inner()).await;
+}
+
+/// Reports an error for a segment and waits until it shows, which is when the node has taken
+/// in everything the connection sent before.
+async fn taken_in(client: &mut Client, id: &str, connection: &Connection, segment: i32) -> StreamStatus {
+    connection
+        .send(Action::Error(SegmentError {
+            segment,
+            error: "a mark".to_owned(),
+        }))
+        .await;
+    tokio::time::timeout(EVENTUALLY, async {
+        loop {
+            let listed = status(client, id).await;
+            if listed.segments.iter().any(|segment| !segment.error.is_empty()) {
+                return listed;
+            }
+        }
+    })
+    .await
+    .expect("the error shows")
+}
+
+/// A client that is at the events of a segment when the stream is reset confirms them later.
+#[tokio::test]
+async fn a_late_confirmation_does_not_undo_a_reset() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 2).await;
+    let sequential = properties(1, "SequentialPolicy", 0);
+    let mut connection = Connection::open(&mut client, "replayed", "worker", Some(sequential)).await;
+    connection.opened(1, 100).await;
+    connection.events(6).await;
+    connection.confirm(0, 3).await;
+    while status(&mut client, "replayed").await.segments[0].position != 3 {}
+
+    reset_to_tail(&mut client, "replayed").await;
+    assert_eq!(connection.closed(1).await, [0]);
+    connection.confirm(0, 5).await;
+    connection.confirm(0, DONE).await;
+    connection.opened(1, 0).await;
+    let listed = taken_in(&mut client, "replayed", &connection, 0).await;
+    assert_eq!(listed.segments[0].position, -1);
+
+    connection.hang_up();
+    connection.closed(1).await;
+    assert_ends(&mut connection.signals).await;
+    let mut again = Connection::open(&mut client, "replayed", "worker", None).await;
+    again.opened(1, 100).await;
+    let replayed = again.events(6).await;
+    assert_eq!(
+        replayed
+            .iter()
+            .map(|(_, token, _, replay)| (*token, *replay))
+            .collect::<Vec<_>>(),
+        [(0, true), (1, true), (2, true), (3, true), (4, false), (5, false)]
+    );
+}
+
+/// The segments of a stream that was divided anew hold other events than those of the same
+/// numbers before, so what is confirmed of the old ones says nothing of them.
+#[tokio::test]
+async fn a_late_confirmation_does_not_reach_a_stream_that_was_divided_anew() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 2).await;
+    let created = Some(properties(2, PER_AGGREGATE, 0));
+    let mut connection = Connection::open(&mut client, "divided", "worker", created).await;
+    connection.opened(2, 100).await;
+    let delivered = connection.events(6).await;
+
+    let update = UpdateStreamRequest {
+        stream_id: "divided".to_owned(),
+        segments: 3,
+        stream_name: String::new(),
+    };
+    assert_ends(&mut client.update_stream(update).await.unwrap().into_inner()).await;
+    assert_eq!(connection.closed(2).await, [0, 1]);
+    for (segment, token, ..) in &delivered {
+        connection.confirm(*segment, *token).await;
+    }
+    connection.confirm(0, DONE).await;
+    connection.confirm(1, DONE).await;
+    assert_eq!(connection.opened(3, 0).await, [0, 1, 2]);
+    let listed = taken_in(&mut client, "divided", &connection, 0).await;
+    let positions: Vec<i64> = listed.segments.iter().map(|segment| segment.position).collect();
+    assert_eq!(positions, [-1, -1, -1]);
+}
+
+/// A stream of 4 segments with 40 events, all of which `worker-1` was sent and none of which
+/// it confirmed when `worker-2` joins. Returns both, the segments `worker-1` was told are
+/// closed, and the last event of each that it was sent.
+async fn a_client_joins_one_at_work(
+    fixture: &Fixture,
+    client: &mut Client,
+) -> (Connection, Connection, [(i32, i64); 2]) {
+    let mut store = EventStoreClient::new(fixture.channel("orders").await);
+    let events: Vec<Event> = (0..40).map(|index| event(&format!("e{index}"), index)).collect();
+    store.append_event(tokio_stream::iter(events)).await.unwrap();
+    let concurrent = properties(4, "FullConcurrencyPolicy", 0);
+    let mut first = Connection::open(client, "shared", "worker-1", Some(concurrent)).await;
+    first.opened(4, 100).await;
+    let delivered = first.events(40).await;
+    let second = Connection::open(client, "shared", "worker-2", None).await;
+    let released = first.closed(2).await;
+    let with_last = |segment: i32| {
+        let last = delivered.iter().rfind(|(of, ..)| *of == segment);
+        (segment, last.expect("every segment has events").1)
+    };
+    (first, second, [with_last(released[0]), with_last(released[1])])
+}
+
+#[tokio::test]
+async fn a_segment_waits_for_the_client_that_is_still_at_its_events() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let (first, mut second, [told, confirmed]) = a_client_joins_one_at_work(&fixture, &mut client).await;
+    assert_quiet(&mut second.signals).await;
+
+    // One that says it is done hands over what it did not confirm.
+    first.confirm(told.0, DONE).await;
+    assert_eq!(second.opened(1, 100).await, [told.0]);
+    let again = second.events(1).await;
+    assert_eq!((again[0].0, again[0].3), (told.0, false));
+    while second.events(1).await[0].1 != told.1 {}
+    assert_quiet(&mut second.signals).await;
+
+    // One that confirms the last event it was sent is done with the segment too.
+    first.confirm(confirmed.0, confirmed.1).await;
+    assert_eq!(second.opened(1, 100).await, [confirmed.0]);
+    assert_quiet(&mut second.signals).await;
+}
+
+#[tokio::test]
+async fn a_segment_does_not_wait_for_a_client_that_never_answers() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let (_first, mut second, released) = a_client_joins_one_at_work(&fixture, &mut client).await;
+    assert_quiet(&mut second.signals).await;
+    fixture
+        .in_database("UPDATE persistent_stream_segments SET closing_since = closing_since - interval '31 s'")
+        .await;
+    assert_eq!(second.opened(2, 0).await, released.map(|(segment, _)| segment));
 }
 
 #[tokio::test]

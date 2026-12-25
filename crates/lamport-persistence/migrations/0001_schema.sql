@@ -235,9 +235,13 @@ CREATE TABLE persistent_stream_segments (
     -- Connection that currently consumes the segment, if any.
     owner        text REFERENCES persistent_stream_connections (id) ON DELETE SET NULL,
     error        text    NOT NULL DEFAULT '',
-    -- Incremented whenever the position is moved by a reset, so a connection that keeps the
-    -- segment across the reset can tell it must start over.
+    -- Incremented by a reset, by a new division of the stream, and when the segment is taken
+    -- from an owner that never said it was done, so that what a client confirms of an earlier
+    -- delivery is told from what it confirms of this one.
     epoch        bigint  NOT NULL DEFAULT 0,
+    -- When the owner was told to give the segment up while its client still had events of it.
+    -- It stays the owner until the client is done with them, it is gone, or a limit is up.
+    closing_since timestamptz,
     PRIMARY KEY (context, stream_id, segment),
     FOREIGN KEY (context, stream_id) REFERENCES persistent_streams (context, stream_id) ON DELETE CASCADE
 );

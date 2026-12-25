@@ -8,7 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Event store with DCB on PostgreSQL
 - Snapshots
-- Persistent streams
+- Persistent streams. A segment whose client still has events it did not confirm goes to another client,
+  or starts again after a reset, once its client is done with them, or after 30 seconds
 - Open streams hear of every append on every node, also after a failure of the database or of the leader
 - Event processor administration. Rebalancing by a stored strategy is made again until it is done
 - Web UI

@@ -1303,22 +1303,25 @@ async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject
     assert_eq!(store.stream("c", "s").await.unwrap(), Some(definition));
 
     store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
-    let alone = store.rebalance_stream("c", "s", "one").await.unwrap().unwrap();
+    let alone = store.rebalance_stream("c", "s", "one", &[]).await.unwrap().unwrap();
     assert_eq!(alone.held.len(), 3);
     store.connect_to_stream("c", "s", "two", "client-2").await.unwrap();
-    let given_up = store.rebalance_stream("c", "s", "one").await.unwrap().unwrap();
+    let given_up = store.rebalance_stream("c", "s", "one", &[]).await.unwrap().unwrap();
     assert_eq!(
         given_up.held.iter().map(|claimed| claimed.segment).collect::<Vec<_>>(),
         [0, 1]
     );
-    let taken = store.rebalance_stream("c", "s", "two").await.unwrap().unwrap();
+    let taken = store.rebalance_stream("c", "s", "two", &[]).await.unwrap().unwrap();
     assert_eq!(
         taken.held.iter().map(|claimed| claimed.segment).collect::<Vec<_>>(),
         [2]
     );
 
-    store.confirm_stream_position("c", "s", "two", 2, 41).await.unwrap();
-    store.report_stream_error("c", "s", "two", 2, "broken").await.unwrap();
+    store.confirm_stream_position("c", "s", "two", 2, 0, 41).await.unwrap();
+    store
+        .report_stream_error("c", "s", "two", 2, 0, "broken")
+        .await
+        .unwrap();
     let (_, statuses) = store.streams("c").await.unwrap().remove(0);
     assert_eq!(statuses[2].position, 41);
     assert_eq!(
@@ -1326,14 +1329,21 @@ async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject
         ("client-2", "broken")
     );
 
-    // A reset takes every segment from its owner; they are shared out again in order.
+    // A reset begins every segment anew, with the connection that has it.
     store.reset_stream("c", "s", 7).await.unwrap();
-    store.rebalance_stream("c", "s", "one").await.unwrap();
-    let reset = store.rebalance_stream("c", "s", "two").await.unwrap().unwrap();
+    store.rebalance_stream("c", "s", "one", &[]).await.unwrap();
+    let reset = store.rebalance_stream("c", "s", "two", &[]).await.unwrap().unwrap();
     assert_eq!(reset.held[0].segment, 2);
     assert_eq!(reset.held[0].position, 7);
     assert_eq!(reset.held[0].replay_until, 41);
     assert_eq!(reset.held[0].epoch, 1);
+
+    // What was confirmed of the delivery before the reset does not undo it.
+    let position = async || store.streams("c").await.unwrap().remove(0).1[2].position;
+    store.confirm_stream_position("c", "s", "two", 2, 0, 41).await.unwrap();
+    assert_eq!(position().await, 7);
+    store.confirm_stream_position("c", "s", "two", 2, 1, 8).await.unwrap();
+    assert_eq!(position().await, 8);
 
     store.update_stream("c", "s", Some(2), Some("renamed")).await.unwrap();
     let (definition, statuses) = store.streams("c").await.unwrap().remove(0);
@@ -1341,15 +1351,67 @@ async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject
         (definition.name.as_str(), definition.segments, statuses.len()),
         ("renamed", 2, 2)
     );
+    // Its segments hold other events than those of the same number before.
+    let divided = store.rebalance_stream("c", "s", "one", &[]).await.unwrap().unwrap();
+    assert_eq!(divided.segments, 2);
+    assert_eq!(divided.held[0].epoch, 2);
 
     store.disconnect_from_stream("c", "s", "two").await.unwrap();
-    assert!(store.rebalance_stream("c", "s", "two").await.unwrap().is_none());
+    assert!(store.rebalance_stream("c", "s", "two", &[]).await.unwrap().is_none());
     store.delete_stream("c", "s").await.unwrap();
-    assert!(store.rebalance_stream("c", "s", "one").await.unwrap().is_none());
+    assert!(store.rebalance_stream("c", "s", "one", &[]).await.unwrap().is_none());
     assert!(matches!(
         store.update_stream("c", "s", None, None).await,
         Err(Error::UnknownStream(_))
     ));
+}
+
+/// A segment whose client still has events of it stays with its connection until the client is
+/// done, so that two clients are not at the same events.
+async fn a_segment_is_handed_on_once_its_client_is_done(subject: Subject) {
+    let store = subject.store().await;
+    let definition = StreamDefinition {
+        stream_id: "s".to_owned(),
+        name: "stream".to_owned(),
+        segments: 4,
+        policy: "p".to_owned(),
+        policy_parameters: Vec::new(),
+        filter: String::new(),
+    };
+    store.create_stream("c", &definition, -1).await.unwrap();
+    let held = async |connection: &str, unconfirmed: &[i32]| {
+        let assignment = store.rebalance_stream("c", "s", connection, unconfirmed).await.unwrap();
+        let segments = assignment.unwrap().held.into_iter().map(|claimed| claimed.segment);
+        segments.collect::<Vec<_>>()
+    };
+    store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
+    assert_eq!(held("one", &[]).await, [0, 1, 2, 3]);
+    store.connect_to_stream("c", "s", "two", "client-2").await.unwrap();
+    assert_eq!(held("one", &[0, 3]).await, [0, 1]);
+    assert_eq!(held("two", &[]).await, [2], "the client of `one` is still at segment 3");
+    // It gives up no more in its place, and what its client confirms meanwhile counts.
+    assert_eq!(held("one", &[0, 3]).await, [0, 1]);
+    store.confirm_stream_position("c", "s", "one", 3, 0, 5).await.unwrap();
+
+    // Only a segment that is to be given up is released.
+    store.release_stream_segment("c", "s", "one", 0).await.unwrap();
+    store.release_stream_segment("c", "s", "two", 3).await.unwrap();
+    assert_eq!(held("two", &[]).await, [2]);
+    store.release_stream_segment("c", "s", "one", 3).await.unwrap();
+    assert_eq!(held("two", &[]).await, [2, 3]);
+    assert_eq!(held("one", &[0]).await, [0, 1]);
+    let (_, statuses) = store.streams("c").await.unwrap().remove(0);
+    assert_eq!(statuses[3].position, 5);
+
+    // A connection that leaves is not waited for.
+    store.disconnect_from_stream("c", "s", "two").await.unwrap();
+    assert_eq!(held("one", &[0]).await, [0, 1, 2, 3]);
+    store.connect_to_stream("c", "s", "three", "client-3").await.unwrap();
+    let kept = held("one", &[0, 1, 2, 3]).await.len();
+    assert_eq!(held("three", &[]).await.len(), 0);
+    store.disconnect_from_stream("c", "s", "one").await.unwrap();
+    assert_eq!(kept, 2);
+    assert_eq!(held("three", &[]).await, [0, 1, 2, 3]);
 }
 
 async fn a_rebalancing_run_that_is_not_finished_is_due_again(subject: Subject) {
@@ -1984,6 +2046,7 @@ on_every_engine!(
     a_leader_writes_in_its_term_and_is_fenced_out_of_the_next,
     changes_are_announced_when_they_are_committed,
     the_segments_of_a_stream_are_shared_by_its_connections,
+    a_segment_is_handed_on_once_its_client_is_done,
     instructions_reach_their_connection_and_answers_come_back,
     a_rebalancing_run_that_is_not_finished_is_due_again,
     the_tags_of_events_far_apart_and_close_together_are_read,

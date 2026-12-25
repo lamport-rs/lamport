@@ -5,7 +5,8 @@ use async_trait::async_trait;
 
 use crate::engine::Streams;
 use crate::streams::{
-    Assignment, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus, StreamDefinition, share, stream_key,
+    Assignment, CLOSE_TIMEOUT_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus, StreamDefinition, give_up,
+    share, stream_key,
 };
 use crate::turso::sql::Sql;
 use crate::turso::{Turso, Tx, now};
@@ -43,21 +44,14 @@ async fn segments_of(tx: &Tx<'_>, context: &str, stream_id: &str) -> Result<Opti
     .transpose()
 }
 
-/// Replaces the segments of a stream with `segments` unowned ones at `position`.
-async fn recreate_segments(
-    tx: &Tx<'_>,
-    context: &str,
-    stream_id: &str,
-    segments: i32,
-    position: i64,
-    replay_until: i64,
-) -> Result<()> {
+/// Replaces the segments of a stream with `segments` unowned ones like `like`.
+async fn recreate_segments(tx: &Tx<'_>, context: &str, stream_id: &str, segments: i32, like: Claimed) -> Result<()> {
     tx.execute(&of_stream("DELETE FROM persistent_stream_segments", context, stream_id))
         .await?;
     for segment in 0..segments {
         tx.execute(
             Sql::new(
-                "INSERT INTO persistent_stream_segments (context, stream_id, segment, position, replay_until) VALUES (",
+                "INSERT INTO persistent_stream_segments (context, stream_id, segment, position, replay_until, epoch) VALUES (",
             )
             .bind(context)
             .push(", ")
@@ -65,9 +59,11 @@ async fn recreate_segments(
             .push(", ")
             .bind(segment)
             .push(", ")
-            .bind(position)
+            .bind(like.position)
             .push(", ")
-            .bind(replay_until)
+            .bind(like.replay_until)
+            .push(", ")
+            .bind(like.epoch)
             .push(")"),
         )
         .await?;
@@ -89,6 +85,77 @@ async fn remove_connections(tx: &Tx<'_>, condition: &Sql) -> Result<()> {
     tx.execute(Sql::new("DELETE FROM persistent_stream_connections WHERE ").push_sql(condition))
         .await?;
     Ok(())
+}
+
+/// Starts a statement on the segments of a stream that `connection` has.
+fn owned(start: &str, context: &str, stream_id: &str, connection: &str) -> Sql {
+    let mut sql = of_stream(start, context, stream_id);
+    sql.push(" AND owner = ").bind(connection);
+    sql
+}
+
+/// Has `connection` hold its `share` of a stream's segments: it gives up what it has more, and
+/// takes what is free if it has less. Returns whether it left any for the others at once.
+async fn take_share(
+    tx: &Tx<'_>,
+    context: &str,
+    stream_id: &str,
+    connection: &str,
+    share: i64,
+    unconfirmed: &[i32],
+) -> Result<bool> {
+    let held: Vec<i32> = tx
+        .query(
+            owned(
+                "SELECT segment FROM persistent_stream_segments",
+                context,
+                stream_id,
+                connection,
+            )
+            .push(" AND closing_since IS NULL ORDER BY segment"),
+        )
+        .await?
+        .iter()
+        .map(|row| row.int32(0))
+        .collect::<Result<_>>()?;
+    let missing = share - i64::try_from(held.len()).unwrap_or(i64::MAX);
+    if missing < 0 {
+        let given_up = give_up(&held, share, unconfirmed);
+        for segment in &held {
+            let mut sql = Sql::new("UPDATE persistent_stream_segments SET ");
+            if given_up.free.contains(segment) {
+                sql.push("owner = NULL");
+            } else if given_up.closing.contains(segment) {
+                sql.push("closing_since = ").bind(now());
+            } else {
+                continue;
+            }
+            sql.push_sql(&of_stream("", context, stream_id))
+                .push(" AND segment = ")
+                .bind(*segment);
+            tx.execute(&sql).await?;
+        }
+        return Ok(!given_up.free.is_empty());
+    }
+    if missing > 0 {
+        let mut take = Sql::new("UPDATE persistent_stream_segments SET owner = ");
+        take.bind(connection)
+            .push(", closing_since = NULL WHERE context = ")
+            .bind(context)
+            .push(" AND stream_id = ")
+            .bind(stream_id)
+            .push(" AND segment IN (")
+            .push_sql(&of_stream(
+                "SELECT segment FROM persistent_stream_segments",
+                context,
+                stream_id,
+            ))
+            .push(" AND owner IS NULL ORDER BY segment LIMIT ")
+            .bind(missing)
+            .push(")");
+        tx.execute(&take).await?;
+    }
+    Ok(false)
 }
 
 #[async_trait]
@@ -139,7 +206,8 @@ impl Streams for Turso {
             .push(")"),
         )
         .await?;
-        recreate_segments(&tx, context, &definition.stream_id, definition.segments, position, -1).await?;
+        let like = Claimed::first(position);
+        recreate_segments(&tx, context, &definition.stream_id, definition.segments, like).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -231,20 +299,24 @@ impl Streams for Turso {
         if let Some(segments) = segments.filter(|segments| *segments != current) {
             let range = tx
                 .query(&of_stream(
-                    "SELECT MIN(position), MAX(MAX(position, replay_until)) FROM persistent_stream_segments",
+                    "SELECT MIN(position), MAX(MAX(position, replay_until)), MAX(epoch) + 1 FROM persistent_stream_segments",
                     context,
                     stream_id,
                 ))
                 .await?;
             let row = range.one()?;
-            let (lowest, replay_until) = (row.int(0)?, row.int(1)?);
+            let like = Claimed {
+                replay_until: row.int(1)?,
+                epoch: row.int(2)?,
+                ..Claimed::first(row.int(0)?)
+            };
             tx.execute(
                 Sql::new("UPDATE persistent_streams SET segments = ")
                     .bind(segments)
                     .push_sql(&of_stream("", context, stream_id)),
             )
             .await?;
-            recreate_segments(&tx, context, stream_id, segments, lowest, replay_until).await?;
+            recreate_segments(&tx, context, stream_id, segments, like).await?;
         }
         tx.notify(Change::Stream(stream_key(context, stream_id)));
         tx.commit().await
@@ -259,7 +331,7 @@ impl Streams for Turso {
         tx.execute(
             Sql::new("UPDATE persistent_stream_segments SET replay_until = MAX(replay_until, position), position = ")
                 .bind(position)
-                .push(", owner = NULL, epoch = epoch + 1")
+                .push(", epoch = epoch + 1")
                 .push_sql(&of_stream("", context, stream_id)),
         )
         .await?;
@@ -300,7 +372,13 @@ impl Streams for Turso {
         tx.commit().await
     }
 
-    async fn rebalance_stream(&self, context: &str, stream_id: &str, connection: &str) -> Result<Option<Assignment>> {
+    async fn rebalance_stream(
+        &self,
+        context: &str,
+        stream_id: &str,
+        connection: &str,
+        unconfirmed: &[i32],
+    ) -> Result<Option<Assignment>> {
         let mut tx = self.db.begin().await?;
         let Some(segments) = segments_of(&tx, context, stream_id).await? else {
             tx.rollback().await?;
@@ -326,6 +404,16 @@ impl Streams for Turso {
             .push(" AND seen_at < ")
             .bind(at - CONNECTION_TIMEOUT_SECONDS);
         remove_connections(&tx, &gone).await?;
+        let mut overdue = Sql::new(
+            "UPDATE persistent_stream_segments SET owner = NULL, closing_since = NULL, epoch = epoch + 1 WHERE context = ",
+        );
+        overdue
+            .bind(context)
+            .push(" AND stream_id = ")
+            .bind(stream_id)
+            .push(" AND owner IS NOT NULL AND closing_since < ")
+            .bind(at - CLOSE_TIMEOUT_SECONDS);
+        let mut freed = tx.execute(&overdue).await? > 0;
 
         let connections: Vec<String> = tx
             .query(of_stream("SELECT id FROM persistent_stream_connections", context, stream_id).push(" ORDER BY id"))
@@ -334,54 +422,22 @@ impl Streams for Turso {
             .map(|row| row.text(0))
             .collect::<Result<_>>()?;
         let share = share(segments, &connections, connection);
-        let owned = |start: &str| {
-            let mut sql = of_stream(start, context, stream_id);
-            sql.push(" AND owner = ").bind(connection);
-            sql
-        };
-        let held = tx
-            .query(&owned("SELECT COUNT(*) FROM persistent_stream_segments"))
-            .await?
-            .one()?
-            .int(0)?;
-        if held > share {
-            let mut give_up = Sql::new("UPDATE persistent_stream_segments SET owner = NULL WHERE context = ");
-            give_up
-                .bind(context)
-                .push(" AND stream_id = ")
-                .bind(stream_id)
-                .push(" AND segment IN (")
-                .push_sql(&owned("SELECT segment FROM persistent_stream_segments"))
-                .push(" ORDER BY segment DESC LIMIT ")
-                .bind(held - share)
-                .push(")");
-            tx.execute(&give_up).await?;
-            tx.notify(Change::Stream(stream_key(context, stream_id)));
-        } else if held < share {
-            let mut take = Sql::new("UPDATE persistent_stream_segments SET owner = ");
-            take.bind(connection)
-                .push(" WHERE context = ")
-                .bind(context)
-                .push(" AND stream_id = ")
-                .bind(stream_id)
-                .push(" AND segment IN (")
-                .push_sql(&of_stream(
-                    "SELECT segment FROM persistent_stream_segments",
-                    context,
-                    stream_id,
-                ))
-                .push(" AND owner IS NULL ORDER BY segment LIMIT ")
-                .bind(share - held)
-                .push(")");
-            tx.execute(&take).await?;
-        }
+        freed |= take_share(&tx, context, stream_id, connection, share, unconfirmed).await?;
 
         let rows = tx
             .query(
-                owned("SELECT segment, position, replay_until, epoch FROM persistent_stream_segments")
-                    .push(" ORDER BY segment"),
+                owned(
+                    "SELECT segment, position, replay_until, epoch FROM persistent_stream_segments",
+                    context,
+                    stream_id,
+                    connection,
+                )
+                .push(" AND closing_since IS NULL ORDER BY segment"),
             )
             .await?;
+        if freed {
+            tx.notify(Change::Stream(stream_key(context, stream_id)));
+        }
         tx.commit().await?;
         let held = rows
             .iter()
@@ -394,7 +450,31 @@ impl Streams for Turso {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(Some(Assignment { held }))
+        Ok(Some(Assignment { segments, held }))
+    }
+
+    async fn release_stream_segment(
+        &self,
+        context: &str,
+        stream_id: &str,
+        connection: &str,
+        segment: i32,
+    ) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let mut sql = of_stream(
+            "UPDATE persistent_stream_segments SET owner = NULL, closing_since = NULL",
+            context,
+            stream_id,
+        );
+        sql.push(" AND segment = ")
+            .bind(segment)
+            .push(" AND owner = ")
+            .bind(connection)
+            .push(" AND closing_since IS NOT NULL");
+        if tx.execute(&sql).await? > 0 {
+            tx.notify(Change::Stream(stream_key(context, stream_id)));
+        }
+        tx.commit().await
     }
 
     async fn confirm_stream_position(
@@ -403,6 +483,7 @@ impl Streams for Turso {
         stream_id: &str,
         connection: &str,
         segment: i32,
+        epoch: i64,
         position: i64,
     ) -> Result<()> {
         let mut sql = Sql::new("UPDATE persistent_stream_segments SET position = ");
@@ -414,7 +495,9 @@ impl Streams for Turso {
             .push(" AND segment = ")
             .bind(segment)
             .push(" AND owner = ")
-            .bind(connection);
+            .bind(connection)
+            .push(" AND epoch = ")
+            .bind(epoch);
         self.db.execute(&sql).await?;
         Ok(())
     }
@@ -425,6 +508,7 @@ impl Streams for Turso {
         stream_id: &str,
         connection: &str,
         segment: i32,
+        epoch: i64,
         error: &str,
     ) -> Result<()> {
         let mut sql = Sql::new("UPDATE persistent_stream_segments SET error = ");
@@ -436,7 +520,9 @@ impl Streams for Turso {
             .push(" AND segment = ")
             .bind(segment)
             .push(" AND owner = ")
-            .bind(connection);
+            .bind(connection)
+            .push(" AND epoch = ")
+            .bind(epoch);
         self.db.execute(&sql).await?;
         Ok(())
     }

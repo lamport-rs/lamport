@@ -3065,7 +3065,7 @@ async fn vanish_holding_locks(fixture: &Fixture, node: &Store, vanish: impl Asyn
                 .append_dcb_events("orders", None, Some("id-1"), None, vec![new_event("e")])
                 .await
         });
-        tokio::spawn(async move { dividing.rebalance_stream("orders", "s", "one").await });
+        tokio::spawn(async move { dividing.rebalance_stream("orders", "s", "one", &[]).await });
         waiting(false).await;
         vanish().await;
         assert_eq!(fixture.in_database(UNLOCKED).await, "0");

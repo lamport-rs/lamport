@@ -7,6 +7,13 @@
 /// without leaving the segments of a crashed node unconsumed for long.
 pub(crate) const CONNECTION_TIMEOUT_SECONDS: f64 = 10.0;
 
+/// Seconds a connection keeps a segment it was told to give up, while its client still has
+/// events of it that it did not confirm.
+///
+/// Nobody is sent the segment's events in that time, so it is a limit for clients that never
+/// say they are done, and long enough for a handler at work.
+pub const CLOSE_TIMEOUT_SECONDS: f64 = 30.0;
+
 /// The definition of a persistent stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamDefinition {
@@ -46,14 +53,29 @@ pub struct Claimed {
     pub position: i64,
     /// Events up to this token are replays of an earlier delivery.
     pub replay_until: i64,
-    /// Number of times the segment has been reset.
+    /// Number of the segment's delivery: another one begins with a reset, with a new division
+    /// of the stream, and when an owner that never said it was done lost the segment.
     pub epoch: i64,
+}
+
+impl Claimed {
+    /// The first segment of a new stream that starts after `position`.
+    pub(crate) const fn first(position: i64) -> Self {
+        Self {
+            segment: 0,
+            position,
+            replay_until: -1,
+            epoch: 0,
+        }
+    }
 }
 
 /// The segments a connection holds after its share was recomputed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Assignment {
-    /// Every segment the connection now holds.
+    /// Number of segments the events of the stream are divided over.
+    pub segments: i32,
+    /// Every segment the connection now holds, without those it is to give up.
     pub held: Vec<Claimed>,
 }
 
@@ -71,9 +93,39 @@ pub(crate) fn share(segments: i32, connections: &[String], connection: &str) -> 
     i64::from(segments / count + i32::from(rank < segments % count))
 }
 
+/// The segments a connection gives up, by when others may have them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GivenUp {
+    /// Those whose client is done with them: at once.
+    pub(crate) free: Vec<i32>,
+    /// Those whose client still has events of them: once it is done.
+    pub(crate) closing: Vec<i32>,
+}
+
+/// Returns what a connection that holds the segments `held`, in order, gives up to have no
+/// more than `share`: the highest ones.
+pub(crate) fn give_up(held: &[i32], share: i64, unconfirmed: &[i32]) -> GivenUp {
+    let kept = usize::try_from(share).unwrap_or(0).min(held.len());
+    let (closing, free) = held[kept..].iter().partition(|segment| unconfirmed.contains(segment));
+    GivenUp { free, closing }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::share;
+    use super::{GivenUp, give_up, share};
+
+    #[test]
+    fn the_highest_segments_are_given_up_and_wait_for_a_client_at_work() {
+        let given_up = |share, unconfirmed: &[i32]| {
+            let GivenUp { free, closing } = give_up(&[1, 3, 4, 7], share, unconfirmed);
+            (free, closing)
+        };
+        assert_eq!(given_up(2, &[]), (vec![4, 7], vec![]));
+        assert_eq!(given_up(2, &[1, 7]), (vec![4], vec![7]));
+        assert_eq!(given_up(0, &[1]), (vec![3, 4, 7], vec![1]));
+        assert_eq!(given_up(4, &[1]), (vec![], vec![]));
+        assert_eq!(given_up(9, &[1]), (vec![], vec![]));
+    }
 
     #[test]
     fn the_first_connections_take_the_remainder() {

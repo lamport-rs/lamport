@@ -8,7 +8,8 @@ use crate::engine::Streams;
 use crate::postgres::cluster::STREAM_CHANNEL;
 use crate::postgres::{Postgres, lock_context, notify};
 use crate::streams::{
-    Assignment, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus, StreamDefinition, share, stream_key,
+    Assignment, CLOSE_TIMEOUT_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus, StreamDefinition, give_up,
+    share, stream_key,
 };
 use crate::{Error, Result};
 
@@ -23,14 +24,13 @@ async fn lock_stream(tx: &mut PgConnection, context: &str, stream_id: &str) -> R
     )
 }
 
-/// Replaces the segments of a stream with `segments` unowned ones at `position`.
+/// Replaces the segments of a stream with `segments` unowned ones like `like`.
 async fn recreate_segments(
     tx: &mut PgConnection,
     context: &str,
     stream_id: &str,
     segments: i32,
-    position: i64,
-    replay_until: i64,
+    like: Claimed,
 ) -> Result<()> {
     sqlx::query("DELETE FROM persistent_stream_segments WHERE context = $1 AND stream_id = $2")
         .bind(context)
@@ -38,17 +38,70 @@ async fn recreate_segments(
         .execute(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO persistent_stream_segments (context, stream_id, segment, position, replay_until) \
-         SELECT $1, $2, segment, $4, $5 FROM generate_series(0, $3 - 1) AS segment",
+        "INSERT INTO persistent_stream_segments (context, stream_id, segment, position, replay_until, epoch) \
+         SELECT $1, $2, segment, $4, $5, $6 FROM generate_series(0, $3 - 1) AS segment",
     )
     .bind(context)
     .bind(stream_id)
     .bind(segments)
-    .bind(position)
-    .bind(replay_until)
+    .bind(like.position)
+    .bind(like.replay_until)
+    .bind(like.epoch)
     .execute(tx)
     .await?;
     Ok(())
+}
+
+/// Has `connection` hold its `share` of a stream's segments: it gives up what it has more, and
+/// takes what is free if it has less. Returns whether it left any for the others at once.
+async fn take_share(
+    tx: &mut PgConnection,
+    context: &str,
+    stream_id: &str,
+    connection: &str,
+    share: i64,
+    unconfirmed: &[i32],
+) -> Result<bool> {
+    let held: Vec<i32> = sqlx::query_scalar(
+        "SELECT segment FROM persistent_stream_segments WHERE context = $1 AND stream_id = $2 AND owner = $3 \
+         AND closing_since IS NULL ORDER BY segment",
+    )
+    .bind(context)
+    .bind(stream_id)
+    .bind(connection)
+    .fetch_all(&mut *tx)
+    .await?;
+    let missing = share - i64::try_from(held.len()).unwrap_or(i64::MAX);
+    if missing < 0 {
+        let given_up = give_up(&held, share, unconfirmed);
+        sqlx::query(
+            "UPDATE persistent_stream_segments SET owner = CASE WHEN segment = ANY($4) THEN owner END, \
+             closing_since = CASE WHEN segment = ANY($4) THEN now() END \
+             WHERE context = $1 AND stream_id = $2 AND (segment = ANY($3) OR segment = ANY($4))",
+        )
+        .bind(context)
+        .bind(stream_id)
+        .bind(&given_up.free)
+        .bind(&given_up.closing)
+        .execute(&mut *tx)
+        .await?;
+        return Ok(!given_up.free.is_empty());
+    }
+    if missing > 0 {
+        sqlx::query(
+            "UPDATE persistent_stream_segments SET owner = $3, closing_since = NULL \
+             WHERE context = $1 AND stream_id = $2 \
+             AND segment IN (SELECT segment FROM persistent_stream_segments WHERE context = $1 \
+             AND stream_id = $2 AND owner IS NULL ORDER BY segment LIMIT $4)",
+        )
+        .bind(context)
+        .bind(stream_id)
+        .bind(connection)
+        .bind(missing)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(false)
 }
 
 #[async_trait]
@@ -85,15 +138,8 @@ impl Streams for Postgres {
         .bind(&definition.filter)
         .execute(&mut *tx)
         .await?;
-        recreate_segments(
-            &mut tx,
-            context,
-            &definition.stream_id,
-            definition.segments,
-            position,
-            -1,
-        )
-        .await?;
+        let like = Claimed::first(position);
+        recreate_segments(&mut tx, context, &definition.stream_id, definition.segments, like).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -172,9 +218,11 @@ impl Streams for Postgres {
                 .await?;
         }
         if let Some(segments) = segments.filter(|segments| *segments != current) {
-            let (lowest, replay_until): (i64, i64) = sqlx::query_as(
-                "SELECT MIN(position), MAX(GREATEST(position, replay_until)) FROM persistent_stream_segments \
-                 WHERE context = $1 AND stream_id = $2",
+            // An epoch above every one there was: a confirmation of the old division must not
+            // move a segment of the new one.
+            let (position, replay_until, epoch): (i64, i64, i64) = sqlx::query_as(
+                "SELECT MIN(position), MAX(GREATEST(position, replay_until)), MAX(epoch) + 1 \
+                 FROM persistent_stream_segments WHERE context = $1 AND stream_id = $2",
             )
             .bind(context)
             .bind(stream_id)
@@ -186,7 +234,13 @@ impl Streams for Postgres {
                 .bind(segments)
                 .execute(&mut *tx)
                 .await?;
-            recreate_segments(&mut tx, context, stream_id, segments, lowest, replay_until).await?;
+            let like = Claimed {
+                position,
+                replay_until,
+                epoch,
+                ..Claimed::first(position)
+            };
+            recreate_segments(&mut tx, context, stream_id, segments, like).await?;
         }
         notify(&mut tx, STREAM_CHANNEL, &stream_key(context, stream_id)).await?;
         tx.commit().await?;
@@ -200,7 +254,7 @@ impl Streams for Postgres {
             .ok_or_else(|| Error::UnknownStream(stream_key(context, stream_id)))?;
         sqlx::query(
             "UPDATE persistent_stream_segments SET replay_until = GREATEST(replay_until, position), \
-             position = $3, owner = NULL, epoch = epoch + 1 WHERE context = $1 AND stream_id = $2",
+             position = $3, epoch = epoch + 1 WHERE context = $1 AND stream_id = $2",
         )
         .bind(context)
         .bind(stream_id)
@@ -239,7 +293,13 @@ impl Streams for Postgres {
         Ok(())
     }
 
-    async fn rebalance_stream(&self, context: &str, stream_id: &str, connection: &str) -> Result<Option<Assignment>> {
+    async fn rebalance_stream(
+        &self,
+        context: &str,
+        stream_id: &str,
+        connection: &str,
+        unconfirmed: &[i32],
+    ) -> Result<Option<Assignment>> {
         let mut tx = self.pool.begin().await?;
         let Some(segments) = lock_stream(&mut tx, context, stream_id).await? else {
             return Ok(None);
@@ -260,6 +320,19 @@ impl Streams for Postgres {
         .bind(CONNECTION_TIMEOUT_SECONDS)
         .execute(&mut *tx)
         .await?;
+        // The client that never said it was done may still do so, which must not count for the
+        // segment as it is from here on.
+        let overdue = sqlx::query(
+            "UPDATE persistent_stream_segments SET owner = NULL, closing_since = NULL, epoch = epoch + 1 \
+             WHERE context = $1 AND stream_id = $2 AND owner IS NOT NULL \
+             AND closing_since < now() - make_interval(secs => $3)",
+        )
+        .bind(context)
+        .bind(stream_id)
+        .bind(CLOSE_TIMEOUT_SECONDS)
+        .execute(&mut *tx)
+        .await?;
+        let mut freed = overdue.rows_affected() > 0;
 
         let connections: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM persistent_stream_connections WHERE context = $1 AND stream_id = $2 ORDER BY id",
@@ -270,50 +343,20 @@ impl Streams for Postgres {
         .await?;
         let share = share(segments, &connections, connection);
 
-        let held: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM persistent_stream_segments WHERE context = $1 AND stream_id = $2 AND owner = $3",
-        )
-        .bind(context)
-        .bind(stream_id)
-        .bind(connection)
-        .fetch_one(&mut *tx)
-        .await?;
-        if held > share {
-            sqlx::query(
-                "UPDATE persistent_stream_segments SET owner = NULL WHERE context = $1 AND stream_id = $2 \
-                 AND segment IN (SELECT segment FROM persistent_stream_segments WHERE context = $1 \
-                 AND stream_id = $2 AND owner = $3 ORDER BY segment DESC LIMIT $4)",
-            )
-            .bind(context)
-            .bind(stream_id)
-            .bind(connection)
-            .bind(held - share)
-            .execute(&mut *tx)
-            .await?;
-            notify(&mut tx, STREAM_CHANNEL, &stream_key(context, stream_id)).await?;
-        } else if held < share {
-            sqlx::query(
-                "UPDATE persistent_stream_segments SET owner = $3 WHERE context = $1 AND stream_id = $2 \
-                 AND segment IN (SELECT segment FROM persistent_stream_segments WHERE context = $1 \
-                 AND stream_id = $2 AND owner IS NULL ORDER BY segment LIMIT $4)",
-            )
-            .bind(context)
-            .bind(stream_id)
-            .bind(connection)
-            .bind(share - held)
-            .execute(&mut *tx)
-            .await?;
-        }
+        freed |= take_share(&mut tx, context, stream_id, connection, share, unconfirmed).await?;
 
         let rows = sqlx::query(
             "SELECT segment, position, replay_until, epoch FROM persistent_stream_segments \
-             WHERE context = $1 AND stream_id = $2 AND owner = $3 ORDER BY segment",
+             WHERE context = $1 AND stream_id = $2 AND owner = $3 AND closing_since IS NULL ORDER BY segment",
         )
         .bind(context)
         .bind(stream_id)
         .bind(connection)
         .fetch_all(&mut *tx)
         .await?;
+        if freed {
+            notify(&mut tx, STREAM_CHANNEL, &stream_key(context, stream_id)).await?;
+        }
         tx.commit().await?;
         let held = rows
             .iter()
@@ -326,7 +369,35 @@ impl Streams for Postgres {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(Some(Assignment { held }))
+        Ok(Some(Assignment { segments, held }))
+    }
+
+    async fn release_stream_segment(
+        &self,
+        context: &str,
+        stream_id: &str,
+        connection: &str,
+        segment: i32,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        if lock_stream(&mut tx, context, stream_id).await?.is_none() {
+            return Ok(());
+        }
+        let released = sqlx::query(
+            "UPDATE persistent_stream_segments SET owner = NULL, closing_since = NULL \
+             WHERE context = $1 AND stream_id = $2 AND segment = $3 AND owner = $4 AND closing_since IS NOT NULL",
+        )
+        .bind(context)
+        .bind(stream_id)
+        .bind(segment)
+        .bind(connection)
+        .execute(&mut *tx)
+        .await?;
+        if released.rows_affected() > 0 {
+            notify(&mut tx, STREAM_CHANNEL, &stream_key(context, stream_id)).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn confirm_stream_position(
@@ -335,16 +406,18 @@ impl Streams for Postgres {
         stream_id: &str,
         connection: &str,
         segment: i32,
+        epoch: i64,
         position: i64,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE persistent_stream_segments SET position = $5, error = '' \
-             WHERE context = $1 AND stream_id = $2 AND segment = $3 AND owner = $4",
+            "UPDATE persistent_stream_segments SET position = $6, error = '' \
+             WHERE context = $1 AND stream_id = $2 AND segment = $3 AND owner = $4 AND epoch = $5",
         )
         .bind(context)
         .bind(stream_id)
         .bind(segment)
         .bind(connection)
+        .bind(epoch)
         .bind(position)
         .execute(&self.pool)
         .await?;
@@ -357,16 +430,18 @@ impl Streams for Postgres {
         stream_id: &str,
         connection: &str,
         segment: i32,
+        epoch: i64,
         error: &str,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE persistent_stream_segments SET error = $5 \
-             WHERE context = $1 AND stream_id = $2 AND segment = $3 AND owner = $4",
+            "UPDATE persistent_stream_segments SET error = $6 \
+             WHERE context = $1 AND stream_id = $2 AND segment = $3 AND owner = $4 AND epoch = $5",
         )
         .bind(context)
         .bind(stream_id)
         .bind(segment)
         .bind(connection)
+        .bind(epoch)
         .bind(error)
         .execute(&self.pool)
         .await?;

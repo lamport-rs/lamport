@@ -23,8 +23,9 @@ use crate::proto::grpc::streams::{
     StreamRequest, StreamSignal, StreamStatus, UpdateStreamRequest,
 };
 use lamport_eventstore::EventStore;
-use lamport_persistence::{Claimed, Error, StreamDefinition};
+use lamport_persistence::{CLOSE_TIMEOUT_SECONDS, Claimed, Error, StreamDefinition};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 
@@ -246,11 +247,44 @@ struct Held {
     replay_until: i64,
     /// Whether every stored event has been considered, so reading can wait for a change.
     caught_up: bool,
-    /// Reset count of the segment when it was claimed.
+    /// Number of the delivery the segment was claimed for.
     epoch: i64,
+    /// Token of the last event the client was sent.
+    sent: i64,
+    /// Highest token the client confirmed.
+    confirmed: i64,
+}
+
+/// A segment the client was told is closed while it still had events of it.
+///
+/// The client may be at work on them, so nobody is sent the segment until it is done: it
+/// confirms the last event it was sent, or [`SEGMENT_DONE_MARKER`].
+struct Closing {
+    /// Number of the delivery the client was sent the events in. What it confirms counts for
+    /// that one, and for nothing if the stream was reset or divided anew since.
+    epoch: i64,
+    /// Token of the last event the client was sent.
+    sent: i64,
+    /// When the client is not waited for any longer.
+    until: Instant,
+}
+
+/// What a connection does after it took in what its client sent.
+enum Next {
+    /// There may be more to send.
+    Deliver,
+    /// Nothing changed that gives the client more.
+    Wait,
+    /// The client is done with a segment, which may open again, here or elsewhere.
+    Rebalance,
 }
 
 impl Held {
+    /// Whether the client was sent events that it did not confirm.
+    fn is_unconfirmed(&self) -> bool {
+        self.sent > self.confirmed
+    }
+
     /// Whether there may be events to send it.
     fn wants(&self) -> bool {
         self.permits > 0 && !self.caught_up
@@ -266,6 +300,7 @@ struct Connection {
     definition: StreamDefinition,
     filter: Expression,
     held: BTreeMap<i32, Held>,
+    closing: BTreeMap<i32, Closing>,
     /// The segment that was read for last.
     read: i32,
     replies: mpsc::Sender<Result<StreamSignal, Status>>,
@@ -286,41 +321,48 @@ impl Connection {
     ///
     /// Returns `false` when the stream is gone or the client has gone away.
     async fn rebalance(&mut self) -> Result<bool, Status> {
-        let stream_id = self.definition.stream_id.clone();
-        let Some(definition) = self
-            .store
-            .store()
-            .stream(&self.context, &stream_id)
-            .await
-            .map_err(status)?
-        else {
-            return Ok(false);
-        };
+        let now = Instant::now();
+        self.closing.retain(|_, closing| closing.until > now);
+        let unconfirmed: Vec<i32> = self
+            .held
+            .iter()
+            .filter(|(_, held)| held.is_unconfirmed())
+            .map(|(segment, _)| *segment)
+            .chain(self.closing.keys().copied())
+            .collect();
         let assignment = self
             .store
             .store()
-            .rebalance_stream(&self.context, &stream_id, &self.id)
+            .rebalance_stream(&self.context, &self.definition.stream_id, &self.id, &unconfirmed)
             .await
             .map_err(status)?;
         let Some(assignment) = assignment else { return Ok(false) };
 
-        // A redefined stream distributes events differently, so everything held is stale.
-        let redefined = definition.segments != self.definition.segments;
-        self.definition = definition;
+        // Read with the claims, so that no event is sent by another division than the one the
+        // segments were claimed under.
+        self.definition.segments = assignment.segments;
         let lost: Vec<i32> = self
             .held
             .iter()
             .filter(|(segment, held)| {
-                redefined
-                    || !assignment
-                        .held
-                        .iter()
-                        .any(|claimed| claimed.segment == **segment && claimed.epoch == held.epoch)
+                !assignment
+                    .held
+                    .iter()
+                    .any(|claimed| claimed.segment == **segment && claimed.epoch == held.epoch)
             })
             .map(|(segment, _)| *segment)
             .collect();
         for segment in lost {
-            self.held.remove(&segment);
+            if let Some(held) = self.held.remove(&segment)
+                && held.is_unconfirmed()
+            {
+                let closing = Closing {
+                    epoch: held.epoch,
+                    sent: held.sent,
+                    until: Instant::now() + Duration::from_secs_f64(CLOSE_TIMEOUT_SECONDS),
+                };
+                self.closing.insert(segment, closing);
+            }
             if !self.signal(segment, Signal::Closed(true)).await {
                 return Ok(false);
             }
@@ -332,7 +374,7 @@ impl Connection {
             epoch,
         } in assignment.held
         {
-            if self.held.contains_key(&segment) {
+            if self.held.contains_key(&segment) || self.closing.contains_key(&segment) {
                 continue;
             }
             self.held.insert(
@@ -343,6 +385,8 @@ impl Connection {
                     replay_until,
                     caught_up: false,
                     epoch,
+                    sent: position,
+                    confirmed: position,
                 },
             );
             if !self.signal(segment, Signal::Open(OpenSegment {})).await {
@@ -419,6 +463,7 @@ impl Connection {
             }
             held.permits -= 1;
             held.next = position + 1;
+            held.sent = position;
             delivered(&self.node, &self.context, Delivery::Persistent, 1);
             let replay = position <= held.replay_until;
             let event = EventWithToken {
@@ -460,7 +505,11 @@ impl Connection {
                 message = inbound.message() => match message {
                     // What gives nothing to send is not followed by a read, or a client's
                     // many confirmations would wait for as many batches.
-                    Ok(Some(request)) => deliver = self.handle(request.request).await?,
+                    Ok(Some(request)) => match self.handle(request.request).await? {
+                        Next::Deliver => {}
+                        Next::Wait => deliver = false,
+                        Next::Rebalance => if !self.rebalance().await? { return Ok(()) },
+                    },
                     Ok(None) | Err(_) => return Ok(()),
                 },
                 appended = events.changed() => {
@@ -480,33 +529,65 @@ impl Connection {
         }
     }
 
-    /// Takes in what the client sent, and returns whether there may be more to send it now.
-    async fn handle(&mut self, request: Option<Inbound>) -> Result<bool, Status> {
-        let stream_id = &self.definition.stream_id;
+    /// Takes in what the client sent.
+    async fn handle(&mut self, request: Option<Inbound>) -> Result<Next, Status> {
         match request {
             Some(Inbound::Requests(requests)) => {
                 if let Some(held) = self.held.get_mut(&requests.segment) {
                     add_permits(&mut held.permits, requests.requests.into());
                 }
-                return Ok(true);
+                Ok(Next::Deliver)
             }
-            Some(Inbound::AcknowledgeProgress(progress)) if progress.position != SEGMENT_DONE_MARKER => {
-                self.store
-                    .store()
-                    .confirm_stream_position(&self.context, stream_id, &self.id, progress.segment, progress.position)
-                    .await
-                    .map_err(status)?;
-            }
+            Some(Inbound::AcknowledgeProgress(progress)) => self.confirmed(progress.segment, progress.position).await,
             Some(Inbound::Error(error)) => {
-                self.store
-                    .store()
-                    .report_stream_error(&self.context, stream_id, &self.id, error.segment, &error.error)
-                    .await
-                    .map_err(status)?;
+                if let Some(epoch) = self.epoch(error.segment) {
+                    let stream_id = &self.definition.stream_id;
+                    self.store
+                        .store()
+                        .report_stream_error(&self.context, stream_id, &self.id, error.segment, epoch, &error.error)
+                        .await
+                        .map_err(status)?;
+                }
+                Ok(Next::Wait)
             }
-            Some(Inbound::AcknowledgeProgress(_) | Inbound::Open(_)) | None => {}
+            Some(Inbound::Open(_)) | None => Ok(Next::Wait),
         }
-        Ok(false)
+    }
+
+    /// Returns the number of the delivery the client was sent the events of a segment in, if
+    /// it was sent any that may still count.
+    fn epoch(&self, segment: i32) -> Option<i64> {
+        let closing = self.closing.get(&segment).map(|closing| closing.epoch);
+        closing.or_else(|| self.held.get(&segment).map(|held| held.epoch))
+    }
+
+    /// Takes in the position a client confirmed for a segment, or that it is done with it.
+    async fn confirmed(&mut self, segment: i32, position: i64) -> Result<Next, Status> {
+        let Some(epoch) = self.epoch(segment) else {
+            return Ok(Next::Wait);
+        };
+        let stream_id = &self.definition.stream_id;
+        if position != SEGMENT_DONE_MARKER {
+            self.store
+                .store()
+                .confirm_stream_position(&self.context, stream_id, &self.id, segment, epoch, position)
+                .await
+                .map_err(status)?;
+        }
+        if let Some(held) = self.held.get_mut(&segment) {
+            held.confirmed = held.confirmed.max(position);
+        }
+        let done = |closing: &Closing| position == SEGMENT_DONE_MARKER || position >= closing.sent;
+        if !self.closing.get(&segment).is_some_and(done) {
+            return Ok(Next::Wait);
+        }
+        self.closing.remove(&segment);
+        self.store
+            .store()
+            .release_stream_segment(&self.context, stream_id, &self.id, segment)
+            .await
+            .map_err(status)?;
+        Ok(Next::Rebalance)
     }
 }
 
@@ -554,6 +635,7 @@ async fn run_connection(
         definition,
         filter,
         held: BTreeMap::new(),
+        closing: BTreeMap::new(),
         read: -1,
         replies,
     };

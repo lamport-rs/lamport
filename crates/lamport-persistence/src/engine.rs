@@ -171,13 +171,27 @@ pub(crate) trait Streams {
     async fn reset_stream(&self, context: &str, stream_id: &str, position: i64) -> Result<()>;
     async fn connect_to_stream(&self, context: &str, stream_id: &str, connection: &str, client_id: &str) -> Result<()>;
     async fn disconnect_from_stream(&self, context: &str, stream_id: &str, connection: &str) -> Result<()>;
-    async fn rebalance_stream(&self, context: &str, stream_id: &str, connection: &str) -> Result<Option<Assignment>>;
+    async fn rebalance_stream(
+        &self,
+        context: &str,
+        stream_id: &str,
+        connection: &str,
+        unconfirmed: &[i32],
+    ) -> Result<Option<Assignment>>;
+    async fn release_stream_segment(
+        &self,
+        context: &str,
+        stream_id: &str,
+        connection: &str,
+        segment: i32,
+    ) -> Result<()>;
     async fn confirm_stream_position(
         &self,
         context: &str,
         stream_id: &str,
         connection: &str,
         segment: i32,
+        epoch: i64,
         position: i64,
     ) -> Result<()>;
     async fn report_stream_error(
@@ -186,6 +200,7 @@ pub(crate) trait Streams {
         stream_id: &str,
         connection: &str,
         segment: i32,
+        epoch: i64,
         error: &str,
     ) -> Result<()>;
 }

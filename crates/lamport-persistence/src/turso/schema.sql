@@ -125,6 +125,7 @@ CREATE TABLE persistent_stream_segments (
     owner        TEXT,
     error        TEXT    NOT NULL DEFAULT '',
     epoch        INTEGER NOT NULL DEFAULT 0,
+    closing_since REAL,
     PRIMARY KEY (context, stream_id, segment)
 );
 
