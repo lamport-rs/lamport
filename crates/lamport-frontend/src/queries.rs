@@ -54,7 +54,7 @@ use crate::proto::grpc::query::{
     QuerySubscription, SubscriptionQuery, SubscriptionQueryRequest, SubscriptionQueryResponse,
 };
 use crate::proto::grpc::{ErrorMessage, InstructionAck, MetaDataValue, ProcessingInstruction, ProcessingKey};
-use crate::route::{Nodes, passed_on};
+use crate::route::{self, Nodes, passed_on};
 use crate::{ReplyStream, coded, context_of, reply_all, reply_channel, reply_channel_of};
 
 /// This node's query bus, for the queries, responses, and subscription messages of Axon
@@ -404,26 +404,26 @@ struct Line {
 }
 
 impl Line {
-    /// Makes a call on a connection to the node at `endpoint`, and returns the replies, or
-    /// `None` if the node cannot be reached or does not answer.
+    /// Makes a call on a connection to the node at `endpoint`, and returns the replies with
+    /// the connection they come on, or `None` if the node cannot be reached or does not answer.
     async fn replies<T>(
         &self,
         endpoint: &str,
         make: impl AsyncFnOnce(QueryHandlersClient<Channel>) -> Result<Response<Streaming<T>>, Status>,
-    ) -> Option<Streaming<T>> {
+    ) -> Option<(Streaming<T>, route::Connection)> {
         let connection = match self.nodes.connection(endpoint).await {
             Ok(connection) => connection,
             Err(error) => {
-                self.broken(endpoint, &error);
+                self.broken(endpoint, None, &*error);
                 return None;
             }
         };
 
         let call = |channel| make(QueryHandlersClient::new(channel).max_decoding_message_size(MAX_BETWEEN_NODES));
         match connection.call(call).await {
-            Ok(replies) => Some(replies.into_inner()),
+            Ok(replies) => Some((replies.into_inner(), connection)),
             Err(error) => {
-                self.broken(endpoint, &error);
+                self.broken(endpoint, Some(&connection), &error);
                 None
             }
         }
@@ -437,14 +437,22 @@ impl Line {
         )
     }
 
-    fn broken(&self, endpoint: &str, error: &(dyn std::error::Error + 'static)) {
+    /// Notes that a call to the node at `endpoint` failed, on `connection` if one was made.
+    fn broken(
+        &self,
+        endpoint: &str,
+        connection: Option<&route::Connection>,
+        error: &(dyn std::error::Error + 'static),
+    ) {
         tracing::warn!(
             name: "queries.node.unanswered",
             endpoint,
             error,
             "the node at {{endpoint}} did not answer for its handler",
         );
-        self.nodes.disconnect(endpoint);
+        if let Some(connection) = connection {
+            self.nodes.disconnect(endpoint, connection);
+        }
     }
 
     /// Carries a query between `relay` and the handler it stands for, until the handler is
@@ -475,7 +483,7 @@ impl Line {
             body: body.encode_to_vec(),
         }));
         let answered = async {
-            let mut replies = self
+            let (mut replies, connection) = self
                 .replies(&endpoint, async |mut handlers| {
                     handlers.handle_query(self.call(outbound)).await
                 })
@@ -485,7 +493,7 @@ impl Line {
                     Ok(Some(reply)) => reply.reply?,
                     Ok(None) => break,
                     Err(error) => {
-                        self.broken(&endpoint, &error);
+                        self.broken(&endpoint, Some(&connection), &error);
                         return None;
                     }
                 };
@@ -546,7 +554,7 @@ impl Line {
             body: subscribed.encode_to_vec(),
         }));
         let answered = async {
-            let mut replies = self
+            let (mut replies, connection) = self
                 .replies(&endpoint, async |mut handlers| {
                     handlers.handle_subscription(self.call(outbound)).await
                 })
@@ -562,7 +570,7 @@ impl Line {
                     }
                     Ok(None) => return Some(()),
                     Err(error) => {
-                        self.broken(&endpoint, &error);
+                        self.broken(&endpoint, Some(&connection), &error);
                         return None;
                     }
                 }

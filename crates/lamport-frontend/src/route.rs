@@ -45,7 +45,7 @@ use lamport_eventstore::{Leaders, Located};
 use lamport_persistence::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 use tokio::time::Instant;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
@@ -239,6 +239,9 @@ fn in_transit(failure: &Status) -> bool {
     )
 }
 
+/// An attempt to connect to a node, whose outcome all who wait for it share.
+type Attempt = Arc<OnceCell<Result<Connection, Arc<tonic::transport::Error>>>>;
+
 /// Connections to other nodes, by endpoint.
 #[derive(Debug)]
 pub(crate) struct Nodes {
@@ -246,7 +249,7 @@ pub(crate) struct Nodes {
     tls: Option<ClientTlsConfig>,
     /// How long a call may take, if that is limited.
     call_timeout: Option<Duration>,
-    connections: Mutex<HashMap<String, Connection>>,
+    connections: Mutex<HashMap<String, Attempt>>,
 }
 
 impl Nodes {
@@ -258,17 +261,35 @@ impl Nodes {
         }
     }
 
+    fn attempts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Attempt>> {
+        self.connections.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Returns a connection to the node at `endpoint`, making one if there is none.
-    pub(crate) async fn connection(&self, endpoint: &str) -> Result<Connection, tonic::transport::Error> {
-        let connected = self
-            .connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(endpoint)
-            .cloned();
-        if let Some(connection) = connected.filter(|connection| !connection.has_ended()) {
-            return Ok(connection);
-        }
+    ///
+    /// Calls that find none at the same time wait for one attempt and share what comes of
+    /// it, a failure too: each on its own, they would make a connection each, or wait for a
+    /// silent node one after another. A caller that is dropped while it connects leaves that
+    /// to the next one, which starts anew.
+    pub(crate) async fn connection(&self, endpoint: &str) -> Result<Connection, Arc<tonic::transport::Error>> {
+        let attempt = {
+            let mut attempts = self.attempts();
+            let attempt = attempts.entry(endpoint.to_owned()).or_default();
+            // One that failed, or whose connection has ended, is followed by another.
+            let over = |made: &Result<Connection, _>| made.as_ref().map_or(true, Connection::has_ended);
+            if attempt.get().is_some_and(over) {
+                *attempt = Attempt::default();
+            }
+            Arc::clone(attempt)
+        };
+        attempt
+            .get_or_init(|| async { self.connect(endpoint).await.map_err(Arc::new) })
+            .await
+            .clone()
+    }
+
+    /// Connects to the node at `endpoint`.
+    async fn connect(&self, endpoint: &str) -> Result<Connection, tonic::transport::Error> {
         let mut configured = Endpoint::from_shared(endpoint.to_owned())?;
         if let Some(tls) = &self.tls {
             // The node presents its own certificate: that is what it is known by.
@@ -295,19 +316,17 @@ impl Nodes {
             .keep_alive_while_idle(true)
             .connect_with_connector(connect_once)
             .await?;
-        let connection = Connection { channel, open };
-        self.connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(endpoint.to_owned(), connection.clone());
-        Ok(connection)
+        Ok(Connection { channel, open })
     }
 
-    pub(crate) fn disconnect(&self, endpoint: &str) {
-        self.connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(endpoint);
+    /// Has the next call to the node at `endpoint` make a new connection, because a call on
+    /// `connection` failed. One made since then stays.
+    pub(crate) fn disconnect(&self, endpoint: &str, connection: &Connection) {
+        let mut attempts = self.attempts();
+        let current = attempts.get(endpoint).and_then(|attempt| attempt.get());
+        if matches!(current, Some(Ok(current)) if current.open.same_channel(&connection.open)) {
+            attempts.remove(endpoint);
+        }
     }
 }
 
@@ -410,12 +429,12 @@ impl Routing {
             Err(refusal) if refusal.metadata().contains_key(NOT_LEADER_KEY) => Sent::Untaken,
             // The connection had ended since it was last used: the node got nothing of this call.
             Err(unreachable) if never_sent(&unreachable) => {
-                self.nodes.disconnect(endpoint);
+                self.nodes.disconnect(endpoint, &connection);
                 Sent::Untaken
             }
             // Neither an answer of the leader, which would carry an error code, nor a refusal.
             Err(broken) if !broken.metadata().contains_key(ERROR_CODE_METADATA_KEY) && in_transit(&broken) => {
-                self.nodes.disconnect(endpoint);
+                self.nodes.disconnect(endpoint, &connection);
                 Sent::Broken(broken)
             }
             answer => Sent::Answered(answer),
@@ -620,6 +639,67 @@ mod tests {
         let nodes = Nodes::new(Some(ClientTlsConfig::new()), None);
         let connected = tokio::time::timeout(Duration::from_secs(9), nodes.connection(&endpoint)).await;
         connected.expect("the node is given up").unwrap_err();
+    }
+
+    /// Many calls find at once that there is no connection, as when a node comes back.
+    #[tokio::test]
+    async fn calls_that_wait_for_a_node_share_one_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let nodes = Nodes::new(None, None);
+        let connected = tokio::join!(
+            nodes.connection(&endpoint),
+            nodes.connection(&endpoint),
+            nodes.connection(&endpoint),
+        );
+        let (first, second, third) = (connected.0.unwrap(), connected.1.unwrap(), connected.2.unwrap());
+        assert!(first.open.same_channel(&second.open) && first.open.same_channel(&third.open));
+    }
+
+    /// They fail together as well, and the next call tries again.
+    #[tokio::test]
+    async fn calls_that_wait_for_a_node_share_its_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}", listener.local_addr().unwrap());
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&accepted);
+        // Takes a connection and ends it in the handshake, one after another.
+        let closing = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(stream);
+            }
+        });
+        let nodes = Nodes::new(Some(ClientTlsConfig::new()), None);
+        let connected = tokio::join!(
+            nodes.connection(&endpoint),
+            nodes.connection(&endpoint),
+            nodes.connection(&endpoint),
+        );
+        for outcome in [connected.0, connected.1, connected.2] {
+            outcome.unwrap_err();
+        }
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        nodes.connection(&endpoint).await.unwrap_err();
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        closing.abort();
+    }
+
+    /// Several calls break with one connection, and each says so after the next was made.
+    #[tokio::test]
+    async fn a_broken_call_takes_no_newer_connection_away() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let nodes = Nodes::new(None, None);
+        let first = nodes.connection(&endpoint).await.unwrap();
+        nodes.disconnect(&endpoint, &first);
+        let second = nodes.connection(&endpoint).await.unwrap();
+        assert!(!second.open.same_channel(&first.open));
+
+        nodes.disconnect(&endpoint, &first);
+        let third = nodes.connection(&endpoint).await.unwrap();
+        assert!(third.open.same_channel(&second.open));
     }
 
     /// A leader that had its time to answer is not sent the write once more, which would let

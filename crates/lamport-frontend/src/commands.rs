@@ -58,7 +58,7 @@ use crate::proto::grpc::command::{
 };
 use crate::proto::grpc::meta_data_value::Data;
 use crate::proto::grpc::{ErrorMessage, InstructionAck, ProcessingKey};
-use crate::route::{Nodes, passed_on};
+use crate::route::{self, Nodes, passed_on};
 use crate::{ReplyStream, context_of, reply_channel};
 
 /// This node's command bus, for the commands and answers of Axon Server's protocol.
@@ -437,19 +437,21 @@ impl Handling {
                 client: subscription.client.clone(),
             })
         };
-        let failure = |error: &(dyn std::error::Error + 'static)| {
+        let failure = |connection: Option<&route::Connection>, error: &(dyn std::error::Error + 'static)| {
             tracing::warn!(
                 name: "commands.node.unanswered",
                 endpoint = endpoint.as_str(),
                 error,
                 "the node at {{endpoint}} did not answer for its handler",
             );
-            self.nodes.disconnect(&endpoint);
+            if let Some(connection) = connection {
+                self.nodes.disconnect(&endpoint, connection);
+            }
             lost()
         };
         let connection = match self.nodes.connection(&endpoint).await {
             Ok(connection) => connection,
-            Err(error) => return failure(&error),
+            Err(error) => return failure(None, &*error),
         };
         let sent = CommandCall {
             connection: subscription.connection.clone(),
@@ -495,7 +497,7 @@ impl Handling {
                 call.refused.store(true, Ordering::Release);
                 Given::Returned(command)
             }
-            Err(error) => failure(&error),
+            Err(error) => failure(Some(&connection), &error),
         }
     }
 }
