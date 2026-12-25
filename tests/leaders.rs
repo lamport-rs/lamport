@@ -1453,6 +1453,85 @@ async fn appends_whose_calls_break_between_the_nodes_are_sent_again_and_written_
     );
 }
 
+/// Two servers: the first leads `orders` and is reached by the second through a relay, and
+/// has its leader session through another. The second lets a write wait for `leader_wait`.
+///
+/// Returns the relay between the servers, that of the session, and a channel to the second
+/// server, over which a write was just sent on: the connection between them is there.
+async fn led_through_relays(prefix: &str, leader_wait: Duration) -> (Fixture, Proxy, Proxy, ContextChannel) {
+    let mut fixture = Fixture::without_servers(prefix, Access::open()).await;
+    let (_, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let session = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let between = Proxy::unbound().await;
+    fixture.open_leader_sessions_at(Some(format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
+        session.port()
+    )));
+    let first = fixture
+        .add_server_with(Fixture::leader_settings(), Some(between.port()))
+        .await;
+    between.forward_to(&fixture.grpc(first));
+    fixture.open_leader_sessions_at(None);
+    fixture.context("orders").await;
+    any_leader(&store(&fixture).await, "orders").await;
+
+    let second = fixture
+        .add_server_with(
+            LeaderSettings {
+                leader_wait,
+                ..Fixture::leader_settings()
+            },
+            None,
+        )
+        .await;
+    let channel = fixture.channel_to(second, "orders").await;
+    append(channel.clone(), "before").await.unwrap();
+    (fixture, between, session, channel)
+}
+
+/// The connection to a leader whose host vanished is found broken only after two times the
+/// keep-alive. By then its successor has led for seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_leaves_a_leader_that_went_silent_for_its_successor() {
+    let (fixture, between, session, channel) = led_through_relays("silent", Duration::from_secs(20)).await;
+
+    // The leader gets the write and makes it, and its answer never arrives.
+    session.stall();
+    between.mute();
+    let sent = tokio::time::Instant::now();
+    let write = tokio::spawn(append(channel, "during"));
+    let store = store(&fixture).await;
+    while stored(&store, "orders").await.len() < 2 {
+        assert!(sent.elapsed() < EVENTUALLY, "the leader makes the write");
+    }
+    // The database gives up the session, as it does by itself with a host that vanished.
+    assert_eq!(end_leader_session(&fixture, "silent-0").await, 1);
+
+    let appended = write.await.unwrap().unwrap();
+    assert!(sent.elapsed() < Duration::from_secs(4), "{:?}", sent.elapsed());
+    assert_eq!(appended.sequence_of_the_first_event, 1);
+    assert_eq!(name(&any_leader(&store, "orders").await), "silent-1");
+    assert_eq!(stored(&store, "orders").await, ["before", "during"]);
+}
+
+/// How long a write waits is for a leader, not for an answer: one that broke on its way is
+/// made again, so that its client learns what became of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_breaks_after_its_time_to_wait_is_sent_once_more() {
+    let wait = Duration::from_millis(500);
+    let (fixture, between, _session, channel) = led_through_relays("late", wait).await;
+
+    between.stall();
+    let write = tokio::spawn(append(channel, "during"));
+    tokio::time::sleep(wait * 2).await;
+    assert!(!write.is_finished());
+    // Closes the connection the write is on. The next one is good.
+    between.enable();
+
+    assert_eq!(write.await.unwrap().unwrap().sequence_of_the_first_event, 1);
+    assert_eq!(stored(&store(&fixture).await, "orders").await, ["before", "during"]);
+}
+
 // ---- A client whose own call goes unanswered ----------------------------------------------
 
 #[tokio::test]

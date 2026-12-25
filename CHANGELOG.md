@@ -39,4 +39,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   queries
 - Clients that go silent without closing their connection are given up after 15 seconds: their commands
   and queries are answered with `AXONIQ-4001`, and their segments go to others
+- Writes that wait for the next leader when a node's host vanishes, up to 8 seconds (`LAMPORT_LEADER_WAIT_MS`)
 - Commands and queries across nodes: handlers reached whichever node they are connected to

@@ -84,6 +84,19 @@ EventSourcingConfigurer.create()
         .registerComponent(AxonServerConfiguration.class, config -> server));
 ```
 
+### Writes when a node fails
+
+One node at a time writes a context, and the others send their writes on to it.
+
+- **Node's process dies**: another node takes over about a second later. Writes through the other nodes
+  wait for it
+- **Node's host vanishes**: another node takes over 6 to 7 seconds later, and writes wait for that too. An
+  append whose answer was lost is sent again and stored once
+- **No node takes over** within 8 seconds (`LAMPORT_LEADER_WAIT_MS`): the write is refused with
+  `NOT_FOUND` and `AXONIQ-2100`
+- **Clients of the failed node** connect to another one. For up to 5 seconds a client that asks where to
+  connect may still be sent to the node that failed
+
 ### Commands and queries in a cluster
 
 A command or a query reaches its handlers whichever nodes they and the sender are connected to.
@@ -116,6 +129,9 @@ stores them records the command, so events and record are stored together or not
   result, and is not handled again
 - **A second append under the same command**: refused with `ALREADY_EXISTS`, nothing stored
 - **One command, one append**: a handler that appends in several calls has only the first accepted
+
+One case is left in which a command answered by its handler runs again: the node its sender is connected
+to stops before it recorded the answer, and the handler stored no events under the command.
 
 Lamport learns which command an append belongs to in two ways:
 

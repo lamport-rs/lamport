@@ -51,7 +51,8 @@ pub struct LeaderSettings {
     /// or a new group, sooner, because those are announced.
     pub election_interval: Duration,
     /// How long an append waits for its context to get a leader that accepts it before it
-    /// is refused.
+    /// is refused. Longer than it takes to replace a leader whose host vanished, which is
+    /// the session timeout and an election interval; see [`LeaderSettings::waits_for_successor`].
     pub leader_wait: Duration,
     /// How long the leader session may go unanswered, in either direction, before it is
     /// given up. A session that does not answer cannot be told from one that is gone: the
@@ -67,10 +68,19 @@ impl Default for LeaderSettings {
     fn default() -> Self {
         Self {
             election_interval: Duration::from_secs(1),
-            leader_wait: Duration::from_secs(3),
+            leader_wait: Duration::from_secs(8),
             session_timeout: Duration::from_secs(5),
             balance: true,
         }
+    }
+}
+
+impl LeaderSettings {
+    /// Returns whether a write waits long enough for the successor of a leader whose host
+    /// vanished. Otherwise such a write is refused, and its client has to send it again.
+    #[must_use]
+    pub fn waits_for_successor(&self) -> bool {
+        self.leader_wait > self.session_timeout + self.election_interval
     }
 }
 
@@ -167,6 +177,14 @@ impl Leaders {
     /// The node leads nothing until [`Leaders::run`] is running.
     #[must_use]
     pub fn new(events: Arc<EventStore>, node: String, endpoint: String, settings: LeaderSettings) -> Self {
+        if !settings.waits_for_successor() {
+            tracing::warn!(
+                name: "leaders.wait.short",
+                node,
+                leader_wait_ms = settings.leader_wait.as_millis(),
+                "writes wait {{leader_wait_ms}} ms for a leader, less than it takes to replace one whose host vanished",
+            );
+        }
         let (requests, inbox) = mpsc::channel(REQUEST_BUFFER);
         Self {
             events,
@@ -327,6 +345,24 @@ impl Leaders {
             }
         };
         let _timed_out = tokio::time::timeout(wait, different).await;
+    }
+
+    /// Waits until a node leads `context` in a later term than the one with `epoch`, or until
+    /// there is no such context.
+    ///
+    /// Not for as long as nobody leads it: the node whose term ended may still be at work.
+    pub async fn succeeded(&self, context: &str, epoch: i64) {
+        let mut changed = self.changed.subscribe();
+        loop {
+            match self.cached(context) {
+                Some(Located::Here { epoch: later } | Located::There { epoch: later, .. }) if later > epoch => return,
+                None | Some(Located::Unknown) => return,
+                Some(_) => {}
+            }
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Takes in what the registry says about a context, which is what it says about the
@@ -910,5 +946,28 @@ impl Elector<'_> {
                 "cannot give up the leader session cleanly; its locks end with its connection",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_wait_for_a_successor_unless_the_settings_say_otherwise() {
+        let settings = LeaderSettings::default();
+        assert!(settings.waits_for_successor());
+
+        // Either of the times it takes to replace a leader may be set, too.
+        let patient = LeaderSettings {
+            session_timeout: settings.leader_wait,
+            ..settings.clone()
+        };
+        assert!(!patient.waits_for_successor());
+        let slow = LeaderSettings {
+            election_interval: settings.leader_wait,
+            ..settings
+        };
+        assert!(!slow.waits_for_successor());
     }
 }

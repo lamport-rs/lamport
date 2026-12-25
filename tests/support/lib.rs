@@ -216,6 +216,8 @@ impl Fixture {
     pub fn leader_settings() -> LeaderSettings {
         LeaderSettings {
             election_interval: ELECTION_INTERVAL,
+            // The tests that end a leader end its session with it, so its successor is there soon.
+            leader_wait: Duration::from_secs(3),
             balance: false,
             ..LeaderSettings::default()
         }

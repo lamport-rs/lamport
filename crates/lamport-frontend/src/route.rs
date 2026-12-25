@@ -15,7 +15,8 @@
 //! then, until the time writes wait for a leader is up. That is safe because no write is
 //! made twice. The database refuses a write of a term that has ended, a node that does not
 //! lead refuses without writing, and a connection that could not be made carried nothing.
-//! What is left is a call that failed on its way to the leader or back, of which the leader
+//! What is left is a call that failed on its way to the leader or back, or that was given up
+//! because another node leads the context by now, of which the leader
 //! may have made the write: such a call carries an identifier, and an append made again
 //! under its identifier is answered as the first time instead of written again. A client
 //! can do the same for the call it makes itself, which no node can repeat for it once the
@@ -67,8 +68,12 @@ const NOT_LEADER_KEY: &str = "lamport-not-leader";
 const PASSED_ON: [&str; 4] = ["authorization", "traceparent", "tracestate", COMMAND_ID_METADATA_KEY];
 
 /// How long a write that found no leader to take it waits for news before it looks at the
-/// registry itself.
+/// registry itself. Twice as long each time, up to [`LONGEST_RETRY_DELAY`].
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// The longest a write waits for news. A leader whose connection broke for a moment makes
+/// none, so this is also how much longer than that a write can take.
+const LONGEST_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// How long connecting to another node may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -193,14 +198,23 @@ impl Connection {
 /// Whether `failure` is that of a call for which no connection could be made, the TLS
 /// handshake included, so that nothing of it was sent.
 fn never_sent(failure: &Status) -> bool {
-    let mut cause = std::error::Error::source(failure);
-    while let Some(error) = cause {
-        if error.is::<tonic::ConnectError>() {
-            return true;
-        }
-        cause = error.source();
-    }
-    false
+    caused_by::<tonic::ConnectError>(failure)
+}
+
+/// Whether an error of the type `E` is among the causes of `failure`.
+fn caused_by<E: std::error::Error + 'static>(failure: &Status) -> bool {
+    std::iter::successors(std::error::Error::source(failure), |error| error.source())
+        .any(<dyn std::error::Error>::is::<E>)
+}
+
+/// What became of a write that was sent on to the leader of its context.
+enum Sent<T> {
+    /// The leader made it or refused it.
+    Answered(Result<T, Status>),
+    /// Nobody made it: no connection could be made, or the node does not lead the context.
+    Untaken,
+    /// The call failed on its way there or back, or was given up. The leader may have made it.
+    Broken(Status),
 }
 
 /// Where a write was decided: made, or refused.
@@ -339,6 +353,71 @@ impl Routing {
         outbound
     }
 
+    /// Sends a write to `context` on to the node at `endpoint`, which leads it in the term
+    /// with `epoch`, under the identifier `id`, which it gets here if it has none.
+    ///
+    /// The node may be silent, and its connection is found broken only seconds after that.
+    /// So the write is given up as soon as another term has a leader: nobody waits for a node
+    /// that was replaced. While there is no leader it goes on, because a leader that gave up
+    /// its term still answers.
+    async fn send_on<T, R, RF>(
+        &self,
+        context: &str,
+        inbound: &MetadataMap,
+        id: &mut Option<String>,
+        endpoint: &str,
+        epoch: i64,
+        remote: &R,
+    ) -> Sent<T>
+    where
+        R: Fn(Channel, MetadataMap) -> RF,
+        RF: Future<Output = Result<T, Status>>,
+    {
+        let succeeded = self.leaders.succeeded(context, epoch);
+        tokio::pin!(succeeded);
+        let connected = tokio::select! {
+            biased;
+            connected = self.nodes.connection(endpoint) => connected,
+            () = &mut succeeded => return Sent::Untaken,
+        };
+        let connection = match connected {
+            Ok(connection) => connection,
+            Err(error) => {
+                tracing::debug!(
+                    name: "route.leader.unreachable",
+                    context,
+                    endpoint,
+                    error = %error,
+                    "cannot connect to the leader of {{context}}",
+                );
+                return Sent::Untaken;
+            }
+        };
+        let id = id.get_or_insert_with(|| Uuid::new_v4().to_string());
+        let call = remote(connection.channel.clone(), self.outbound(inbound, id));
+        let answer = tokio::select! {
+            biased;
+            answer = connection.answered(call) => answer,
+            () = &mut succeeded => {
+                return Sent::Broken(Status::unavailable("another node leads the context before the call was answered"));
+            }
+        };
+        match answer {
+            Err(refusal) if refusal.metadata().contains_key(NOT_LEADER_KEY) => Sent::Untaken,
+            // The connection had ended since it was last used: the node got nothing of this call.
+            Err(unreachable) if never_sent(&unreachable) => {
+                self.nodes.disconnect(endpoint);
+                Sent::Untaken
+            }
+            // Neither an answer of the leader, which would carry an error code, nor a refusal.
+            Err(broken) if !broken.metadata().contains_key(ERROR_CODE_METADATA_KEY) && in_transit(&broken) => {
+                self.nodes.disconnect(endpoint);
+                Sent::Broken(broken)
+            }
+            answer => Sent::Answered(answer),
+        }
+    }
+
     /// Writes to `context` where its leader is, and says where the outcome was decided.
     ///
     /// `local` makes the write on this node in the term with the epoch it is given, under
@@ -349,7 +428,8 @@ impl Routing {
     /// The outcome is that of the write if it was made or refused; the status for an
     /// unknown context; or, if no leader accepted the write within the time writes wait for
     /// one, the status for a context without a leader, or the failure of the last attempt
-    /// to reach one.
+    /// to reach one. A write that broke on its way is made once more even if that time is up,
+    /// so it takes at most that time and two calls.
     pub(crate) async fn write<T, L, LF, R, RF>(
         &self,
         context: &str,
@@ -373,6 +453,9 @@ impl Routing {
             Err(refusal) => return (Err(refusal), Written::Here),
         };
         let mut unanswered: Option<Status> = None;
+        // Whether the write is made again although its time to wait is up.
+        let mut once_more = false;
+        let mut pause = RETRY_DELAY;
         let deadline = Instant::now() + self.leaders.settings().leader_wait;
         let mut located = match self.leaders.locate(context).await {
             Ok(located) => located,
@@ -390,51 +473,34 @@ impl Routing {
                     }
                     outcome => return (outcome.map_err(status), Written::Here),
                 },
-                Located::There { endpoint, .. } if !forwarded => match self.nodes.connection(endpoint).await {
-                    Ok(connection) => {
-                        let id = id.get_or_insert_with(|| Uuid::new_v4().to_string()).clone();
-                        let call = remote(connection.channel.clone(), self.outbound(inbound, &id));
-                        match connection.answered(call).await {
-                            Ok(reply) => {
-                                crate::metrics::forwarded(node, context);
-                                return (Ok(reply), Written::There);
-                            }
-                            Err(refusal) if refusal.metadata().contains_key(NOT_LEADER_KEY) => {}
-                            // The connection had broken since it was last used and could not
-                            // be made again: the leader is gone, and got nothing of this call.
-                            Err(unreachable) if never_sent(&unreachable) => self.nodes.disconnect(endpoint),
-                            // Neither an answer of the leader, which would carry an error
-                            // code, nor a refusal: the call failed on its way. The write may
-                            // have been made, and is made again under the same identifier.
-                            Err(broken)
-                                if !broken.metadata().contains_key(ERROR_CODE_METADATA_KEY) && in_transit(&broken) =>
-                            {
-                                crate::metrics::resent(node, context);
-                                self.nodes.disconnect(endpoint);
-                                unanswered = Some(relayed(&broken));
-                            }
-                            Err(answer) => return (Err(relayed(&answer)), Written::There),
+                Located::There { endpoint, epoch, .. } if !forwarded => {
+                    let began = Instant::now();
+                    match self.send_on(context, inbound, &mut id, endpoint, *epoch, &remote).await {
+                        Sent::Answered(Ok(reply)) => {
+                            crate::metrics::forwarded(node, context);
+                            return (Ok(reply), Written::There);
+                        }
+                        Sent::Answered(Err(answer)) => return (Err(relayed(&answer)), Written::There),
+                        Sent::Untaken => {}
+                        Sent::Broken(failure) => {
+                            crate::metrics::resent(node, context);
+                            // The time a write waits is for a leader, not for an answer. A
+                            // leader that had its time to answer does not get it again.
+                            once_more = began < deadline && !caused_by::<tonic::TimeoutExpired>(&failure);
+                            unanswered = Some(relayed(&failure));
                         }
                     }
-                    Err(error) => {
-                        tracing::debug!(
-                            name: "route.leader.unreachable",
-                            context,
-                            endpoint,
-                            error = %error,
-                            "cannot connect to the leader of {{context}}",
-                        );
-                    }
-                },
+                }
                 Located::There { .. } | Located::Vacant { .. } => {}
             }
             if forwarded {
                 return (Err(not_leader(node, context)), Written::Here);
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline && !std::mem::take(&mut once_more) {
                 return (Err(unanswered.unwrap_or_else(|| no_leader(context))), Written::Here);
             }
-            self.leaders.changed_within(context, &located, RETRY_DELAY).await;
+            self.leaders.changed_within(context, &located, pause).await;
+            pause = (pause * 2).min(LONGEST_RETRY_DELAY);
             located = match self.leaders.refresh(context).await {
                 Ok(located) => located,
                 Err(error) => return (Err(status(error)), Written::Here),
