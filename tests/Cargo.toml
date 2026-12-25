@@ -40,6 +40,8 @@ sha2 = { workspace = true }
 lamport-persistence = { path = "../crates/lamport-persistence" }
 prost = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 # ---- The scenarios of the client connector's integration tests, one to one ----------------
 

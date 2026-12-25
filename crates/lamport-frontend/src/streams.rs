@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
 
+use crate::access::{CHANGE, Caller};
 use crate::aggregate::Numbering;
 use crate::events::load;
 use crate::expression::{DELIVERED_EVENT, Delivered, Expression};
@@ -81,13 +82,8 @@ fn stream_status(context: &str, stream_id: &str, error: Error) -> Status {
     }
 }
 
-/// Creates the stream described by `properties` unless it exists. Returns whether it was created.
-async fn create(
-    store: &EventStore,
-    context: &str,
-    stream_id: &str,
-    properties: InitializationProperties,
-) -> Result<bool, Status> {
+/// Returns the stream `properties` describe, and the position it is to start at.
+fn described(stream_id: &str, properties: InitializationProperties) -> Result<(StreamDefinition, i64), Status> {
     let policy = properties.sequencing_policy.unwrap_or_default();
     if !POLICIES.contains(&policy.policy_name.as_str()) {
         return Err(cancelled(format!(
@@ -105,18 +101,56 @@ async fn create(
         policy_parameters: policy.parameter,
         filter: properties.filter,
     };
+    Ok((definition, properties.initial_position))
+}
+
+/// Creates the stream unless it exists. Returns whether it was created.
+async fn create(
+    store: &EventStore,
+    context: &str,
+    definition: &StreamDefinition,
+    initial_position: i64,
+) -> Result<bool, Status> {
     // The stored position is the last confirmed token, so a stream that starts at token
     // `n` is stored as having confirmed `n - 1`.
-    let position = if properties.initial_position == HEAD_POSITION {
+    let position = if initial_position == HEAD_POSITION {
         store.store().next_position(context).await.map_err(status)? - 1
     } else {
-        properties.initial_position.max(0) - 1
+        initial_position.max(0) - 1
     };
     store
         .store()
-        .create_stream(context, &definition, position)
+        .create_stream(context, definition, position)
         .await
-        .map_err(|error| stream_status(context, stream_id, error))
+        .map_err(|error| stream_status(context, &definition.stream_id, error))
+}
+
+/// Has the stream that a connection opens exist, as `properties` describe it. A stream that
+/// has to be created needs of the caller what creating one needs.
+async fn ensure(
+    store: &EventStore,
+    caller: &Caller,
+    context: &str,
+    stream_id: &str,
+    properties: InitializationProperties,
+) -> Result<(), Status> {
+    let (definition, initial_position) = described(stream_id, properties)?;
+    let Some(existing) = store.store().stream(context, stream_id).await.map_err(status)? else {
+        caller.authorize(context, CHANGE)?;
+        create(store, context, &definition, initial_position).await?;
+        return Ok(());
+    };
+    // Decided here and not by creating it once more: it may be deleted in the meantime, and
+    // a caller that only reads would create it.
+    if (&existing.policy, &existing.policy_parameters) != (&definition.policy, &definition.policy_parameters) {
+        let expected_policy = existing.policy;
+        return Err(stream_status(
+            context,
+            stream_id,
+            Error::StreamConflict { expected_policy },
+        ));
+    }
+    Ok(())
 }
 
 /// FNV-1a, a stable hash: the segment of a key must not change between nodes or releases.
@@ -420,6 +454,7 @@ impl Connection {
 async fn run_connection(
     store: Arc<EventStore>,
     node: String,
+    caller: Caller,
     context: String,
     mut inbound: Streaming<StreamRequest>,
     replies: mpsc::Sender<Result<StreamSignal, Status>>,
@@ -433,7 +468,7 @@ async fn run_connection(
         ));
     };
     if let Some(properties) = open.initialization_properties {
-        create(&store, &context, &open.stream_id, properties).await?;
+        ensure(&store, &caller, &context, &open.stream_id, properties).await?;
     }
     let definition = store
         .store()
@@ -495,7 +530,8 @@ impl PersistentStreamService for Streams {
         let context = context_of(&request);
         let request = request.into_inner();
         let properties = request.initialization_properties.unwrap_or_default();
-        let created = create(&self.store, &context, &request.stream_id, properties).await?;
+        let (definition, initial_position) = described(&request.stream_id, properties)?;
+        let created = create(&self.store, &context, &definition, initial_position).await?;
         let result = if created {
             CreateResult::Created
         } else {
@@ -509,12 +545,15 @@ impl PersistentStreamService for Streams {
         &self,
         request: Request<Streaming<StreamRequest>>,
     ) -> Result<Response<Self::OpenStreamStream>, Status> {
+        let caller = Caller::of(&request)?;
         let context = context_of(&request);
         let (replies, stream) = reply_channel();
         let store = Arc::clone(&self.store);
         let node = self.node.clone();
         tokio::spawn(async move {
-            if let Err(error) = run_connection(store, node, context, request.into_inner(), replies.clone()).await {
+            if let Err(error) =
+                run_connection(store, node, caller, context, request.into_inner(), replies.clone()).await
+            {
                 let _ignored = replies.send(Err(error)).await;
             }
         });

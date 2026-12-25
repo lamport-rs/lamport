@@ -11,6 +11,7 @@ use crate::proto::grpc::admin::{
 };
 use tonic::{Request, Response, Status};
 
+use crate::access::{Caller, STEER};
 use crate::control::Control;
 use crate::control::Operation;
 use crate::processors::{Processor, ProcessorId};
@@ -33,8 +34,10 @@ impl Admin {
         request: Request<EventProcessorIdentifier>,
         operation: Operation,
     ) -> Result<Response<AdminActionResult>, Status> {
+        let caller = Caller::of(&request)?;
         let channel_context = context_of(&request);
         let id = processor_id(request.into_inner(), channel_context);
+        caller.authorize(&id.context, STEER)?;
         let result = self.control.operate(&id, &operation).await?;
         Ok(Response::new(AdminActionResult { result: result.into() }))
     }
@@ -111,9 +114,11 @@ impl EventProcessorAdminService for Admin {
         &self,
         request: Request<MoveSegment>,
     ) -> Result<Response<AdminActionResult>, Status> {
+        let caller = Caller::of(&request)?;
         let channel_context = context_of(&request);
         let request = request.into_inner();
         let id = processor_id(request.event_processor.unwrap_or_default(), channel_context);
+        caller.authorize(&id.context, STEER)?;
         let operation = Operation::Move {
             segment: request.segment,
             target: request.target_client_id,
@@ -122,12 +127,14 @@ impl EventProcessorAdminService for Admin {
         Ok(Response::new(AdminActionResult { result: result.into() }))
     }
 
-    /// Lists the event processors of every context.
+    /// Lists the event processors of every context the caller may read.
     async fn get_all_event_processors(
         &self,
-        _request: Request<()>,
+        request: Request<()>,
     ) -> Result<Response<Self::GetAllEventProcessorsStream>, Status> {
-        let processors = self.control.processors(None).await?;
+        let caller = Caller::of(&request)?;
+        let mut processors = self.control.processors(None).await?;
+        processors.retain(|processor| caller.may_read(&processor.id.context));
         let strategies = self.control.strategies(None).await?;
         let strategy_of = |processor: &Processor| {
             strategies
@@ -143,16 +150,18 @@ impl EventProcessorAdminService for Admin {
         )))
     }
 
-    /// Lists the event processors of one application, as far as its instances run them.
+    /// Lists the event processors of one application, as far as its instances run them, in
+    /// the contexts the caller may read.
     ///
     /// This listing leaves out the load balancing strategies.
     async fn get_event_processors_by_component(
         &self,
         request: Request<Component>,
     ) -> Result<Response<Self::GetEventProcessorsByComponentStream>, Status> {
+        let caller = Caller::of(&request)?;
         let component = request.into_inner().component;
         let mut instances = self.control.instances(None).await?;
-        instances.retain(|instance| instance.component == component);
+        instances.retain(|instance| instance.component == component && caller.may_read(&instance.context));
         Ok(Response::new(reply_all(
             crate::processors::group(instances)
                 .iter()

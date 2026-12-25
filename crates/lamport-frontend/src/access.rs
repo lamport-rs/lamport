@@ -11,6 +11,12 @@
 //!   an access (read-only, write, or admin) in a scope (the cluster, or the context it
 //!   applies to), which [`grpc_need`] and [`http_need`] say, and the caller's roles decide.
 //!
+//! Some messages name a context themselves, which may be another than the call's: the ad-hoc
+//! query and the operations on event processors. The call is let in by the caller's role in
+//! the call's context, and its service then asks for the role in the context named, with
+//! [`Caller::authorize`]. It does the same before it creates a persistent stream for a call
+//! that opens one.
+//!
 //! A token is read from the client protocol's token header, where Axon Server's clients
 //! put it, or from a bearer `Authorization` header. The node's health and metrics, which
 //! the server serves, and the UI's static files stay open in every mode.
@@ -19,7 +25,9 @@
 //! processors, leadership) are written to the audit log ([`lamport_security::audit`]) with
 //! who made them, whether they were allowed, and, over HTTP, how they ended.
 
-use crate::proto::compat::{ACCESS_TOKEN_METADATA_KEY, CONTEXT_METADATA_KEY, INVALID_TOKEN_CODE, MISSING_TOKEN_CODE};
+use crate::proto::compat::{
+    ACCESS_TOKEN_METADATA_KEY, CONTEXT_METADATA_KEY, INVALID_TOKEN_CODE, MISSING_TOKEN_CODE, OTHER_ERROR_CODE,
+};
 use crate::proto::grpc::admin::event_processor_admin_service_server::SERVICE_NAME as PROCESSOR_ADMIN;
 use crate::proto::grpc::command::command_service_server::SERVICE_NAME as COMMANDS;
 use crate::proto::grpc::control::platform_service_server::SERVICE_NAME as PLATFORM;
@@ -31,7 +39,7 @@ use crate::proto::grpc::query::query_service_server::SERVICE_NAME as QUERIES;
 use crate::proto::grpc::streams::persistent_stream_service_server::SERVICE_NAME as PERSISTENT_STREAMS;
 use axum::extract::{Request, State};
 use axum::http::header::AUTHORIZATION;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use lamport_gateway::proto::command_handlers_server::SERVICE_NAME as COMMAND_HANDLERS;
@@ -47,12 +55,64 @@ use crate::{DEFAULT_CONTEXT, coded};
 /// Who made a call, as access control found it. Every call that access control let through
 /// carries one in its extensions.
 #[derive(Debug, Clone)]
-pub(crate) struct Caller(Claims);
+pub(crate) struct Caller {
+    claims: Claims,
+    /// Whether the caller's token allows every call, whatever its roles: a shared token does.
+    unrestricted: bool,
+    /// The call: the gRPC method, or the HTTP method and path.
+    call: String,
+}
 
 impl Caller {
+    /// Returns who made `request`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the call did not come through access control, which none does.
+    pub(crate) fn of<T>(request: &tonic::Request<T>) -> Result<Self, Status> {
+        request
+            .extensions()
+            .get::<Self>()
+            .cloned()
+            .ok_or_else(|| Status::internal("the call has no caller"))
+    }
+
+    fn allows(&self, scope: Scope<'_>, level: Level) -> bool {
+        self.unrestricted || self.claims.allow(scope, level)
+    }
+
     /// Whether the caller may read `context`.
     pub(crate) fn may_read(&self, context: &str) -> bool {
-        self.0.allow(Scope::Context(context), Level::ReadOnly)
+        self.allows(Scope::Context(context), Level::ReadOnly)
+    }
+
+    /// Lets the call do what needs `need` in `context`, a context its message named, and
+    /// writes that to the audit log if `need` is audited.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the call if the caller's roles do not allow it.
+    pub(crate) fn authorize(&self, context: &str, need: Need) -> Result<(), Status> {
+        let scope = Scope::Context(context);
+        if self.allows(scope, need.level) {
+            audit(need, &self.call, scope, Some(&self.claims), "allowed");
+            return Ok(());
+        }
+        audit(need, &self.call, scope, Some(&self.claims), "denied");
+        self.denied(context, need);
+        Err(refusal(&self.call))
+    }
+
+    /// Logs that the caller's roles do not allow the call.
+    fn denied(&self, context: &str, need: Need) {
+        tracing::info!(
+            name: "access.denied",
+            subject = self.claims.subject,
+            method = self.call,
+            context,
+            access = need.level.name(),
+            "{{subject}} may not call {{method}}",
+        );
     }
 }
 
@@ -97,6 +157,10 @@ enum Target {
     Cluster,
     /// The context the call names.
     Context,
+    /// The context the call's message names, or the call if that names none. The call itself
+    /// is held to its own context; the service holds it to the message's, and has it written
+    /// to the audit log ([`Caller::authorize`]).
+    Message,
 }
 
 /// What a call needs.
@@ -112,17 +176,20 @@ const fn need(target: Target, level: Level, audited: bool) -> Need {
     Need { target, level, audited }
 }
 
-const READ: Need = need(Target::Context, Level::ReadOnly, false);
+pub(crate) const READ: Need = need(Target::Context, Level::ReadOnly, false);
 const WRITE: Need = need(Target::Context, Level::Write, false);
-const CHANGE: Need = need(Target::Context, Level::Write, true);
+pub(crate) const CHANGE: Need = need(Target::Context, Level::Write, true);
 const ADMINISTER: Need = need(Target::Context, Level::Admin, true);
+/// Steering the event processor a message names.
+pub(crate) const STEER: Need = need(Target::Message, Level::Admin, true);
 const CLUSTER_READ: Need = need(Target::Cluster, Level::ReadOnly, false);
 const CLUSTER_ADMIN: Need = need(Target::Cluster, Level::Admin, true);
 
 /// Returns what a call of `method` of the gRPC service `service` needs.
 ///
 /// The platform channel and a persistent stream's connection are what every client opens,
-/// readers too, so they need reading. Changing a persistent stream is writing, as on
+/// readers too, so they need reading; a connection that has to create its stream first needs
+/// what creating one needs, which the service asks for. Changing a persistent stream is writing, as on
 /// Temporal changing a schedule is; administering event processors is administering the
 /// context. A method this does not know needs the administration of the cluster.
 pub(crate) fn grpc_need(service: &str, method: &str) -> Need {
@@ -160,7 +227,16 @@ pub(crate) fn grpc_need(service: &str, method: &str) -> Need {
         // Another node sends on a client's command, with the client's token.
         | (COMMAND_HANDLERS, "HandleCommand") => WRITE,
         (PERSISTENT_STREAMS, "CreateStream" | "DeleteStream" | "UpdateStream" | "ResetStream") => CHANGE,
-        (PROCESSOR_ADMIN, _) => ADMINISTER,
+        // The balancing calls are about the call's context, whatever their message names.
+        (PROCESSOR_ADMIN, "LoadBalanceProcessor" | "SetAutoLoadBalanceStrategy") => ADMINISTER,
+        (
+            PROCESSOR_ADMIN,
+            "PauseEventProcessor"
+            | "StartEventProcessor"
+            | "SplitEventProcessor"
+            | "MergeEventProcessor"
+            | "MoveEventProcessorSegment",
+        ) => STEER,
         _ => CLUSTER_ADMIN,
     }
 }
@@ -237,15 +313,18 @@ pub(crate) async fn check_grpc(State(access): State<Access>, mut request: Reques
     let method = request.uri().path().trim_start_matches('/').to_owned();
     let (service, name) = method.split_once('/').unwrap_or((method.as_str(), ""));
     let need = grpc_need(service, name);
-    let context = request
-        .headers()
-        .get(CONTEXT_METADATA_KEY)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or(DEFAULT_CONTEXT)
-        .to_owned();
+    let context = match request.headers().get(CONTEXT_METADATA_KEY).map(HeaderValue::to_str) {
+        None => DEFAULT_CONTEXT.to_owned(),
+        Some(Ok(context)) => context.to_owned(),
+        // Not taken for the default context: the call would read or write another than it named.
+        Some(Err(_)) => {
+            let refusal = Status::invalid_argument("the name of the call's context is not ASCII text");
+            return coded(refusal, OTHER_ERROR_CODE).into_http();
+        }
+    };
     let scope = match need.target {
         Target::Cluster => Scope::Cluster,
-        Target::Context => Scope::Context(&context),
+        Target::Context | Target::Message => Scope::Context(&context),
     };
     let claims = match presented(&access, &request) {
         Identified::Valid(claims) => claims,
@@ -259,35 +338,33 @@ pub(crate) async fn check_grpc(State(access): State<Access>, mut request: Reques
         }
         Identified::Invalid => {
             audit(need, &method, scope, None, "denied");
-            return invalid(&method);
+            return refusal(&method).into_http();
         }
     };
-    // With shared tokens either token allows every client call.
-    let allowed = access.uses_shared_tokens() || claims.allow(scope, need.level);
-    if !allowed {
-        audit(need, &method, scope, Some(&claims), "denied");
-        tracing::info!(
-            name: "access.denied",
-            subject = claims.subject,
-            method,
-            context,
-            access = need.level.name(),
-            "{{subject}} may not call {{method}}",
-        );
-        return invalid(&method);
+    let caller = Caller {
+        claims,
+        // With shared tokens either token allows every client call.
+        unrestricted: access.uses_shared_tokens(),
+        call: method,
+    };
+    if !caller.allows(scope, need.level) {
+        audit(need, &caller.call, scope, Some(&caller.claims), "denied");
+        caller.denied(&context, need);
+        return refusal(&caller.call).into_http();
     }
-    audit(need, &method, scope, Some(&claims), "allowed");
-    request.extensions_mut().insert(Caller(claims));
+    if need.target != Target::Message {
+        audit(need, &caller.call, scope, Some(&caller.claims), "allowed");
+    }
+    request.extensions_mut().insert(caller);
     next.run(request).await
 }
 
 /// The refusal of a gRPC call whose token does not allow it.
-fn invalid(method: &str) -> Response {
+fn refusal(method: &str) -> Status {
     coded(
         Status::permission_denied(format!("the access token is not accepted for {method}")),
         INVALID_TOKEN_CODE,
     )
-    .into_http()
 }
 
 /// Writes a call to the audit log if it is one that is audited.
@@ -335,7 +412,12 @@ pub(crate) async fn check_http(State(access): State<Access>, mut request: Reques
         return (StatusCode::FORBIDDEN, "Invalid token").into_response();
     }
     let entry_claims = audited.audited.then(|| claims.clone());
-    request.extensions_mut().insert(Caller(claims));
+    request.extensions_mut().insert(Caller {
+        claims,
+        // With shared tokens only the admin token, an administrator of everything, gets here.
+        unrestricted: false,
+        call: action.clone(),
+    });
     let response = next.run(request).await;
     if let Some(claims) = entry_claims {
         audit(audited, &action, scope, Some(&claims), response.status().as_str());
@@ -376,8 +458,10 @@ mod tests {
         let pause = grpc_need(PROCESSOR_ADMIN, "PauseEventProcessor");
         assert_eq!(
             (pause.target, pause.level, pause.audited),
-            (Target::Context, Level::Admin, true)
+            (Target::Message, Level::Admin, true)
         );
+        assert_eq!(grpc_need(PROCESSOR_ADMIN, "LoadBalanceProcessor"), super::ADMINISTER);
+        assert_eq!(grpc_need(PROCESSOR_ADMIN, "SomethingNew"), CLUSTER_ADMIN);
         assert_eq!(grpc_need(EVENT_STORE, "SomethingNew"), CLUSTER_ADMIN);
         assert_eq!(grpc_need("io.example.Unknown", "Call"), CLUSTER_ADMIN);
     }

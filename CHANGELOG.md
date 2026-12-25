@@ -13,6 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Web UI
 - Development server without PostgreSQL (`start-dev`)
 - Access tokens, OIDC, and TLS, to PostgreSQL included
+- Roles checked in the context a request names, also where its message names another than the call.
+  Opening a persistent stream that does not exist needs the `write` role, as creating one does
+- Names of contexts and replication groups: 1 to 255 ASCII letters, digits, `-`, `_`, `.` and `@`, and
+  not `lamport-system`. A call whose context name is not ASCII is refused
 - Prometheus metrics and OpenTelemetry export
 - Health checks for containers
 - Command bus: subscription, routing by key and load factor, permits, priorities

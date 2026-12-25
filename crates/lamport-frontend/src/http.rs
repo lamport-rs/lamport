@@ -17,6 +17,7 @@ use crate::gateway::Gateway;
 use crate::metrics::{SegmentProgress, Snapshot};
 use crate::queries::Queries;
 use lamport_persistence::Error;
+use lamport_security::SYSTEM_SCOPE;
 use serde_json::{Value, json};
 
 /// Context that holds administrative state. It is created with the first regular context.
@@ -24,6 +25,24 @@ const ADMIN_CONTEXT: &str = "_admin";
 
 /// Context created when the server is initialized.
 const INITIAL_CONTEXT: &str = "default";
+
+/// Most bytes in the name of a context or a replication group.
+const LONGEST_NAME: usize = 255;
+
+/// What a refused name is answered with.
+pub(crate) const NAME_RULE: &str = "the name of a context or a replication group consists of 1 to 255 letters, \
+     digits, '-', '_', '.' and '@', and is not lamport-system";
+
+/// Whether a context or a replication group may be created under `name`.
+///
+/// [`SYSTEM_SCOPE`] is not a name: a permission that names it gives a role in every context.
+pub(crate) fn is_name(name: &str) -> bool {
+    (1..=LONGEST_NAME).contains(&name.len())
+        && name != SYSTEM_SCOPE
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_.@".contains(character))
+}
 
 /// Builds the HTTP endpoints: context management, and the JSON API under `/api/v1` that the
 /// web UI calls. Every one is subject to `access`.
@@ -168,6 +187,10 @@ async fn create(State(store): State<Arc<EventStore>>, Json(request): Json<Value>
         .and_then(Value::as_str)
         .filter(|group| !group.is_empty())
         .unwrap_or(name);
+    if !is_name(name) || !is_name(group) {
+        let body = json!({ "message": NAME_RULE, "success": false });
+        return Ok((StatusCode::BAD_REQUEST, Json(body)).into_response());
+    }
     // Whatever kind of context the request asks for, the context is a DCB context.
     store.store().create_context_in(name, group).await?;
     Ok(accepted("Accepted add context request").into_response())

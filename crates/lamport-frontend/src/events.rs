@@ -22,6 +22,7 @@ use lamport_persistence::{Stored, Tag};
 use tokio::sync::mpsc;
 use tonic::{Extensions, Request, Response, Status, Streaming};
 
+use crate::access::{Caller, READ};
 use crate::aggregate::{self, Numbering};
 use crate::expression::{self, Query, Record};
 use crate::metrics::{Delivery, Open, Operation, delivered};
@@ -744,17 +745,25 @@ impl EventStore for Events {
         Err(coded(Status::cancelled(NOT_SUPPORTED_IN_DCB), OTHER_ERROR_CODE))
     }
 
-    /// Runs an ad-hoc query. A query that cannot be parsed is refused before any reply.
+    /// Runs an ad-hoc query, in the context it names or else the call's. A query that cannot
+    /// be parsed is refused before any reply.
     async fn query_events(
         &self,
         request: Request<Streaming<QueryEventsRequest>>,
     ) -> Result<Response<Self::QueryEventsStream>, Status> {
+        let caller = Caller::of(&request)?;
         let context = context_of(&request);
         let mut inbound = request.into_inner();
         let (replies, stream) = reply_channel();
         let Ok(Some(first)) = inbound.message().await else {
             return Ok(Response::new(stream));
         };
+        let context = if first.context_name.is_empty() {
+            context
+        } else {
+            first.context_name.clone()
+        };
+        caller.authorize(&context, READ)?;
         let schema = if first.query_snapshots {
             expression::SNAPSHOTS
         } else {
@@ -766,11 +775,6 @@ impl EventStore for Events {
                 OTHER_ERROR_CODE,
             )
         })?;
-        let context = if first.context_name.is_empty() {
-            context
-        } else {
-            first.context_name.clone()
-        };
         let rows = Rows {
             columns: query.columns(),
             query,

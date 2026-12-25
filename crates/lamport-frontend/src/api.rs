@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use crate::access::Caller;
 use crate::aggregate;
 use crate::events::load;
+use crate::http::{NAME_RULE, is_name};
 use crate::{READ_BATCH, decode};
 
 /// Rows a page of the event browser holds unless the caller asks for fewer.
@@ -164,16 +165,8 @@ async fn create_context(State(store): Store, Json(request): Json<Value>) -> Resu
         .map(str::trim)
         .filter(|group| !group.is_empty())
         .unwrap_or(name);
-    let valid = |name: &str| {
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
-    };
-    if !valid(name) || !valid(group) {
-        return Err(bad_request(
-            "the name of a context or a replication group consists of letters, digits, '-', '_' and '.'",
-        ));
+    if !is_name(name) || !is_name(group) {
+        return Err(bad_request(NAME_RULE));
     }
     if !store.store().create_context_in(name, group).await? {
         return Err(Failure(StatusCode::CONFLICT, format!("context {name} already exists")));

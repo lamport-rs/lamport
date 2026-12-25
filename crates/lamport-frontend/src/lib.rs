@@ -204,6 +204,8 @@ fn reply_all<T: Send + 'static>(items: Vec<T>) -> ReplyStream<T> {
 }
 
 /// Returns the context a request applies to.
+///
+/// A name that is not text never gets here: access control refuses the call.
 fn context_of<T>(request: &Request<T>) -> String {
     request
         .metadata()

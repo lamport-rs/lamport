@@ -103,6 +103,44 @@ async fn contexts_are_managed_over_http() {
 }
 
 #[tokio::test]
+async fn a_context_gets_no_name_that_means_something_else() {
+    let fixture = Fixture::start().await;
+    let client = reqwest::Client::new();
+    let create = async |path: &str, request: serde_json::Value| {
+        let url = format!("{}{path}", fixture.http(0));
+        client.post(url).json(&request).send().await.unwrap().status().as_u16()
+    };
+    let (long, longest) = ("n".repeat(256), "n".repeat(255));
+    // `lamport-system` is what a permission names to give a role in every context.
+    for refused in [
+        "lamport-system",
+        "",
+        "with space",
+        "with/slash",
+        "with:colon",
+        "\u{e9}t\u{e9}",
+        &long,
+    ] {
+        for (path, key) in [("/v1/context", "context"), ("/api/v1/contexts", "name")] {
+            let named = create(path, serde_json::json!({ key: refused })).await;
+            assert_eq!(named, 400, "{path} takes no context {refused:?}");
+            if !refused.is_empty() {
+                let grouped = serde_json::json!({ key: "orders", "replicationGroup": refused });
+                assert_eq!(create(path, grouped).await, 400, "{path} takes no group {refused:?}");
+            }
+        }
+    }
+    for name in ["with-dash_and.dot@home", "1st", &longest] {
+        assert_eq!(
+            create("/v1/context", serde_json::json!({ "context": name })).await,
+            202,
+            "{name}"
+        );
+    }
+    assert_eq!(contexts(&fixture).await.len(), 3, "nothing else was created");
+}
+
+#[tokio::test]
 async fn deleting_a_context_discards_its_events_and_ends_its_streams() {
     let fixture = Fixture::start().await;
     let mut store = EventStoreClient::new(fixture.context("orders").await);

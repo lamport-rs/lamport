@@ -143,8 +143,8 @@ The connector's `QueryChannelIntegrationTest`, `QueryChannelLegacyApiIntegration
 The other files cover what Lamport does beyond those scenarios: the aggregate API in depth
 (`aggregate_api.rs`), the tagged store (`tagged_store.rs`), persistent streams, clustering,
 the leadership of contexts (`leaders.rs`),
-access control by shared tokens and by the roles in tokens of an identity provider
-(`access.rs`, with `support/identity.rs`, which signs tokens and publishes its key), TLS and
+access control by shared tokens and by the roles in tokens of an identity provider, the audit log
+included (`access.rs`, with `support/identity.rs`, which signs tokens and publishes its key), TLS and
 mutual TLS on the listeners and between nodes (`tls.rs`, with the certificates of
 `support/pki.rs`), metrics, the HTTP endpoints, the API behind the web UI and its sign-in with an identity provider
 (`ui.rs`, against a fake provider), and event processor
