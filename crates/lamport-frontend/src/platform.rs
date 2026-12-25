@@ -19,7 +19,7 @@ use crate::proto::grpc::control::platform_service_server::PlatformService;
 use crate::proto::grpc::control::{
     ClientIdentification, EventProcessorInfo, PlatformInboundInstruction, PlatformInfo, PlatformOutboundInstruction,
 };
-use lamport_eventstore::EventStore;
+use lamport_eventstore::{EventStore, Leaders};
 use lamport_persistence::{Outcome, PlatformClient, ProcessorReport};
 use prost::Message as _;
 use tokio::sync::broadcast::error::RecvError;
@@ -64,15 +64,23 @@ pub(crate) struct Platform {
     store: Arc<EventStore>,
     settings: ProcessorSettings,
     clients: Arc<Clients>,
+    leaders: Arc<Leaders>,
 }
 
 impl Platform {
-    pub(crate) fn new(node: Node, store: Arc<EventStore>, settings: ProcessorSettings, clients: Arc<Clients>) -> Self {
+    pub(crate) fn new(
+        node: Node,
+        store: Arc<EventStore>,
+        settings: ProcessorSettings,
+        clients: Arc<Clients>,
+        leaders: Arc<Leaders>,
+    ) -> Self {
         Self {
             node,
             store,
             settings,
             clients,
+            leaders,
         }
     }
 }
@@ -105,6 +113,7 @@ impl PlatformService for Platform {
         let (replies, stream) = reply_channel();
         let mut connection = Connection {
             store: Arc::clone(&self.store),
+            leaders: Arc::clone(&self.leaders),
             node: self.node.name.clone(),
             context: context_of(&request),
             id: Uuid::new_v4().to_string(),
@@ -145,6 +154,7 @@ struct Reported {
 /// One client's platform connection.
 struct Connection {
     store: Arc<EventStore>,
+    leaders: Arc<Leaders>,
     node: String,
     context: String,
     /// Identifier of this connection among the platform connections of every node.
@@ -239,8 +249,14 @@ impl Connection {
         let reshaped = match instruction.request {
             Some(Inbound::Register(identification)) => {
                 if self.client.is_none() {
+                    // The application is counted under its context for as long as it stays, so
+                    // a context created a moment ago is looked up if the node has not heard of
+                    // it. Without an answer the application is counted under no context.
+                    if let Err(error) = self.leaders.locate(&self.context).await {
+                        tracing::debug!(name: "platform.context.unknown", error = %error, "cannot look up the context of a client");
+                    }
                     self.application = Some(Application::connected(
-                        &self.node,
+                        &*self.leaders,
                         &self.context,
                         &identification.component_name,
                     ));

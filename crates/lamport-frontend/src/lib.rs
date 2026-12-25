@@ -135,6 +135,7 @@ pub fn grpc_routes(
         store(),
         control.settings(),
         Arc::clone(clients),
+        Arc::clone(leaders),
     )))
     .add_service(EventProcessorAdminServiceServer::new(admin::Admin::new(Arc::clone(
         control,

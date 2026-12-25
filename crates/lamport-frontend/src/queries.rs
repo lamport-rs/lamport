@@ -262,7 +262,7 @@ impl QueryService for Queries {
             query.message_identifier = Uuid::new_v4().to_string();
         }
         let (id, name) = (query.message_identifier.clone(), query.query.clone());
-        let measured = Operation::start(&QUERY, &self.node, &context);
+        let measured = Operation::start(&QUERY, Arc::<Leaders>::clone(&self.leaders), &context);
         let asked = self.bus.ask(
             &context,
             &Query {
@@ -278,7 +278,7 @@ impl QueryService for Queries {
             },
         );
         let Some(asked) = asked else {
-            measured.unhandled(self.leaders.knows(&context), NO_HANDLER_FOR_QUERY_CODE);
+            measured.unhandled(NO_HANDLER_FOR_QUERY_CODE);
             let nobody = failed(
                 &id,
                 NO_HANDLER_FOR_QUERY_CODE,

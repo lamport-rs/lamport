@@ -19,14 +19,16 @@
 //! result for Prometheus and exports it over OpenTelemetry.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use lamport_eventstore::Leaders;
 use lamport_gateway::Queue;
 use lamport_persistence::AcceptedCount;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 
-use crate::proto::compat::ERROR_CODE_START;
+use crate::access::serves;
+use crate::proto::compat::is_error_code;
 
 /// Label naming the node that reports a metric.
 pub const NODE_LABEL: &str = "node";
@@ -385,31 +387,70 @@ fn labels(node: &str, context: &str) -> [(&'static str, String); 2] {
     [(NODE_LABEL, node.to_owned()), (CONTEXT_LABEL, context.to_owned())]
 }
 
+/// The contexts there are, as a node knows them.
+///
+/// A counter is kept for as long as the node runs, so the name of a context is a label only if
+/// there is such a context: a client may name any.
+pub(crate) trait Contexts: Send + Sync {
+    /// Returns the name of the node.
+    fn node(&self) -> &str;
+
+    /// Returns whether `context` exists, as far as the node has heard.
+    fn exists(&self, context: &str) -> bool;
+}
+
+impl Contexts for Leaders {
+    fn node(&self) -> &str {
+        Leaders::node(self)
+    }
+
+    fn exists(&self, context: &str) -> bool {
+        self.knows(context)
+    }
+}
+
+/// Returns `context`, or no name if there is no such context.
+fn existing<'a>(contexts: &dyn Contexts, context: &'a str) -> &'a str {
+    if contexts.exists(context) { context } else { "" }
+}
+
 /// An operation in progress, measured as one of the matched families.
 ///
 /// The operation counts as active until this is dropped. Call [`Operation::done`] when it
 /// succeeds or [`Operation::failed`] when it fails; dropping it without either records
 /// nothing more, which is right for a call the client abandoned.
+///
+/// What is recorded once it ended is recorded under no context if there is none of the name
+/// its client gave. The gauge of those in progress carries that name meanwhile, and ages out.
 pub(crate) struct Operation {
     family: &'static Family,
+    contexts: Arc<dyn Contexts>,
     active: Open,
     started: Instant,
 }
 
 impl Operation {
     /// Starts measuring an operation of `family` on `context`.
-    pub(crate) fn start(family: &'static Family, node: &str, context: &str) -> Self {
+    pub(crate) fn start(family: &'static Family, contexts: Arc<dyn Contexts>, context: &str) -> Self {
         Self {
             family,
-            active: Open::new(family.active, node, context),
+            active: Open::new(family.active, contexts.node(), context),
+            contexts,
             started: Instant::now(),
         }
+    }
+
+    /// Returns the labels of what is recorded of the operation: asked when it ends, by when a
+    /// node that had not heard of its context has looked it up.
+    fn labels(&self) -> [(&'static str, String); 2] {
+        let (_, node, context) = &self.active.counted;
+        labels(node, existing(&*self.contexts, context))
     }
 
     /// Records that the operation succeeded, having done `units` units of the family's work.
     pub(crate) fn done(self, units: usize) {
         let seconds = self.started.elapsed().as_secs_f64();
-        let labels = self.active.labels();
+        let labels = self.labels();
         let units = u64::try_from(units).unwrap_or(u64::MAX);
         if let Some(duration) = self.family.duration {
             histogram!(duration, &labels).record(seconds);
@@ -422,26 +463,19 @@ impl Operation {
     /// Records that the command or the query named `name`, which has a handler, was answered
     /// with the error `code`, or without an error if that is empty.
     pub(crate) fn answered(self, name: &str, code: &str) {
-        self.settled(self.active.labels(), name, code);
+        self.settled(name, code);
     }
 
     /// Records that a command or a query whose name has no handler was answered with the
     /// error `code`, or without an error if that is empty.
     ///
-    /// Its name is the sender's own, and so is its context unless that `exists`: neither is
-    /// a label of what is recorded here ([`NAME_LABEL`]). The gauge of those in progress
-    /// did carry the context meanwhile, and ages out.
-    pub(crate) fn unhandled(self, exists: bool, code: &str) {
-        let [node, context] = self.active.labels();
-        let context = if exists {
-            context
-        } else {
-            (CONTEXT_LABEL, String::new())
-        };
-        self.settled([node, context], "", code);
+    /// Its name is the sender's own, and is no label of what is recorded here ([`NAME_LABEL`]).
+    pub(crate) fn unhandled(self, code: &str) {
+        self.settled("", code);
     }
 
-    fn settled(&self, [node, context]: [(&'static str, String); 2], name: &str, code: &str) {
+    fn settled(&self, name: &str, code: &str) {
+        let [node, context] = self.labels();
         let seconds = self.started.elapsed().as_secs_f64();
         let name = (NAME_LABEL, name.to_owned());
         if code.is_empty() {
@@ -461,7 +495,7 @@ impl Operation {
     /// Records that the operation failed with `status`.
     pub(crate) fn failed(self, status: &tonic::Status) {
         if let Some(errors) = self.family.errors {
-            let [node, context] = self.active.labels();
+            let [node, context] = self.labels();
             let status = (STATUS_LABEL, crate::observe::status_name(status.code()).to_owned());
             counter!(errors, &[node, context, status]).increment(1);
         }
@@ -491,9 +525,7 @@ impl Operation {
 /// Returns `code` if it is an error code of the protocol, and one name for all others: a
 /// handler may answer with any text, and each would be a series of its own.
 fn code_label(code: &str) -> &str {
-    let number = code.strip_prefix(ERROR_CODE_START).unwrap_or_default();
-    let known = (1..=5).contains(&number.len()) && number.bytes().all(|byte| byte.is_ascii_digit());
-    if known { code } else { "other" }
+    if is_error_code(code) { code } else { "other" }
 }
 
 /// Records that `node` answered the command named `name` from its record.
@@ -505,34 +537,29 @@ pub(crate) fn recalled(node: &str, context: &str, name: &str) {
 
 /// An application connected to a context. Dropping it records the disconnect.
 pub(crate) struct Application {
-    connection: Open,
-    component: String,
+    _connection: Open,
+    labels: [(&'static str, String); 3],
     connected: Instant,
 }
 
 impl Application {
     /// Records that the application `component` connected to `context`.
-    pub(crate) fn connected(node: &str, context: &str, component: &str) -> Self {
+    pub(crate) fn connected(contexts: &dyn Contexts, context: &str, component: &str) -> Self {
+        let [node, existing] = labels(contexts.node(), existing(contexts, context));
         let application = Self {
-            connection: Open::new(CLIENTS_CONNECTED, node, context),
-            component: component.to_owned(),
+            _connection: Open::new(CLIENTS_CONNECTED, contexts.node(), context),
+            labels: [node, (COMPONENT_LABEL, component.to_owned()), existing],
             connected: Instant::now(),
         };
-        counter!(CLIENT_CONNECTS, &application.labels()).increment(1);
+        counter!(CLIENT_CONNECTS, &application.labels).increment(1);
         application
-    }
-
-    fn labels(&self) -> [(&'static str, String); 3] {
-        let [node, context] = self.connection.labels();
-        [node, (COMPONENT_LABEL, self.component.clone()), context]
     }
 }
 
 impl Drop for Application {
     fn drop(&mut self) {
-        let labels = self.labels();
-        counter!(CLIENT_DISCONNECTS, &labels).increment(1);
-        histogram!(CLIENT_CONNECTION_DURATION, &labels).record(self.connected.elapsed().as_secs_f64());
+        counter!(CLIENT_DISCONNECTS, &self.labels).increment(1);
+        histogram!(CLIENT_CONNECTION_DURATION, &self.labels).record(self.connected.elapsed().as_secs_f64());
     }
 }
 
@@ -540,13 +567,44 @@ impl Drop for Application {
 type Counted = (&'static str, String, String);
 
 /// How many there are of everything counted by an [`Open`].
+#[derive(Debug)]
+struct Counts {
+    of: HashMap<Counted, u32>,
+    /// How many of them there may be before those of which nothing is open are forgotten.
+    sweep_at: usize,
+}
+
+impl Counts {
+    /// The fewest there have to be before any is forgotten: more than the contexts of a node.
+    const FEWEST: usize = 2_048;
+
+    /// Returns how many there are of `key`, to be changed.
+    ///
+    /// A client may name any context, and a node that is not scraped forgets none otherwise.
+    /// What is forgotten is what a sweep finds at zero; the next is due when twice as many as
+    /// were left have come, so sweeping costs each change little.
+    fn entry(&mut self, key: Counted) -> &mut u32 {
+        if self.of.len() >= self.sweep_at && !self.of.contains_key(&key) {
+            self.of.retain(|_, open| *open > 0);
+            self.sweep_at = Self::FEWEST.max(2 * self.of.len());
+        }
+        self.of.entry(key).or_default()
+    }
+}
+
+/// Returns the counts of the process.
 ///
 /// The recorder forgets a gauge that did not change for a while, and would start it again
 /// from zero when what it counts ends. So the gauges are only ever set to what is counted
 /// here, when it changes and at every rendering.
-fn counted() -> &'static Mutex<HashMap<Counted, u32>> {
-    static COUNTED: OnceLock<Mutex<HashMap<Counted, u32>>> = OnceLock::new();
-    COUNTED.get_or_init(Mutex::default)
+fn counted() -> &'static Mutex<Counts> {
+    static COUNTED: OnceLock<Mutex<Counts>> = OnceLock::new();
+    COUNTED.get_or_init(|| {
+        Mutex::new(Counts {
+            of: HashMap::new(),
+            sweep_at: Counts::FEWEST,
+        })
+    })
 }
 
 /// Something open or in progress on this node for as long as the value lives, counted by a
@@ -570,7 +628,7 @@ impl Open {
         let gauge = gauge!(self.counted.0, &self.labels());
         let key = self.counted.clone();
         let mut counted = counted().lock().unwrap_or_else(PoisonError::into_inner);
-        let count = counted.entry(key).or_default();
+        let count = counted.entry(key);
         *count = change(*count);
         // Set under the lock, so that the last change is what the gauge is left at.
         gauge.set(f64::from(*count));
@@ -633,8 +691,17 @@ pub(crate) fn delivered(node: &str, context: &str, kind: Delivery, events: u64) 
 }
 
 /// Records one answered gRPC call.
+///
+/// Only a method the node serves is a label. Calls to any other path share one series, under an
+/// empty service and method: a caller may make up any number of paths, before it is known who
+/// it is.
 pub(crate) fn rpc(node: &str, service: &str, method: &str, status: &str, elapsed: Duration) {
     ready();
+    let (service, method) = if serves(service, method) {
+        (service, method)
+    } else {
+        ("", "")
+    };
     let labels = [
         (NODE_LABEL, node.to_owned()),
         ("service", service.to_owned()),
@@ -761,10 +828,20 @@ fn set_requests(node: &str, snapshot: &Snapshot) {
 fn refresh_open<'a>(node: &str, existing: impl Iterator<Item = &'a str>) {
     let existing: HashSet<&str> = existing.collect();
     let mut counted = counted().lock().unwrap_or_else(PoisonError::into_inner);
-    counted.retain(|(_, of, context), open| *open > 0 || of != node || existing.contains(context.as_str()));
-    for ((gauge, of, context), open) in counted.iter() {
+    counted
+        .of
+        .retain(|(_, of, context), open| *open > 0 || of != node || existing.contains(context.as_str()));
+    for ((gauge, of, context), open) in &counted.of {
         gauge!(*gauge, &labels(of, context)).set(f64::from(*open));
     }
+}
+
+/// Has the recorder forget what it keeps for the next scrape only.
+///
+/// Those are the durations it has not summed up yet and the gauges that aged out. A scrape does
+/// the same; this is for a node that is not scraped, where both would only grow.
+pub fn upkeep() {
+    let _rendered = lamport_telemetry::prometheus().render();
 }
 
 /// Renders every metric in the Prometheus text format, after refreshing the gauges that
@@ -838,15 +915,29 @@ pub(crate) fn render(node: &str, snapshot: &Snapshot) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use metrics_exporter_prometheus::PrometheusBuilder;
     use metrics_util::MetricKindMask;
 
     use super::{
-        Application, CLIENTS_CONNECTED, COMMAND, Open, Operation, STREAM_CONNECTIONS, SUBSCRIPTION_QUERIES,
-        TRACKING_STREAMS, code_label, refresh_open,
+        Application, CLIENTS_CONNECTED, COMMAND, Contexts, Open, Operation, STREAM_CONNECTIONS, SUBSCRIPTION_QUERIES,
+        TRACKING_STREAMS, code_label, counted, refresh_open,
     };
+
+    /// A node by that name, on which every context exists.
+    struct Aging;
+
+    impl Contexts for Aging {
+        fn node(&self) -> &'static str {
+            "aging"
+        }
+
+        fn exists(&self, _context: &str) -> bool {
+            true
+        }
+    }
 
     /// The recorder forgets a gauge that did not change for a while, and would count it from
     /// zero when it changes again.
@@ -881,11 +972,11 @@ mod tests {
 
         metrics::with_local_recorder(&recorder, || {
             let open = (
-                Operation::start(&COMMAND, "aging", "orders"),
+                Operation::start(&COMMAND, Arc::new(Aging), "orders"),
                 Open::subscription_query("aging", "orders"),
                 Open::tracking_stream("aging", "orders"),
                 Open::stream_connection("aging", "orders"),
-                Application::connected("aging", "orders", "app"),
+                Application::connected(&Aging, "orders", "app"),
             );
             assert_eq!(read(&["orders"]), [Some(1.0); 5]);
             // Its context may be deleted before it ends.
@@ -896,11 +987,46 @@ mod tests {
         });
     }
 
+    /// Without a scrape nothing else removes what is counted no more.
+    #[test]
+    fn what_was_open_is_forgotten_though_nobody_scrapes() {
+        let of_this_test = || {
+            let counted = counted().lock().unwrap();
+            counted.of.iter().filter(|((_, node, _), _)| node == "sweeping").count()
+        };
+        let open: Vec<Open> = (0..100)
+            .map(|number| Open::tracking_stream("sweeping", &format!("open-{number}")))
+            .collect();
+        for number in 0..10_000 {
+            drop(Open::tracking_stream("sweeping", &format!("made-up-{number}")));
+        }
+        assert!(of_this_test() < 2_500, "{} are remembered", of_this_test());
+        let counted = counted().lock().unwrap();
+        let still_open = counted
+            .of
+            .iter()
+            .filter(|((_, node, _), open)| node == "sweeping" && **open == 1);
+        assert_eq!(still_open.count(), open.len());
+    }
+
     #[test]
     fn a_code_that_is_not_the_protocols_shares_one_label_with_all_others() {
         assert_eq!(code_label("AXONIQ-4002"), "AXONIQ-4002");
         assert_eq!(code_label("AXONIQ-11000"), "AXONIQ-11000");
-        for made_up in ["AXONIQ-", "AXONIQ-123456", "AXONIQ-40x", "order-17", "4002"] {
+        assert_eq!(code_label("AXONIQ-0001"), "AXONIQ-0001");
+        let made_up = [
+            "AXONIQ-",
+            "AXONIQ-123456",
+            "AXONIQ-40x",
+            "order-17",
+            "4002",
+            // Of the form of a code, and no code.
+            "AXONIQ-7777",
+            "AXONIQ-1",
+            "AXONIQ-04002",
+            "AXONIQ-+4002",
+        ];
+        for made_up in made_up {
             assert_eq!(code_label(made_up), "other", "{made_up}");
         }
     }

@@ -225,7 +225,7 @@ impl DcbEventStore for Dcb {
         request: Request<Streaming<dcb::AppendEventsRequest>>,
     ) -> Result<Response<dcb::AppendEventsResponse>, Status> {
         let context = context_of(&request);
-        let operation = Operation::start(&crate::metrics::APPEND, &self.node, &context);
+        let operation = Operation::start(&crate::metrics::APPEND, self.routing.leaders(), &context);
         let (mut metadata, extensions, mut inbound) = request.into_parts();
         let mut parts = Vec::new();
         while let Some(part) = inbound.message().await? {
@@ -290,7 +290,7 @@ impl DcbEventStore for Dcb {
     async fn source(&self, request: Request<dcb::SourceEventsRequest>) -> Result<Response<Self::SourceStream>, Status> {
         let context = context_of(&request);
         let request = request.into_inner();
-        let operation = Operation::start(&crate::metrics::SOURCE, &self.node, &context);
+        let operation = Operation::start(&crate::metrics::SOURCE, self.routing.leaders(), &context);
         let criteria = criteria(request.criterion);
         let wrap = |event| dcb::SourceEventsResponse {
             result: Some(SourceResult::Event(event)),
@@ -357,7 +357,7 @@ impl DcbEventStore for Dcb {
         let (replies, receiver) = mpsc::channel(REPLY_BUFFER);
         let sender = replies.clone();
         let node = self.node.clone();
-        let operation = Operation::start(&crate::metrics::STREAM, &self.node, &context);
+        let operation = Operation::start(&crate::metrics::STREAM, self.routing.leaders(), &context);
         spawn_stream(replies, operation, async move {
             let criteria = criteria(request.criterion);
             // A stream reads from the replica, if there is one.
@@ -621,7 +621,7 @@ impl SnapshottedDcbEventStore for Dcb {
         let store = Arc::clone(&self.store);
         let (replies, stream) = reply_channel();
         let sender = replies.clone();
-        let operation = Operation::start(&crate::metrics::SOURCE, &self.node, &context);
+        let operation = Operation::start(&crate::metrics::SOURCE, self.routing.leaders(), &context);
         let node = self.node.clone();
         spawn_stream(replies, operation, async move {
             let criteria = criteria(request.criterion);

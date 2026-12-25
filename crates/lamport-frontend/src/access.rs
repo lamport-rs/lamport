@@ -185,6 +185,11 @@ pub(crate) const STEER: Need = need(Target::Message, Level::Admin, true);
 const CLUSTER_READ: Need = need(Target::Cluster, Level::ReadOnly, false);
 const CLUSTER_ADMIN: Need = need(Target::Cluster, Level::Admin, true);
 
+/// Returns whether this node serves the method `method` of the gRPC service `service`.
+pub(crate) fn serves(service: &str, method: &str) -> bool {
+    served_need(service, method).is_some()
+}
+
 /// Returns what a call of `method` of the gRPC service `service` needs.
 ///
 /// The platform channel and a persistent stream's connection are what every client opens,
@@ -193,8 +198,13 @@ const CLUSTER_ADMIN: Need = need(Target::Cluster, Level::Admin, true);
 /// Temporal changing a schedule is; administering event processors is administering the
 /// context. A method this does not know needs the administration of the cluster.
 pub(crate) fn grpc_need(service: &str, method: &str) -> Need {
-    match (service, method) {
-        (PLATFORM, _)
+    served_need(service, method).unwrap_or(CLUSTER_ADMIN)
+}
+
+/// Returns what a call of a method this node serves needs, or `None` for any other method.
+fn served_need(service: &str, method: &str) -> Option<Need> {
+    let need = match (service, method) {
+        (PLATFORM, "GetPlatformServer" | "OpenStream")
         | (
             EVENT_STORE,
             "ListAggregateEvents"
@@ -237,8 +247,9 @@ pub(crate) fn grpc_need(service: &str, method: &str) -> Need {
             | "MergeEventProcessor"
             | "MoveEventProcessorSegment",
         ) => STEER,
-        _ => CLUSTER_ADMIN,
-    }
+        _ => return None,
+    };
+    Some(need)
 }
 
 /// What an HTTP call needs: the access of a [`Need`], or only that the caller is known,
@@ -463,6 +474,7 @@ mod tests {
         assert_eq!(grpc_need(PROCESSOR_ADMIN, "LoadBalanceProcessor"), super::ADMINISTER);
         assert_eq!(grpc_need(PROCESSOR_ADMIN, "SomethingNew"), CLUSTER_ADMIN);
         assert_eq!(grpc_need(EVENT_STORE, "SomethingNew"), CLUSTER_ADMIN);
+        assert_eq!(grpc_need(PLATFORM, "SomethingNew"), CLUSTER_ADMIN);
         assert_eq!(grpc_need("io.example.Unknown", "Call"), CLUSTER_ADMIN);
     }
 

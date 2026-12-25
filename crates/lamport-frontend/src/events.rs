@@ -561,7 +561,7 @@ impl EventStore for Events {
         request: Request<Streaming<Event>>,
     ) -> Result<Response<ConfirmationWithConsistencyMarker>, Status> {
         let context = context_of(&request);
-        let operation = Operation::start(&crate::metrics::APPEND, &self.node, &context);
+        let operation = Operation::start(&crate::metrics::APPEND, self.routing.leaders(), &context);
         let (metadata, extensions, mut inbound) = request.into_parts();
         let mut events = Vec::new();
         while let Some(event) = inbound.message().await? {
@@ -611,7 +611,7 @@ impl EventStore for Events {
     /// The leader of the context stores it; on another node the call is sent on to it.
     async fn append_snapshot(&self, request: Request<Event>) -> Result<Response<Confirmation>, Status> {
         let context = context_of(&request);
-        let operation = Operation::start(&crate::metrics::SNAPSHOT_APPEND, &self.node, &context);
+        let operation = Operation::start(&crate::metrics::SNAPSHOT_APPEND, self.routing.leaders(), &context);
         let (metadata, _, snapshot) = request.into_parts();
         let (store, snapshot, context) = (&self.store, &snapshot, context.as_str());
         let local = |epoch, _| async move {
@@ -648,7 +648,7 @@ impl EventStore for Events {
         request: Request<GetAggregateEventsRequest>,
     ) -> Result<Response<Self::ListAggregateEventsStream>, Status> {
         let context = context_of(&request);
-        let operation = Operation::start(&crate::metrics::READ_AGGREGATE, &self.node, &context);
+        let operation = Operation::start(&crate::metrics::READ_AGGREGATE, self.routing.leaders(), &context);
         let request = request.into_inner();
         let criteria = [aggregate::of(&request.aggregate_id)];
         let mut from = request.initial_sequence;
@@ -697,7 +697,7 @@ impl EventStore for Events {
         request: Request<GetAggregateSnapshotsRequest>,
     ) -> Result<Response<Self::ListAggregateSnapshotsStream>, Status> {
         let context = context_of(&request);
-        let operation = Operation::start(&crate::metrics::SNAPSHOT_READ, &self.node, &context);
+        let operation = Operation::start(&crate::metrics::SNAPSHOT_READ, self.routing.leaders(), &context);
         let request = request.into_inner();
         let snapshots = self
             .store

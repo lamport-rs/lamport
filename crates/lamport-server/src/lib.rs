@@ -43,6 +43,9 @@ pub use crate::tls::Tls;
 #[cfg(feature = "ui")]
 pub use lamport_ui::SsoSettings;
 
+/// How often the recorder of metrics is tidied, whether or not the node is scraped.
+const METRICS_UPKEEP: Duration = Duration::from_secs(60);
+
 /// Failure to start or run the server.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -286,6 +289,17 @@ impl Background {
         tasks.spawn(async move {
             leaders.run(done).await;
             Ok(())
+        });
+        let done = stopped(draining.clone());
+        tasks.spawn(async move {
+            tokio::pin!(done);
+            let mut due = tokio::time::interval(METRICS_UPKEEP);
+            loop {
+                tokio::select! {
+                    _ = due.tick() => lamport_frontend::metrics::upkeep(),
+                    () = &mut done => return Ok(()),
+                }
+            }
         });
         if let Some(keys) = keys {
             let done = stopped(draining.clone());

@@ -31,6 +31,7 @@ use lamport_frontend::proto::grpc::streams::{
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::codegen::Service as _;
 
 /// Returns the value of the sample with this name whose labels include all of `labels`.
 fn sample(scrape: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
@@ -801,6 +802,135 @@ async fn errors_in_a_context_there_is_not_are_counted_under_no_context() {
                 .any(|line| line.starts_with(errors) && line.contains("no-context")),
             "{errors}"
         );
+    }
+}
+
+/// The series of `scraped` that never expire: all but the gauges, which age out.
+fn lasting(scraped: &str) -> Vec<&str> {
+    let gauges: Vec<&str> = scraped
+        .lines()
+        .filter_map(|line| line.strip_prefix("# TYPE ")?.strip_suffix(" gauge"))
+        .collect();
+    let series = scraped
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty());
+    series
+        .filter(|line| !gauges.iter().any(|gauge| line.starts_with(&format!("{gauge}{{"))))
+        .collect()
+}
+
+#[tokio::test]
+async fn calls_to_methods_there_are_not_share_one_series() {
+    let node = "pathless-0";
+    let fixture = Fixture::start_as("pathless", Access::open()).await;
+    let mut channel = fixture.channel("default").await;
+    let paths = [
+        "/made.up.Service1/Call",
+        "/made.up.Service2/Call",
+        "/io.axoniq.axonserver.grpc.control.PlatformService/MadeUp",
+        "/io.axoniq.axonserver.grpc.event.EventStore/MadeUp",
+        "/made-up",
+        "/made/up/deeper",
+    ];
+    for path in paths {
+        let request = tonic::codegen::http::Request::post(path)
+            .header("content-type", "application/grpc")
+            .body(tonic::body::Body::empty())
+            .unwrap();
+        std::future::poll_fn(|context| channel.poll_ready(context))
+            .await
+            .unwrap();
+        channel.call(request).await.unwrap();
+    }
+    let scraped = scrape(&fixture).await;
+
+    let labels = [(metric::NODE_LABEL, node), ("service", ""), ("method", "")];
+    assert_eq!(
+        sample(&scraped, "lamport_rpc_server_calls_total", &labels),
+        Some(6.0),
+        "every one is counted"
+    );
+    let made_up: Vec<&str> = scraped
+        .lines()
+        .filter(|line| !line.starts_with('#') && (line.contains("made") || line.contains("MadeUp")))
+        .collect();
+    assert_eq!(made_up, [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn what_is_done_in_a_context_there_is_not_leaves_no_series_that_lasts() {
+    let node = "placeless-0";
+    let fixture = Fixture::start_as("placeless", Access::open()).await;
+    for name in ["no-place-1", "no-place-2"] {
+        let channel = fixture.channel(name).await;
+        let mut store = EventStoreClient::new(channel.clone());
+        let mut tagged = DcbEventStoreClient::new(channel.clone());
+        store
+            .append_event(tokio_stream::iter([event("a", 1)]))
+            .await
+            .unwrap_err();
+        store
+            .append_snapshot(domain_event("a", "order-1", 0))
+            .await
+            .unwrap_err();
+        // Whatever these answer.
+        for max_sequence in [0, 10] {
+            let request = GetAggregateEventsRequest {
+                aggregate_id: "order-1".to_owned(),
+                max_sequence,
+                ..GetAggregateEventsRequest::default()
+            };
+            let _answer = store.list_aggregate_events(request).await;
+        }
+        let snapshots = GetAggregateSnapshotsRequest {
+            aggregate_id: "order-1".to_owned(),
+            max_sequence: 10,
+            max_results: 1,
+            ..GetAggregateSnapshotsRequest::default()
+        };
+        let _answer = store.list_aggregate_snapshots(snapshots).await;
+        tagged.source(SourceEventsRequest::default()).await.unwrap_err();
+        tagged.stream(StreamEventsRequest::default()).await.unwrap_err();
+
+        let (requests, inbound) = mpsc::channel(1);
+        let register = PlatformInboundInstruction {
+            request: Some(Inbound::Register(ClientIdentification {
+                client_id: "lost".to_owned(),
+                component_name: "lost".to_owned(),
+                ..ClientIdentification::default()
+            })),
+            instruction_id: "registered".to_owned(),
+        };
+        requests.send(register).await.unwrap();
+        let platform = PlatformServiceClient::new(channel)
+            .open_stream(ReceiverStream::new(inbound))
+            .await;
+        next(&mut platform.unwrap().into_inner()).await;
+        drop(requests);
+    }
+    let disconnected = [
+        (metric::NODE_LABEL, node),
+        (metric::CONTEXT_LABEL, ""),
+        (metric::COMPONENT_LABEL, "lost"),
+    ];
+    let scraped = scrape_until(&fixture, |scraped| {
+        sample(scraped, metric::CLIENT_DISCONNECTS, &disconnected) == Some(2.0)
+    })
+    .await;
+
+    let misplaced: Vec<&str> = lasting(&scraped)
+        .into_iter()
+        .filter(|line| line.contains("no-place"))
+        .collect();
+    assert_eq!(misplaced, [] as [&str; 0]);
+    let refused = [
+        (metric::NODE_LABEL, node),
+        (metric::CONTEXT_LABEL, ""),
+        (metric::STATUS_LABEL, "NOT_FOUND"),
+    ];
+    for family in [metric::APPEND, metric::SOURCE, metric::STREAM] {
+        let errors = family.errors.unwrap();
+        assert_eq!(sample(&scraped, errors, &refused), Some(2.0), "{errors}");
     }
 }
 

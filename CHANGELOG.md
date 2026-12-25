@@ -19,7 +19,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   not `lamport-system`. A call whose context name is not ASCII is refused
 - Limits on what a client sends (`LAMPORT_LIMIT_*`), with more refused as `CANCELLED`: the segments of a
   persistent stream, and the length, depth and conditions of a filter
-- Prometheus metrics and OpenTelemetry export
+- Prometheus metrics and OpenTelemetry export. Labels name only methods the node serves, contexts there
+  are, and error codes of the protocol
 - Health checks for containers
 - Command bus: subscription, routing by key and load factor, permits, priorities
 - Commands remembered by their identifier: a command answered with success and sent again gets the

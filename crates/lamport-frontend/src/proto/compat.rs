@@ -73,6 +73,38 @@ pub const ERROR_CODE_METADATA_KEY: &str = "axoniq-errorcode";
 /// What every error code of the protocol starts with, before its number.
 pub const ERROR_CODE_START: &str = "AXONIQ-";
 
+/// Returns whether `code` is an error code of the protocol that a client, a handler or the
+/// server gives a failed request, and not just text of that form.
+#[must_use]
+pub fn is_error_code(code: &str) -> bool {
+    let Some(number) = code.strip_prefix(ERROR_CODE_START) else {
+        return false;
+    };
+    number.bytes().all(|byte| byte.is_ascii_digit())
+        && (number.len() == 4 || number.len() == 5 && !number.starts_with('0'))
+        && matches!(
+            number.parse(),
+            Ok(
+                1
+                | 1000..=1004
+                | 2000
+                | 2001
+                | 2100
+                | 3001
+                | 3002
+                | 4000..=4009
+                | 5000..=5009
+                | 6001
+                | 9000
+                | 9001
+                | 9100..=9102
+                | 9200
+                | 9900
+                | 11000,
+            )
+        )
+}
+
 /// Error code for an aggregate event whose sequence number is not the next one.
 pub const INVALID_SEQUENCE_CODE: &str = "AXONIQ-2000";
 

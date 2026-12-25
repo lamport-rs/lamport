@@ -685,7 +685,7 @@ impl CommandService for Commands {
         let context = context_of(&request);
         let (metadata, _, command) = request.into_parts();
         let name = command.name.clone();
-        let measured = Operation::start(&COMMAND, &self.handling.node, &context);
+        let measured = Operation::start(&COMMAND, Arc::<Leaders>::clone(&self.leaders), &context);
         // A handler that comes or goes meanwhile makes the name one that has a handler too.
         let handled = self.handling.bus.handles(&context, &name);
         let response = self.answered(context.clone(), metadata, command).await;
@@ -693,7 +693,7 @@ impl CommandService for Commands {
         if handled || self.handling.bus.handles(&context, &name) {
             measured.answered(&name, code);
         } else {
-            measured.unhandled(self.leaders.knows(&context), code);
+            measured.unhandled(code);
         }
         Ok(Response::new(response))
     }

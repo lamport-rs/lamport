@@ -234,6 +234,11 @@ impl Routing {
         }
     }
 
+    /// Returns this node's part in the leadership of contexts, which knows the contexts there are.
+    pub(crate) fn leaders(&self) -> Arc<Leaders> {
+        Arc::clone(&self.leaders)
+    }
+
     /// Returns the metadata of the call this node makes on behalf of the call it received,
     /// under the identifier `id`.
     fn outbound(&self, inbound: &MetadataMap, id: &str) -> MetadataMap {
