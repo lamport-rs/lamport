@@ -10,7 +10,7 @@ use lamport_tests as common;
 
 use common::{EVENTUALLY, Fixture, Proxy};
 use lamport_eventstore::{EventStore, Node};
-use lamport_persistence::Store;
+use lamport_persistence::{Change, Database, Store};
 use lamport_server::Access;
 
 /// Longer than a node lets pass between two refreshes of its registration, three times over.
@@ -23,15 +23,21 @@ struct Behind {
     _fixture: Fixture,
 }
 
+/// Starts a relay to the fixture's database, and returns the URL of the database behind it.
+async fn relay_to(fixture: &Fixture) -> (Proxy, String) {
+    let url = fixture.database_url();
+    let (_, address) = url.rsplit_once('@').expect("the URL names a user");
+    let (address, database) = address.split_once('/').expect("the URL names a database");
+    let relay = Proxy::start(address).await;
+    let relayed = format!("postgres://postgres:postgres@127.0.0.1:{}/{database}", relay.port());
+    (relay, relayed)
+}
+
 impl Behind {
     /// Starts it, and returns once it hears of changes.
     async fn start() -> Self {
         let fixture = Fixture::without_servers("node", Access::open()).await;
-        let url = fixture.database_url();
-        let (_, address) = url.rsplit_once('@').expect("the URL names a user");
-        let (address, database) = address.split_once('/').expect("the URL names a database");
-        let relay = Proxy::start(address).await;
-        let relayed = format!("postgres://postgres:postgres@127.0.0.1:{}/{database}", relay.port());
+        let (relay, relayed) = relay_to(&fixture).await;
         let events = Arc::new(EventStore::new(Store::connect(&relayed).await.unwrap()));
         let running = Arc::clone(&events);
         tokio::spawn(async move {
@@ -102,5 +108,69 @@ async fn streams_look_again_however_long_the_subscription_was_away() {
     tokio::time::timeout(EVENTUALLY, changed.changed())
         .await
         .expect("streams look for what they missed")
+        .unwrap();
+}
+
+/// The host of the database vanishes: nothing is closed, and nothing is answered any more.
+#[tokio::test]
+async fn a_feed_whose_database_went_silent_says_so() {
+    let fixture = Fixture::without_servers("node", Access::open()).await;
+    let (relay, relayed) = relay_to(&fixture).await;
+    let store = Store::connect(&relayed).await.unwrap();
+    let mut changes = store.changes().await.unwrap();
+
+    relay.stall();
+    let heard = tokio::time::timeout(Duration::from_secs(15), changes.next())
+        .await
+        .expect("the feed says that it hears nothing");
+    assert_eq!(heard, Change::Interrupted);
+
+    // A subscription to a database that takes connections and answers none fails as well.
+    let subscribed = tokio::time::timeout(Duration::from_secs(10), store.changes())
+        .await
+        .expect("subscribing is given up");
+    subscribed.map(|_feed| ()).unwrap_err();
+}
+
+/// A feed on which nothing happens is no feed whose database is away.
+#[tokio::test]
+async fn a_feed_goes_on_after_a_long_silence() {
+    let fixture = Fixture::without_servers("node", Access::open()).await;
+    let store = Store::connect(fixture.database_url()).await.unwrap();
+    let mut changes = store.changes().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(12), changes.next())
+            .await
+            .is_err(),
+        "nothing happened"
+    );
+    assert!(store.create_context("orders").await.unwrap());
+    let heard = tokio::time::timeout(EVENTUALLY, changes.next()).await.unwrap();
+    assert_eq!(heard, Change::Created("orders".to_owned()));
+}
+
+/// Another host took over from the one that vanished, and the node still holds a connection
+/// to that one.
+#[tokio::test]
+async fn an_idle_connection_that_went_silent_holds_nothing_up() {
+    let fixture = Fixture::without_servers("node", Access::open()).await;
+    let (relay, relayed) = relay_to(&fixture).await;
+    let store = Store::open(&Database::Postgres {
+        url: relayed,
+        replica_url: None,
+        session_url: None,
+        connections: Some(1),
+        event_cache: None,
+    })
+    .await
+    .unwrap();
+    store.contexts().await.unwrap();
+    // Longer than a connection may be idle and still be used without being asked.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    relay.strand();
+    tokio::time::timeout(Duration::from_secs(5), store.contexts())
+        .await
+        .expect("another connection is made")
         .unwrap();
 }

@@ -1054,6 +1054,8 @@ enum Relay {
     Mute,
     /// Keeps the connections open and passes nothing on, as a network that drops packets.
     Stalled,
+    /// Does that to the connections there are, and passes on those made from now on.
+    Stranded,
     /// Closes the connections and those made from now on.
     Cut,
 }
@@ -1079,13 +1081,17 @@ async fn relay_connection(
     let (mut from_client, mut to_client) = client.into_split();
     let (mut from_server, mut to_server) = server.into_split();
     let (mut sent, mut answered) = (vec![0_u8; 16 * 1024], vec![0_u8; 16 * 1024]);
+    let since = *relay.borrow();
     loop {
-        let now = *relay.borrow_and_update();
+        let now = match *relay.borrow_and_update() {
+            Relay::Stranded if since == Relay::Stranded => Relay::Open,
+            now => now,
+        };
         match now {
             Relay::Cut => return,
             // Both ends stay open and unread until the relay changes; what was on its way
             // is lost, so the connection ends then.
-            Relay::Stalled => {
+            Relay::Stalled | Relay::Stranded => {
                 let _changed_or_dropped = relay.changed().await;
                 return;
             }
@@ -1192,6 +1198,12 @@ impl Proxy {
     /// Keeps every connection open, and those made from now on, but passes nothing on.
     pub fn stall(&self) {
         self.relay.send_replace(Relay::Stalled);
+    }
+
+    /// Keeps the connections there are open and passes nothing on, but relays those made from
+    /// now on, as when another server takes over the address of one that vanished.
+    pub fn strand(&self) {
+        self.relay.send_replace(Relay::Stranded);
     }
 
     /// Accepts connections again. The connections that were stalled are closed.

@@ -43,12 +43,32 @@ impl From<sqlx::migrate::MigrateError> for Error {
 /// first whether it is alive.
 const TRUSTED_IDLE: Duration = Duration::from_secs(1);
 
+/// How long a connection that is asked whether it is alive may take to answer.
+const ALIVE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Asks the database for a sign of life on `connection`, and waits `patience` for it at most.
+///
+/// Nothing else ends the wait for a host that vanished: the connection stays open on this side,
+/// and once a request was acknowledged, not even TCP gives it up.
+async fn alive(connection: &mut PgConnection, patience: Duration) -> sqlx::Result<()> {
+    answered_within(patience, sqlx::Connection::ping(connection)).await
+}
+
+/// Waits for `answer` of the database, `patience` at most.
+async fn answered_within<T>(patience: Duration, answer: impl Future<Output = sqlx::Result<T>>) -> sqlx::Result<T> {
+    tokio::time::timeout(patience, answer).await.unwrap_or_else(|_elapsed| {
+        let silent = std::io::Error::new(std::io::ErrorKind::TimedOut, "the database does not answer");
+        Err(sqlx::Error::Io(silent))
+    })
+}
+
 /// How the pools of the engine connect.
 ///
 /// A connection is asked whether it is alive before it is handed out, which is a round trip
 /// of its own, only if it was idle for longer than [`TRUSTED_IDLE`]: one that was just used
 /// is all but certainly alive, and asking every time would double the round trips of every
-/// statement. A connection that broke after all fails the statement it was used for.
+/// statement. A connection that broke after all fails the statement it was used for. One that
+/// does not answer within [`ALIVE_TIMEOUT`] is replaced by another.
 fn pool_options(connections: u32) -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(connections.max(1))
@@ -56,7 +76,7 @@ fn pool_options(connections: u32) -> PgPoolOptions {
         .before_acquire(|connection, metadata| {
             Box::pin(async move {
                 if metadata.idle_for > TRUSTED_IDLE {
-                    sqlx::Connection::ping(connection).await?;
+                    alive(connection, ALIVE_TIMEOUT).await?;
                 }
                 Ok(true)
             })
@@ -79,9 +99,8 @@ const SLOWEST_TRANSFER: usize = 1 << 20;
 /// carries much, call [`allow_transfer`].
 ///
 /// The database is not asked to give up on a connection that does not answer. It would close
-/// one that was cut off for a moment, and the node, which reads on it without a time limit,
-/// would never learn of it: not where it listens for changes, nor where it waits for the
-/// answer to a statement. Only the leader session is ended when it goes unused, as each use of
+/// one that was cut off for a moment, and the node, which waits on it for the answer to a
+/// statement without a time limit, would never learn of it. Only the leader session is ended when it goes unused, as each use of
 /// it is bounded. This limit leaves one such case: if the answer to a statement of a transaction
 /// is lost in a cut of minutes, the session is gone when the network is back, and the node waits
 /// on.
