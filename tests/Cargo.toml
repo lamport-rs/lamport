@@ -116,6 +116,10 @@ name = "leaders"
 path = "leaders.rs"
 
 [[test]]
+name = "limits"
+path = "limits.rs"
+
+[[test]]
 name = "metrics"
 path = "metrics.rs"
 

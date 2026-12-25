@@ -12,14 +12,24 @@
 //! column that holds a map, such as `metaData` or `tags`, is addressed by key as
 //! `metaData.<key>`. `timestamp` compares as milliseconds since the epoch.
 //!
+//! A filter is as long and as deep as the node's [`Limits`] allow when a client sends it, and one
+//! that was stored is read whatever they are now.
+//!
 //! The stages are `select(field, ..)`, which keeps only the named columns, `limit(n)`, which
 //! stops after `n` rows, and `count()`, which replaces the rows with their number.
 
 use std::cmp::Ordering;
 
+use crate::limits::Limits;
 use crate::proto::compat::INVALID_IDENTIFIER;
 use crate::proto::grpc::event::Event;
 use crate::proto::grpc::meta_data_value::Data as MetaData;
+
+/// Most parentheses and `not`s inside each other a filter may ever have, whatever the limits.
+///
+/// Parsing a filter and comparing an event with it are calls within calls, one or more for each
+/// level, on a worker thread's stack of 2 MiB.
+pub(crate) const MAX_FILTER_DEPTH: usize = 256;
 
 /// The columns a filter or a query can refer to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,8 +202,10 @@ enum Node {
     In(Operand, Vec<Operand>),
     Truthy(Operand),
     Not(Box<Node>),
-    And(Box<Node>, Box<Node>),
-    Or(Box<Node>, Box<Node>),
+    /// Every one of them. A chain of `and`s is one node, so that its length costs no stack.
+    All(Vec<Node>),
+    /// At least one of them, for a chain of `or`s.
+    Any(Vec<Node>),
 }
 
 impl Node {
@@ -201,8 +213,8 @@ impl Node {
         match self {
             Self::Always => true,
             Self::Not(inner) => !inner.matches(record),
-            Self::And(left, right) => left.matches(record) && right.matches(record),
-            Self::Or(left, right) => left.matches(record) || right.matches(record),
+            Self::All(nodes) => nodes.iter().all(|node| node.matches(record)),
+            Self::Any(nodes) => nodes.iter().any(|node| node.matches(record)),
             Self::Truthy(operand) => operand.evaluate(record) == Value::Boolean(true),
             Self::In(operand, options) => {
                 let value = operand.evaluate(record);
@@ -237,14 +249,26 @@ impl Node {
 pub(crate) struct Expression(Node);
 
 impl Expression {
-    /// Parses a filter over `schema`. An empty or blank text selects everything.
-    pub(crate) fn parse(text: &str, schema: Schema) -> Result<Self, String> {
-        let query = Query::parse(text, schema)?;
+    /// Parses a filter over `schema`, as large as `limits` allow. An empty or blank text selects
+    /// everything.
+    pub(crate) fn parse(text: &str, schema: Schema, limits: &Limits) -> Result<Self, String> {
+        let query = Query::parse(text, schema, limits)?;
         if query.stages.is_empty() {
             Ok(query.filter)
         } else {
             Err("a filter cannot have stages".to_owned())
         }
+    }
+
+    /// Parses a filter that was allowed when it was stored. Limits lowered since don't apply.
+    pub(crate) fn stored(text: &str, schema: Schema) -> Result<Self, String> {
+        let limits = Limits {
+            filter_bytes: usize::MAX,
+            filter_depth: MAX_FILTER_DEPTH,
+            filter_terms: usize::MAX,
+            ..Limits::default()
+        };
+        Self::parse(text, schema, &limits)
     }
 
     /// Returns whether `record` passes the filter.
@@ -273,12 +297,22 @@ pub(crate) struct Query {
 }
 
 impl Query {
-    /// Parses a query over `schema`.
-    pub(crate) fn parse(text: &str, schema: Schema) -> Result<Self, String> {
+    /// Parses a query over `schema`, as large as `limits` allow.
+    pub(crate) fn parse(text: &str, schema: Schema, limits: &Limits) -> Result<Self, String> {
+        if text.len() > limits.filter_bytes {
+            return Err(format!(
+                "the filter has {} bytes, and may have {}",
+                text.len(),
+                limits.filter_bytes
+            ));
+        }
         let mut parser = Parser {
             tokens: tokenize(text)?,
             position: 0,
             schema,
+            depth_left: limits.filter_depth,
+            terms_left: limits.filter_terms,
+            limits,
         };
         // A query without a filter may start with its first stage, with or without a pipe.
         let mut stages = Vec::new();
@@ -415,13 +449,40 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
-struct Parser {
+struct Parser<'a> {
     tokens: Vec<Token>,
     position: usize,
     schema: Schema,
+    /// Levels the filter may still go down from where the parser is.
+    depth_left: usize,
+    /// Conditions the filter may still have.
+    terms_left: usize,
+    limits: &'a Limits,
 }
 
-impl Parser {
+impl Parser<'_> {
+    /// Parses what is one level further down with `inner`.
+    fn deeper(&mut self, inner: impl FnOnce(&mut Self) -> Result<Node, String>) -> Result<Node, String> {
+        self.depth_left = self.depth_left.checked_sub(1).ok_or_else(|| {
+            format!(
+                "the filter has more than {} parentheses and nots inside each other",
+                self.limits.filter_depth
+            )
+        })?;
+        let node = inner(self)?;
+        self.depth_left += 1;
+        Ok(node)
+    }
+
+    /// Counts one more condition.
+    fn count_term(&mut self) -> Result<(), String> {
+        self.terms_left = self
+            .terms_left
+            .checked_sub(1)
+            .ok_or_else(|| format!("the filter has more than {} conditions", self.limits.filter_terms))?;
+        Ok(())
+    }
+
     fn at_end(&self) -> bool {
         self.position >= self.tokens.len()
     }
@@ -474,38 +535,54 @@ impl Parser {
     }
 
     fn or(&mut self) -> Result<Node, String> {
-        let mut node = self.and()?;
-        while self.take_word("or") {
-            node = Node::Or(Box::new(node), Box::new(self.and()?));
+        let first = self.and()?;
+        self.chain(first, "or", Self::and, Node::Any)
+    }
+
+    /// Parses the rest of a chain that `first` starts and `word` links. A chain of one is itself.
+    fn chain(
+        &mut self,
+        first: Node,
+        word: &str,
+        next: impl Fn(&mut Self) -> Result<Node, String>,
+        chained: impl FnOnce(Vec<Node>) -> Node,
+    ) -> Result<Node, String> {
+        if !self.take_word(word) {
+            return Ok(first);
         }
-        Ok(node)
+        let mut nodes = vec![first, next(self)?];
+        while self.take_word(word) {
+            nodes.push(next(self)?);
+        }
+        Ok(chained(nodes))
     }
 
     fn and(&mut self) -> Result<Node, String> {
-        let mut node = self.unary()?;
-        while self.take_word("and") {
-            node = Node::And(Box::new(node), Box::new(self.unary()?));
-        }
-        Ok(node)
+        let first = self.unary()?;
+        self.chain(first, "and", Self::unary, Node::All)
     }
 
     fn unary(&mut self) -> Result<Node, String> {
         if self.take_word("not") {
-            return Ok(Node::Not(Box::new(self.unary()?)));
+            return self.deeper(|inner| Ok(Node::Not(Box::new(inner.unary()?))));
         }
         if self.take(&Token::Symbol("(")) {
-            let node = self.or()?;
-            self.expect(")")?;
-            return Ok(node);
+            return self.deeper(|inner| {
+                let node = inner.or()?;
+                inner.expect(")")?;
+                Ok(node)
+            });
         }
         let left = self.operand()?;
         if self.take_word("contains") {
+            self.count_term()?;
             return Ok(Node::Compare(left, Comparison::Contains, self.operand()?));
         }
         if self.take_word("in") {
             self.expect("[")?;
             let mut options = Vec::new();
             while !self.take(&Token::Symbol("]")) {
+                self.count_term()?;
                 options.push(self.operand()?);
                 if !self.take(&Token::Symbol(",")) {
                     self.expect("]")?;
@@ -514,6 +591,7 @@ impl Parser {
             }
             return Ok(Node::In(left, options));
         }
+        self.count_term()?;
         let comparisons = [
             ("=", Comparison::Equal),
             ("!=", Comparison::NotEqual),
@@ -612,7 +690,8 @@ mod tests {
     use crate::proto::grpc::meta_data_value::Data;
     use crate::proto::grpc::{MetaDataValue, SerializedObject};
 
-    use super::{DELIVERED_EVENT, Delivered, EVENTS, Expression, Query, Stage};
+    use super::{DELIVERED_EVENT, Delivered, EVENTS, Expression, MAX_FILTER_DEPTH, Query, Stage};
+    use crate::limits::Limits;
 
     fn order_event() -> Event {
         Event {
@@ -645,7 +724,7 @@ mod tests {
     }
 
     fn passes(filter: &str) -> bool {
-        Expression::parse(filter, DELIVERED_EVENT)
+        Expression::parse(filter, DELIVERED_EVENT, &Limits::default())
             .unwrap_or_else(|error| panic!("{filter:?} parses: {error}"))
             .matches(&Delivered {
                 token: 12,
@@ -699,6 +778,7 @@ mod tests {
         let query = Query::parse(
             r#"aggregateType = "Order" | select(token, payloadType) | limit(5)"#,
             DELIVERED_EVENT,
+            &Limits::default(),
         )
         .unwrap();
         assert_eq!(
@@ -712,15 +792,20 @@ mod tests {
         assert_eq!(query.limit(), Some(5));
         assert!(!query.counts());
 
-        assert_eq!(Query::parse("count()", EVENTS).unwrap().stages, [Stage::Count]);
         assert_eq!(
-            Query::parse("select(token) | limit(1)", EVENTS).unwrap().limit(),
+            Query::parse("count()", EVENTS, &Limits::default()).unwrap().stages,
+            [Stage::Count]
+        );
+        assert_eq!(
+            Query::parse("select(token) | limit(1)", EVENTS, &Limits::default())
+                .unwrap()
+                .limit(),
             Some(1)
         );
-        let counting = Query::parse("| count()", DELIVERED_EVENT).unwrap();
+        let counting = Query::parse("| count()", DELIVERED_EVENT, &Limits::default()).unwrap();
         assert!(counting.counts());
         assert_eq!(counting.columns(), ["count"]);
-        assert_eq!(Query::parse("", EVENTS).unwrap().columns().len(), 8);
+        assert_eq!(Query::parse("", EVENTS, &Limits::default()).unwrap().columns().len(), 8);
     }
 
     #[test]
@@ -735,12 +820,70 @@ mod tests {
             ("token > 1 token", "unexpected"),
             ("token # 1", "unexpected character"),
         ] {
-            let error = Query::parse(text, DELIVERED_EVENT).expect_err(text);
+            let error = Query::parse(text, DELIVERED_EVENT, &Limits::default()).expect_err(text);
             assert!(error.contains(reason), "{text:?} gave {error:?}");
         }
         assert!(
-            Expression::parse("token > 1 | limit(2)", DELIVERED_EVENT).is_err(),
+            Expression::parse("token > 1 | limit(2)", DELIVERED_EVENT, &Limits::default()).is_err(),
             "a stream filter takes no stages"
         );
+    }
+
+    #[test]
+    fn a_filter_at_the_highest_depth_fits_the_stack_of_a_worker_thread() {
+        let brackets = format!(
+            "{}token = 12{}",
+            "(".repeat(MAX_FILTER_DEPTH),
+            ")".repeat(MAX_FILTER_DEPTH)
+        );
+        let nots = format!("{}token = 12", "not ".repeat(MAX_FILTER_DEPTH));
+        // Each level a chain of its own, so that matching goes down through every kind of node.
+        let half = MAX_FILTER_DEPTH / 2;
+        let chains = format!(
+            "{}token = 12{}",
+            "token = 12 and not (token = 1 or ".repeat(half),
+            ")".repeat(half)
+        );
+        let held = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || (passes_stored(&brackets), passes_stored(&nots), passes_stored(&chains)))
+            .unwrap()
+            .join();
+        assert_eq!(held.expect("the stack holds them"), (true, true, true));
+    }
+
+    fn passes_stored(filter: &str) -> bool {
+        Expression::stored(filter, DELIVERED_EVENT)
+            .unwrap()
+            .matches(&Delivered {
+                token: 12,
+                event: &order_event(),
+            })
+    }
+
+    #[test]
+    fn a_stored_filter_is_read_whatever_the_limits_but_never_deeper_than_the_highest() {
+        let long = vec!["token = 12"; 10_000].join(" or ");
+        assert!(passes_stored(&long));
+        let error = Query::parse(&long, DELIVERED_EVENT, &Limits::default()).unwrap_err();
+        assert!(error.contains("bytes"), "{error}");
+        let deeper = "not ".repeat(MAX_FILTER_DEPTH + 1) + "token = 12";
+        let error = Expression::stored(&deeper, DELIVERED_EVENT).unwrap_err();
+        assert!(error.contains("inside each other"), "{error}");
+    }
+
+    #[test]
+    fn what_a_filter_closed_again_does_not_count_as_depth() {
+        let limits = Limits {
+            filter_depth: 1,
+            filter_terms: 3,
+            ..Limits::default()
+        };
+        let parsed = |text| Expression::parse(text, DELIVERED_EVENT, &limits);
+        parsed("(token > 1) and (token > 2) or not token > 3").unwrap();
+        parsed("((token > 1))").unwrap_err();
+        parsed("token in [1, 2, 3]").unwrap();
+        parsed("token in [1, 2, 3] or token = 4").unwrap_err();
+        parsed("metaData.a contains \"x\" and metaData.b and token > 1 and token < 9").unwrap_err();
     }
 }

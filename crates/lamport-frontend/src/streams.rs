@@ -31,6 +31,7 @@ use crate::access::{CHANGE, Caller};
 use crate::aggregate::Numbering;
 use crate::events::load;
 use crate::expression::{DELIVERED_EVENT, Delivered, Expression};
+use crate::limits::Limits;
 use crate::metrics::{Delivery, Open, delivered};
 use crate::{READ_BATCH, ReplyStream, coded, context_of, reply_all, reply_channel, status};
 
@@ -58,11 +59,12 @@ pub(crate) struct Streams {
     store: Arc<EventStore>,
     /// Name of this node, which labels the metrics it records.
     node: String,
+    limits: Limits,
 }
 
 impl Streams {
-    pub(crate) fn new(store: Arc<EventStore>, node: String) -> Self {
-        Self { store, node }
+    pub(crate) fn new(store: Arc<EventStore>, node: String, limits: Limits) -> Self {
+        Self { store, node, limits }
     }
 }
 
@@ -92,7 +94,6 @@ fn described(stream_id: &str, properties: InitializationProperties) -> Result<(S
             POLICIES.join(", ")
         )));
     }
-    Expression::parse(&properties.filter, DELIVERED_EVENT).map_err(Status::invalid_argument)?;
     let definition = StreamDefinition {
         stream_id: stream_id.to_owned(),
         name: properties.stream_name,
@@ -104,13 +105,30 @@ fn described(stream_id: &str, properties: InitializationProperties) -> Result<(S
     Ok((definition, properties.initial_position))
 }
 
+/// Refuses more segments than the node's limits allow.
+fn check_segments(segments: i32, limits: &Limits) -> Result<(), Status> {
+    if usize::try_from(segments).is_ok_and(|segments| segments > limits.stream_segments) {
+        return Err(cancelled(format!(
+            "a persistent stream may have {} segments, not {segments}",
+            limits.stream_segments
+        )));
+    }
+    Ok(())
+}
+
 /// Creates the stream unless it exists. Returns whether it was created.
+///
+/// The limits hold here and not where a stream is opened, so that lower ones leave the streams
+/// there are alone.
 async fn create(
     store: &EventStore,
+    limits: &Limits,
     context: &str,
     definition: &StreamDefinition,
     initial_position: i64,
 ) -> Result<bool, Status> {
+    check_segments(definition.segments, limits)?;
+    Expression::parse(&definition.filter, DELIVERED_EVENT, limits).map_err(cancelled)?;
     // The stored position is the last confirmed token, so a stream that starts at token
     // `n` is stored as having confirmed `n - 1`.
     let position = if initial_position == HEAD_POSITION {
@@ -129,6 +147,7 @@ async fn create(
 /// has to be created needs of the caller what creating one needs.
 async fn ensure(
     store: &EventStore,
+    limits: &Limits,
     caller: &Caller,
     context: &str,
     stream_id: &str,
@@ -137,7 +156,7 @@ async fn ensure(
     let (definition, initial_position) = described(stream_id, properties)?;
     let Some(existing) = store.store().stream(context, stream_id).await.map_err(status)? else {
         caller.authorize(context, CHANGE)?;
-        create(store, context, &definition, initial_position).await?;
+        create(store, limits, context, &definition, initial_position).await?;
         return Ok(());
     };
     // Decided here and not by creating it once more: it may be deleted in the meantime, and
@@ -453,6 +472,7 @@ impl Connection {
 /// Runs one connection from its opening request to its cleanup.
 async fn run_connection(
     store: Arc<EventStore>,
+    limits: Limits,
     node: String,
     caller: Caller,
     context: String,
@@ -468,7 +488,7 @@ async fn run_connection(
         ));
     };
     if let Some(properties) = open.initialization_properties {
-        ensure(&store, &caller, &context, &open.stream_id, properties).await?;
+        ensure(&store, &limits, &caller, &context, &open.stream_id, properties).await?;
     }
     let definition = store
         .store()
@@ -476,7 +496,7 @@ async fn run_connection(
         .await
         .map_err(status)?
         .ok_or_else(|| cancelled(format!("no persistent stream {context}/{}", open.stream_id)))?;
-    let filter = Expression::parse(&definition.filter, DELIVERED_EVENT).map_err(Status::invalid_argument)?;
+    let filter = Expression::stored(&definition.filter, DELIVERED_EVENT).map_err(cancelled)?;
 
     let id = Uuid::new_v4().to_string();
     store
@@ -531,7 +551,7 @@ impl PersistentStreamService for Streams {
         let request = request.into_inner();
         let properties = request.initialization_properties.unwrap_or_default();
         let (definition, initial_position) = described(&request.stream_id, properties)?;
-        let created = create(&self.store, &context, &definition, initial_position).await?;
+        let created = create(&self.store, &self.limits, &context, &definition, initial_position).await?;
         let result = if created {
             CreateResult::Created
         } else {
@@ -549,10 +569,18 @@ impl PersistentStreamService for Streams {
         let context = context_of(&request);
         let (replies, stream) = reply_channel();
         let store = Arc::clone(&self.store);
-        let node = self.node.clone();
+        let (node, limits) = (self.node.clone(), self.limits);
         tokio::spawn(async move {
-            if let Err(error) =
-                run_connection(store, node, caller, context, request.into_inner(), replies.clone()).await
+            if let Err(error) = run_connection(
+                store,
+                limits,
+                node,
+                caller,
+                context,
+                request.into_inner(),
+                replies.clone(),
+            )
+            .await
             {
                 let _ignored = replies.send(Err(error)).await;
             }
@@ -581,6 +609,7 @@ impl PersistentStreamService for Streams {
         let context = context_of(&request);
         let request = request.into_inner();
         let segments = (request.segments > 0).then_some(request.segments);
+        check_segments(request.segments, &self.limits)?;
         let name = (!request.stream_name.is_empty()).then_some(request.stream_name.as_str());
         self.store
             .store()

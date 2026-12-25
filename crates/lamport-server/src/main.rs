@@ -58,6 +58,10 @@
 //! | `LAMPORT_RECLAIM_PAUSE_MS` | Pause after each such transaction, which sets the pace at which the write-ahead log and a replica take a removal | 20 |
 //! | `LAMPORT_RECLAIM_INTERVAL_MS` | How often the node looks for deleted contexts to reclaim, besides when it hears that one was deleted | 10000 |
 //! | `LAMPORT_COMMAND_RETENTION_MS` | How long the answer of a command is kept at least. A command that was answered with success and is sent again under its identifier within that time is answered as the first time and not handled again. With `0`, commands are not remembered: each is handled as often as it is sent | 86400000 |
+//! | `LAMPORT_LIMIT_STREAM_SEGMENTS` | Most segments of a persistent stream, when it is created or changed. For this limit and the ones below, a client that sends more is refused, and the node does not start with a limit of 0 | 1024 |
+//! | `LAMPORT_LIMIT_FILTER_BYTES` | Most bytes in the filter of a persistent stream, when it is created, and in an ad-hoc query | 16384 |
+//! | `LAMPORT_LIMIT_FILTER_DEPTH` | Most parentheses and `not`s inside each other in such a filter, 256 at the highest | 64 |
+//! | `LAMPORT_LIMIT_FILTER_TERMS` | Most conditions in such a filter; each value in the list of an `in` counts as one | 1024 |
 //! | `LAMPORT_AUTO_BALANCE_DELAY_MS` | How long after its instances changed a processor with a load balancing strategy is rebalanced | 15000 |
 //!
 //! The other standard `OTEL_*` variables apply as well, such as `OTEL_EXPORTER_OTLP_PROTOCOL`
@@ -73,7 +77,7 @@ use std::time::Duration;
 use lamport_server::security::jwt::JwtSettings;
 use lamport_server::security::tls::{ClientTls, KeyPairFiles, ServerTls};
 use lamport_server::{
-    Access, ClientSettings, CommandSettings, Config, Database, Durability, LeaderSettings, ProcessorSettings,
+    Access, ClientSettings, CommandSettings, Config, Database, Durability, LeaderSettings, Limits, ProcessorSettings,
     ReclaimSettings, Tls,
 };
 use lamport_telemetry::Identity;
@@ -156,6 +160,34 @@ fn clients() -> Result<ClientSettings, Box<dyn Error>> {
 fn commands() -> Result<CommandSettings, Box<dyn Error>> {
     Ok(CommandSettings {
         retention: milliseconds("LAMPORT_COMMAND_RETENTION_MS", CommandSettings::default().retention)?,
+    })
+}
+
+/// Reads a limit from the text of its variable, `text`, or returns `default` without one. It is
+/// at least 1 and at most `highest`.
+fn limit(variable: &str, text: Option<&str>, default: usize, highest: usize) -> Result<usize, String> {
+    let Some(text) = text else { return Ok(default) };
+    text.parse()
+        .ok()
+        .filter(|limit| (1..=highest).contains(limit))
+        .ok_or_else(|| format!("{variable} is not a number from 1 to {highest}: {text}"))
+}
+
+/// Reads how much a client may send from the environment.
+fn limits() -> Result<Limits, Box<dyn Error>> {
+    let defaults = Limits::default();
+    let read = |variable: &str, default, highest| limit(variable, optional(variable).as_deref(), default, highest);
+    // Sizes and counts of the protocol and the database are whole numbers of 32 bits.
+    let highest = i32::MAX as usize;
+    Ok(Limits {
+        stream_segments: read("LAMPORT_LIMIT_STREAM_SEGMENTS", defaults.stream_segments, highest)?,
+        filter_bytes: read("LAMPORT_LIMIT_FILTER_BYTES", defaults.filter_bytes, highest)?,
+        filter_depth: read(
+            "LAMPORT_LIMIT_FILTER_DEPTH",
+            defaults.filter_depth,
+            Limits::HIGHEST_FILTER_DEPTH,
+        )?,
+        filter_terms: read("LAMPORT_LIMIT_FILTER_TERMS", defaults.filter_terms, highest)?,
     })
 }
 
@@ -455,6 +487,7 @@ fn node() -> Result<Config, Box<dyn Error>> {
         leaders: leaders()?,
         clients: clients()?,
         commands: commands()?,
+        limits: limits()?,
         append_durability: append_durability()?,
         reclaim: reclaim()?,
         shutdown_delay: milliseconds("LAMPORT_SHUTDOWN_DELAY_MS", Duration::ZERO)?,
@@ -495,6 +528,7 @@ fn development(file: Option<PathBuf>) -> Result<Config, Box<dyn Error>> {
             ..ClientSettings::default()
         },
         commands: commands()?,
+        limits: limits()?,
         append_durability: append_durability()?,
         reclaim: reclaim()?,
         shutdown_delay: milliseconds("LAMPORT_SHUTDOWN_DELAY_MS", Duration::ZERO)?,
@@ -561,7 +595,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Mode, mode};
+    use super::{Mode, limit, mode};
 
     fn parsed(arguments: &[&str]) -> Result<Mode, String> {
         mode(arguments.iter().map(|argument| (*argument).to_owned()))
@@ -579,5 +613,20 @@ mod tests {
         parsed(&["start-dev", "--db-file"]).unwrap_err();
         parsed(&["start-dev", "--join", "other"]).unwrap_err();
         parsed(&["serve"]).unwrap_err();
+    }
+
+    #[test]
+    fn a_limit_is_a_number_from_one_to_the_highest_it_may_be() {
+        let read = |text| limit("LAMPORT_LIMIT_X", text, 64, 256);
+        assert_eq!(read(None), Ok(64));
+        assert_eq!(read(Some("1")), Ok(1));
+        assert_eq!(read(Some("256")), Ok(256));
+        for refused in ["0", "257", "-1", "many", "99999999999999999999999"] {
+            let error = read(Some(refused)).expect_err(refused);
+            assert_eq!(
+                error,
+                format!("LAMPORT_LIMIT_X is not a number from 1 to 256: {refused}")
+            );
+        }
     }
 }

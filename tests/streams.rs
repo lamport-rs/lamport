@@ -244,7 +244,7 @@ async fn streams_are_created_once_and_start_where_asked() {
             .await
             .expect_err("the filter is invalid")
             .code(),
-        Code::InvalidArgument
+        Code::Cancelled
     );
 
     let positions = |status: StreamStatus| {

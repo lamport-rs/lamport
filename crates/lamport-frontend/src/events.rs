@@ -25,6 +25,7 @@ use tonic::{Extensions, Request, Response, Status, Streaming};
 use crate::access::{Caller, READ};
 use crate::aggregate::{self, Numbering};
 use crate::expression::{self, Query, Record};
+use crate::limits::Limits;
 use crate::metrics::{Delivery, Open, Operation, delivered};
 use crate::record::{shown_metadata, stored_event, stored_snapshot, value_text};
 use crate::route::Routing;
@@ -41,11 +42,17 @@ pub(crate) struct Events {
     routing: Arc<Routing>,
     /// Name of this node, which labels the metrics it records.
     node: String,
+    limits: Limits,
 }
 
 impl Events {
-    pub(crate) fn new(store: Arc<Store>, routing: Arc<Routing>, node: String) -> Self {
-        Self { store, routing, node }
+    pub(crate) fn new(store: Arc<Store>, routing: Arc<Routing>, node: String, limits: Limits) -> Self {
+        Self {
+            store,
+            routing,
+            node,
+            limits,
+        }
     }
 }
 
@@ -769,7 +776,7 @@ impl EventStore for Events {
         } else {
             expression::EVENTS
         };
-        let query = Query::parse(&first.query, schema).map_err(|reason| {
+        let query = Query::parse(&first.query, schema, &self.limits).map_err(|reason| {
             coded(
                 Status::cancelled(format!("{QUERY_REFUSED_PREFIX}{reason}")),
                 OTHER_ERROR_CODE,

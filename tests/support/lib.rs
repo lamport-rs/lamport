@@ -28,7 +28,7 @@ use lamport_frontend::proto::compat::{CONTEXT_METADATA_KEY, SINGLE_NODE_NAME};
 use lamport_frontend::proto::grpc::SerializedObject;
 use lamport_frontend::proto::grpc::event::Event;
 use lamport_server::{
-    Access, ClientSettings, CommandSettings, Config, Database, Durability, LeaderSettings, ProcessorSettings,
+    Access, ClientSettings, CommandSettings, Config, Database, Durability, LeaderSettings, Limits, ProcessorSettings,
     ReclaimSettings, Running, SsoSettings, Tls,
 };
 use testcontainers_modules::postgres::Postgres;
@@ -118,6 +118,8 @@ pub struct Fixture {
     clients: ClientSettings,
     /// How the servers started from now on remember answered commands.
     commands: CommandSettings,
+    /// How much a client of the servers started from now on may send.
+    limits: Limits,
     /// The replica of the database the servers started from now on read streams from.
     replica: Option<Replica>,
     /// Where the servers started from now on open their leader sessions, if not at the
@@ -193,6 +195,7 @@ impl Fixture {
                 ..ClientSettings::default()
             },
             commands: CommandSettings::default(),
+            limits: Limits::default(),
             replica: None,
             session_url: None,
             servers: Vec::new(),
@@ -224,6 +227,11 @@ impl Fixture {
     /// Has the servers started from now on keep the answer of a command for `retention`.
     pub fn remember_commands_for(&mut self, retention: Duration) {
         self.commands = CommandSettings { retention };
+    }
+
+    /// Has the servers started from now on refuse a client that sends more than `limits` allow.
+    pub fn limit_clients(&mut self, limits: Limits) {
+        self.limits = limits;
     }
 
     /// Has the servers started from now on open their leader sessions at `url`, where a test
@@ -372,6 +380,7 @@ impl Fixture {
             leaders,
             clients: self.clients,
             commands: self.commands,
+            limits: self.limits,
             append_durability: append_durability(),
             reclaim: RECLAIM,
             shutdown_delay: Duration::ZERO,

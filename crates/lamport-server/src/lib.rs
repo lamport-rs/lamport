@@ -23,7 +23,7 @@ use std::time::Duration;
 pub use lamport_eventstore::ReclaimSettings;
 use lamport_eventstore::health::Health;
 use lamport_eventstore::{EventStore, Leaders};
-pub use lamport_frontend::{ClientSettings, CommandSettings, LeaderSettings, ProcessorSettings};
+pub use lamport_frontend::{ClientSettings, CommandSettings, LeaderSettings, Limits, ProcessorSettings};
 use lamport_frontend::{Clients, Control, Gateway, Node, grpc_routes, http_router, metrics_router};
 use lamport_persistence::Store;
 pub use lamport_persistence::{Database, Durability};
@@ -101,6 +101,8 @@ pub struct Config {
     pub clients: ClientSettings,
     /// How the node remembers the commands that were answered.
     pub commands: CommandSettings,
+    /// How much a client may send before it is refused.
+    pub limits: Limits,
     /// When an append of events is confirmed.
     pub append_durability: Durability,
     /// How the node removes what deleted contexts stored.
@@ -295,6 +297,12 @@ impl Background {
     }
 }
 
+/// Returns where the other nodes reach this node's gRPC services.
+fn internal_endpoint(host_name: &str, port: u16, tls: bool) -> String {
+    let scheme = if tls { "https" } else { "http" };
+    format!("{scheme}://{host_name}:{port}")
+}
+
 /// Starts a server and returns once it is accepting connections.
 ///
 /// # Errors
@@ -330,8 +338,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     // Where the other nodes send appends to the contexts this node leads, and requests for
     // the handlers connected to it.
     let internal_port = config.internal_grpc_port.unwrap_or(grpc_addr.port());
-    let scheme = if internode_tls.is_some() { "https" } else { "http" };
-    let endpoint = format!("{scheme}://{}:{internal_port}", config.internal_host_name);
+    let endpoint = internal_endpoint(&config.internal_host_name, internal_port, internode_tls.is_some());
     let leaders = Arc::new(Leaders::new(
         Arc::clone(&events),
         node.name.clone(),
@@ -363,6 +370,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         node.clone(),
         config.access.clone(),
         internode_tls,
+        config.limits,
     )
     .add_service(health_service);
     serve_grpc(&mut tasks, grpc_listener, grpc_tls, routes, &draining)?;

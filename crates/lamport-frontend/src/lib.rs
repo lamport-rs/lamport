@@ -23,6 +23,7 @@ mod events;
 mod expression;
 mod gateway;
 mod http;
+mod limits;
 pub mod metrics;
 mod observe;
 mod platform;
@@ -70,6 +71,7 @@ pub use crate::commands::CommandSettings;
 pub use crate::control::{Control, ProcessorSettings};
 pub use crate::gateway::Gateway;
 pub use crate::http::{http_router, metrics_router};
+pub use crate::limits::Limits;
 pub use lamport_eventstore::{LeaderSettings, Node};
 
 /// Context used by calls that do not name one.
@@ -100,7 +102,7 @@ const REPLY_BUFFER: usize = 64;
 ///
 /// Every call is traced and measured, and is subject to `access`. Calls sent on to the
 /// leader speak TLS with `internode`, if given, which they must where the other nodes'
-/// gRPC services do.
+/// gRPC services do. A client that sends more than `limits` allow is refused.
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -115,6 +117,7 @@ pub fn grpc_routes(
     node: Node,
     access: lamport_security::authentication::Authentication,
     internode: Option<ClientTlsConfig>,
+    limits: Limits,
 ) -> Routes {
     let name = node.name.clone();
     let store = || Arc::clone(events);
@@ -140,11 +143,13 @@ pub fn grpc_routes(
         store(),
         Arc::clone(&routing),
         name.clone(),
+        limits,
     )))
     .add_service(EventTransformationServiceServer::new(transformation::Transformations))
     .add_service(PersistentStreamServiceServer::new(streams::Streams::new(
         store(),
         name.clone(),
+        limits,
     )))
     .add_service(DcbEventStoreServer::new(dcb()))
     .add_service(DcbSnapshotStoreServer::new(dcb()))

@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Opening a persistent stream that does not exist needs the `write` role, as creating one does
 - Names of contexts and replication groups: 1 to 255 ASCII letters, digits, `-`, `_`, `.` and `@`, and
   not `lamport-system`. A call whose context name is not ASCII is refused
+- Limits on what a client sends (`LAMPORT_LIMIT_*`), with more refused as `CANCELLED`: the segments of a
+  persistent stream, and the length, depth and conditions of a filter
 - Prometheus metrics and OpenTelemetry export
 - Health checks for containers
 - Command bus: subscription, routing by key and load factor, permits, priorities
