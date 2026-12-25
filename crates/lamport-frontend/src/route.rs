@@ -15,7 +15,8 @@
 //! then, until the time writes wait for a leader is up. That is safe because no write is
 //! made twice. The database refuses a write of a term that has ended, a node that does not
 //! lead refuses without writing, and a connection that could not be made carried nothing.
-//! What is left is a call that failed on its way to the leader or back, of which the leader
+//! What is left is a call that failed on its way to the leader or back, or that was given up
+//! because another node leads the context by now, of which the leader
 //! may have made the write: such a call carries an identifier, and an append made again
 //! under its identifier is answered as the first time instead of written again. A client
 //! can do the same for the call it makes itself, which no node can repeat for it once the
@@ -24,14 +25,15 @@
 //! and tags need no such thing; storing or removing them twice is storing or removing them
 //! once.
 //!
-//! The connections to other nodes are made by [`dial`] rather than by the transport's own
-//! connector, for one reason: a connection that broke is made anew by the call that finds
-//! it broken, and that call must be able to tell "no connection could be made" from "the
-//! connection broke under the call", which only the latter counts as a write that may have
-//! been made. [`dial`] words its failure so that it can.
+//! A connection that broke is made anew by the call that finds it broken. Whether that
+//! failed, or the connection broke under the call, is told by the failure's cause
+//! ([`never_sent`]): only the latter counts as a write that may have been made.
 
 use std::collections::HashMap;
+use std::io::IoSlice;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::proto::compat::{
@@ -41,7 +43,9 @@ use crate::proto::{COMMAND_ID_METADATA_KEY, WRITE_ID_MAX_LENGTH, WRITE_ID_METADA
 use hyper_util::rt::TokioIo;
 use lamport_eventstore::{Leaders, Located};
 use lamport_persistence::Error;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
@@ -64,11 +68,21 @@ const NOT_LEADER_KEY: &str = "lamport-not-leader";
 const PASSED_ON: [&str; 4] = ["authorization", "traceparent", "tracestate", COMMAND_ID_METADATA_KEY];
 
 /// How long a write that found no leader to take it waits for news before it looks at the
-/// registry itself.
+/// registry itself. Twice as long each time, up to [`LONGEST_RETRY_DELAY`].
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// The longest a write waits for news. A leader whose connection broke for a moment makes
+/// none, so this is also how much longer than that a write can take.
+const LONGEST_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// How long connecting to another node may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the TLS handshake with another node may take after that.
+///
+/// As long as a probe may go unanswered on a connection that is made: a node too busy to
+/// shake hands is given no less time, because a command that finds no connection is lost.
+const HANDSHAKE_TIMEOUT: Duration = KEEP_ALIVE;
 
 /// How long a call sent on to another node may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -77,33 +91,20 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// unanswered before the connection counts as broken.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-/// Start of the message of the failure to connect to another node, followed by the reason.
-const UNREACHABLE: &str = "no connection to the leader: ";
-
 /// Port of an `http` endpoint that does not name one.
 const DEFAULT_PORT: u16 = 80;
 
 /// Port of an `https` endpoint that does not name one.
 const DEFAULT_TLS_PORT: u16 = 443;
 
-/// The failure to connect to another node.
-#[derive(Debug)]
-struct Unreachable(std::io::Error);
-
-impl std::fmt::Display for Unreachable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{UNREACHABLE}{}", self.0)
-    }
-}
-
-impl std::error::Error for Unreachable {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
+/// How long after its connection ended a call may still be answered.
+///
+/// What the connection knew of the call was settled before it ended, so this only lets the
+/// tasks that pass it on have their turn.
+const LOST_AFTER: Duration = Duration::from_secs(1);
 
 /// Connects to the node at `endpoint`.
-async fn dial(endpoint: Uri) -> Result<TokioIo<TcpStream>, Unreachable> {
+async fn dial(endpoint: Uri) -> std::io::Result<TcpStream> {
     let address = (
         endpoint.host().unwrap_or_default().to_owned(),
         endpoint
@@ -114,19 +115,110 @@ async fn dial(endpoint: Uri) -> Result<TokioIo<TcpStream>, Unreachable> {
                 DEFAULT_PORT
             }),
     );
-    let connected = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
-        .await
-        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
-    let stream = connected.map_err(Unreachable)?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await??;
     // Calls are small frames written one after another; see the server's listener.
-    stream.set_nodelay(true).map_err(Unreachable)?;
-    Ok(TokioIo::new(stream))
+    stream.set_nodelay(true)?;
+    Ok(stream)
 }
 
-/// Whether `failure` is that of a call for which no connection could be made, so that
-/// nothing of it was sent.
+/// A stream to another node whose end is noticed by the [`Connection`] made on it, because
+/// the transport drops it then.
+#[derive(Debug)]
+struct Watched {
+    stream: TcpStream,
+    _open: watch::Sender<()>,
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
+/// A connection to another node.
+#[derive(Debug, Clone)]
+pub(crate) struct Connection {
+    /// Makes calls on the connection. It does not connect again once that has ended.
+    channel: Channel,
+    /// Closed once the connection has ended.
+    open: watch::Receiver<()>,
+}
+
+impl Connection {
+    fn has_ended(&self) -> bool {
+        self.open.has_changed().is_err()
+    }
+
+    /// Makes a call on this connection, and waits for its answer or for the end of the
+    /// connection.
+    ///
+    /// The transport loses a call that is made in the moment its connection ends: nobody
+    /// answers it or fails it, so without this it would wait for ever. It may have been
+    /// received, as far as this node can tell.
+    pub(crate) async fn call<T, C>(&self, make: impl FnOnce(Channel) -> C) -> Result<T, Status>
+    where
+        C: Future<Output = Result<T, Status>>,
+    {
+        let call = make(self.channel.clone());
+        let mut open = self.open.clone();
+        let lost = async {
+            while open.changed().await.is_ok() {}
+            tokio::time::sleep(LOST_AFTER).await;
+        };
+        tokio::select! {
+            biased;
+            answer = call => answer,
+            () = lost => Err(Status::unavailable("the connection between the nodes ended before the call was answered")),
+        }
+    }
+}
+
+/// Whether `failure` is that of a call for which no connection could be made, the TLS
+/// handshake included, so that nothing of it was sent.
 fn never_sent(failure: &Status) -> bool {
-    failure.code() == Code::Unavailable && failure.message().starts_with(UNREACHABLE)
+    caused_by::<tonic::ConnectError>(failure)
+}
+
+/// Whether an error of the type `E` is among the causes of `failure`.
+fn caused_by<E: std::error::Error + 'static>(failure: &Status) -> bool {
+    std::iter::successors(std::error::Error::source(failure), |error| error.source())
+        .any(<dyn std::error::Error>::is::<E>)
+}
+
+/// What became of a write that was sent on to the leader of its context.
+enum Sent<T> {
+    /// The leader made it or refused it.
+    Answered(Result<T, Status>),
+    /// Nobody made it: no connection could be made, or the node does not lead the context.
+    Untaken,
+    /// The call failed on its way there or back, or was given up. The leader may have made it.
+    Broken(Status),
 }
 
 /// Where a write was decided: made, or refused.
@@ -154,7 +246,7 @@ pub(crate) struct Nodes {
     tls: Option<ClientTlsConfig>,
     /// How long a call may take, if that is limited.
     call_timeout: Option<Duration>,
-    channels: Mutex<HashMap<String, Channel>>,
+    connections: Mutex<HashMap<String, Connection>>,
 }
 
 impl Nodes {
@@ -162,44 +254,57 @@ impl Nodes {
         Self {
             tls,
             call_timeout,
-            channels: Mutex::new(HashMap::new()),
+            connections: Mutex::new(HashMap::new()),
         }
     }
 
     /// Returns a connection to the node at `endpoint`, making one if there is none.
-    pub(crate) async fn channel(&self, endpoint: &str) -> Result<Channel, tonic::transport::Error> {
+    pub(crate) async fn connection(&self, endpoint: &str) -> Result<Connection, tonic::transport::Error> {
         let connected = self
-            .channels
+            .connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(endpoint)
             .cloned();
-        if let Some(channel) = connected {
-            return Ok(channel);
+        if let Some(connection) = connected.filter(|connection| !connection.has_ended()) {
+            return Ok(connection);
         }
         let mut configured = Endpoint::from_shared(endpoint.to_owned())?;
         if let Some(tls) = &self.tls {
             // The node presents its own certificate: that is what it is known by.
-            configured = configured.tls_config(tls.clone())?;
+            configured = configured.tls_config(tls.clone().timeout(HANDSHAKE_TIMEOUT))?;
         }
         if let Some(timeout) = self.call_timeout {
             configured = configured.timeout(timeout);
         }
+        let (sender, open) = watch::channel(());
+        let mut sender = Some(sender);
+        // The transport connects again when it finds its connection ended. This one refuses,
+        // so that a channel is one connection, whose end is the end of the calls made on it.
+        let connect_once = tower::service_fn(move |endpoint| {
+            let sender = sender.take();
+            async move {
+                let open = sender.ok_or(std::io::ErrorKind::NotConnected)?;
+                let stream = dial(endpoint).await?;
+                std::io::Result::Ok(TokioIo::new(Watched { stream, _open: open }))
+            }
+        });
         let channel = configured
             .http2_keep_alive_interval(KEEP_ALIVE)
             .keep_alive_timeout(KEEP_ALIVE)
             .keep_alive_while_idle(true)
-            .connect_with_connector(tower::service_fn(dial))
+            .connect_with_connector(connect_once)
             .await?;
-        self.channels
+        let connection = Connection { channel, open };
+        self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(endpoint.to_owned(), channel.clone());
-        Ok(channel)
+            .insert(endpoint.to_owned(), connection.clone());
+        Ok(connection)
     }
 
     pub(crate) fn disconnect(&self, endpoint: &str) {
-        self.channels
+        self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(endpoint);
@@ -252,6 +357,71 @@ impl Routing {
         outbound
     }
 
+    /// Sends a write to `context` on to the node at `endpoint`, which leads it in the term
+    /// with `epoch`, under the identifier `id`, which it gets here if it has none.
+    ///
+    /// The node may be silent, and its connection is found broken only seconds after that.
+    /// So the write is given up as soon as another term has a leader: nobody waits for a node
+    /// that was replaced. While there is no leader it goes on, because a leader that gave up
+    /// its term still answers.
+    async fn send_on<T, R, RF>(
+        &self,
+        context: &str,
+        inbound: &MetadataMap,
+        id: &mut Option<String>,
+        endpoint: &str,
+        epoch: i64,
+        remote: &R,
+    ) -> Sent<T>
+    where
+        R: Fn(Channel, MetadataMap) -> RF,
+        RF: Future<Output = Result<T, Status>>,
+    {
+        let succeeded = self.leaders.succeeded(context, epoch);
+        tokio::pin!(succeeded);
+        let connected = tokio::select! {
+            biased;
+            connected = self.nodes.connection(endpoint) => connected,
+            () = &mut succeeded => return Sent::Untaken,
+        };
+        let connection = match connected {
+            Ok(connection) => connection,
+            Err(error) => {
+                tracing::debug!(
+                    name: "route.leader.unreachable",
+                    context,
+                    endpoint,
+                    error = %error,
+                    "cannot connect to the leader of {{context}}",
+                );
+                return Sent::Untaken;
+            }
+        };
+        let id = id.get_or_insert_with(|| Uuid::new_v4().to_string());
+        let metadata = self.outbound(inbound, id);
+        let answer = tokio::select! {
+            biased;
+            answer = connection.call(|channel| remote(channel, metadata)) => answer,
+            () = &mut succeeded => {
+                return Sent::Broken(Status::unavailable("another node leads the context before the call was answered"));
+            }
+        };
+        match answer {
+            Err(refusal) if refusal.metadata().contains_key(NOT_LEADER_KEY) => Sent::Untaken,
+            // The connection had ended since it was last used: the node got nothing of this call.
+            Err(unreachable) if never_sent(&unreachable) => {
+                self.nodes.disconnect(endpoint);
+                Sent::Untaken
+            }
+            // Neither an answer of the leader, which would carry an error code, nor a refusal.
+            Err(broken) if !broken.metadata().contains_key(ERROR_CODE_METADATA_KEY) && in_transit(&broken) => {
+                self.nodes.disconnect(endpoint);
+                Sent::Broken(broken)
+            }
+            answer => Sent::Answered(answer),
+        }
+    }
+
     /// Writes to `context` where its leader is, and says where the outcome was decided.
     ///
     /// `local` makes the write on this node in the term with the epoch it is given, under
@@ -262,7 +432,8 @@ impl Routing {
     /// The outcome is that of the write if it was made or refused; the status for an
     /// unknown context; or, if no leader accepted the write within the time writes wait for
     /// one, the status for a context without a leader, or the failure of the last attempt
-    /// to reach one.
+    /// to reach one. A write that broke on its way is made once more even if that time is up,
+    /// so it takes at most that time and two calls.
     pub(crate) async fn write<T, L, LF, R, RF>(
         &self,
         context: &str,
@@ -286,6 +457,9 @@ impl Routing {
             Err(refusal) => return (Err(refusal), Written::Here),
         };
         let mut unanswered: Option<Status> = None;
+        // Whether the write is made again although its time to wait is up.
+        let mut once_more = false;
+        let mut pause = RETRY_DELAY;
         let deadline = Instant::now() + self.leaders.settings().leader_wait;
         let mut located = match self.leaders.locate(context).await {
             Ok(located) => located,
@@ -303,50 +477,34 @@ impl Routing {
                     }
                     outcome => return (outcome.map_err(status), Written::Here),
                 },
-                Located::There { endpoint, .. } if !forwarded => match self.nodes.channel(endpoint).await {
-                    Ok(channel) => {
-                        let id = id.get_or_insert_with(|| Uuid::new_v4().to_string()).clone();
-                        match remote(channel, self.outbound(inbound, &id)).await {
-                            Ok(reply) => {
-                                crate::metrics::forwarded(node, context);
-                                return (Ok(reply), Written::There);
-                            }
-                            Err(refusal) if refusal.metadata().contains_key(NOT_LEADER_KEY) => {}
-                            // The connection had broken since it was last used and could not
-                            // be made again: the leader is gone, and got nothing of this call.
-                            Err(unreachable) if never_sent(&unreachable) => self.nodes.disconnect(endpoint),
-                            // Neither an answer of the leader, which would carry an error
-                            // code, nor a refusal: the call failed on its way. The write may
-                            // have been made, and is made again under the same identifier.
-                            Err(broken)
-                                if !broken.metadata().contains_key(ERROR_CODE_METADATA_KEY) && in_transit(&broken) =>
-                            {
-                                crate::metrics::resent(node, context);
-                                self.nodes.disconnect(endpoint);
-                                unanswered = Some(relayed(&broken));
-                            }
-                            Err(answer) => return (Err(relayed(&answer)), Written::There),
+                Located::There { endpoint, epoch, .. } if !forwarded => {
+                    let began = Instant::now();
+                    match self.send_on(context, inbound, &mut id, endpoint, *epoch, &remote).await {
+                        Sent::Answered(Ok(reply)) => {
+                            crate::metrics::forwarded(node, context);
+                            return (Ok(reply), Written::There);
+                        }
+                        Sent::Answered(Err(answer)) => return (Err(relayed(&answer)), Written::There),
+                        Sent::Untaken => {}
+                        Sent::Broken(failure) => {
+                            crate::metrics::resent(node, context);
+                            // The time a write waits is for a leader, not for an answer. A
+                            // leader that had its time to answer does not get it again.
+                            once_more = began < deadline && !caused_by::<tonic::TimeoutExpired>(&failure);
+                            unanswered = Some(relayed(&failure));
                         }
                     }
-                    Err(error) => {
-                        tracing::debug!(
-                            name: "route.leader.unreachable",
-                            context,
-                            endpoint,
-                            error = %error,
-                            "cannot connect to the leader of {{context}}",
-                        );
-                    }
-                },
+                }
                 Located::There { .. } | Located::Vacant { .. } => {}
             }
             if forwarded {
                 return (Err(not_leader(node, context)), Written::Here);
             }
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline && !std::mem::take(&mut once_more) {
                 return (Err(unanswered.unwrap_or_else(|| no_leader(context))), Written::Here);
             }
-            self.leaders.changed_within(context, &located, RETRY_DELAY).await;
+            self.leaders.changed_within(context, &located, pause).await;
+            pause = (pause * 2).min(LONGEST_RETRY_DELAY);
             located = match self.leaders.refresh(context).await {
                 Ok(located) => located,
                 Err(error) => return (Err(status(error)), Written::Here),
@@ -395,10 +553,14 @@ mod tests {
     use crate::proto::compat::{ERROR_CODE_METADATA_KEY, OTHER_ERROR_CODE};
     use crate::proto::grpc::event::GetLastTokenRequest;
     use crate::proto::grpc::event::event_store_client::EventStoreClient;
+    use std::time::Duration;
+
+    use hyper_util::rt::TokioIo;
     use tonic::metadata::MetadataValue;
+    use tonic::transport::ClientTlsConfig;
     use tonic::{Code, Status};
 
-    use super::{NOT_LEADER_KEY, UNREACHABLE, dial, named, never_sent, not_leader, relayed};
+    use super::{NOT_LEADER_KEY, Nodes, caused_by, dial, in_transit, named, never_sent, not_leader, relayed};
 
     #[test]
     fn a_write_is_named_by_what_its_caller_sent_or_not_at_all() {
@@ -424,8 +586,7 @@ mod tests {
         }
     }
 
-    /// The channel reports a connection it could not make in the words of [`dial`], which is
-    /// what lets an append go to the next leader instead of failing.
+    /// What lets an append go to the next leader instead of failing.
     #[tokio::test]
     async fn a_connection_that_cannot_be_made_is_told_from_one_that_broke() {
         // A port nothing listens on: bound, then given back.
@@ -433,13 +594,13 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
 
-        let refused = dial(endpoint.parse().unwrap()).await.unwrap_err();
-        assert!(refused.to_string().starts_with(UNREACHABLE), "{refused}");
-        // Through the transport: a channel that is to connect on first use reports the
-        // failure of that connection as the failure of the call.
+        // A channel that is to connect on first use reports the failure of that connection as
+        // the failure of the call.
         let channel = tonic::transport::Endpoint::from_shared(endpoint)
             .unwrap()
-            .connect_with_connector_lazy(tower::service_fn(dial));
+            .connect_with_connector_lazy(tower::service_fn(async |endpoint| {
+                dial(endpoint).await.map(TokioIo::new)
+            }));
         let failure = EventStoreClient::new(channel)
             .get_last_token(GetLastTokenRequest {})
             .await
@@ -447,7 +608,135 @@ mod tests {
         assert!(never_sent(&failure), "{failure:?}");
 
         assert!(!never_sent(&Status::unavailable("connection reset by peer")));
-        assert!(!never_sent(&Status::cancelled(format!("{UNREACHABLE}refused"))));
+    }
+
+    /// A listener that nobody accepts from: the kernel takes the connection, and then nothing
+    /// is said on it, as with a node that froze.
+    #[tokio::test]
+    async fn a_node_that_takes_a_connection_and_says_nothing_is_given_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}", listener.local_addr().unwrap());
+
+        let nodes = Nodes::new(Some(ClientTlsConfig::new()), None);
+        let connected = tokio::time::timeout(Duration::from_secs(9), nodes.connection(&endpoint)).await;
+        connected.expect("the node is given up").unwrap_err();
+    }
+
+    /// A leader that had its time to answer is not sent the write once more, which would let
+    /// its client wait as long again.
+    #[tokio::test]
+    async fn a_call_that_took_too_long_is_told_from_one_that_broke() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+
+        let nodes = Nodes::new(None, Some(Duration::from_millis(100)));
+        let connection = nodes.connection(&endpoint).await.unwrap();
+        let call = async |channel| {
+            EventStoreClient::new(channel)
+                .get_last_token(GetLastTokenRequest {})
+                .await
+        };
+        let failure = connection.call(call).await.unwrap_err();
+        assert!(caused_by::<tonic::TimeoutExpired>(&failure), "{failure:?}");
+        assert!(in_transit(&failure) && !never_sent(&failure), "{failure:?}");
+    }
+
+    /// The handshake comes before the call, so a write whose connection fails in it was not made.
+    #[tokio::test]
+    async fn a_call_whose_connection_fails_in_the_handshake_was_never_sent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}", listener.local_addr().unwrap());
+        // Takes each connection and closes it.
+        let closing = tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+
+        let channel = tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .tls_config(ClientTlsConfig::new())
+            .unwrap()
+            .connect_with_connector_lazy(tower::service_fn(async |endpoint| {
+                dial(endpoint).await.map(TokioIo::new)
+            }));
+        let failure = EventStoreClient::new(channel)
+            .get_last_token(GetLastTokenRequest {})
+            .await
+            .unwrap_err();
+        closing.abort();
+        assert!(never_sent(&failure), "{failure:?}");
+    }
+
+    /// A listener that takes each connection and closes it at once, and its endpoint.
+    async fn closing() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        (
+            endpoint,
+            tokio::spawn(async move { while listener.accept().await.is_ok() {} }),
+        )
+    }
+
+    /// The call here is one that the transport lost: nothing ever becomes of it.
+    #[tokio::test]
+    async fn a_call_that_is_never_answered_ends_with_its_connection() {
+        let (endpoint, closing) = closing().await;
+        let nodes = Nodes::new(None, None);
+        let connection = nodes.connection(&endpoint).await.unwrap();
+
+        let call = connection.call(|_| std::future::pending::<Result<(), Status>>());
+        let answer = tokio::time::timeout(Duration::from_secs(3), call).await;
+        let failure = answer.expect("the call ends").unwrap_err();
+        assert!(in_transit(&failure) && !never_sent(&failure), "{failure:?}");
+
+        // The next call gets a connection of its own, not the one that ended.
+        assert!(connection.has_ended());
+        assert!(
+            !nodes
+                .connection(&endpoint)
+                .await
+                .unwrap()
+                .open
+                .same_channel(&connection.open)
+        );
+        closing.abort();
+    }
+
+    /// Searches for calls that the transport loses, which happens by chance: about one in
+    /// 2,300 here when only the call itself was waited for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "a search by chance that takes all processors for 20 seconds"]
+    async fn every_call_ends_when_its_connection_does() {
+        let (endpoint, closing) = closing().await;
+        let until = tokio::time::Instant::now() + Duration::from_secs(20);
+        let callers: Vec<_> = (0..32)
+            .map(|_| {
+                let endpoint = endpoint.clone();
+                tokio::spawn(async move {
+                    let (mut calls, mut lost) = (0, 0);
+                    while tokio::time::Instant::now() < until {
+                        let nodes = Nodes::new(None, None);
+                        let Ok(connection) = nodes.connection(&endpoint).await else {
+                            continue;
+                        };
+                        let call = connection.call(async |channel| {
+                            EventStoreClient::new(channel)
+                                .get_last_token(GetLastTokenRequest {})
+                                .await
+                        });
+                        calls += 1;
+                        lost += i32::from(tokio::time::timeout(Duration::from_secs(5), call).await.is_err());
+                    }
+                    (calls, lost)
+                })
+            })
+            .collect();
+        let (mut calls, mut lost) = (0, 0);
+        for caller in callers {
+            let (made, unanswered) = caller.await.unwrap();
+            calls += made;
+            lost += unanswered;
+        }
+        closing.abort();
+        assert_eq!(lost, 0, "of {calls} calls");
+        println!("{calls} calls");
     }
 
     #[test]

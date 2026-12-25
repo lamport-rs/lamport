@@ -51,7 +51,8 @@ pub struct LeaderSettings {
     /// or a new group, sooner, because those are announced.
     pub election_interval: Duration,
     /// How long an append waits for its context to get a leader that accepts it before it
-    /// is refused.
+    /// is refused. Longer than it takes to replace a leader whose host vanished; see
+    /// [`LeaderSettings::waits_for_successor`].
     pub leader_wait: Duration,
     /// How long the leader session may go unanswered, in either direction, before it is
     /// given up. A session that does not answer cannot be told from one that is gone: the
@@ -67,10 +68,26 @@ impl Default for LeaderSettings {
     fn default() -> Self {
         Self {
             election_interval: Duration::from_secs(1),
-            leader_wait: Duration::from_secs(3),
+            leader_wait: Duration::from_secs(8),
             session_timeout: Duration::from_secs(5),
             balance: true,
         }
+    }
+}
+
+impl LeaderSettings {
+    /// Returns whether a write waits long enough for the successor of a leader whose host
+    /// vanished. Otherwise such a write is refused, and its client has to send it again.
+    ///
+    /// The database looks at a silent session every third of the timeout, in whole seconds,
+    /// and gives it up at the first look, but for the very first, at which the timeout is
+    /// over. The other nodes find the group free at their next election.
+    #[must_use]
+    pub fn waits_for_successor(&self) -> bool {
+        let seconds = self.session_timeout.as_secs().max(1) + u64::from(self.session_timeout.subsec_nanos() > 0);
+        let third = seconds.div_ceil(3);
+        let given_up = Duration::from_secs(third * seconds.div_ceil(third).max(2));
+        self.leader_wait > given_up + self.election_interval
     }
 }
 
@@ -167,6 +184,14 @@ impl Leaders {
     /// The node leads nothing until [`Leaders::run`] is running.
     #[must_use]
     pub fn new(events: Arc<EventStore>, node: String, endpoint: String, settings: LeaderSettings) -> Self {
+        if !settings.waits_for_successor() {
+            tracing::warn!(
+                name: "leaders.wait.short",
+                node,
+                leader_wait_ms = settings.leader_wait.as_millis(),
+                "writes wait {{leader_wait_ms}} ms for a leader, less than it takes to replace one whose host vanished",
+            );
+        }
         let (requests, inbox) = mpsc::channel(REQUEST_BUFFER);
         Self {
             events,
@@ -327,6 +352,24 @@ impl Leaders {
             }
         };
         let _timed_out = tokio::time::timeout(wait, different).await;
+    }
+
+    /// Waits until a node leads `context` in a later term than the one with `epoch`, or until
+    /// there is no such context.
+    ///
+    /// Not for as long as nobody leads it: the node whose term ended may still be at work.
+    pub async fn succeeded(&self, context: &str, epoch: i64) {
+        let mut changed = self.changed.subscribe();
+        loop {
+            match self.cached(context) {
+                Some(Located::Here { epoch: later } | Located::There { epoch: later, .. }) if later > epoch => return,
+                None | Some(Located::Unknown) => return,
+                Some(_) => {}
+            }
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Takes in what the registry says about a context, which is what it says about the
@@ -910,5 +953,39 @@ impl Elector<'_> {
                 "cannot give up the leader session cleanly; its locks end with its connection",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_wait_for_a_successor_unless_the_settings_say_otherwise() {
+        let waits = |leader_wait, session_timeout, election_interval| {
+            LeaderSettings {
+                leader_wait: Duration::from_millis(leader_wait),
+                session_timeout: Duration::from_millis(session_timeout),
+                election_interval: Duration::from_millis(election_interval),
+                balance: true,
+            }
+            .waits_for_successor()
+        };
+        assert!(LeaderSettings::default().waits_for_successor());
+
+        // 5 seconds are looked at after 2, 4, and 6, and 7 seconds after 3, 6, and 9.
+        assert!(waits(7001, 5000, 1000));
+        assert!(!waits(7000, 5000, 1000));
+        assert!(waits(10_001, 7000, 1000));
+        assert!(!waits(10_000, 7000, 1000));
+        assert!(!waits(8000, 5000, 2000));
+
+        // 4 seconds are looked at after 2 and 4, and 1 and 2 seconds after 1 and 2.
+        assert!(waits(5001, 4000, 1000));
+        assert!(!waits(5000, 4000, 1000));
+        assert!(waits(3001, 1000, 1000));
+        assert!(!waits(3000, 1000, 1000));
+        assert!(waits(3001, 2000, 1000));
+        assert!(!waits(3000, 2000, 1000));
     }
 }

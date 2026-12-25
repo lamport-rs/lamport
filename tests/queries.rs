@@ -11,7 +11,7 @@ use lamport_tests as common;
 use std::time::Duration;
 
 use common::queries::{Handler, ask, asking_for, carried, instruction, query, text_of};
-use common::{ContextChannel, Fixture, Proxy, QUIET, Subscription, Target, subscribe};
+use common::{ContextChannel, DEATH_NOTICED, Fixture, Proxy, QUIET, Subscription, Target, subscribe};
 use lamport_frontend::proto::grpc::ProcessingKey;
 use lamport_frontend::proto::grpc::meta_data_value::Data;
 use lamport_frontend::proto::grpc::query::query_provider_inbound::Request as Inbound;
@@ -703,10 +703,6 @@ async fn a_subscription_query_that_ends_is_ended_at_its_handlers_and_passes_noth
 // A query reaches its handlers whichever nodes they and its sender are connected to, and
 // everything the tests above assert holds between nodes as well. The other nodes hear of a
 // subscription a moment after it was acknowledged.
-
-/// How long the nodes may take to notice that one of them died: its registration goes
-/// stale after 10 seconds, and the others look every 5.
-const DEATH_NOTICED: Duration = Duration::from_secs(25);
 
 /// How long a handler is given to be sent a query it may not be asked.
 const MOMENT: Duration = Duration::from_millis(100);

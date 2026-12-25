@@ -87,6 +87,19 @@ EventSourcingConfigurer.create()
         .registerComponent(AxonServerConfiguration.class, config -> server));
 ```
 
+### Writes when a node fails
+
+One node at a time writes a context, and the others send their writes on to it.
+
+- **Node's process dies**: another node takes over about a second later. Writes through the other nodes
+  wait for it
+- **Node's host vanishes**: another node takes over 6 to 7 seconds later, and writes wait for that too. An
+  append whose answer was lost is sent again and stored once
+- **No node takes over** within 8 seconds (`LAMPORT_LEADER_WAIT_MS`): the write is refused with
+  `NOT_FOUND` and `AXONIQ-2100`
+- **Clients of the failed node** connect to another one. For up to 5 seconds a client that asks where to
+  connect may still be sent to the node that failed
+
 ### Commands and queries in a cluster
 
 A command or a query reaches its handlers whichever nodes they and the sender are connected to.
@@ -100,6 +113,9 @@ Every node picks the same handler for a routing key.
   about 10 seconds, those that waited included. So are new ones for its handlers, until the other
   nodes forget them, about 15 seconds after the node died. Send such a command again: if its events
   were stored, nothing runs twice
+- **Handler goes silent**, its connection still open: taken for one that left, 10 to 15 seconds after it
+  went silent. Any client that does not answer the node's HTTP/2 pings within 10 seconds is
+  disconnected, so a pause that long, for garbage collection or in a debugger, ends its commands too
 - **Subscription query**: goes on with the handlers that are left. Its sender is not told that a
   handler or its node is gone
 - **Ports**: nodes reach each other at `LAMPORT_INTERNAL_HOST_NAME` and `LAMPORT_INTERNAL_GRPC_PORT`
@@ -119,6 +135,10 @@ stores them records the command, so events and record are stored together or not
   result, and is not handled again
 - **A second append under the same command**: refused with `ALREADY_EXISTS`, nothing stored
 - **One command, one append**: a handler that appends in several calls has only the first accepted
+
+A command whose handler stored no events under it can run again if Lamport couldn't record its answer: the
+node its sender is connected to stopped, lost the connection to the handler's node, or didn't reach the
+database.
 
 Lamport learns which command an append belongs to in two ways:
 

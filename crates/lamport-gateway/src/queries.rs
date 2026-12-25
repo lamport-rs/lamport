@@ -681,11 +681,9 @@ impl<Q, R, S, U> State<Q, R, S, U> {
                 body: next.body,
                 waited: next.since.elapsed(),
             };
-            if handler.deliveries.send(query).is_err() {
-                // The connection is going away; its handle fails what it holds when it drops.
-                handler.waiting.clear();
-                return;
-            }
+            // A connection that is going away holds the query whether or not it could still
+            // read it: its handle fails what it holds when it drops.
+            let _sent = handler.deliveries.send(query);
             if !handler.relay {
                 let _sent = handler.deliveries.send(Delivery::Responses {
                     query: next.id.clone(),
@@ -2022,6 +2020,27 @@ mod tests {
         failing.complete("q-4");
         other.complete("q-4");
         assert_eq!(replies(&mut sender), (vec![Reply::Response("refused")], true));
+    }
+
+    /// A handler's connection stops reading a moment before the bus hears that it left. A
+    /// query given to it in between is answered like any other it held.
+    #[test]
+    fn a_query_asked_while_its_handler_is_leaving_fails() {
+        let bus = Arc::new(Bus::new());
+        let (leaving, read) = handler(&bus, "a-1", "a", "name", 5);
+        let connection = bus.subscriptions().remove(0).connection;
+        drop(read);
+
+        let mut asked = ask(&bus, "context", &query("q-1", "name")).unwrap();
+        let mut delivered = bus.deliver("context", &connection, &query("q-2", "name")).unwrap();
+        drop(leaving);
+
+        for sender in [&mut asked, &mut delivered] {
+            let lost = Reply::HandlerLost {
+                client: "a-1".to_owned(),
+            };
+            assert_eq!(replies(sender), (vec![lost], true));
+        }
     }
 
     #[test]

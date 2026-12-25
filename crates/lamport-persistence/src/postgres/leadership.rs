@@ -15,8 +15,8 @@ use sqlx::{ConnectOptions as _, Connection as _, Either, PgConnection, Row};
 use crate::Result;
 use crate::engine::Leadership;
 use crate::leadership::{ContextLeader, LeaderLocks};
-use crate::postgres::Postgres;
 use crate::postgres::cluster::LEADER_CHANNEL;
+use crate::postgres::{Postgres, without_idle_transactions};
 
 /// Prefix of the text an advisory lock key is derived from, followed by the group name.
 const LOCK_PREFIX: &str = "lamport/group-leader/";
@@ -115,7 +115,7 @@ impl Leadership for Postgres {
         // for a session. A third of the time idle, then two probes a third apart.
         let seconds = timeout.as_secs().max(1) + u64::from(timeout.subsec_nanos() > 0);
         let third = seconds.div_ceil(3).to_string();
-        let connection = options
+        let connection = without_idle_transactions(options)
             .application_name(&format!("{LEADER_SESSION_PREFIX}{node}"))
             .options([
                 ("tcp_keepalives_idle", third.as_str()),

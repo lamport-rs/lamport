@@ -52,6 +52,12 @@ pub const QUIET: Duration = Duration::from_millis(500);
 /// How long a test waits for something that must eventually happen.
 pub const EVENTUALLY: Duration = Duration::from_secs(10);
 
+/// How long the nodes may take to notice that a client or one of them went silent.
+///
+/// A connection is given up 15 seconds after it was last heard on; a node's registration
+/// goes stale after 10, and the others look every 5.
+pub const DEATH_NOTICED: Duration = Duration::from_secs(25);
+
 /// How long the servers of a fixture wait for a client to answer an instruction: short, so
 /// that a test of an unanswered one is quick.
 pub const INSTRUCTION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -210,6 +216,8 @@ impl Fixture {
     pub fn leader_settings() -> LeaderSettings {
         LeaderSettings {
             election_interval: ELECTION_INTERVAL,
+            // The tests that end a leader end its session with it, so its successor is there soon.
+            leader_wait: Duration::from_secs(3),
             balance: false,
             ..LeaderSettings::default()
         }
@@ -577,7 +585,13 @@ impl Fixture {
 
     /// Returns a channel to a server whose calls apply to `context`.
     pub async fn channel_to(&self, server: usize, context: &str) -> ContextChannel {
-        let mut endpoint = Channel::from_shared(self.grpc(server)).expect("valid endpoint");
+        self.channel_through(&self.grpc(server), context).await
+    }
+
+    /// Returns a channel through `endpoint`, such as a [`Proxy`] in front of a server, whose
+    /// calls apply to `context`.
+    pub async fn channel_through(&self, endpoint: &str, context: &str) -> ContextChannel {
+        let mut endpoint = Channel::from_shared(endpoint.to_owned()).expect("valid endpoint");
         if let Some(tls) = &self.client_tls {
             endpoint = endpoint.tls_config(tls.clone()).expect("usable TLS settings");
         }
@@ -1019,6 +1033,8 @@ impl<T> Drop for Subscription<T> {
 enum Relay {
     /// Passes everything on.
     Open,
+    /// Passes everything on, what the client sends at 2 MiB a second at most.
+    Slow,
     /// Passes on what the client sends and drops what the server answers, as a network on
     /// which answers get lost.
     Mute,
@@ -1059,19 +1075,23 @@ async fn relay_connection(
                 let _changed_or_dropped = relay.changed().await;
                 return;
             }
-            Relay::Open | Relay::Mute => {
+            Relay::Open | Relay::Slow | Relay::Mute => {
                 tokio::select! {
                     read = from_client.read(&mut sent) => match read {
                         Ok(length) if length > 0 => {
                             if to_server.write_all(&sent[..length]).await.is_err() {
                                 return;
                             }
+                            if now == Relay::Slow {
+                                // A buffer of 16 KiB every 8 ms.
+                                tokio::time::sleep(Duration::from_millis(8)).await;
+                            }
                         }
                         _ => return,
                     },
                     read = from_server.read(&mut answered) => match read {
                         Ok(length) if length > 0 => {
-                            if now == Relay::Open && to_client.write_all(&answered[..length]).await.is_err() {
+                            if now != Relay::Mute && to_client.write_all(&answered[..length]).await.is_err() {
                                 return;
                             }
                         }
@@ -1148,6 +1168,11 @@ impl Proxy {
     /// Goes on passing to the server what clients send, and drops what the server answers.
     pub fn mute(&self) {
         self.relay.send_replace(Relay::Mute);
+    }
+
+    /// Passes on what clients send at 2 MiB a second at most, as a slow network does.
+    pub fn slow_down(&self) {
+        self.relay.send_replace(Relay::Slow);
     }
 
     /// Keeps every connection open, and those made from now on, but passes nothing on.

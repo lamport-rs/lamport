@@ -2,7 +2,7 @@
 
 use lamport_tests as common;
 
-use common::{ContextChannel, Fixture, assert_ends, assert_quiet, domain_event, drain, event, next};
+use common::{ContextChannel, EVENTUALLY, Fixture, QUIET, assert_ends, assert_quiet, domain_event, drain, event, next};
 use lamport_frontend::proto::grpc::event::Event;
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::streams::persistent_stream_service_client::PersistentStreamServiceClient;
@@ -14,6 +14,7 @@ use lamport_frontend::proto::grpc::streams::{
     ProgressAcknowledgement, Requests, ResetStreamConfiguration, ResetStreamRequest, SegmentError, SequencingPolicy,
     StreamRequest, StreamSignal, StreamStatus, UpdateStreamRequest,
 };
+use sqlx::Connection as _;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Streaming};
@@ -559,6 +560,193 @@ async fn a_filter_limits_what_a_stream_delivers() {
         status(&mut client, "only-b").await.filter,
         r#"aggregateIdentifier = "order-b" and aggregateSequenceNumber >= 4"#
     );
+}
+
+/// Events before the one that a scan is after, in many times the batch it reads.
+const PASSED_OVER: i64 = 1_500;
+
+/// Stores [`PASSED_OVER`] events and then one of the aggregate `order-w`, and adds a server
+/// that has none of them in memory, so that a scan for that one reads the database.
+async fn one_event_far_from_the_start() -> (Fixture, usize) {
+    let mut fixture = Fixture::start().await;
+    let mut store = EventStoreClient::new(fixture.context("orders").await);
+    let passed_over = (0..PASSED_OVER).map(|number| event(&number.to_string(), 0));
+    store
+        .append_event(tokio_stream::iter(passed_over.collect::<Vec<_>>()))
+        .await
+        .unwrap();
+    let wanted = domain_event("wanted", "order-w", 0);
+    store.append_event(tokio_stream::iter(vec![wanted])).await.unwrap();
+    let server = fixture.add_server().await;
+    (fixture, server)
+}
+
+/// A stream that delivers what [`one_event_far_from_the_start`] put there.
+fn wanted(segments: i32) -> InitializationProperties {
+    InitializationProperties {
+        filter: r#"aggregateIdentifier = "order-w""#.to_owned(),
+        ..properties(segments, "SequentialPolicy", 0)
+    }
+}
+
+/// Keeps everyone from reading events until it is dropped.
+struct Locked(sqlx::PgConnection);
+
+impl Locked {
+    async fn events(fixture: &Fixture) -> Self {
+        let mut connection = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+        sqlx::raw_sql("BEGIN; LOCK TABLE dcb_events IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        Self(connection)
+    }
+
+    /// Waits until somebody waits to read.
+    async fn until_waited_for(&mut self) {
+        let waiting = "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND relation = 'dcb_events'::regclass)";
+        tokio::time::timeout(EVENTUALLY, async {
+            while !sqlx::query_scalar::<_, bool>(waiting)
+                .fetch_one(&mut self.0)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a scan begins");
+    }
+
+    async fn release(mut self) {
+        sqlx::raw_sql("COMMIT").execute(&mut self.0).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_stream_hears_of_a_reset_while_it_scans_for_what_its_filter_matches() {
+    let (fixture, server) = one_event_far_from_the_start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    // Holds the other segment on the same node, and so sees when the node hears of the reset.
+    let mut witness = Connection::open(&mut client, "scanned", "witness", Some(wanted(2))).await;
+    witness.opened(2, 0).await;
+    let mut locked = Locked::events(&fixture).await;
+    let mut scanning = Connection::open(&mut client, "scanned", "scanning", None).await;
+    assert_eq!(witness.closed(1).await, [1]);
+    assert_eq!(scanning.opened(1, 100).await, [1]);
+    locked.until_waited_for().await;
+
+    let reset = ResetStreamRequest {
+        stream_id: "scanned".to_owned(),
+        options: Some(ResetStreamConfiguration {
+            r#type: Some(ResetTo::Tail(())),
+        }),
+    };
+    assert_ends(&mut client.reset_stream(reset).await.unwrap().into_inner()).await;
+    assert_eq!(witness.closed(1).await, [0]);
+    locked.release().await;
+
+    let signal = next(&mut scanning.signals).await;
+    assert_eq!(signal.r#type, Some(Signal::Closed(true)), "the scan went on to its end");
+    // A scan that is looked away from still gets there.
+    assert_eq!(scanning.opened(1, 100).await, [1]);
+    assert_eq!(scanning.events(1).await[0].1, PASSED_OVER);
+}
+
+/// One segment that is far behind does not keep the events of the others back.
+#[tokio::test]
+async fn the_segments_of_a_connection_take_turns() {
+    let mut fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel.clone());
+    let mut client = PersistentStreamServiceClient::new(channel);
+
+    // Which of the two segments an aggregate is in is seen with a stream of its own.
+    let aggregates: Vec<String> = (0..8).map(|number| format!("order-{number}")).collect();
+    for aggregate in &aggregates {
+        let first = domain_event("first", aggregate, 0);
+        store.append_event(tokio_stream::iter(vec![first])).await.unwrap();
+    }
+    let mut seen = Connection::open(&mut client, "seen", "worker", Some(properties(2, PER_AGGREGATE, 0))).await;
+    seen.opened(2, 100).await;
+    let segments: Vec<(i32, i64)> = seen
+        .events(8)
+        .await
+        .iter()
+        .map(|(segment, token, ..)| (*segment, *token))
+        .collect();
+    let in_segment = |wanted: i32| {
+        let (_, token) = segments
+            .iter()
+            .find(|(segment, _)| *segment == wanted)
+            .expect("both segments have an event");
+        aggregates[usize::try_from(*token).unwrap()].clone()
+    };
+    let (near, far) = (in_segment(1), in_segment(0));
+
+    // After these the segment 1 has its event at once, and the segment 0 after many batches.
+    let start = i64::try_from(aggregates.len()).unwrap();
+    store
+        .append_event(tokio_stream::iter(vec![domain_event("near", &near, start)]))
+        .await
+        .unwrap();
+    let passed_over = (0..PASSED_OVER).map(|number| event(&number.to_string(), 0));
+    store
+        .append_event(tokio_stream::iter(passed_over.collect::<Vec<_>>()))
+        .await
+        .unwrap();
+    store
+        .append_event(tokio_stream::iter(vec![domain_event(
+            "far",
+            &far,
+            start + 1 + PASSED_OVER,
+        )]))
+        .await
+        .unwrap();
+
+    let wanted = InitializationProperties {
+        filter: format!(r#"aggregateIdentifier = "{near}" or aggregateIdentifier = "{far}""#),
+        ..properties(2, PER_AGGREGATE, start)
+    };
+    // A server that has none of the events in memory, whose scan for the segment 0 is held
+    // until it has the permits for the other.
+    let server = fixture.add_server().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let mut locked = Locked::events(&fixture).await;
+    let mut connection = Connection::open(&mut client, "turns", "worker", Some(wanted)).await;
+    connection.opened(2, 0).await;
+    let permits = |segment| Action::Requests(Requests { segment, requests: 100 });
+    connection.send(permits(0)).await;
+    locked.until_waited_for().await;
+    connection.send(permits(1)).await;
+    tokio::time::sleep(QUIET).await;
+    locked.release().await;
+
+    let delivered = connection.events(2).await;
+    assert_eq!(
+        delivered.iter().map(|(segment, ..)| *segment).collect::<Vec<_>>(),
+        [1, 0]
+    );
+}
+
+#[tokio::test]
+async fn a_stream_takes_in_what_its_client_confirmed_while_it_scans() {
+    let (fixture, server) = one_event_far_from_the_start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let mut locked = Locked::events(&fixture).await;
+    let mut scanning = Connection::open(&mut client, "confirmed", "scanning", Some(wanted(1))).await;
+    scanning.opened(1, 100).await;
+    locked.until_waited_for().await;
+
+    // More than the batches that are left to read.
+    for position in 0..50 {
+        scanning.confirm(0, position).await;
+    }
+    tokio::time::sleep(QUIET).await;
+    locked.release().await;
+
+    assert_eq!(scanning.events(1).await[0].1, PASSED_OVER);
+    assert_eq!(status(&mut client, "confirmed").await.segments[0].position, 49);
 }
 
 #[tokio::test]

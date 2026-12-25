@@ -40,4 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   answered from their record when sent again
 - Query bus: queries to one handler per application, whose instances take turns for each query name,
   streamed responses with permits, subscription queries
+- Clients that go silent without closing their connection are given up after 15 seconds: the commands and
+  queries they were sent are answered with `AXONIQ-4001`, and their segments go to others
+- Writes that wait for the next leader when a node's host vanishes, up to 8 seconds (`LAMPORT_LEADER_WAIT_MS`)
 - Commands and queries across nodes: handlers reached whichever node they are connected to

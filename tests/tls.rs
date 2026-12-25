@@ -107,6 +107,22 @@ async fn a_node_that_requires_client_certificates_turns_away_clients_without_one
     assert_eq!(health.unwrap().status(), 200);
 }
 
+/// A connection that is opened and left alone costs the node a socket and a task, and no
+/// keep-alive ends it before the handshake.
+#[tokio::test]
+async fn a_client_that_never_begins_the_handshake_is_hung_up_on() {
+    let pki = Pki::new();
+    let fixture = secured(&pki, "handshake", false, 1).await;
+    let address = fixture.grpc(0).replacen("https://", "", 1);
+    let mut silent = tokio::net::TcpStream::connect(address).await.unwrap();
+
+    let mut nothing = [0];
+    let read = tokio::io::AsyncReadExt::read(&mut silent, &mut nothing);
+    let ended = tokio::time::timeout(Duration::from_secs(20), read).await;
+
+    assert!(ended.is_ok(), "the connection stays open");
+}
+
 #[tokio::test]
 async fn a_node_that_speaks_tls_reports_its_health_without_it_on_the_metrics_port() {
     let pki = Pki::new();

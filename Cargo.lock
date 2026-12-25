@@ -2331,6 +2331,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "h2",
  "jsonwebtoken",
  "lamport-eventstore",
  "lamport-frontend",

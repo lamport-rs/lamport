@@ -30,7 +30,7 @@ use lamport_frontend::proto::grpc::event::dcb::{
 };
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{GetEventsRequest, GetLastTokenRequest};
-use lamport_persistence::{ContextLeader, Error, NewDcbEvent, Store};
+use lamport_persistence::{ContextLeader, Error, NewDcbEvent, Store, StreamDefinition};
 use lamport_server::{Access, LeaderSettings};
 use prost::Message as _;
 use sqlx::Connection as _;
@@ -1486,6 +1486,85 @@ async fn appends_whose_calls_break_between_the_nodes_are_sent_again_and_written_
     );
 }
 
+/// Two servers: the first leads `orders` and is reached by the second through a relay, and
+/// has its leader session through another. The second lets a write wait for `leader_wait`.
+///
+/// Returns the relay between the servers, that of the session, and a channel to the second
+/// server, over which a write was just sent on: the connection between them is there.
+async fn led_through_relays(prefix: &str, leader_wait: Duration) -> (Fixture, Proxy, Proxy, ContextChannel) {
+    let mut fixture = Fixture::without_servers(prefix, Access::open()).await;
+    let (_, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let session = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let between = Proxy::unbound().await;
+    fixture.open_leader_sessions_at(Some(format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
+        session.port()
+    )));
+    let first = fixture
+        .add_server_with(Fixture::leader_settings(), Some(between.port()))
+        .await;
+    between.forward_to(&fixture.grpc(first));
+    fixture.open_leader_sessions_at(None);
+    fixture.context("orders").await;
+    any_leader(&store(&fixture).await, "orders").await;
+
+    let second = fixture
+        .add_server_with(
+            LeaderSettings {
+                leader_wait,
+                ..Fixture::leader_settings()
+            },
+            None,
+        )
+        .await;
+    let channel = fixture.channel_to(second, "orders").await;
+    append(channel.clone(), "before").await.unwrap();
+    (fixture, between, session, channel)
+}
+
+/// The connection to a leader whose host vanished is found broken only after two times the
+/// keep-alive. By then its successor has led for seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_leaves_a_leader_that_went_silent_for_its_successor() {
+    let (fixture, between, session, channel) = led_through_relays("silent", Duration::from_secs(20)).await;
+
+    // The leader gets the write and makes it, and its answer never arrives.
+    session.stall();
+    between.mute();
+    let sent = tokio::time::Instant::now();
+    let write = tokio::spawn(append(channel, "during"));
+    let store = store(&fixture).await;
+    while stored(&store, "orders").await.len() < 2 {
+        assert!(sent.elapsed() < EVENTUALLY, "the leader makes the write");
+    }
+    // The database gives up the session, as it does by itself with a host that vanished.
+    assert_eq!(end_leader_session(&fixture, "silent-0").await, 1);
+
+    let appended = write.await.unwrap().unwrap();
+    assert!(sent.elapsed() < Duration::from_secs(4), "{:?}", sent.elapsed());
+    assert_eq!(appended.sequence_of_the_first_event, 1);
+    assert_eq!(name(&any_leader(&store, "orders").await), "silent-1");
+    assert_eq!(stored(&store, "orders").await, ["before", "during"]);
+}
+
+/// How long a write waits is for a leader, not for an answer: one that broke on its way is
+/// made again, so that its client learns what became of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_breaks_after_its_time_to_wait_is_sent_once_more() {
+    let wait = Duration::from_millis(500);
+    let (fixture, between, _session, channel) = led_through_relays("late", wait).await;
+
+    between.stall();
+    let write = tokio::spawn(append(channel, "during"));
+    tokio::time::sleep(wait * 2).await;
+    assert!(!write.is_finished());
+    // Closes the connection the write is on. The next one is good.
+    between.enable();
+
+    assert_eq!(write.await.unwrap().unwrap().sequence_of_the_first_event, 1);
+    assert_eq!(stored(&store(&fixture).await, "orders").await, ["before", "during"]);
+}
+
 // ---- A client whose own call goes unanswered ----------------------------------------------
 
 #[tokio::test]
@@ -2631,4 +2710,128 @@ async fn the_database_ends_the_session_of_a_node_that_vanished() {
     assert_eq!(fixture.in_database(ordinary_locks).await, "1");
     // The node, for its part, has not been told anything; that is what the fence is for.
     assert!(vanishing.leads("orders"));
+}
+
+/// Counts which of the rows of the context `orders` and of its stream `s` nobody has locked.
+const UNLOCKED: &str = "SELECT \
+     (SELECT count(*) FROM (SELECT 1 FROM contexts WHERE name = 'orders' FOR UPDATE SKIP LOCKED) c) + \
+     (SELECT count(*) FROM (SELECT 1 FROM persistent_streams WHERE stream_id = 's' FOR UPDATE SKIP LOCKED) s)";
+
+/// Has `node` go away, as `vanish` says, in the middle of an append to `orders` and in the
+/// middle of dividing the segments of its stream `s`, and waits until neither row is locked.
+///
+/// Both are held where they are by a lock on a table that each uses once it has its row, until
+/// the node is gone.
+async fn vanish_holding_locks(fixture: &Fixture, node: &Store, vanish: impl AsyncFnOnce()) {
+    let definition = StreamDefinition {
+        stream_id: "s".to_owned(),
+        name: "s".to_owned(),
+        filter: String::new(),
+        policy: String::new(),
+        policy_parameters: Vec::new(),
+        segments: 1,
+    };
+    node.create_stream("orders", &definition, -1).await.unwrap();
+    node.connect_to_stream("orders", "s", "one", "client").await.unwrap();
+    assert_eq!(fixture.in_database(UNLOCKED).await, "2");
+
+    let hold = fixture.in_database(
+        "LOCK TABLE append_receipts, persistent_stream_connections IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(600)",
+    );
+    let release =
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LOCK TABLE append_receipts%'";
+    let waiting = async |granted: bool| {
+        let locks = format!(
+            "SELECT count(*) FROM pg_locks WHERE granted = {granted} AND relation IN \
+             ('append_receipts'::regclass, 'persistent_stream_connections'::regclass) \
+             AND (mode = 'AccessExclusiveLock') = {granted}"
+        );
+        while fixture.in_database(&locks).await != "2" {}
+    };
+    let leave = async {
+        waiting(true).await;
+        let (appending, dividing) = (node.clone(), node.clone());
+        tokio::spawn(async move {
+            appending
+                .append_dcb_events("orders", None, Some("id-1"), None, vec![new_event("e")])
+                .await
+        });
+        tokio::spawn(async move { dividing.rebalance_stream("orders", "s", "one").await });
+        waiting(false).await;
+        vanish().await;
+        assert_eq!(fixture.in_database(UNLOCKED).await, "0");
+        assert_eq!(fixture.in_database(release).await, "t");
+    };
+    tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(hold, leave) })
+        .await
+        .expect("the node is held in the middle of both, and goes away");
+
+    let vanished = tokio::time::Instant::now();
+    while fixture.in_database(UNLOCKED).await != "2" {
+        assert!(
+            vanished.elapsed() < Duration::from_secs(20),
+            "the database ends the transactions of a node that vanished"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// What a node had locked would otherwise keep its successor out: a change of leader waits
+/// for the rows of the group's contexts, and the other connections of a stream for its row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_database_frees_what_a_node_that_vanished_had_locked() {
+    let (fixture, _) = sessions("orders").await;
+    let node = Store::connect(&fixture.direct_database_url().await).await.unwrap();
+    let _changes = node.changes().await.unwrap();
+
+    let vanished = tokio::time::Instant::now();
+    vanish_holding_locks(&fixture, &node, async || fixture.isolate_database().await).await;
+
+    // The session the node hears of changes on is left alone: the node may be back in a
+    // moment, and would not notice that nothing comes any more.
+    tokio::time::sleep_until(vanished + Duration::from_secs(12)).await;
+    let listening = "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'";
+    assert_eq!(fixture.in_database(listening).await, "1");
+}
+
+/// The host of a process that froze still answers for its connections, so TCP never gives up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_database_frees_what_a_node_that_froze_had_locked() {
+    let (fixture, _) = sessions("orders").await;
+    let (user, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let relay = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let node = Store::connect(&format!("{user}@127.0.0.1:{}/postgres", relay.port()))
+        .await
+        .unwrap();
+
+    vanish_holding_locks(&fixture, &node, async || relay.stall()).await;
+}
+
+/// To the database, a transaction stands still until it has received the next statement whole,
+/// and one append may hold megabytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_append_reaches_the_database_over_a_slow_network() {
+    let (fixture, _) = sessions("orders").await;
+    let (user, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let relay = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let node = Store::connect(&format!("{user}@127.0.0.1:{}/postgres", relay.port()))
+        .await
+        .unwrap();
+    relay.slow_down();
+
+    let started = tokio::time::Instant::now();
+    let large = NewDcbEvent {
+        body: vec![7; 14 << 20],
+        ..new_event("large")
+    };
+    // Under an identifier, as every append that another node sent on: written in a transaction.
+    node.append_dcb_events("orders", None, Some("id-1"), None, vec![large])
+        .await
+        .unwrap();
+
+    assert!(
+        started.elapsed() > Duration::from_secs(6),
+        "the append takes longer than a transaction may stand still: {:?}",
+        started.elapsed()
+    );
 }

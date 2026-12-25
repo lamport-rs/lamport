@@ -11,7 +11,7 @@ use std::time::Duration;
 use lamport_persistence::{
     Accepted, AcceptedCommand, AcceptedCount, AcceptedState, Change, Changes, CommandLookup, CommandRecord, Criterion,
     Database, Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, HeldCommand,
-    NewDcbEvent, NewInstruction, OpenCommand, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store,
+    NewDcbEvent, NewInstruction, NodeLoad, OpenCommand, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store,
     StreamDefinition, Tag,
 };
 use sqlx::{Connection as _, Executor as _};
@@ -1914,7 +1914,47 @@ async fn handlers_are_known_to_the_other_nodes_while_their_node_lives(subject: S
     assert_eq!(next_change(&mut changes).await, Change::Handlers("one".to_owned()));
 }
 
+/// Taking a living node for gone costs a client nothing, as another node takes it, but loses
+/// the commands at its handlers. So its clients go elsewhere sooner than its handlers do.
+async fn a_node_that_stopped_refreshing_gets_no_clients_but_keeps_its_handlers(subject: Subject) {
+    let store = subject.open().await;
+    store.register_node("one", "localhost", 8124, 9024).await.unwrap();
+    store.register_node("two", "localhost", 8125, 9025).await.unwrap();
+    for node in ["one", "two"] {
+        let client = PlatformClient {
+            id: node,
+            context: "c",
+            client_id: node,
+            component: "app",
+            version: "1",
+            node,
+        };
+        store.register_platform_client(&client).await.unwrap();
+    }
+    let place = handler("k-1", HandlerKind::Command, "place", 100);
+    store
+        .publish_handlers("two", "http://two:8125", std::slice::from_ref(&place))
+        .await
+        .unwrap();
+    let nodes = |loads: Vec<NodeLoad>| loads.into_iter().map(|load| load.node).collect::<Vec<_>>();
+    assert_eq!(nodes(store.client_load("c", "app").await.unwrap()), ["one", "two"]);
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    store.register_node("one", "localhost", 8124, 9024).await.unwrap();
+
+    let elsewhere = store.handlers_elsewhere("one").await.unwrap();
+    assert_eq!(elsewhere.len(), 1);
+    assert_eq!((elsewhere[0].node.as_str(), &elsewhere[0].handler), ("two", &place));
+    assert_eq!(nodes(store.client_load("c", "app").await.unwrap()), ["one"]);
+    let applications = store.application_loads("one").await.unwrap();
+    assert_eq!(
+        applications.iter().map(|load| load.node.as_str()).collect::<Vec<_>>(),
+        ["one"]
+    );
+}
+
 on_every_engine!(
+    a_node_that_stopped_refreshing_gets_no_clients_but_keeps_its_handlers,
     handlers_are_known_to_the_other_nodes_while_their_node_lives,
     events_matching_criteria_are_read_newest_first,
     the_database_answers_a_ping,

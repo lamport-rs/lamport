@@ -27,10 +27,11 @@ use tokio::sync::Notify;
 
 use crate::Error;
 use crate::append::{self, Batch, Decision, Durability, Failure, Locked, Write, Written};
+use crate::dcb::NewDcbEvent;
 use crate::known::Known;
 use crate::postgres::cluster::APPENDED_CHANNEL;
 use crate::postgres::dcb::conditions_violated;
-use crate::postgres::lock_context_for;
+use crate::postgres::{allow_transfer, lock_context_for};
 
 /// Writes appends to PostgreSQL, confirmed as `durability` says.
 #[derive(Debug)]
@@ -147,6 +148,10 @@ impl Writer {
     async fn write_locked<'a>(&self, context: &str, writes: &[&'a Write]) -> std::result::Result<Written<'a>, Failure> {
         let before = Failure::BeforeCommit;
         let mut tx = self.pool.begin().await.map_err(|error| before(error.into()))?;
+        let events = writes.iter().flat_map(|write| &write.events);
+        allow_transfer(&mut tx, events.map(NewDcbEvent::size).sum())
+            .await
+            .map_err(|error| before(error.into()))?;
         let locked = match lock_context_for(&mut tx, context, self.durability).await {
             Ok(locked) => locked,
             Err(error @ Error::Database(_)) => return Err(before(error)),

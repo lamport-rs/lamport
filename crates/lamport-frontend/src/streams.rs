@@ -6,6 +6,7 @@
 //! the segments it holds and confirms how far it has processed them.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -249,6 +250,13 @@ struct Held {
     epoch: i64,
 }
 
+impl Held {
+    /// Whether there may be events to send it.
+    fn wants(&self) -> bool {
+        self.permits > 0 && !self.caught_up
+    }
+}
+
 /// One client connection to a persistent stream.
 struct Connection {
     store: Arc<EventStore>,
@@ -258,6 +266,8 @@ struct Connection {
     definition: StreamDefinition,
     filter: Expression,
     held: BTreeMap<i32, Held>,
+    /// The segment that was read for last.
+    read: i32,
     replies: mpsc::Sender<Result<StreamSignal, Status>>,
 }
 
@@ -342,88 +352,115 @@ impl Connection {
         Ok(true)
     }
 
-    /// Sends each held segment as many of its events as it has permits for.
+    /// Returns the segment to read for next: the segments that want events take turns.
+    fn next_wanting(&self) -> Option<i32> {
+        let after = self.held.range((Bound::Excluded(self.read), Bound::Unbounded));
+        after
+            .chain(self.held.range(..=self.read))
+            .find(|(_, held)| held.wants())
+            .map(|(number, _)| *number)
+    }
+
+    /// Sends the held segments events they have permits for, until about a batch of stored
+    /// events has been considered or none wants more.
+    ///
+    /// A filter that matches little, or a segment that few events fall into, has this read
+    /// far more than it sends. What it leaves is for the next call, so that the connection
+    /// is looked after in between.
     ///
     /// Returns `false` when the client has gone away.
     async fn deliver(&mut self) -> Result<bool, Status> {
-        let segments = u64::try_from(self.definition.segments.max(1)).unwrap_or(1);
-        let numbers: Vec<i32> = self.held.keys().copied().collect();
-        for number in numbers {
-            while let Some(held) = self.held.get(&number) {
-                if held.permits <= 0 || held.caught_up {
-                    break;
-                }
-                let batch = self
-                    .store
-                    .reads(false)
-                    .read_dcb_events_tagged(&self.context, held.next, i64::MAX, &[], READ_BATCH)
-                    .await
-                    .map_err(status)?;
-                let exhausted = i64::try_from(batch.len()).unwrap_or(i64::MAX) < READ_BATCH;
-                let mut out_of_permits = false;
-                for loaded in load(self.store.reads(false), &self.context, batch).await? {
-                    let position = loaded.sequence;
-                    let event = loaded.classic(Numbering::Zero);
-                    let segment = stable_hash(&sequencing_key(&self.definition, &event)) % segments;
-                    let mine = i32::try_from(segment).is_ok_and(|segment| segment == number)
-                        && self.filter.matches(&Delivered {
-                            token: position,
-                            event: &event,
-                        });
-                    let Some(held) = self.held.get_mut(&number) else { break };
-                    if !mine {
-                        held.next = position + 1;
-                        continue;
-                    }
-                    if held.permits <= 0 {
-                        out_of_permits = true;
-                        break;
-                    }
-                    held.permits -= 1;
-                    held.next = position + 1;
-                    delivered(&self.node, &self.context, Delivery::Persistent, 1);
-                    let replay = position <= held.replay_until;
-                    let event = EventWithToken {
-                        token: position,
-                        event: Some(event),
-                    };
-                    if !self
-                        .signal(
-                            number,
-                            Signal::Event(PersistentStreamEvent {
-                                event: Some(event),
-                                replay,
-                            }),
-                        )
-                        .await
-                    {
-                        return Ok(false);
-                    }
-                }
-                if let Some(held) = self.held.get_mut(&number) {
-                    held.caught_up = exhausted && !out_of_permits;
-                    if out_of_permits {
-                        break;
-                    }
-                }
-            }
+        let mut considered = 0;
+        while considered < READ_BATCH {
+            let Some(number) = self.next_wanting() else { break };
+            self.read = number;
+            let Some(read) = self.deliver_batch(number).await? else {
+                return Ok(false);
+            };
+            // A read that finds nothing costs one all the same.
+            considered += read.max(1);
         }
         Ok(true)
     }
 
+    /// Reads a batch of events for the segment `number` and sends it those that are its own.
+    ///
+    /// Returns how many were read, or `None` when the client has gone away.
+    async fn deliver_batch(&mut self, number: i32) -> Result<Option<i64>, Status> {
+        let segments = u64::try_from(self.definition.segments.max(1)).unwrap_or(1);
+        let Some(next) = self.held.get(&number).map(|held| held.next) else {
+            return Ok(Some(0));
+        };
+        let batch = self
+            .store
+            .reads(false)
+            .read_dcb_events_tagged(&self.context, next, i64::MAX, &[], READ_BATCH)
+            .await
+            .map_err(status)?;
+        let read = i64::try_from(batch.len()).unwrap_or(i64::MAX);
+        let mut out_of_permits = false;
+        for loaded in load(self.store.reads(false), &self.context, batch).await? {
+            let position = loaded.sequence;
+            let event = loaded.classic(Numbering::Zero);
+            let segment = stable_hash(&sequencing_key(&self.definition, &event)) % segments;
+            let mine = i32::try_from(segment).is_ok_and(|segment| segment == number)
+                && self.filter.matches(&Delivered {
+                    token: position,
+                    event: &event,
+                });
+            let Some(held) = self.held.get_mut(&number) else { break };
+            if !mine {
+                held.next = position + 1;
+                continue;
+            }
+            if held.permits <= 0 {
+                out_of_permits = true;
+                break;
+            }
+            held.permits -= 1;
+            held.next = position + 1;
+            delivered(&self.node, &self.context, Delivery::Persistent, 1);
+            let replay = position <= held.replay_until;
+            let event = EventWithToken {
+                token: position,
+                event: Some(event),
+            };
+            let event = Signal::Event(PersistentStreamEvent {
+                event: Some(event),
+                replay,
+            });
+            if !self.signal(number, event).await {
+                return Ok(None);
+            }
+        }
+        if let Some(held) = self.held.get_mut(&number) {
+            held.caught_up = read < READ_BATCH && !out_of_permits;
+        }
+        Ok(Some(read))
+    }
+
     /// Serves the connection until the client leaves or the stream is deleted.
+    ///
+    /// However far behind its segments are, a turn reads about a batch of events, and then
+    /// what the client sent, what became of the stream, and the claim on the segments have
+    /// theirs. Others take the segments of a connection that does not renew its claim.
     async fn serve(&mut self, mut inbound: Streaming<StreamRequest>) -> Result<(), Status> {
         let stream_id = self.definition.stream_id.clone();
         let mut events = self.store.watch_reads(&self.context, false);
         let mut stream = self.store.watch_stream(&self.context, &stream_id);
         let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
+        let mut deliver = true;
         loop {
-            if !self.deliver().await? {
+            if deliver && !self.deliver().await? {
                 return Ok(());
             }
+            deliver = true;
+            let more = self.held.values().any(Held::wants);
             tokio::select! {
                 message = inbound.message() => match message {
-                    Ok(Some(request)) => self.handle(request.request).await?,
+                    // What gives nothing to send is not followed by a read, or a client's
+                    // many confirmations would wait for as many batches.
+                    Ok(Some(request)) => deliver = self.handle(request.request).await?,
                     Ok(None) | Err(_) => return Ok(()),
                 },
                 appended = events.changed() => {
@@ -437,17 +474,21 @@ impl Connection {
                 _ = stream.changed() => if !self.rebalance().await? { return Ok(()) },
                 _ = refresh.tick() => if !self.rebalance().await? { return Ok(()) },
                 () = self.replies.closed() => return Ok(()),
+                // Is not ready at once, so whatever else is goes first.
+                () = tokio::task::yield_now(), if more => {}
             }
         }
     }
 
-    async fn handle(&mut self, request: Option<Inbound>) -> Result<(), Status> {
+    /// Takes in what the client sent, and returns whether there may be more to send it now.
+    async fn handle(&mut self, request: Option<Inbound>) -> Result<bool, Status> {
         let stream_id = &self.definition.stream_id;
         match request {
             Some(Inbound::Requests(requests)) => {
                 if let Some(held) = self.held.get_mut(&requests.segment) {
                     add_permits(&mut held.permits, requests.requests.into());
                 }
+                return Ok(true);
             }
             Some(Inbound::AcknowledgeProgress(progress)) if progress.position != SEGMENT_DONE_MARKER => {
                 self.store
@@ -465,7 +506,7 @@ impl Connection {
             }
             Some(Inbound::AcknowledgeProgress(_) | Inbound::Open(_)) | None => {}
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -513,6 +554,7 @@ async fn run_connection(
         definition,
         filter,
         held: BTreeMap::new(),
+        read: -1,
         replies,
     };
 

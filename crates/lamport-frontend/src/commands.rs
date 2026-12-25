@@ -447,8 +447,8 @@ impl Handling {
             self.nodes.disconnect(&endpoint);
             lost()
         };
-        let channel = match self.nodes.channel(&endpoint).await {
-            Ok(channel) => channel,
+        let connection = match self.nodes.connection(&endpoint).await {
+            Ok(connection) => connection,
             Err(error) => return failure(&error),
         };
         let sent = CommandCall {
@@ -465,9 +465,13 @@ impl Handling {
             }),
         };
         let sent = Request::from_parts(passed_on(&call.metadata), Extensions::default(), sent);
-        let answered = CommandHandlersClient::new(channel)
-            .max_decoding_message_size(MAX_BETWEEN_NODES)
-            .handle_command(sent)
+        let answered = connection
+            .call(async |channel| {
+                CommandHandlersClient::new(channel)
+                    .max_decoding_message_size(MAX_BETWEEN_NODES)
+                    .handle_command(sent)
+                    .await
+            })
             .await;
         match answered.map(|outcome| outcome.into_inner().outcome) {
             Ok(Some(command_outcome::Outcome::Answered(response))) => CommandResponse::decode(response.as_slice())

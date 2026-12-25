@@ -37,6 +37,7 @@ lamport-telemetry = { path = "../lamport-telemetry" }
 [dev-dependencies]
 metrics-exporter-prometheus = { workspace = true }
 metrics-util = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }
