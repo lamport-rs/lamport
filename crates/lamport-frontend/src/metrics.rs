@@ -27,7 +27,6 @@ use lamport_gateway::Queue;
 use lamport_persistence::AcceptedCount;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 
-use crate::access::serves;
 use crate::proto::compat::is_error_code;
 
 /// Label naming the node that reports a metric.
@@ -692,16 +691,12 @@ pub(crate) fn delivered(node: &str, context: &str, kind: Delivery, events: u64) 
 
 /// Records one answered gRPC call.
 ///
-/// Only a method the node serves is a label. Calls to any other path share one series, under an
-/// empty service and method: a caller may make up any number of paths, before it is known who
-/// it is.
-pub(crate) fn rpc(node: &str, service: &str, method: &str, status: &str, elapsed: Duration) {
+/// Only a method the node serves is a label, given as `served` with its service. Calls to any
+/// other path share one series, under an empty service and method: a caller may make up any
+/// number of paths, before it is known who it is.
+pub(crate) fn rpc(node: &str, served: Option<(&str, &str)>, status: &str, elapsed: Duration) {
     ready();
-    let (service, method) = if serves(service, method) {
-        (service, method)
-    } else {
-        ("", "")
-    };
+    let (service, method) = served.unwrap_or_default();
     let labels = [
         (NODE_LABEL, node.to_owned()),
         ("service", service.to_owned()),

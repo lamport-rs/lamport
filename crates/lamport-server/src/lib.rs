@@ -20,11 +20,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::{IntoResponse as _, Response};
 pub use lamport_eventstore::ReclaimSettings;
 use lamport_eventstore::health::Health;
 use lamport_eventstore::{EventStore, Leaders};
 pub use lamport_frontend::{ClientSettings, CommandSettings, LeaderSettings, Limits, ProcessorSettings};
-use lamport_frontend::{Clients, Control, Gateway, Node, grpc_routes, http_router, metrics_router};
+use lamport_frontend::{Clients, Control, Gateway, Node, grpc_routes, http_router, metrics_router, observed};
+use lamport_frontend_native as native;
 use lamport_persistence::Store;
 pub use lamport_persistence::{Database, Durability};
 pub use lamport_security as security;
@@ -38,6 +42,7 @@ use tokio::task::JoinSet;
 use tonic::service::Routes;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Server, ServerTlsConfig};
+use tower::ServiceExt as _;
 
 pub use crate::tls::Tls;
 #[cfg(feature = "ui")]
@@ -221,6 +226,29 @@ fn serve_grpc(
         Ok(())
     });
     Ok(())
+}
+
+/// Returns the limits of Lamport's own protocol, which are those of `limits` it has a use for.
+fn native_limits(limits: Limits) -> native::Limits {
+    native::Limits {
+        criteria_terms: limits.criteria_terms,
+    }
+}
+
+/// Returns `routes` with the calls of Lamport's own protocol answered by `native`.
+///
+/// Its calls are told apart by their path and not by the services there are, so that one to a
+/// service this version does not have is refused as that protocol refuses it.
+fn with_native(routes: Routes, native: axum::Router) -> Routes {
+    async fn choose(State(native): State<axum::Router>, request: Request, next: Next) -> Response {
+        if request.uri().path().starts_with(native::PATHS) {
+            native.oneshot(request).await.into_response()
+        } else {
+            next.run(request).await
+        }
+    }
+    let choosing = axum::middleware::from_fn_with_state(native, choose);
+    Routes::from(routes.prepare().into_axum_router().layer(choosing))
 }
 
 /// Serves `router` on `listener` until `draining` is set, over TLS with `tls` if given.
@@ -413,6 +441,9 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         config.limits,
     )
     .add_service(health_service);
+    let native = native::router(&events, config.access.clone(), native_limits(config.limits));
+    let native = observed(native, &node.name, native::CONTEXT_METADATA_KEY, native::serves);
+    let routes = with_native(routes, native);
     serve_grpc(&mut tasks, grpc_listener, grpc_tls, routes, &draining)?;
     let router = http_router(Arc::clone(&events), &control, &leaders, config.access.clone())
         .merge(health::router(Arc::clone(&health), &node.name));

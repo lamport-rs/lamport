@@ -24,12 +24,14 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tonic = { workspace = true, features = ["tls-ring", "tls-webpki-roots", "transport"] }
 tonic-health = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 tracing = { workspace = true }
 
 # local deps
 lamport-ui = { path = "../lamport-ui", optional = true }
 lamport-eventstore = { path = "../lamport-eventstore" }
 lamport-frontend = { path = "../lamport-frontend" }
+lamport-frontend-native = { path = "../lamport-frontend-native" }
 lamport-persistence = { path = "../lamport-persistence" }
 lamport-security = { path = "../lamport-security" }
 lamport-telemetry = { path = "../lamport-telemetry" }

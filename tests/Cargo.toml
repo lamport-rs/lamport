@@ -31,6 +31,7 @@ uuid = { workspace = true, features = ["v4"] }
 
 # local deps
 lamport-frontend = { path = "../crates/lamport-frontend" }
+lamport-frontend-native = { path = "../crates/lamport-frontend-native" }
 lamport-server = { path = "../crates/lamport-server" }
 lamport-ui = { path = "../crates/lamport-ui" }
 
@@ -127,6 +128,10 @@ path = "silent_peers.rs"
 [[test]]
 name = "metrics"
 path = "metrics.rs"
+
+[[test]]
+name = "native"
+path = "native.rs"
 
 [[test]]
 name = "processors"

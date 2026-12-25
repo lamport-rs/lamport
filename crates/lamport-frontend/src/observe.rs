@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::proto::compat::CONTEXT_METADATA_KEY;
+use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::HeaderMap;
 use axum::middleware::Next;
@@ -55,17 +55,39 @@ impl Extractor for Headers<'_> {
     }
 }
 
+/// How the calls of one frontend are observed.
+#[derive(Clone)]
+struct Observing {
+    node: Arc<str>,
+    context_key: &'static str,
+    serves: fn(&str, &str) -> bool,
+}
+
+/// Traces and measures every gRPC call `router` answers, whichever frontend it belongs to.
+///
+/// The frontend names the context of a call in the metadata `context_key`, and `serves` says
+/// whether it has a method (its second argument) of a service. Calls of any other method are
+/// measured together: a caller may make up any number of names.
+pub fn observed(router: Router, node: &str, context_key: &'static str, serves: fn(&str, &str) -> bool) -> Router {
+    let observing = Observing {
+        node: Arc::from(node),
+        context_key,
+        serves,
+    };
+    router.layer(axum::middleware::from_fn_with_state(observing, rpc))
+}
+
 /// Wraps a gRPC call in a span and records its outcome and how long it took to answer.
 ///
 /// The span continues the caller's trace when the call carries trace context. For a call
 /// that streams its reply, the status and duration are those of the start of the reply; a
 /// failure later in the stream reaches the client in its trailers and is not seen here.
-pub(crate) async fn rpc(State(node): State<Arc<str>>, request: Request, next: Next) -> Response {
+async fn rpc(State(observing): State<Observing>, request: Request, next: Next) -> Response {
     let path = request.uri().path().trim_start_matches('/').to_owned();
     let (service, method) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
     let context = request
         .headers()
-        .get(CONTEXT_METADATA_KEY)
+        .get(observing.context_key)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
     let span = tracing::info_span!(
@@ -77,7 +99,7 @@ pub(crate) async fn rpc(State(node): State<Arc<str>>, request: Request, next: Ne
         rpc.method = method,
         rpc.grpc.status_code = Empty,
         lamport.context = context,
-        lamport.node = &*node,
+        lamport.node = &*observing.node,
     );
     lamport_telemetry::continue_trace(&span, &Headers(request.headers()));
 
@@ -93,6 +115,7 @@ pub(crate) async fn rpc(State(node): State<Arc<str>>, request: Request, next: Ne
         .unwrap_or(0);
     span.record("rpc.grpc.status_code", code);
     let status = STATUS_NAMES.get(code).copied().unwrap_or("UNKNOWN");
-    crate::metrics::rpc(&node, service, method, status, started.elapsed());
+    let known = (observing.serves)(service, method).then_some((service, method));
+    crate::metrics::rpc(&observing.node, known, status, started.elapsed());
     response
 }

@@ -73,7 +73,18 @@ message Value {
     // A floating-point number.
     double real = 3;
 
-    // Bytes the writer's protocol gives a meaning to.
+    // Bytes and what they are: an encoded `Binary`.
     bytes binary = 4;
   }
+}
+
+// Bytes, and what they are.
+message Binary {
+  // The type of what the bytes hold.
+  string type = 1;
+
+  // The version of that type.
+  string version = 2;
+
+  bytes data = 3;
 }
