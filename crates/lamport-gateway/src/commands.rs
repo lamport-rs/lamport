@@ -574,8 +574,13 @@ impl<C, R> Commands<C, R> {
     /// Gives `command` to a handler of its name in `context` as [`Commands::dispatch`] does,
     /// but to one handler only: the command is returned if that one leaves before it was sent
     /// it.
+    ///
+    /// A handler on another node that returns the command is added to `gone`, and none in it is
+    /// chosen. The same list given with the next offer keeps the command from it, though this
+    /// node may count it as there for a while yet.
     pub async fn offer<F>(
         &self,
+        gone: &mut Vec<String>,
         context: &str,
         command: Command<C>,
         send: impl FnMut(Elsewhere, Command<C>) -> F,
@@ -583,8 +588,7 @@ impl<C, R> Commands<C, R> {
     where
         F: Future<Output = Given<C, R>>,
     {
-        self.attempt(Among::All, false, &mut Vec::new(), context, command, send)
-            .await
+        self.attempt(Among::All, false, gone, context, command, send).await
     }
 
     /// Gives `command` to a handler of its name in `context` that is connected to this bus, as
@@ -596,8 +600,8 @@ impl<C, R> Commands<C, R> {
             .await
     }
 
-    /// Gives `command` to the handler chosen for it and returns what became of it. One on
-    /// another node is added to `gone`, whose connections are not chosen.
+    /// Gives `command` to the handler chosen for it and returns what became of it. The
+    /// connections `gone` are not chosen, and one on another node that returns it is added.
     async fn attempt<F>(
         &self,
         among: Among,
@@ -615,8 +619,12 @@ impl<C, R> Commands<C, R> {
             Placed::Nowhere => Given::Over(Outcome::NoHandler),
             Placed::Here(place) => self.outcome(place, outcome).await,
             Placed::There(handler, command) => {
-                gone.push(handler.subscription.connection.clone());
-                send(handler, command).await
+                let connection = handler.subscription.connection.clone();
+                let given = send(handler, command).await;
+                if matches!(given, Given::Returned(_)) {
+                    gone.push(connection);
+                }
+                given
             }
         }
     }
@@ -1398,7 +1406,8 @@ mod tests {
         let bus = Arc::new(Bus::new());
         let (leaving, _left) = handler(&bus, "leaving", "name", 0);
         let nowhere_else = |handler: Elsewhere, _| async move { panic!("sent to {handler:?}") };
-        let mut anywhere = pin!(bus.offer("context", prioritized("anywhere", 3), nowhere_else));
+        let mut gone = Vec::new();
+        let mut anywhere = Box::pin(bus.offer(&mut gone, "context", prioritized("anywhere", 3), nowhere_else));
         let mut here = pin!(bus.offer_here("context", prioritized("here", 0)));
         assert!(started(anywhere.as_mut()).is_pending());
         assert!(started(here.as_mut()).is_pending());
@@ -1406,25 +1415,38 @@ mod tests {
 
         drop(leaving);
 
-        assert_eq!(anywhere.await, Given::Returned(prioritized("anywhere", 3)));
+        assert_eq!(anywhere.as_mut().await, Given::Returned(prioritized("anywhere", 3)));
+        drop(anywhere);
         assert_eq!(here.await, Given::Returned(prioritized("here", 0)));
         assert!(
             commands.try_recv().is_err(),
             "whoever offered it decides what becomes of it"
         );
 
-        // Offered again, it goes to the handler that is left, and a handler on another node
-        // that returns it is asked once.
-        let mut again = pin!(bus.offer("context", prioritized("again", 0), nowhere_else));
+        // Offered again, it goes to a handler on another node, for as long as that one doesn't
+        // return it: one that had too much to do, or was lost, may take it the next time.
+        bus.know(vec![on_another_node("there", "name")]);
+        let busy = Given::Over(Outcome::Overloaded {
+            client: "there".to_owned(),
+        });
+        for _ in 0..2 {
+            let refused = bus.offer(&mut gone, "context", prioritized("again", 0), |_, _| async {
+                busy.clone()
+            });
+            assert_eq!(started(pin!(refused)), Poll::Ready(busy.clone()));
+        }
+        let returned = bus
+            .offer(&mut gone, "context", prioritized("again", 0), |_, command| async {
+                Given::Returned(command)
+            })
+            .await;
+        assert_eq!(returned, Given::Returned(prioritized("again", 0)));
+        assert_eq!(gone, ["another-there"]);
+        let mut again = Box::pin(bus.offer(&mut gone, "context", prioritized("again", 0), nowhere_else));
         assert!(started(again.as_mut()).is_pending());
         assert_eq!(commands.try_recv(), Ok("again"));
         staying.answer("again", "done");
         assert_eq!(again.await, Given::Over(Outcome::Answered("done")));
-        bus.know(vec![on_another_node("there", "name")]);
-        let returned = bus.offer("context", prioritized("there", 0), |_, command| async {
-            Given::Returned(command)
-        });
-        assert_eq!(returned.await, Given::Returned(prioritized("there", 0)));
     }
 
     #[tokio::test]

@@ -189,6 +189,11 @@ impl Memory {
             .contains_key(key)
     }
 
+    /// Returns whether the node stops.
+    fn stops(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
     /// Completes when the node stops.
     async fn stopped(&self) {
         // The sender lives as long as this does.
@@ -320,9 +325,11 @@ impl Handling {
 
     /// Gives `command`, which is stored until it ends, to one handler of its name within
     /// `reach` and returns what became of it. It is taken back from a handler that has not been
-    /// sent it by `deadline`, and returned if its handler leaves before it was sent it.
+    /// sent it by `deadline`, and returned if its handler leaves before it was sent it. The
+    /// handlers on other nodes that returned it are kept in `gone`, and not chosen.
     async fn offered(
         &self,
+        gone: &mut Vec<String>,
         context: &str,
         reach: &Reach,
         command: Command,
@@ -332,7 +339,7 @@ impl Handling {
         match reach {
             Reach::Everywhere(call) => {
                 self.bus
-                    .offer(context, command, |handler, command| {
+                    .offer(gone, context, command, |handler, command| {
                         self.sent_on(handler, call, command)
                     })
                     .await
@@ -691,8 +698,8 @@ impl CommandService for Commands {
     /// Connects a command handler: takes its subscriptions, permits, and answers, and sends
     /// it the commands the bus gives it.
     ///
-    /// The handler is connected until its stream ends. What it had not answered by then is
-    /// answered as lost.
+    /// The handler is connected until its stream ends. A command it was sent and had not
+    /// answered by then counts as lost. One that still waited for it goes to another handler.
     async fn open_stream(
         &self,
         request: Request<Streaming<CommandProviderOutbound>>,
@@ -720,8 +727,8 @@ impl CommandService for Commands {
     /// Gives a command to a handler of its name and returns the handler's answer, or the
     /// answer recorded for the command if it was answered with success before.
     ///
-    /// A command nobody handles, one whose handler left, and one whose handler has too many
-    /// waiting are answered with an error code. So is one of which the database does not
+    /// A command nobody handles, one whose handler left after it was sent it, and one whose
+    /// handler has too many waiting are answered with an error code. So is one of which the database does not
     /// say whether it was answered before.
     async fn dispatch(&self, request: Request<Command>) -> Result<Response<CommandResponse>, Status> {
         let context = context_of(&request);

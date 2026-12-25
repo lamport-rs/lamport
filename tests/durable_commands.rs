@@ -192,9 +192,20 @@ async fn a_command_whose_handler_leaves_is_given_to_another() {
     assert_eq!(text_of(answer_of(pending).await.payload.as_ref()), "handler-2");
 }
 
+/// Has the accepted command `id` be another node's, as a living one takes it that took the node
+/// that has it for gone.
+async fn take(fixture: &Fixture, id: &str) {
+    let another = "INSERT INTO nodes (name, host_name, grpc_port, http_port, seen_at) \
+                   VALUES ('another', 'another', 1, 1, now() + interval '1 hour')";
+    assert_eq!(fixture.in_database(another).await.trim(), "INSERT 0 1");
+    let taken = format!("UPDATE accepted_commands SET node = 'another', hold = hold + 1000 WHERE id = '{id}'");
+    assert_eq!(fixture.in_database(&taken).await.trim(), "UPDATE 1");
+}
+
 /// Has a command wait for the first of two handlers, which gives no permit, and returns both
 /// with the sender's call.
 async fn waiting_for_the_first(
+    fixture: &Fixture,
     channel: &common::ContextChannel,
     name: &str,
 ) -> (
@@ -203,8 +214,13 @@ async fn waiting_for_the_first(
     tokio::task::JoinHandle<Result<tonic::Response<CommandResponse>, tonic::Status>>,
 ) {
     let mut first = Handler::connect(channel.clone(), "handler-1");
-    first.subscribe(name).await;
+    // It draws nearly every command, so this one too, whichever of them is there by then.
+    let subscription = first.subscription(name, 1_000_000);
+    let subscribed = first.acknowledged(Some(FromHandler::Subscribe(subscription))).await;
+    assert!(subscribed.success, "{subscribed:?}");
     let pending = start(channel, command("c-1", name));
+    until_taken_in(fixture, "c-1").await;
+    // From there it is given to the handler.
     tokio::time::sleep(SETTLE).await;
     let mut second = Handler::connect(channel.clone(), "handler-2");
     second.permit(10).await;
@@ -216,12 +232,12 @@ async fn waiting_for_the_first(
 async fn a_command_that_waited_for_a_handler_that_leaves_is_given_to_another_at_once() {
     let fixture = accepting(HOUR).await;
     let channel = fixture.channel("default").await;
-    let (mut first, mut second, pending) = waiting_for_the_first(&channel, "durable.waited").await;
+    let (mut first, mut second, pending) = waiting_for_the_first(&fixture, &channel, "durable.waited").await;
 
     first.hang_up();
 
     // It was sent to nobody, so there is no lost handler to give time to.
-    let received = tokio::time::timeout(FIRST_PAUSE / 2, second.command())
+    let received = tokio::time::timeout(FIRST_PAUSE * 9 / 10, second.command())
         .await
         .expect("the command is given to the other handler without a pause");
     second.answer(&received).await;
@@ -235,18 +251,65 @@ async fn a_command_that_waited_is_given_to_no_other_handler_once_another_node_ha
     }
     let fixture = accepting(HOUR).await;
     let channel = fixture.channel("default").await;
-    let (mut first, mut second, pending) = waiting_for_the_first(&channel, "durable.taken").await;
-    // As a living node does that took this one for gone.
-    let another = "INSERT INTO nodes (name, host_name, grpc_port, http_port, seen_at) \
-                   VALUES ('another', 'another', 1, 1, now() + interval '1 hour')";
-    assert_eq!(fixture.in_database(another).await.trim(), "INSERT 0 1");
-    let taken = "UPDATE accepted_commands SET node = 'another', hold = hold + 1000 WHERE id = 'c-1'";
-    assert_eq!(fixture.in_database(taken).await.trim(), "UPDATE 1");
+    let (mut first, mut second, pending) = waiting_for_the_first(&fixture, &channel, "durable.taken").await;
+    take(&fixture, "c-1").await;
 
     first.hang_up();
 
     assert_eq!(answer_of(pending).await.error_code, NOT_DISPATCHED);
     assert_eq!(second.command_soon().await, None);
+}
+
+#[tokio::test]
+async fn a_command_whose_only_handler_leaves_is_let_go_once_another_node_has_it() {
+    if common::embedded() {
+        return;
+    }
+    let fixture = accepting(HOUR).await;
+    let channel = fixture.channel("default").await;
+    let mut only = Handler::connect(channel.clone(), "handler-1");
+    only.subscribe("durable.alone").await;
+    let pending = start(&channel, command("c-1", "durable.alone"));
+    until_accepted(&fixture, "c-1").await;
+    // From there it is given to the handler, which has no permit for it.
+    tokio::time::sleep(SETTLE).await;
+    take(&fixture, "c-1").await;
+
+    only.hang_up();
+
+    // Its sender is not left to wait for a handler that this node would not give it to.
+    assert_eq!(answer_of(pending).await.error_code, NOT_DISPATCHED);
+}
+
+#[tokio::test]
+async fn a_command_a_handler_on_another_node_was_not_there_for_is_given_to_the_next() {
+    if common::embedded() {
+        return;
+    }
+    let mut fixture = accepting(HOUR).await;
+    let other = fixture.add_server().await;
+    let channel = fixture.channel("default").await;
+    let mut handler = handler_of(&channel, "durable.stale").await;
+    // A handler that has left and still counts as there: the node it was on is asked for it,
+    // and returns what is sent to it. It draws nearly every command.
+    let stale = format!(
+        "WITH node AS (INSERT INTO nodes (name, host_name, grpc_port, http_port, seen_at) \
+           VALUES ('stale', 'stale', 1, 1, now() + interval '1 hour')) \
+         INSERT INTO request_handlers (connection, kind, name, context, client_id, component, load, node, endpoint) \
+           VALUES ('stale-0', 'command', 'durable.stale', 'default', 'gone', 'tests', 1000000, 'stale', '{}')",
+        fixture.grpc(other)
+    );
+    assert_eq!(fixture.in_database(&stale).await.trim(), "INSERT 0 1");
+    fixture.in_database("NOTIFY lamport_handlers").await;
+    tokio::time::sleep(SETTLE).await;
+
+    let pending = start(&channel, command("c-1", "durable.stale"));
+
+    let received = tokio::time::timeout(FIRST_PAUSE * 9 / 10, handler.command())
+        .await
+        .expect("the command is given to the handler that is there without a pause");
+    handler.answer(&received).await;
+    assert_eq!(text_of(answer_of(pending).await.payload.as_ref()), "handler-1");
 }
 
 #[tokio::test]

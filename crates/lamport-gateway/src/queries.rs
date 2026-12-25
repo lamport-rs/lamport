@@ -521,8 +521,10 @@ impl<Q, R, S, U> State<Q, R, S, U> {
     /// Returns whose turn it is for the queries named `name` in `context` that are asked by
     /// `choice`, and moves it on. Returns `None` if nobody is subscribed to them.
     ///
-    /// Each name starts one further than the one before it. Names that are asked together,
-    /// as those of a page are, would otherwise all be at the same instance's turn each time.
+    /// A new name starts one turn further for each name known by then. Names that are first
+    /// asked together, as those of a page are, would otherwise all be at the same instance's
+    /// turn each time. That is no guarantee: names of several applications, or asked at
+    /// different rates, can still fall in step.
     fn turn(&mut self, context: &str, name: &str, choice: Choice) -> Option<usize> {
         if !self.handled(context, name) {
             return None;
