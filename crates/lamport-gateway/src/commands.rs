@@ -1,19 +1,26 @@
 //! The command bus of one node.
 //!
 //! A handler connects, subscribes to command names, and gives permits: the number of
-//! commands it will take. A dispatched command is given to one handler of its name, at
-//! once and for good: it waits there until the handler has a permit for it, and is not
-//! moved to another handler meanwhile. Among the commands that wait for one handler, the
-//! higher priority goes first, and of equal priorities the one that came first.
+//! commands it will take. A dispatched command is given to one handler of its name at once,
+//! and waits there until the handler has a permit for it. Among the commands that wait for
+//! one handler, the higher priority goes first, and of equal priorities the one that came
+//! first.
+//!
+//! When a handler leaves, what it was sent is lost, because it may have been executed. What
+//! still waited for it was sent to nobody, so another handler is chosen for it, and it waits
+//! there in its old place. Nothing else moves a command.
 //!
 //! The bus also knows the handlers connected to other nodes, once it is told of them. It
 //! picks among all of them, and every node picks alike. A command whose handler is
 //! elsewhere is handed to the caller to be sent there, where [`Commands::deliver`] takes it.
+//! It is returned from there if its handler left without having been sent it, and the bus it
+//! was dispatched on chooses again.
 //!
 //! Everything the bus decides is decided under one lock and without I/O.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -54,9 +61,9 @@ pub struct Command<C> {
 pub enum Outcome<R> {
     /// Its handler answered.
     Answered(R),
-    /// Nobody is subscribed to its name.
+    /// Nobody is subscribed to its name. The command was sent to no handler.
     NoHandler,
-    /// The handler it was given to left before answering. The command may have been
+    /// The handler it was sent to left before answering. The command may have been
     /// executed, in whole or in part, or not at all.
     HandlerLost {
         /// The handler, as it named itself.
@@ -74,6 +81,16 @@ pub enum Outcome<R> {
         /// The handler, as it named itself.
         client: String,
     },
+}
+
+/// What became of a command that a node was to give to one handler of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Given<C, R> {
+    /// It is over with the command.
+    Over(Outcome<R>),
+    /// The handler left before it was sent the command, or had left already. The command can
+    /// be given to another.
+    Returned(Command<C>),
 }
 
 /// The command bus of one node, for commands with a body of type `C` and answers of type `R`.
@@ -192,7 +209,7 @@ struct Connected<C, R> {
     waiting: BTreeMap<Turn, Waiting<C, R>>,
     /// The commands the handler was sent and has not answered, by identifier. Commands that
     /// share an identifier are answered in the order they were sent.
-    open: HashMap<String, VecDeque<oneshot::Sender<Outcome<R>>>>,
+    open: HashMap<String, VecDeque<oneshot::Sender<Given<C, R>>>>,
     deliveries: mpsc::UnboundedSender<C>,
 }
 
@@ -202,24 +219,25 @@ type Turn = (Reverse<i64>, u64);
 
 /// Where a command waits for its handler's permit.
 struct Place {
-    connection: u64,
+    /// No two commands of a bus have the same, and it stays when the command moves to
+    /// another handler.
     turn: Turn,
     /// When the command is taken back if it still waits.
     sent_by: Option<Instant>,
 }
 
 struct Waiting<C, R> {
-    id: String,
-    name: String,
-    body: C,
-    reply: oneshot::Sender<Outcome<R>>,
+    command: Command<C>,
+    /// The handlers it was dispatched among, or `None` if another node's bus chose this one.
+    among: Option<Among>,
+    reply: oneshot::Sender<Given<C, R>>,
 }
 
 impl<C, R> Connected<C, R> {
     /// Sends the handler the commands it has permits for.
     fn deliver(&mut self) {
         while self.permits > 0 {
-            let Some((_, next)) = self.waiting.pop_first() else {
+            let Some((turn, next)) = self.waiting.pop_first() else {
                 return;
             };
             // A sender that stopped waiting has no use for an answer, and its command is
@@ -227,15 +245,16 @@ impl<C, R> Connected<C, R> {
             if next.reply.is_closed() {
                 continue;
             }
-            if self.deliveries.send(next.body).is_err() {
-                // The connection is going away; its handle fails what is left when it drops.
-                let _gone = next.reply.send(Outcome::HandlerLost {
-                    client: self.client.clone(),
-                });
-                continue;
+            let Waiting { command, among, reply } = next;
+            if let Err(mpsc::error::SendError(body)) = self.deliveries.send(command.body) {
+                // The connection is going away. The command waits on, for the handler's side
+                // to be dropped.
+                let command = Command { body, ..command };
+                self.waiting.insert(turn, Waiting { command, among, reply });
+                return;
             }
             self.permits -= 1;
-            self.open.entry(next.id).or_default().push_back(next.reply);
+            self.open.entry(command.id).or_default().push_back(reply);
         }
     }
 }
@@ -281,6 +300,16 @@ fn score(key: &str, client: &str, load: u32) -> f64 {
     unit.ln() / f64::from(load.max(1))
 }
 
+/// Returns what picks the handler of `command`, which came as the one numbered `sequence`:
+/// its key, or its identifier without one, or its number without either.
+fn key<C>(command: &Command<C>, sequence: u64) -> Cow<'_, str> {
+    match command.routing_key.as_deref() {
+        Some(key) => key.into(),
+        None if command.id.is_empty() => sequence.to_string().into(),
+        None => command.id.as_str().into(),
+    }
+}
+
 /// The handler a command is for.
 enum Chosen<'a> {
     Here(u64),
@@ -320,8 +349,16 @@ pub(crate) fn connection_named(instance: &str, name: &str) -> Option<u64> {
 impl<C, R> State<C, R> {
     /// Picks the handler of a command by its key, among the subscribers to its name on
     /// every node, or on this one if `among` says so. Nodes that know the same handlers
-    /// pick the same one.
-    fn choose(&self, instance: &str, among: Among, context: &str, name: &str, key: &str) -> Option<Chosen<'_>> {
+    /// pick the same one. The connections `gone` of other nodes are left out.
+    fn choose(
+        &self,
+        instance: &str,
+        among: Among,
+        gone: &[String],
+        context: &str,
+        name: &str,
+        key: &str,
+    ) -> Option<Chosen<'_>> {
         fn named<'a, S>(all: &'a HashMap<String, HashMap<String, Vec<S>>>, context: &str, name: &str) -> &'a [S] {
             all.get(context)
                 .and_then(|names| names.get(name))
@@ -338,7 +375,10 @@ impl<C, R> State<C, R> {
             Among::All => named(&self.elsewhere, context, name),
             Among::Here => &[],
         };
-        let there = elsewhere.iter().map(|handler| {
+        let elsewhere = elsewhere
+            .iter()
+            .filter(|handler| !gone.contains(&handler.subscription.connection));
+        let there = elsewhere.map(|handler| {
             let Subscription { client, load, .. } = &handler.subscription;
             (score(key, client, *load), Chosen::There(handler))
         });
@@ -353,47 +393,93 @@ impl<C, R> State<C, R> {
             .map(|(_, handler)| handler)
     }
 
+    /// Has a command wait at `turn` for the handler `connection`, without sending it yet. Its
+    /// sender is told if too many wait there already.
+    fn place(&mut self, connection: u64, turn: Turn, waiting: Waiting<C, R>) {
+        let refused = match self.handlers.get_mut(&connection) {
+            Some(handler) if handler.waiting.len() < MAX_WAITING => {
+                handler.waiting.insert(turn, waiting);
+                return;
+            }
+            Some(handler) => Given::Over(Outcome::Overloaded {
+                client: handler.client.clone(),
+            }),
+            None => Given::Returned(waiting.command),
+        };
+        // A sender that stopped waiting is not told.
+        let _gone = waiting.reply.send(refused);
+    }
+
+    /// Sends the handler `connection` the commands it has permits for.
+    fn deliver(&mut self, connection: u64) {
+        if let Some(handler) = self.handlers.get_mut(&connection) {
+            handler.deliver();
+        }
+    }
+
     /// Has `command` wait for the handler `connection`, and sends it if there is a permit.
-    /// Returns where it waits.
+    /// Returns where it waits. What becomes of it goes to `reply`.
     fn give(
         &mut self,
         connection: u64,
         command: Command<C>,
-        reply: oneshot::Sender<Outcome<R>>,
-    ) -> Result<Place, Outcome<R>> {
-        let sequence = self.next_command;
-        self.next_command += 1;
-        let Some(handler) = self.handlers.get_mut(&connection) else {
-            return Err(Outcome::HandlerLost { client: String::new() });
-        };
-        if handler.waiting.len() >= MAX_WAITING {
-            return Err(Outcome::Overloaded {
-                client: handler.client.clone(),
-            });
-        }
-        let turn = (Reverse(command.priority), sequence);
-        let waiting = Waiting {
-            id: command.id,
-            name: command.name,
-            body: command.body,
-            reply,
-        };
-        handler.waiting.insert(turn, waiting);
-        handler.deliver();
-        Ok(Place {
-            connection,
-            turn,
+        among: Option<Among>,
+        reply: oneshot::Sender<Given<C, R>>,
+    ) -> Place {
+        let place = Place {
+            turn: (Reverse(command.priority), self.next_command),
             sent_by: command.sent_by,
-        })
+        };
+        self.next_command += 1;
+        self.place(connection, place.turn, Waiting { command, among, reply });
+        self.deliver(connection);
+        place
     }
 
-    /// Takes back the command that waits at `place`, and returns the handler it waited for
+    /// Chooses again for the commands that waited for a handler of `context` that left, and
+    /// has each wait in its old place among those of its new handler.
+    ///
+    /// A command that is for a handler on another node goes back to its sender, which sends
+    /// it there. So does one that another node's bus chose the handler for.
+    fn move_on(&mut self, instance: &str, context: &str, left: BTreeMap<Turn, Waiting<C, R>>) {
+        let mut takers = BTreeSet::new();
+        for (turn, waiting) in left {
+            if waiting.reply.is_closed() {
+                continue;
+            }
+            let Waiting { command, among, reply } = waiting;
+            let given = match among {
+                None => Given::Returned(command),
+                Some(among) => {
+                    let key = key(&command, turn.1);
+                    match self.choose(instance, among, &[], context, &command.name, &key) {
+                        None => Given::Over(Outcome::NoHandler),
+                        Some(Chosen::There(_)) => Given::Returned(command),
+                        Some(Chosen::Here(connection)) => {
+                            let among = Some(among);
+                            self.place(connection, turn, Waiting { command, among, reply });
+                            takers.insert(connection);
+                            continue;
+                        }
+                    }
+                }
+            };
+            let _gone = reply.send(given);
+        }
+        // Once all of them are in place, so that a permit goes to the first of them.
+        for connection in takers {
+            self.deliver(connection);
+        }
+    }
+
+    /// Takes back the command that waits at `turn`, and returns the handler it waited for
     /// as it named itself. Returns nothing if the command waits no longer: it was sent to
-    /// its handler, or the handler left.
-    fn take_back(&mut self, place: &Place) -> Option<String> {
-        let handler = self.handlers.get_mut(&place.connection)?;
-        handler.waiting.remove(&place.turn)?;
-        Some(handler.client.clone())
+    /// its handler, or is no longer with a handler of this bus.
+    fn take_back(&mut self, turn: Turn) -> Option<String> {
+        self.handlers.values_mut().find_map(|handler| {
+            handler.waiting.remove(&turn)?;
+            Some(handler.client.clone())
+        })
     }
 }
 
@@ -456,69 +542,97 @@ impl<C, R> Commands<C, R> {
     /// So does a command that names a time to be sent by ([`Command::sent_by`]), when that
     /// time passes: it is answered as unsent then, or stays with the handler that has it.
     /// If the handler is connected to another node, `send` sends the command there and
-    /// returns what became of it.
+    /// returns what [`Commands::deliver`] made of it there.
+    ///
+    /// Another handler is chosen if that one leaves before it was sent the command, as often
+    /// as it takes. `send` is given a handler for the command once at most.
     pub async fn dispatch<F>(
         &self,
         context: &str,
         command: Command<C>,
-        send: impl FnOnce(Elsewhere, Command<C>) -> F,
+        send: impl FnMut(Elsewhere, Command<C>) -> F,
     ) -> Outcome<R>
     where
-        F: Future<Output = Outcome<R>>,
+        F: Future<Output = Given<C, R>>,
     {
-        let (reply, outcome) = oneshot::channel();
-        match self.enqueue(Among::All, context, command, reply) {
-            Ok(Placed::Here(place)) => self.outcome(place, outcome).await,
-            Ok(Placed::There(handler, command)) => send(handler, command).await,
-            Err(refused) => refused,
+        self.dispatch_among(Among::All, context, command, send).await
+    }
+
+    async fn dispatch_among<F>(
+        &self,
+        among: Among,
+        context: &str,
+        mut command: Command<C>,
+        mut send: impl FnMut(Elsewhere, Command<C>) -> F,
+    ) -> Outcome<R>
+    where
+        F: Future<Output = Given<C, R>>,
+    {
+        // The handlers on other nodes that returned the command. This node may count them as
+        // there for a while yet, and would choose them again.
+        let mut gone = Vec::new();
+        loop {
+            let (reply, outcome) = oneshot::channel();
+            let given = match self.enqueue(among, &gone, context, command, reply) {
+                Placed::Nowhere => return Outcome::NoHandler,
+                Placed::Here(place) => self.outcome(place, outcome).await,
+                Placed::There(handler, command) => {
+                    gone.push(handler.subscription.connection.clone());
+                    send(handler, command).await
+                }
+            };
+            command = match given {
+                Given::Over(outcome) => return outcome,
+                Given::Returned(command) => command,
+            };
         }
     }
 
-    /// Returns what became of the command that waits at `place`, whose handler answers
-    /// `outcome`. The command is taken back if its time to be sent passes first.
-    async fn outcome(&self, place: Place, mut outcome: oneshot::Receiver<Outcome<R>>) -> Outcome<R> {
-        let lost = || Outcome::HandlerLost { client: String::new() };
+    /// Returns what became of the command that waits at `place`, which `outcome` tells. The
+    /// command is taken back if its time to be sent passes first.
+    async fn outcome(&self, place: Place, mut outcome: oneshot::Receiver<Given<C, R>>) -> Given<C, R> {
+        let lost = || Given::Over(Outcome::HandlerLost { client: String::new() });
         let Some(sent_by) = place.sent_by else {
             return outcome.await.unwrap_or_else(|_| lost());
         };
         tokio::select! {
             biased;
-            answered = &mut outcome => return answered.unwrap_or_else(|_| lost()),
+            given = &mut outcome => return given.unwrap_or_else(|_| lost()),
             () = tokio::time::sleep_until(sent_by) => {}
         }
+        let unsent = |client| Given::Over(Outcome::Unsent { client });
         // Whether it was sent is decided under the lock, so it is taken back or its handler
         // has it, never both.
-        let taken_back = self.state().take_back(&place);
-        match taken_back {
-            Some(client) => Outcome::Unsent { client },
-            None => outcome.await.unwrap_or_else(|_| lost()),
+        let taken_back = self.state().take_back(place.turn);
+        if let Some(client) = taken_back {
+            return unsent(client);
+        }
+        match outcome.await {
+            // Its handler left as its time passed, and it is too late for another.
+            Ok(Given::Returned(_)) => unsent(String::new()),
+            Ok(over) => over,
+            Err(_) => lost(),
         }
     }
 
     /// Gives `command`, which another node's bus chose a handler for, to that handler: the
     /// one of `context` whose connection to this node is named `connection`.
     ///
-    /// The command goes to no other handler. If that one has left, or is connected to
-    /// another context than its sender was let into, it is lost. It is taken back at the time
-    /// it names, as [`Commands::dispatch`] does it.
-    pub async fn deliver(&self, context: &str, connection: &str, command: Command<C>) -> Outcome<R> {
-        let gone = || Outcome::HandlerLost { client: String::new() };
-        let Some(connection) = connection_named(&self.instance, connection) else {
-            return gone();
-        };
+    /// The command goes to no other handler of this bus. It is returned, for the other node
+    /// to choose again, if that handler leaves before it was sent the command, has left
+    /// already, or is connected to another context than the command's sender was let into. It
+    /// is taken back at the time it names, as [`Commands::dispatch`] does it.
+    pub async fn deliver(&self, context: &str, connection: &str, command: Command<C>) -> Given<C, R> {
+        let connection = connection_named(&self.instance, connection);
         let (reply, outcome) = oneshot::channel();
         let place = {
             let mut state = self.state();
-            if state
-                .handlers
-                .get(&connection)
-                .is_none_or(|handler| handler.context != context)
-            {
-                return gone();
-            }
-            match state.give(connection, command, reply) {
-                Ok(place) => place,
-                Err(refused) => return refused,
+            let handler = connection.and_then(|connection| Some((connection, state.handlers.get(&connection)?)));
+            match handler {
+                Some((connection, handler)) if handler.context == context => {
+                    state.give(connection, command, None, reply)
+                }
+                _ => return Given::Returned(command),
             }
         };
         self.outcome(place, outcome).await
@@ -558,8 +672,8 @@ impl<C, R> Commands<C, R> {
         });
         let waiting = state.handlers.values().flat_map(|handler| {
             // What nobody waits for any more is dropped when its turn comes.
-            let wanted = handler.waiting.values().filter(|command| !command.reply.is_closed());
-            wanted.map(|command| (handler.context.as_str(), command.name.as_str()))
+            let wanted = handler.waiting.values().filter(|waiting| !waiting.reply.is_closed());
+            wanted.map(|waiting| (handler.context.as_str(), waiting.command.name.as_str()))
         });
         queued(subscribed, waiting)
     }
@@ -607,12 +721,9 @@ impl<C, R> Commands<C, R> {
     /// and returns what became of it, as [`Commands::dispatch`] does; handlers known on
     /// other nodes are not considered.
     pub async fn dispatch_here(&self, context: &str, command: Command<C>) -> Outcome<R> {
-        let (reply, outcome) = oneshot::channel();
-        match self.enqueue(Among::Here, context, command, reply) {
-            Ok(Placed::Here(place)) => self.outcome(place, outcome).await,
-            Ok(Placed::There(..)) => Outcome::NoHandler,
-            Err(refused) => refused,
-        }
+        // None of these handlers is on another node.
+        let send = |_, command| std::future::ready(Given::Returned(command));
+        self.dispatch_among(Among::Here, context, command, send).await
     }
 
     /// Returns whether a command named `name` has a handler in `context`: one connected to
@@ -620,7 +731,7 @@ impl<C, R> Commands<C, R> {
     #[must_use]
     pub fn handles(&self, context: &str, name: &str) -> bool {
         self.state()
-            .choose(&self.instance, Among::All, context, name, "")
+            .choose(&self.instance, Among::All, &[], context, name, "")
             .is_some()
     }
 
@@ -629,46 +740,40 @@ impl<C, R> Commands<C, R> {
     #[must_use]
     pub fn handles_here(&self, context: &str, name: &str) -> bool {
         self.state()
-            .choose(&self.instance, Among::Here, context, name, "")
+            .choose(&self.instance, Among::Here, &[], context, name, "")
             .is_some()
     }
 
-    /// Has `command` wait for its handler, whose outcome `reply` gets, or returns the handler
-    /// with the command if it is on another node.
+    /// Has `command` wait for its handler, which tells `reply` what becomes of it, or returns
+    /// the handler with the command if it is on another node. The connections `gone` of other
+    /// nodes get it no more.
     fn enqueue(
         &self,
         among: Among,
+        gone: &[String],
         context: &str,
         command: Command<C>,
-        reply: oneshot::Sender<Outcome<R>>,
-    ) -> Result<Placed<C>, Outcome<R>> {
+        reply: oneshot::Sender<Given<C, R>>,
+    ) -> Placed<C> {
         let mut state = self.state();
-        // Without a key the identifier spreads the commands, and without either their order does.
-        let rotation;
-        let key = match command.routing_key.as_deref() {
-            Some(key) => key,
-            None if !command.id.is_empty() => &command.id,
-            None => {
-                rotation = state.next_command.to_string();
-                &rotation
-            }
-        };
-        let connection = match state.choose(&self.instance, among, context, &command.name, key) {
-            None => return Err(Outcome::NoHandler),
-            Some(Chosen::Here(connection)) => connection,
+        let key = key(&command, state.next_command);
+        match state.choose(&self.instance, among, gone, context, &command.name, &key) {
+            None => Placed::Nowhere,
+            Some(Chosen::Here(connection)) => Placed::Here(state.give(connection, command, Some(among), reply)),
             Some(Chosen::There(handler)) => {
                 let handler = handler.clone();
                 // The order of commands spreads those without a key or an identifier.
                 state.next_command += 1;
-                return Ok(Placed::There(handler, command));
+                Placed::There(handler, command)
             }
-        };
-        state.give(connection, command, reply).map(Placed::Here)
+        }
     }
 }
 
 /// What was made of a command that was dispatched.
 enum Placed<C> {
+    /// It has no handler.
+    Nowhere,
     /// It waits for a handler connected to this bus.
     Here(Place),
     /// Its handler is on another node, where the caller is to send it.
@@ -789,14 +894,14 @@ impl<C, R> Handler<C, R> {
         }
         if let Some(reply) = reply {
             // A sender that stopped waiting is not told.
-            let _gone = reply.send(Outcome::Answered(answer));
+            let _gone = reply.send(Given::Over(Outcome::Answered(answer)));
         }
     }
 }
 
 impl<C, R> Drop for Handler<C, R> {
-    /// Disconnects the handler: its subscriptions end, and every command it holds, sent to
-    /// it or still waiting, is answered as lost.
+    /// Disconnects the handler: its subscriptions end, every command it was sent and has not
+    /// answered is answered as lost, and those that still waited for it go to other handlers.
     fn drop(&mut self) {
         let mut state = self.bus.state();
         let Some(handler) = state.handlers.remove(&self.connection) else {
@@ -811,16 +916,13 @@ impl<C, R> Drop for Handler<C, R> {
                 state.subscribers.remove(&handler.context);
             }
         }
+        state.move_on(&self.bus.instance, &handler.context, handler.waiting);
         drop(state);
         self.bus.changed();
-        let lost = || Outcome::HandlerLost {
-            client: handler.client.clone(),
-        };
         for reply in handler.open.into_values().flatten() {
-            let _gone = reply.send(lost());
-        }
-        for waiting in handler.waiting.into_values() {
-            let _gone = waiting.reply.send(lost());
+            let _gone = reply.send(Given::Over(Outcome::HandlerLost {
+                client: handler.client.clone(),
+            }));
         }
     }
 }
@@ -834,7 +936,7 @@ mod tests {
 
     use tokio::time::{Instant, timeout};
 
-    use super::{Command, Commands, Elsewhere, Handler, MAX_WAITING, Outcome, Queue, Subscription, score};
+    use super::{Command, Commands, Elsewhere, Given, Handler, MAX_WAITING, Outcome, Queue, Subscription, score};
 
     type Bus = Commands<&'static str, &'static str>;
 
@@ -983,7 +1085,7 @@ mod tests {
         assert_eq!(waited, Ok(unsent.clone()));
         let connection = bus.subscriptions().remove(0).connection;
         let waited = timeout(too_late, bus.deliver("context", &connection, within(2, "c-4"))).await;
-        assert_eq!(waited, Ok(unsent));
+        assert_eq!(waited, Ok(Given::Over(unsent)));
 
         handler.permit(5);
         // Its time has passed long ago, and its handler has it: it is not taken back.
@@ -1095,7 +1197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_handler_that_leaves_loses_what_it_was_sent_and_what_waited_for_it() {
+    async fn a_handler_that_leaves_loses_what_it_was_sent_and_nothing_that_waited() {
         let bus = Arc::new(Bus::new());
         let (handler, mut commands) = handler(&bus, "one", "name", 1);
         let mut sent = pin!(dispatch(&bus, "context", command("sent", "name")));
@@ -1110,10 +1212,211 @@ mod tests {
             client: "one".to_owned(),
         };
         assert_eq!(sent.await, lost);
-        assert_eq!(waiting.await, lost);
+        assert_eq!(waiting.await, Outcome::NoHandler, "it was sent to nobody");
         assert_eq!(
             dispatch(&bus, "context", command("late", "name")).await,
             Outcome::NoHandler
+        );
+    }
+
+    /// A command that waits by `priority`, with its identifier as its body.
+    fn prioritized(body: &'static str, priority: i64) -> Command<&'static str> {
+        Command {
+            priority,
+            body,
+            ..command(body, "name")
+        }
+    }
+
+    #[tokio::test]
+    async fn what_waited_for_a_handler_that_leaves_waits_for_another_in_its_old_place() {
+        let bus = Arc::new(Bus::new());
+        let (leaving, mut left) = handler(&bus, "leaving", "name", 0);
+        let mut waiting = Vec::new();
+        let mut wait = |command| {
+            let mut dispatch = Box::pin(dispatch(&bus, "context", command));
+            assert!(started(dispatch.as_mut()).is_pending());
+            waiting.push(dispatch);
+        };
+        wait(prioritized("low", -5));
+        wait(prioritized("high", 10));
+        wait(prioritized("middle", 0));
+        wait(prioritized("high later", 10));
+        let (staying, mut commands) = handler(&bus, "staying", "name", 1);
+        assert!(commands.try_recv().is_err(), "a handler that comes takes nothing over");
+
+        drop(leaving);
+
+        wait(prioritized("after", 0));
+        assert_eq!(
+            commands.try_recv(),
+            Ok("high"),
+            "the one permit is for the first of them"
+        );
+        assert!(commands.try_recv().is_err(), "one permit is one command");
+        assert_eq!(bus.queues()[0].waiting, 4);
+        staying.permit(10);
+        let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert_eq!(sent, ["high later", "middle", "after", "low"]);
+        assert!(left.try_recv().is_err(), "the handler that left was sent nothing");
+        for (dispatch, id) in waiting
+            .into_iter()
+            .zip(["low", "high", "middle", "high later", "after"])
+        {
+            staying.answer(id, id);
+            assert_eq!(dispatch.await, Outcome::Answered(id));
+        }
+    }
+
+    #[tokio::test]
+    async fn what_waited_for_a_handler_that_leaves_is_shared_by_key_among_the_others() {
+        let bus = Arc::new(Bus::new());
+        let (leaving, _left) = handler(&bus, "leaving", "name", 0);
+        let mut waiting = Vec::new();
+        for key in 0..100 {
+            let body = Box::leak(format!("key-{key}").into_boxed_str());
+            let mut dispatch = Box::pin(dispatch(
+                &bus,
+                "context",
+                Command {
+                    body,
+                    ..keyed(body, "name")
+                },
+            ));
+            assert!(started(dispatch.as_mut()).is_pending());
+            waiting.push(dispatch);
+        }
+        let (_one, mut first) = handler(&bus, "one", "name", 1000);
+        let (_two, mut second) = handler(&bus, "two", "name", 1000);
+
+        drop(leaving);
+
+        let moved = std::iter::from_fn(|| first.try_recv().ok()).collect::<Vec<_>>();
+        let others = std::iter::from_fn(|| second.try_recv().ok()).count();
+        assert_eq!(moved.len() + others, 100);
+        assert!((30..=70).contains(&moved.len()), "{} of 100", moved.len());
+        // Where a key went is where its next command goes.
+        for key in &moved {
+            let mut next = Box::pin(dispatch(&bus, "context", keyed(key, "name")));
+            assert!(started(next.as_mut()).is_pending());
+            assert_eq!(first.try_recv(), Ok("body"), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_waited_for_a_handler_that_leaves_is_refused_by_a_full_one() {
+        let bus = Arc::new(Bus::new());
+        let (leaving, _left) = handler(&bus, "leaving", "name", 0);
+        let mut moved = Box::pin(dispatch(&bus, "context", command("moved", "name")));
+        assert!(started(moved.as_mut()).is_pending());
+        leaving.unsubscribe("name");
+        let (_full, _commands) = handler(&bus, "full", "name", 0);
+        let mut waiting = Vec::new();
+        for _ in 0..MAX_WAITING {
+            let mut dispatch = Box::pin(dispatch(&bus, "context", command("c", "name")));
+            assert!(started(dispatch.as_mut()).is_pending());
+            waiting.push(dispatch);
+        }
+
+        drop(leaving);
+
+        let client = "full".to_owned();
+        assert_eq!(moved.await, Outcome::Overloaded { client });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_that_moved_is_still_taken_back_in_time() {
+        let bus = Arc::new(Bus::new());
+        let (leaving, _left) = handler(&bus, "leaving", "name", 0);
+        let mut moved = pin!(dispatch(
+            &bus,
+            "context",
+            Command {
+                sent_by: Some(Instant::now() + Duration::from_secs(1)),
+                ..command("c", "name")
+            }
+        ));
+        assert!(started(moved.as_mut()).is_pending());
+        let (staying, mut commands) = handler(&bus, "staying", "name", 0);
+
+        drop(leaving);
+
+        let client = "staying".to_owned();
+        let waited = timeout(Duration::from_secs(60), moved).await;
+        assert_eq!(waited, Ok(Outcome::Unsent { client }));
+        staying.permit(1);
+        assert!(commands.try_recv().is_err(), "a command that was taken back was sent");
+    }
+
+    #[tokio::test]
+    async fn what_waited_for_a_handler_that_leaves_goes_to_one_on_another_node() {
+        let bus = Arc::new(Bus::new());
+        let (leaving, _left) = handler(&bus, "leaving", "name", 0);
+        let mut sent = Vec::new();
+        let mut anywhere = Box::pin(
+            bus.dispatch("context", command("anywhere", "name"), |handler, command| {
+                sent.push((handler.subscription.client, command));
+                async { Given::Over(Outcome::Answered("there")) }
+            }),
+        );
+        let mut here = Box::pin(bus.dispatch_here("context", command("here", "name")));
+        assert!(started(anywhere.as_mut()).is_pending());
+        assert!(started(here.as_mut()).is_pending());
+        bus.know(vec![on_another_node("there", "name")]);
+
+        drop(leaving);
+
+        assert_eq!(anywhere.await, Outcome::Answered("there"));
+        assert_eq!(sent, [("there".to_owned(), command("anywhere", "name"))]);
+        assert_eq!(here.await, Outcome::NoHandler, "it was for this node only");
+    }
+
+    #[tokio::test]
+    async fn a_command_another_node_returns_is_given_to_each_other_handler_once() {
+        let bus = Arc::new(Bus::new());
+        // Known for a while after they left, or left with the command waiting.
+        bus.know(vec![on_another_node("one", "name"), on_another_node("two", "name")]);
+        let (handler, mut commands) = handler(&bus, "here", "name", 1);
+        let mut asked = Vec::new();
+        {
+            let mut dispatch = pin!(bus.dispatch("context", command("c", "name"), |handler, command| {
+                asked.push(handler.subscription.client);
+                async { Given::Returned(command) }
+            }));
+            assert!(started(dispatch.as_mut()).is_pending());
+            assert_eq!(commands.try_recv(), Ok("body"));
+            handler.answer("c", "done");
+            assert_eq!(dispatch.await, Outcome::Answered("done"));
+        };
+        asked.sort();
+        assert_eq!(asked, ["one", "two"]);
+
+        drop(handler);
+        let nobody = bus.dispatch("context", command("c", "name"), |_, command| async {
+            Given::Returned(command)
+        });
+        assert_eq!(nobody.await, Outcome::NoHandler);
+    }
+
+    #[tokio::test]
+    async fn a_command_from_another_node_is_returned_if_it_still_waits_when_its_handler_leaves() {
+        let bus = Arc::new(Bus::new());
+        let (leaving, _left) = handler(&bus, "leaving", "name", 1);
+        let connection = bus.subscriptions().remove(0).connection;
+        let mut sent = pin!(bus.deliver("context", &connection, command("sent", "name")));
+        let mut waiting = pin!(bus.deliver("context", &connection, prioritized("waiting", 3)));
+        assert!(started(sent.as_mut()).is_pending());
+        assert!(started(waiting.as_mut()).is_pending());
+        let (_staying, mut commands) = handler(&bus, "staying", "name", 1);
+
+        drop(leaving);
+
+        let client = "leaving".to_owned();
+        assert_eq!(sent.await, Given::Over(Outcome::HandlerLost { client }));
+        assert_eq!(waiting.await, Given::Returned(prioritized("waiting", 3)));
+        assert!(
+            commands.try_recv().is_err(),
+            "the node it was sent to chooses its handler"
         );
     }
 
@@ -1292,7 +1595,7 @@ mod tests {
         {
             let mut dispatch = pin!(bus.dispatch("context", keyed(key, "name"), |handler, _| {
                 *sent.borrow_mut() = Some(handler.subscription.client);
-                async { Outcome::NoHandler }
+                async { Given::Over(Outcome::NoHandler) }
             }));
             let _pending_or_sent = started(dispatch.as_mut());
         }
@@ -1346,12 +1649,12 @@ mod tests {
 
         for unknown in ["", "1", "another-node-0", &format!("{}9", named.connection)] {
             let outcome = bus.deliver("context", unknown, command("c", "name")).await;
-            assert_eq!(outcome, Outcome::HandlerLost { client: String::new() }, "{unknown}");
+            assert_eq!(outcome, Given::Returned(command("c", "name")), "{unknown}");
         }
         // A sender is let into one context, and names a handler of no other.
         {
             let mut elsewhere = pin!(bus.deliver("another", &named.connection, command("c", "name")));
-            let refused = Poll::Ready(Outcome::HandlerLost { client: String::new() });
+            let refused = Poll::Ready(Given::Returned(command("c", "name")));
             assert_eq!(started(elsewhere.as_mut()), refused);
         };
         let mut delivery = pin!(bus.deliver("context", &named.connection, command("c", "name")));
@@ -1359,7 +1662,7 @@ mod tests {
         assert_eq!(commands.try_recv(), Ok("body"));
         assert_eq!(others.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty));
         one.answer("c", "done");
-        assert_eq!(delivery.await, Outcome::Answered("done"));
+        assert_eq!(delivery.await, Given::Over(Outcome::Answered("done")));
     }
 
     #[tokio::test]

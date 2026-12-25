@@ -24,7 +24,7 @@ pub mod proto {
     tonic::include_proto!("lamport.gateway.v1");
 }
 
-pub use crate::commands::{Command, Commands, Elsewhere, Handler, Outcome, Queue, Subscription};
+pub use crate::commands::{Command, Commands, Elsewhere, Given, Handler, Outcome, Queue, Subscription};
 pub use crate::queries::{
     Asked, Deliveries, Delivery, Queries, Query, QueryHandler, QuerySubscription, Relay, Reply, Told, Unread, Watch,
 };

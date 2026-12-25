@@ -35,15 +35,20 @@ message CommandOutcome {
   oneof outcome {
     // The handler's answer, in the form of the protocol the command came in.
     bytes answered = 1;
-    // The handler left before it answered, or had left already.
+    // The handler was sent the command, and left before it answered.
     Handler lost = 2;
     // Too many commands wait for the handler. The command was not given to it.
     Handler overloaded = 3;
     // The handler had no permit for the command in the time the call allowed. The command
     // was taken back, and not sent to it.
     Handler unsent = 4;
+    // The handler left before it was sent the command, or had left already. The caller can
+    // give the command to another.
+    Returned returned = 5;
   }
 }
+
+message Returned {}
 
 message Handler {
   // The handler, as it named itself; empty if it is not known.

@@ -47,6 +47,14 @@ fn instruction(key: ProcessingKey, data: Data) -> ProcessingInstruction {
     }
 }
 
+/// A handler of `name` on `channel` that goes by the name `client` and takes ten commands.
+async fn handler_named(channel: &ContextChannel, client: &str, name: &str) -> Handler {
+    let mut handler = Handler::connect(channel.clone(), client);
+    handler.permit(10).await;
+    handler.subscribe(name).await;
+    handler
+}
+
 fn routed(id: &str, name: &str, key: &str) -> Command {
     Command {
         processing_instructions: vec![instruction(ProcessingKey::RoutingKey, Data::TextValue(key.to_owned()))],
@@ -352,7 +360,7 @@ async fn waiting_commands_are_delivered_by_priority_and_then_in_order() {
 }
 
 #[tokio::test]
-async fn a_handler_that_leaves_fails_the_commands_it_had_not_answered() {
+async fn a_handler_that_leaves_fails_the_commands_it_was_sent_and_not_those_that_waited() {
     let target = Target::start().await;
     let channel = target.channel().await;
     let mut handler = Handler::connect(channel.clone(), "handler-1");
@@ -365,15 +373,64 @@ async fn a_handler_that_leaves_fails_the_commands_it_had_not_answered() {
 
     handler.hang_up();
 
-    for (pending, id) in [(delivered, "c-delivered"), (waiting, "c-waiting")] {
-        let response = answer_of(pending).await;
-        assert_eq!(response.error_code, HANDLER_LOST, "{response:?}");
-        assert_eq!(response.request_identifier, id);
-        assert!(response.error_message.is_some());
-    }
+    let response = answer_of(delivered).await;
+    assert_eq!(response.error_code, HANDLER_LOST, "{response:?}");
+    assert_eq!(response.request_identifier, "c-delivered");
+    assert!(response.error_message.is_some());
+    // It was sent to nobody, and nobody is left to send it to.
+    assert_no_handler(&answer_of(waiting).await, "c-waiting", "commands.orphaned");
     tokio::time::sleep(SETTLE).await;
     let response = dispatch(&channel, command("c-late", "commands.orphaned")).await;
     assert_no_handler(&response, "c-late", "commands.orphaned");
+}
+
+#[tokio::test]
+async fn commands_that_waited_for_a_handler_that_leaves_go_to_another_in_their_order() {
+    let target = Target::start().await;
+    let channel = target.channel().await;
+    let mut leaving = Handler::connect(channel.clone(), "handler-1");
+    leaving.subscribe("commands.moved").await;
+    let mut pending = Vec::new();
+    for (id, priority) in [("c-low", -5), ("c-high", 10), ("c-middle", 0), ("c-high-later", 10)] {
+        pending.push(start(&channel, prioritized(id, "commands.moved", priority)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut staying = Handler::connect(channel.clone(), "handler-2");
+    staying.subscribe("commands.moved").await;
+
+    leaving.hang_up();
+    tokio::time::sleep(SETTLE).await;
+    let mut order = Vec::new();
+    for _ in 0..4 {
+        staying.permit(1).await;
+        let command = staying.command().await;
+        staying.answer(&command).await;
+        order.push(command.message_identifier);
+    }
+
+    assert_eq!(order, ["c-high", "c-high-later", "c-middle", "c-low"]);
+    for pending in pending {
+        assert_eq!(text_of(answer_of(pending).await.payload.as_ref()), "handler-2");
+    }
+}
+
+#[tokio::test]
+async fn commands_that_wait_stay_with_a_handler_that_unsubscribes() {
+    let target = Target::start().await;
+    let channel = target.channel().await;
+    let mut leaving = Handler::connect(channel.clone(), "handler-1");
+    leaving.subscribe("commands.kept").await;
+    let waiting = start(&channel, command("c-waiting", "commands.kept"));
+    tokio::time::sleep(SETTLE).await;
+    let mut other = handler_named(&channel, "handler-2", "commands.kept").await;
+
+    leaving.unsubscribe("commands.kept").await;
+
+    assert_eq!(other.command_soon().await, None);
+    leaving.permit(1).await;
+    let received = leaving.command().await;
+    leaving.answer(&received).await;
+    assert_eq!(text_of(answer_of(waiting).await.payload.as_ref()), "handler-1");
 }
 
 /// Connector scenario: `CommandChannelIntegrationTest#testSubscribedHandlersReconnectAfterConnectionFailure`.
@@ -880,6 +937,65 @@ async fn a_command_whose_handler_leaves_another_node_is_answered_as_lost() {
     let message = &answer.error_message.as_ref().expect("an error message").message;
     assert!(message.contains("handler-1"), "{message}");
     until_nobody_handles(&sending, "commands.leaving").await;
+}
+
+/// Waits until `node` has told the others that it has a handler of `name`, and they have heard.
+async fn until_known(fixture: &Fixture, node: usize, name: &str) {
+    let known = format!(
+        "SELECT count(*) FROM request_handlers WHERE node = '{}' AND name = '{name}'",
+        fixture.node(node)
+    );
+    tokio::time::timeout(common::EVENTUALLY, async {
+        while fixture.in_database(&known).await.trim() != "1" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the node says which handlers it has");
+    tokio::time::sleep(SETTLE).await;
+}
+
+#[tokio::test]
+async fn commands_that_waited_for_a_handler_that_leaves_go_to_one_on_another_node() {
+    let Some(fixture) = nodes("moves", 3).await else {
+        return;
+    };
+    let mut channels = Vec::new();
+    for server in 0..3 {
+        channels.push(fixture.channel_to(server, "default").await);
+    }
+    let mut leaving = Handler::connect(channels[0].clone(), "handler-1");
+    leaving.subscribe("commands.moving").await;
+    until_known(&fixture, 0, "commands.moving").await;
+    // Through every node: that of the handler, that of the one that is left, and a third.
+    let mut pending = Vec::new();
+    for (server, channel) in channels.iter().enumerate() {
+        pending.push(start(channel, command(&format!("c-{server}"), "commands.moving")));
+    }
+    tokio::time::sleep(SETTLE).await;
+    let mut staying = handler_named(&channels[1], "handler-2", "commands.moving").await;
+    until_known(&fixture, 1, "commands.moving").await;
+
+    leaving.hang_up();
+
+    for _ in 0..3 {
+        let received = staying.command().await;
+        staying.answer(&received).await;
+    }
+    for pending in pending {
+        let answer = answer_of(pending).await;
+        assert_eq!(answer.error_code, "", "{answer:?}");
+        assert_eq!(text_of(answer.payload.as_ref()), "handler-2");
+    }
+    assert_eq!(staying.command_soon().await, None);
+    // And nobody is left for one that waits for the last.
+    let mut last = Handler::connect(channels[0].clone(), "handler-3");
+    last.subscribe("commands.last").await;
+    until_known(&fixture, 0, "commands.last").await;
+    let waiting = start(&channels[2], command("c-last", "commands.last"));
+    tokio::time::sleep(SETTLE).await;
+    last.hang_up();
+    assert_no_handler(&answer_of(waiting).await, "c-last", "commands.last");
 }
 
 #[tokio::test]

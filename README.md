@@ -90,10 +90,13 @@ A command or a query reaches its handlers whichever nodes they and the sender ar
 Every node picks the same handler for a routing key.
 
 - **New handler**: known to the other nodes a moment after it subscribed
+- **Handler leaves**: a command it was sent is answered with `AXONIQ-4001`, because it may have run.
+  A command that still waited for its permit goes to another handler, on any node, or is answered
+  with `AXONIQ-4000` if there is none
 - **Handler's node dies**: the commands and queries it had are answered with `AXONIQ-4001` within
-  about 10 seconds. So are new ones for its handlers, until the other nodes forget them, about 15
-  seconds after the node died. Send such a command again: if its events were stored, nothing runs
-  twice
+  about 10 seconds, those that waited included. So are new ones for its handlers, until the other
+  nodes forget them, about 15 seconds after the node died. Send such a command again: if its events
+  were stored, nothing runs twice
 - **Subscription query**: goes on with the handlers that are left. Its sender is not told that a
   handler or its node is gone
 - **Ports**: nodes reach each other at `LAMPORT_INTERNAL_HOST_NAME` and `LAMPORT_INTERNAL_GRPC_PORT`
@@ -142,7 +145,9 @@ curl -X PUT http://localhost:9024/api/v1/contexts/default/commands \
 | --- | --- | --- |
 | No handler | `AXONIQ-4000` at once | Waits for a handler |
 | Handler gives no permit | Waits for one | Waits until the deadline, then `AXONIQ-4003`, command over |
-| Handler or its node dies | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
+| Handler dies with the command | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
+| Handler dies before it was sent the command | Another handler gets it at once. `AXONIQ-4000` if there is none | Another handler gets it at once, or the next to subscribe |
+| Handler's node dies | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
 | Sender's node dies | Command sent again by the sender | Another node with a handler finishes it, about 15 seconds later |
 | Sender's node stops | Command sent again by the sender | Another node with a handler finishes it, within 5 seconds. `AXONIQ-4003` to the sender of a command that waits |
 | Sender leaves | Runs if a handler has it | Runs |
