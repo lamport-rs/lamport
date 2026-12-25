@@ -1,22 +1,20 @@
 # The connector's acceptance tests
 
-The event, command, and query integration tests of the Java connector for Axon Server
-(`AxonIQ/axonserver-connector-java`), run unmodified against one server image: Lamport's,
-or Axon Server's own to compare.
+The tests of the Java connector for Axon Server (`AxonIQ/axonserver-connector-java`), all of
+them and unmodified, run against one server image: Lamport's, or Axon Server's own to compare.
 
 ```bash
 tests/connector-acceptance/server/build.sh                        # builds lamport:connector-test
 tests/connector-acceptance/run.sh                                 # Lamport
 tests/connector-acceptance/run.sh axoniq/axonserver:2026.1.6      # Axon Server, one node
-CONNECTOR_TESTS=DcbEndToEndTest tests/connector-acceptance/run.sh # one test class
+CONNECTOR_TESTS=DcbEndToEndTest tests/connector-acceptance/run.sh # one test class, or several with commas
 ```
 
-The tests are `EventHandlingIntegrationTest`, `DcbEndToEndTest`, `DcbSnapshotChannelTest`, and
-`ETChannelTest`, which `run.sh` runs by default, and `CommandChannelIntegrationTest`,
-`QueryChannelIntegrationTest`, `QueryChannelLegacyApiIntegrationTest`, and
-`StreamingQueryIntegrationTest`, which `CONNECTOR_TESTS` names. They need Docker, a JDK, and Maven on the host. The connector's own fixture
-starts the image with Testcontainers, waits on `/actuator/health` on port 8024, initializes the
-`default` context over HTTP, and reaches gRPC on port 8124 through a Toxiproxy container.
+A run takes about ten minutes. It needs Docker, a JDK, and Maven on the host. The connector's own
+fixture starts the image with Testcontainers, waits on `/actuator/health` on port 8024, initializes
+the `default` context over HTTP, and reaches gRPC on port 8124 through a Toxiproxy container. One
+test expects that nothing answers on port 8124 of the host itself, so stop an Axon Server running
+there first.
 
 The connector is the submodule `axonserver-connector-java`, pinned to its `2026.1.0` release.
 The repository records only which commit to use; the code stays AxonIQ's. That release is
@@ -41,8 +39,9 @@ schedule events, so those two tests are skipped against it.
 
 ## Results
 
-Connector 2026.1.0, each server as one node. Axon Server was run on 2026-12-16, Lamport on
-2026-12-20 with PostgreSQL 18.7; the command and query classes on both on 2026-12-24:
+Connector 2026.1.0, each server as one node, on 2026-12-25; Lamport with PostgreSQL 18.7. Of 378
+tests, Axon Server passes 320 and skips 58. Lamport passes 304, skips 60, and fails the 14 explained
+below. A failure not listed here is a regression.
 
 | Test class | Axon Server 2026.1.6 | Lamport |
 | --- | --- | --- |
@@ -54,6 +53,10 @@ Connector 2026.1.0, each server as one node. Axon Server was run on 2026-12-16, 
 | `QueryChannelIntegrationTest` | 41 passed | 41 passed |
 | `QueryChannelLegacyApiIntegrationTest` | 40 passed | 40 passed |
 | `StreamingQueryIntegrationTest` | 7 passed | 7 passed |
+| `ControlChannelIntegrationTest` | 9 passed | 5 passed, 4 failed |
+| `AxonServerManagedChannelIntegrationTest` | 45 passed | 45 passed |
+| `AdminChannelIntegrationTest` | 39 skipped | 39 skipped |
+| The other 20 classes | 122 passed | 122 passed |
 
 The connector runs `EventHandlingIntegrationTest` and `ETChannelTest` on a classic context. 
 Lamport has DCB contexts only, so it answers them the way Axon Server answers on a DCB context:
@@ -64,6 +67,13 @@ Lamport has DCB contexts only, so it answers them the way Axon Server answers on
 - **Query columns** (the four `testQuery*`): a row's payload is in the column `data`.
 - **Token at an instant** (`testCreateTokenAt`): the last event at or before the instant.
 - **Scheduling** (two scenarios): skipped, because Lamport does not schedule events.
+
+`ControlChannelIntegrationTest` has four tests that read or instruct event processors through
+Axon Server's REST paths, `/v1/components/{component}/processors...`. Lamport does not serve Axon
+Server's REST API, so they fail: `testEventProcessorInformationUpdated`, and the three whose names end
+in `IsPickedUpByHandler` or `ArePickedUpByHandler`.
+
+The connector itself disables `AdminChannelIntegrationTest`.
 
 `DcbSnapshotChannelTest` checks the classic snapshot channel before it starts, and skips every
 test on both servers. Lamport's Rust tests cover its scenarios (`tests/dcb_snapshot_channel.rs`).

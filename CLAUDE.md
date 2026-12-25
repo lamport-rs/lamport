@@ -275,7 +275,7 @@ There are two layers, and both have to pass:
   tests/connector-acceptance/run.sh
   ```
 
-  `CONNECTOR_TESTS` names other classes: the command class and the three query classes pass on Lamport as on Axon Server. Pass `axoniq/axonserver:2026.1.6` to `run.sh` to run the same tests against Axon Server. The tests that fail on Lamport are the DCB-only differences listed in `tests/connector-acceptance/README.md`; a failure not listed there is a regression.
+  It runs every test class of the connector, or those `CONNECTOR_TESTS` names. Pass `axoniq/axonserver:2026.1.6` to `run.sh` to run the same tests against Axon Server. The 14 tests that fail on Lamport are listed with their reasons in `tests/connector-acceptance/README.md`; a failure not listed there is a regression.
 
 ## Commits
 
