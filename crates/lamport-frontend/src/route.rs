@@ -29,7 +29,10 @@
 //! ([`never_sent`]): only the latter counts as a write that may have been made.
 
 use std::collections::HashMap;
+use std::io::IoSlice;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::proto::compat::{
@@ -39,7 +42,9 @@ use crate::proto::{COMMAND_ID_METADATA_KEY, WRITE_ID_MAX_LENGTH, WRITE_ID_METADA
 use hyper_util::rt::TokioIo;
 use lamport_eventstore::{Leaders, Located};
 use lamport_persistence::Error;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Uri};
@@ -87,8 +92,14 @@ const DEFAULT_PORT: u16 = 80;
 /// Port of an `https` endpoint that does not name one.
 const DEFAULT_TLS_PORT: u16 = 443;
 
+/// How long after its connection ended a call may still be answered.
+///
+/// What the connection knew of the call was settled before it ended, so this only lets the
+/// tasks that pass it on have their turn.
+const LOST_AFTER: Duration = Duration::from_secs(1);
+
 /// Connects to the node at `endpoint`.
-async fn dial(endpoint: Uri) -> std::io::Result<TokioIo<TcpStream>> {
+async fn dial(endpoint: Uri) -> std::io::Result<TcpStream> {
     let address = (
         endpoint.host().unwrap_or_default().to_owned(),
         endpoint
@@ -102,7 +113,81 @@ async fn dial(endpoint: Uri) -> std::io::Result<TokioIo<TcpStream>> {
     let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await??;
     // Calls are small frames written one after another; see the server's listener.
     stream.set_nodelay(true)?;
-    Ok(TokioIo::new(stream))
+    Ok(stream)
+}
+
+/// A stream to another node whose end is noticed by the [`Connection`] made on it, because
+/// the transport drops it then.
+#[derive(Debug)]
+struct Watched {
+    stream: TcpStream,
+    _open: watch::Sender<()>,
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
+/// A connection to another node.
+#[derive(Debug, Clone)]
+pub(crate) struct Connection {
+    /// Makes calls on the connection. It does not connect again once that has ended.
+    pub(crate) channel: Channel,
+    /// Closed once the connection has ended.
+    open: watch::Receiver<()>,
+}
+
+impl Connection {
+    fn has_ended(&self) -> bool {
+        self.open.has_changed().is_err()
+    }
+
+    /// Waits for the answer to `call`, which was made on this connection, or for the end of
+    /// the connection.
+    ///
+    /// The transport loses a call that is made in the moment its connection ends: nobody
+    /// answers it or fails it, so without this it would wait for ever. It may have been
+    /// received, as far as this node can tell.
+    pub(crate) async fn answered<T>(&self, call: impl Future<Output = Result<T, Status>>) -> Result<T, Status> {
+        let mut open = self.open.clone();
+        let lost = async {
+            while open.changed().await.is_ok() {}
+            tokio::time::sleep(LOST_AFTER).await;
+        };
+        tokio::select! {
+            biased;
+            answer = call => answer,
+            () = lost => Err(Status::unavailable("the connection between the nodes ended before the call was answered")),
+        }
+    }
 }
 
 /// Whether `failure` is that of a call for which no connection could be made, the TLS
@@ -143,7 +228,7 @@ pub(crate) struct Nodes {
     tls: Option<ClientTlsConfig>,
     /// How long a call may take, if that is limited.
     call_timeout: Option<Duration>,
-    channels: Mutex<HashMap<String, Channel>>,
+    connections: Mutex<HashMap<String, Connection>>,
 }
 
 impl Nodes {
@@ -151,20 +236,20 @@ impl Nodes {
         Self {
             tls,
             call_timeout,
-            channels: Mutex::new(HashMap::new()),
+            connections: Mutex::new(HashMap::new()),
         }
     }
 
     /// Returns a connection to the node at `endpoint`, making one if there is none.
-    pub(crate) async fn channel(&self, endpoint: &str) -> Result<Channel, tonic::transport::Error> {
+    pub(crate) async fn connection(&self, endpoint: &str) -> Result<Connection, tonic::transport::Error> {
         let connected = self
-            .channels
+            .connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(endpoint)
             .cloned();
-        if let Some(channel) = connected {
-            return Ok(channel);
+        if let Some(connection) = connected.filter(|connection| !connection.has_ended()) {
+            return Ok(connection);
         }
         let mut configured = Endpoint::from_shared(endpoint.to_owned())?;
         if let Some(tls) = &self.tls {
@@ -174,21 +259,34 @@ impl Nodes {
         if let Some(timeout) = self.call_timeout {
             configured = configured.timeout(timeout);
         }
+        let (sender, open) = watch::channel(());
+        let mut sender = Some(sender);
+        // The transport connects again when it finds its connection ended. This one refuses,
+        // so that a channel is one connection, whose end is the end of the calls made on it.
+        let connect_once = tower::service_fn(move |endpoint| {
+            let sender = sender.take();
+            async move {
+                let open = sender.ok_or(std::io::ErrorKind::NotConnected)?;
+                let stream = dial(endpoint).await?;
+                std::io::Result::Ok(TokioIo::new(Watched { stream, _open: open }))
+            }
+        });
         let channel = configured
             .http2_keep_alive_interval(KEEP_ALIVE)
             .keep_alive_timeout(KEEP_ALIVE)
             .keep_alive_while_idle(true)
-            .connect_with_connector(tower::service_fn(dial))
+            .connect_with_connector(connect_once)
             .await?;
-        self.channels
+        let connection = Connection { channel, open };
+        self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(endpoint.to_owned(), channel.clone());
-        Ok(channel)
+            .insert(endpoint.to_owned(), connection.clone());
+        Ok(connection)
     }
 
     pub(crate) fn disconnect(&self, endpoint: &str) {
-        self.channels
+        self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(endpoint);
@@ -292,10 +390,11 @@ impl Routing {
                     }
                     outcome => return (outcome.map_err(status), Written::Here),
                 },
-                Located::There { endpoint, .. } if !forwarded => match self.nodes.channel(endpoint).await {
-                    Ok(channel) => {
+                Located::There { endpoint, .. } if !forwarded => match self.nodes.connection(endpoint).await {
+                    Ok(connection) => {
                         let id = id.get_or_insert_with(|| Uuid::new_v4().to_string()).clone();
-                        match remote(channel, self.outbound(inbound, &id)).await {
+                        let call = remote(connection.channel.clone(), self.outbound(inbound, &id));
+                        match connection.answered(call).await {
                             Ok(reply) => {
                                 crate::metrics::forwarded(node, context);
                                 return (Ok(reply), Written::There);
@@ -386,11 +485,12 @@ mod tests {
     use crate::proto::grpc::event::event_store_client::EventStoreClient;
     use std::time::Duration;
 
+    use hyper_util::rt::TokioIo;
     use tonic::metadata::MetadataValue;
     use tonic::transport::ClientTlsConfig;
     use tonic::{Code, Status};
 
-    use super::{NOT_LEADER_KEY, Nodes, dial, named, never_sent, not_leader, relayed};
+    use super::{NOT_LEADER_KEY, Nodes, dial, in_transit, named, never_sent, not_leader, relayed};
 
     #[test]
     fn a_write_is_named_by_what_its_caller_sent_or_not_at_all() {
@@ -428,7 +528,9 @@ mod tests {
         // the failure of the call.
         let channel = tonic::transport::Endpoint::from_shared(endpoint)
             .unwrap()
-            .connect_with_connector_lazy(tower::service_fn(dial));
+            .connect_with_connector_lazy(tower::service_fn(async |endpoint| {
+                dial(endpoint).await.map(TokioIo::new)
+            }));
         let failure = EventStoreClient::new(channel)
             .get_last_token(GetLastTokenRequest {})
             .await
@@ -446,7 +548,7 @@ mod tests {
         let endpoint = format!("https://{}", listener.local_addr().unwrap());
 
         let nodes = Nodes::new(Some(ClientTlsConfig::new()), None);
-        let connected = tokio::time::timeout(Duration::from_secs(9), nodes.channel(&endpoint)).await;
+        let connected = tokio::time::timeout(Duration::from_secs(9), nodes.connection(&endpoint)).await;
         connected.expect("the node is given up").unwrap_err();
     }
 
@@ -462,13 +564,87 @@ mod tests {
             .unwrap()
             .tls_config(ClientTlsConfig::new())
             .unwrap()
-            .connect_with_connector_lazy(tower::service_fn(dial));
+            .connect_with_connector_lazy(tower::service_fn(async |endpoint| {
+                dial(endpoint).await.map(TokioIo::new)
+            }));
         let failure = EventStoreClient::new(channel)
             .get_last_token(GetLastTokenRequest {})
             .await
             .unwrap_err();
         closing.abort();
         assert!(never_sent(&failure), "{failure:?}");
+    }
+
+    /// A listener that takes each connection and closes it at once, and its endpoint.
+    async fn closing() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        (
+            endpoint,
+            tokio::spawn(async move { while listener.accept().await.is_ok() {} }),
+        )
+    }
+
+    /// The call here is one that the transport lost: nothing ever becomes of it.
+    #[tokio::test]
+    async fn a_call_that_is_never_answered_ends_with_its_connection() {
+        let (endpoint, closing) = closing().await;
+        let nodes = Nodes::new(None, None);
+        let connection = nodes.connection(&endpoint).await.unwrap();
+
+        let call = connection.answered(std::future::pending::<Result<(), Status>>());
+        let answer = tokio::time::timeout(Duration::from_secs(3), call).await;
+        let failure = answer.expect("the call ends").unwrap_err();
+        assert!(in_transit(&failure) && !never_sent(&failure), "{failure:?}");
+
+        // The next call gets a connection of its own, not the one that ended.
+        assert!(connection.has_ended());
+        assert!(
+            !nodes
+                .connection(&endpoint)
+                .await
+                .unwrap()
+                .open
+                .same_channel(&connection.open)
+        );
+        closing.abort();
+    }
+
+    /// Searches for calls that the transport loses, which happens by chance: about one in
+    /// 2,300 here when only the call itself was waited for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "a search by chance that takes all processors for 20 seconds"]
+    async fn every_call_ends_when_its_connection_does() {
+        let (endpoint, closing) = closing().await;
+        let until = tokio::time::Instant::now() + Duration::from_secs(20);
+        let callers: Vec<_> = (0..32)
+            .map(|_| {
+                let endpoint = endpoint.clone();
+                tokio::spawn(async move {
+                    let (mut calls, mut lost) = (0, 0);
+                    while tokio::time::Instant::now() < until {
+                        let nodes = Nodes::new(None, None);
+                        let Ok(connection) = nodes.connection(&endpoint).await else {
+                            continue;
+                        };
+                        let mut client = EventStoreClient::new(connection.channel.clone());
+                        let call = connection.answered(client.get_last_token(GetLastTokenRequest {}));
+                        calls += 1;
+                        lost += i32::from(tokio::time::timeout(Duration::from_secs(5), call).await.is_err());
+                    }
+                    (calls, lost)
+                })
+            })
+            .collect();
+        let (mut calls, mut lost) = (0, 0);
+        for caller in callers {
+            let (made, unanswered) = caller.await.unwrap();
+            calls += made;
+            lost += unanswered;
+        }
+        closing.abort();
+        assert_eq!(lost, 0, "of {calls} calls");
+        println!("{calls} calls");
     }
 
     #[test]

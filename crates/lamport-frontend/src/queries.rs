@@ -404,10 +404,23 @@ struct Line {
 }
 
 impl Line {
-    /// Returns a client of the node at `endpoint`, or `None` if it cannot be reached.
-    async fn client(&self, endpoint: &str) -> Option<QueryHandlersClient<Channel>> {
-        match self.nodes.channel(endpoint).await {
-            Ok(channel) => Some(QueryHandlersClient::new(channel).max_decoding_message_size(MAX_BETWEEN_NODES)),
+    /// Makes a call on a connection to the node at `endpoint`, and returns the replies, or
+    /// `None` if the node cannot be reached or does not answer.
+    async fn replies<T>(
+        &self,
+        endpoint: &str,
+        make: impl AsyncFnOnce(QueryHandlersClient<Channel>) -> Result<Response<Streaming<T>>, Status>,
+    ) -> Option<Streaming<T>> {
+        let connection = match self.nodes.connection(endpoint).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                self.broken(endpoint, &error);
+                return None;
+            }
+        };
+        let client = QueryHandlersClient::new(connection.channel.clone()).max_decoding_message_size(MAX_BETWEEN_NODES);
+        match connection.answered(make(client)).await {
+            Ok(replies) => Some(replies.into_inner()),
             Err(error) => {
                 self.broken(endpoint, &error);
                 None
@@ -462,13 +475,10 @@ impl Line {
         }));
         let answered = async {
             let mut replies = self
-                .client(&endpoint)
-                .await?
-                .handle_query(self.call(outbound))
-                .await
-                .map_err(|error| self.broken(&endpoint, &error))
-                .ok()?
-                .into_inner();
+                .replies(&endpoint, async |mut handlers| {
+                    handlers.handle_query(self.call(outbound)).await
+                })
+                .await?;
             loop {
                 let reply = match replies.message().await {
                     Ok(Some(reply)) => reply.reply?,
@@ -536,13 +546,10 @@ impl Line {
         }));
         let answered = async {
             let mut replies = self
-                .client(&endpoint)
-                .await?
-                .handle_subscription(self.call(outbound))
-                .await
-                .map_err(|error| self.broken(&endpoint, &error))
-                .ok()?
-                .into_inner();
+                .replies(&endpoint, async |mut handlers| {
+                    handlers.handle_subscription(self.call(outbound)).await
+                })
+                .await?;
             loop {
                 match replies.message().await {
                     Ok(Some(SubscriptionReply { unread: true, .. })) => {
