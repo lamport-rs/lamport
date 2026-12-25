@@ -11,12 +11,14 @@
 //!
 //! An append is announced to whoever listens (`pg_notify`) once it is committed, by a task of
 //! its own that announces the appends to every context since its last announcement in one
-//! statement, each with the position they left the context at. Announcing in the transaction
+//! statement, each with the position they left the context at, and again until it works. Announcing in the transaction
 //! would hold the context's lock through the work the database does for a notification at
 //! commit, and make every append wait for it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::Row as _;
@@ -428,21 +430,24 @@ fn array_index(index: usize) -> i32 {
     i32::try_from(index).unwrap_or(i32::MAX)
 }
 
+/// The contexts to announce, with the position the appends left each at, or `None` where that
+/// is not known.
+type Due = BTreeMap<String, Option<i64>>;
+
 /// Announces the contexts that were appended to, after the appends are committed.
 #[derive(Debug)]
 struct Announcer {
     pool: PgPool,
-    /// The contexts to announce next, with the position the appends left each at, or
-    /// `None` where that is not known.
-    due: Arc<Mutex<BTreeMap<String, Option<i64>>>>,
+    due: Arc<Mutex<Due>>,
     /// Woken when a context is due.
     wake: Arc<Notify>,
     /// Set once the announcing task runs.
     started: OnceLock<()>,
 }
 
-/// How often an announcement is tried before the contexts in it are left to the next one.
-const ANNOUNCE_ATTEMPTS: usize = 3;
+/// How long the announcing task pauses after an announcement failed, doubling from the first
+/// to the last.
+const ANNOUNCE_PAUSE: RangeInclusive<Duration> = Duration::from_millis(100)..=Duration::from_secs(1);
 
 impl Announcer {
     fn new(pool: PgPool) -> Self {
@@ -462,50 +467,104 @@ impl Announcer {
     /// no shutdown signal.
     fn announce(&self, context: &str, head: Option<i64>) {
         self.started.get_or_init(|| {
-            let (due, wake, pool) = (Arc::clone(&self.due), Arc::clone(&self.wake), self.pool.clone());
-            tokio::spawn(async move {
-                loop {
-                    wake.notified().await;
-                    let (contexts, heads): (Vec<String>, Vec<Option<i64>>) =
-                        std::mem::take(&mut *due.lock().unwrap_or_else(PoisonError::into_inner))
-                            .into_iter()
-                            .unzip();
-                    if contexts.is_empty() {
-                        continue;
-                    }
-                    for attempt in 1..=ANNOUNCE_ATTEMPTS {
-                        let sent = sqlx::query(
-                            "SELECT pg_notify($1, COALESCE(u.head::text, '') || ':' || u.context) \
-                             FROM UNNEST($2::text[], $3::bigint[]) AS u (context, head)",
-                        )
-                        .bind(APPENDED_CHANNEL)
-                        .bind(&contexts)
-                        .bind(&heads)
-                        .execute(&pool)
-                        .await;
-                        match sent {
-                            Ok(_) => break,
-                            Err(error) => tracing::warn!(
-                                name: "store.append.announce_failed",
-                                contexts = contexts.len(),
-                                attempt,
-                                error = %error,
-                                "could not announce appends"
-                            ),
-                        }
+            tokio::spawn(announce_due(
+                self.pool.clone(),
+                Arc::clone(&self.due),
+                Arc::clone(&self.wake),
+            ));
+        });
+        owe(
+            &mut self.due.lock().unwrap_or_else(PoisonError::into_inner),
+            context.to_owned(),
+            head,
+        );
+        self.wake.notify_one();
+    }
+}
+
+/// Adds appends to `context` as far as `head` to what is `due`. Of two positions the furthest
+/// is announced; one that is not known stays so.
+fn owe(due: &mut Due, context: String, head: Option<i64>) {
+    due.entry(context)
+        .and_modify(|due| *due = due.zip(head).map(|(due, head)| due.max(head)))
+        .or_insert(head);
+}
+
+/// Announces what is `due` whenever `wake` says that something is. Never returns.
+///
+/// What could not be announced stays due until it is: the streams of the other nodes would
+/// not hear of the appends before the next one to the same context, which may never come.
+async fn announce_due(pool: PgPool, due: Arc<Mutex<Due>>, wake: Arc<Notify>) {
+    let mut failures: u64 = 0;
+    let mut pause = *ANNOUNCE_PAUSE.start();
+    loop {
+        let (contexts, heads): (Vec<String>, Vec<Option<i64>>) =
+            std::mem::take(&mut *due.lock().unwrap_or_else(PoisonError::into_inner))
+                .into_iter()
+                .unzip();
+        if contexts.is_empty() {
+            wake.notified().await;
+            continue;
+        }
+        let sent = sqlx::query(
+            "SELECT pg_notify($1, COALESCE(u.head::text, '') || ':' || u.context) \
+             FROM UNNEST($2::text[], $3::bigint[]) AS u (context, head)",
+        )
+        .bind(APPENDED_CHANNEL)
+        .bind(&contexts)
+        .bind(&heads)
+        .execute(&pool)
+        .await;
+        match sent {
+            Ok(_) => {
+                if failures > 0 {
+                    tracing::info!(name: "store.append.announced_again", failures, "appends are announced again");
+                }
+                failures = 0;
+                pause = *ANNOUNCE_PAUSE.start();
+            }
+            Err(error) => {
+                if failures == 0 {
+                    tracing::warn!(
+                        name: "store.append.announce_failed",
+                        contexts = contexts.len(),
+                        error = %error,
+                        "cannot announce appends; trying until it works"
+                    );
+                }
+                failures += 1;
+                {
+                    let mut due = due.lock().unwrap_or_else(PoisonError::into_inner);
+                    for (context, head) in contexts.into_iter().zip(heads) {
+                        owe(&mut due, context, head);
                     }
                 }
-            });
-        });
-        let mut due = self.due.lock().unwrap_or_else(PoisonError::into_inner);
-        match due.get_mut(context) {
-            // Unknown stays unknown; otherwise the furthest is announced.
-            Some(due) => *due = due.zip(head).map(|(due, head)| due.max(head)),
-            None => {
-                due.insert(context.to_owned(), head);
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(*ANNOUNCE_PAUSE.end());
             }
         }
-        drop(due);
-        self.wake.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Due, owe};
+
+    #[test]
+    fn the_furthest_position_is_announced_unless_one_is_not_known() {
+        let mut due = Due::new();
+        for (context, head) in [
+            ("known", Some(5)),
+            ("known", Some(3)),
+            ("unknown", Some(5)),
+            ("unknown", None),
+            ("unknown", Some(7)),
+        ] {
+            owe(&mut due, context.to_owned(), head);
+        }
+        assert_eq!(
+            due,
+            Due::from([("known".to_owned(), Some(5)), ("unknown".to_owned(), None)])
+        );
     }
 }

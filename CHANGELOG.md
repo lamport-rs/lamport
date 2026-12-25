@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Event store with DCB on PostgreSQL
 - Snapshots
 - Persistent streams
+- Open streams hear of every append on every node, also after a failure of the database or of the leader
 - Event processor administration
 - Web UI
 - Development server without PostgreSQL (`start-dev`)

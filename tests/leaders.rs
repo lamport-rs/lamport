@@ -26,7 +26,7 @@ use lamport_frontend::proto::grpc::event::dcb::dcb_snapshot_store_client::DcbSna
 use lamport_frontend::proto::grpc::event::dcb::{
     AddSnapshotRequest, AddTagsRequest, AppendEventsRequest, AppendEventsResponse, ConsistencyCondition, Criterion,
     DeleteSnapshotsRequest, Event as TaggedBody, GetHeadRequest, GetLastSnapshotRequest, GetTagsRequest,
-    RemoveTagsRequest, Snapshot, Tag, TaggedEvent, TagsAndNamesCriterion,
+    RemoveTagsRequest, Snapshot, StreamEventsRequest, Tag, TaggedEvent, TagsAndNamesCriterion,
 };
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{GetEventsRequest, GetLastTokenRequest};
@@ -124,6 +124,39 @@ async fn step_down(fixture: &Fixture, server: usize, context: &str) {
         .await
         .expect("the request is answered");
     assert_eq!(answered.status(), 200);
+}
+
+/// A leader that dies between storing an event and announcing it leaves an event nobody has
+/// heard of.
+#[tokio::test]
+async fn an_event_its_leader_never_announced_reaches_other_nodes_with_the_next_term() {
+    let fixture = cluster("unannounced", 2).await;
+    let store = store(&fixture).await;
+    fixture.context("orders").await;
+    let leader = any_leader(&store, "orders").await;
+    let (leading, other) = (fixture.server_named(&name(&leader)), follower(&fixture, &leader, 2));
+    let first = AppendEventsRequest {
+        condition: None,
+        event: vec![tagged("first", Vec::new())],
+    };
+    DcbEventStoreClient::new(fixture.channel_to(leading, "orders").await)
+        .append(tokio_stream::iter(vec![first]))
+        .await
+        .unwrap();
+    let mut reader = DcbEventStoreClient::new(fixture.channel_to(other, "orders").await);
+    let mut stream = subscribe(async move { reader.stream(StreamEventsRequest::default()).await });
+    assert_eq!(stream.next().await.event.unwrap().sequence, 0);
+
+    let unannounced = "WITH context AS ( \
+           UPDATE contexts SET next_token = next_token + 1 WHERE name = 'orders' RETURNING id) \
+         INSERT INTO dcb_events (context_id, sequence, timestamp, name, body) \
+         SELECT context_id, 1, timestamp, name, body FROM dcb_events JOIN context ON context_id = id \
+         WHERE sequence = 0";
+    assert_eq!(fixture.in_database(unannounced).await, "INSERT 0 1");
+    stream.assert_quiet().await;
+
+    step_down(&fixture, leading, "orders").await;
+    assert_eq!(stream.next().await.event.unwrap().sequence, 1);
 }
 
 /// Makes sure `context` is led by another node than the one named by `not`, and returns

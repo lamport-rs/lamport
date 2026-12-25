@@ -14,6 +14,7 @@ use lamport_persistence::{
     NewDcbEvent, NewInstruction, OpenCommand, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store,
     StreamDefinition, Tag,
 };
+use sqlx::{Connection as _, Executor as _};
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt as _};
@@ -2106,6 +2107,46 @@ async fn postgres_a_node_that_hears_of_another_nodes_append_reads_it_from_the_da
         .await
         .unwrap();
     assert_eq!(store.in_memory("c"), Some(3..4));
+}
+
+/// An append is announced after it is committed. When that fails, for however long, the
+/// other nodes hear of the append once it works again.
+#[tokio::test]
+async fn postgres_an_append_that_could_not_be_announced_is_announced_once_it_can_be() {
+    let subject = Subject::postgres().await;
+    let Database::Postgres { url, .. } = &subject.database else {
+        unreachable!("a PostgreSQL subject")
+    };
+    // A superuser may announce whatever is revoked, so the store is an ordinary user's.
+    let mut root = sqlx::PgConnection::connect(url).await.unwrap();
+    for statement in [
+        "CREATE ROLE lamport LOGIN PASSWORD 'lamport'",
+        "CREATE DATABASE lamport OWNER lamport",
+    ] {
+        root.execute(statement).await.unwrap();
+    }
+    let (_, address) = url.rsplit_once('@').unwrap();
+    let address = address.strip_suffix("/postgres").unwrap();
+    let mut root = sqlx::PgConnection::connect(&format!("postgres://postgres:postgres@{address}/lamport"))
+        .await
+        .unwrap();
+    let url = format!("postgres://lamport:lamport@{address}/lamport");
+    let (store, other) = (Store::connect(&url).await.unwrap(), Store::connect(&url).await.unwrap());
+    assert!(store.create_context("c").await.unwrap());
+    let mut changes = other.changes().await.unwrap();
+
+    root.execute("REVOKE EXECUTE ON FUNCTION pg_notify(text, text) FROM PUBLIC")
+        .await
+        .unwrap();
+    store
+        .append_dcb_events("c", None, None, None, vec![event("a", &[])])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    root.execute("GRANT EXECUTE ON FUNCTION pg_notify(text, text) TO PUBLIC")
+        .await
+        .unwrap();
+    assert_eq!(next_change(&mut changes).await, Change::Appended("c".to_owned()));
 }
 
 /// Opens a store on the PostgreSQL database of `subject` that keeps up to `event_cache`

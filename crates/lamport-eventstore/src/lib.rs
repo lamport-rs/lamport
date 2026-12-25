@@ -443,8 +443,15 @@ impl EventStore {
                 self.removed(&context);
                 let _ignored = self.context_changes.send(Arc::from(context));
             }
-            Change::Created(context) | Change::Leader(context) => {
+            Change::Created(context) => {
                 let _ignored = self.context_changes.send(Arc::from(context));
+            }
+            Change::Leader(group) => {
+                // A leader that died after storing events may not have announced them. The new
+                // term waited for its writes, so they can be read by now.
+                self.changes.changed_everywhere();
+                self.await_replica(self.read_changes.names());
+                let _ignored = self.context_changes.send(Arc::from(group));
             }
             Change::Stream(key) => self.stream_changed(&key),
             Change::Instruction(stream_id) => {
