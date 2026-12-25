@@ -20,7 +20,6 @@ A Cargo workspace rooted at `Cargo.toml`. Shared dependency versions, lints, and
 | `crates/lamport-ui/` | The web UI: single-page app in `assets/` (no build step), embeddable router, sign-in with an OIDC identity provider (`sso.rs`), and the standalone `lamport-ui` binary |
 | `docker/` | `Dockerfile` with three targets (`dev`: a development server, `lamport start-dev`; `server`: Lamport alone; `ui`: the UI alone) and `cluster/compose.yaml` |
 | `tests/` | The integration tests (crate `lamport-tests`): the connector's scenarios one to one, and everything else a client can observe. See `tests/README.md` |
-| `tests/framework-acceptance/` | Plays an Axon Framework 5 application (a few lines of Java, `src/`) against a node of this checkout, to show that a command's events are stored once with nothing configured: `run.sh`. See its `README.md` |
 
 **Axon Server's protocol lives in one crate only, and this is mandatory: `crates/lamport-frontend/`.** Its contracts, the types generated from them, its protocol literals, and all code that speaks its protocol or follows its client model live there and nowhere else. Outside that crate no source spells a wire type or a protocol literal. Other crates may depend on the crate by its name (the server assembles it), and do no more than that. Within it, refer to the constants in `src/proto/compat.rs` instead of spelling a protocol literal.
 
@@ -134,7 +133,7 @@ docker compose -f docker/cluster/compose.yaml up                         # three
   - A command with an identifier runs in a task of its own, apart from the call that sent it: the record is looked up, the command is handled, a success is recorded, and only then is the command forgotten as under way. So the answer is recorded whether or not its sender still waits, and a copy sent meanwhile to the same node waits for the same answer (`running`). Keep that order: a copy that finds the command neither under way nor recorded runs it again.
   - **The append a handler makes while it handles a command records the command, in the statement that stores the events** (`Write::command`, `decide` in `crates/lamport-persistence/src/append.rs`; the `named` part of the store statement). A command that has a record has its next append refused (`Error::CommandRecorded`, `ALREADY_EXISTS`), so a command's events are stored once however often it is handled: one command, one append. Both append paths decide it through `decide`; the single statement also checks it itself, as the record may be another node's.
   - Which command an append belongs to is decided without I/O (`name_command`, `crates/lamport-frontend/src/dcb.rs`): the one the caller names in the metadata `lamport-command-id` (`COMMAND_ID_METADATA_KEY`, Lamport's own key), or else the one the first event names as its cause (`causationId`, Axon Framework 5's default) if that command is under way on the node. Only a command under way is taken from an event, so events caused by an event or by a command handled elsewhere are appended as ever. The name is put in the metadata, which is how the leader learns it when the append is sent on. Only the tagged append is named; the aggregate API's is not.
-  - Taking the command from `causationId` rests on a default of Axon Framework 5, read from its sources and shown by `tests/framework-acceptance/run.sh` with the framework itself. Run it when that rule or the framework's version changes; it is not part of `cargo test`.
+  - Taking the command from `causationId` rests on a default of Axon Framework 5, read from its sources and shown with the framework itself by a test kept outside this repository, beside the connector's own tests. Have it run when that rule changes.
   - A record without an answer means the events are stored and the handler never answered. The command sent again, or whose handler left, is answered with success and no result, and given to no handler.
   - A handler that appended and then answered with an error leaves that record too: the error goes to the sender, and the command sent again is answered with success, since its events are stored.
   - Two nodes that are sent one command at the same moment both give it to a handler; the second append is refused, so its events are stored once. An answer recorded while the append is under way keeps the answer's record.
@@ -248,7 +247,7 @@ docker compose -f docker/cluster/compose.yaml up                         # three
       --test event_handling --test dcb_end_to_end --test dcb_snapshot_channel --test event_transformation
     ```
 
-- **The Java connector's own tests** are run unchanged against an image of Lamport, and of Axon Server to compare, outside this repository. CI here does not run them.
+- **The Java connector's own tests** are run unchanged against an image of Lamport, and of Axon Server to compare, outside this repository, and so is an Axon Framework 5 application. CI here does not run them.
 
 ## Commits
 

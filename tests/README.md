@@ -103,8 +103,8 @@ Lamport's own, and return at once against Axon Server, which handles a command e
 sent. Those under "Commands between nodes" start Lamport nodes of their own whatever server is
 named, and return at once on Turso, which serves one node.
 
-`framework-acceptance/run.sh` shows the last of these with an Axon Framework 5 application in place
-of a played client. It needs Java and is run by hand.
+That a command's events are stored once is also shown with an Axon Framework 5 application in place
+of a played client, outside this repository.
 
 The connector's `CommandChannelIntegrationTest` is not rewritten here scenario for scenario: most
 of it tests how the connector itself reconnects. It is run unchanged against Lamport's image, and
