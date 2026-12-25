@@ -34,6 +34,7 @@ struct Context(String);
 fn need(service: &str, method: &str) -> Option<Access> {
     match (service, method) {
         (EVENTS, "Read") => Some(Access::ReadOnly),
+        (EVENTS, "Append") => Some(Access::Write),
         _ => None,
     }
 }
@@ -141,14 +142,14 @@ mod tests {
     use super::{need, serves};
 
     #[test]
-    fn reading_events_needs_the_role_to_read() {
+    fn reading_events_needs_the_role_to_read_and_appending_them_the_role_to_write() {
         assert_eq!(need("lamport.v1.Events", "Read"), Some(Access::ReadOnly));
+        assert_eq!(need("lamport.v1.Events", "Append"), Some(Access::Write));
     }
 
     #[test]
     fn a_method_that_is_not_built_is_one_the_server_does_not_have() {
         for (service, method) in [
-            ("lamport.v1.Events", "Append"),
             ("lamport.v1.Events", "Find"),
             ("lamport.v1.Events", "IsHandled"),
             ("lamport.v1.Events", "read"),

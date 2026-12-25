@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use common::identity::Issuer;
+use common::native::{Events, client, client_with, criterion, order_tag};
 use common::{Fixture, InContext, domain_event, drain, next};
 use lamport_frontend::proto::compat::ACCESS_TOKEN_METADATA_KEY;
 use lamport_frontend::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
@@ -13,53 +14,20 @@ use lamport_frontend::proto::grpc::event::dcb::{self, AppendEventsRequest, Tagge
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::meta_data_value::Data;
 use lamport_frontend::proto::grpc::{MetaDataValue, SerializedObject};
-use lamport_frontend_native::proto::events_client::EventsClient;
 use lamport_frontend_native::proto::value::Kind;
 use lamport_frontend_native::proto::{
-    AppendRequest, Binary, Criterion, Event, FindRequest, Handled, ReadReply, ReadRequest, StoredEvent, Tag, Value,
+    Binary, Event, FindRequest, Handled, ReadReply, ReadRequest, StoredEvent, Tag, Value,
 };
 use lamport_frontend_native::{CONTEXT_METADATA_KEY, DEFAULT_CONTEXT};
 use lamport_server::{Access, Limits};
 use prost::Message as _;
+use tonic::Code;
 use tonic::codegen::Service as _;
-use tonic::metadata::{Ascii, MetadataValue};
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
-use tonic::{Code, Request, Status};
 
 /// The application token and the admin token of a server that asks for one.
 const TOKENS: (&str, &str) = ("app-token", "admin-token");
-
-/// A client of Lamport's own protocol, for one context.
-type Events = EventsClient<InterceptedService<Channel, WithMetadata>>;
-
-/// Adds the context of a call and what its caller presents.
-#[derive(Clone)]
-struct WithMetadata(Vec<(&'static str, MetadataValue<Ascii>)>);
-
-impl tonic::service::Interceptor for WithMetadata {
-    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
-        for (key, value) in &self.0 {
-            request.metadata_mut().insert(*key, value.clone());
-        }
-        Ok(request)
-    }
-}
-
-/// Returns a client of the first server whose calls carry `metadata`.
-async fn client_with(fixture: &Fixture, metadata: &[(&'static str, &str)]) -> Events {
-    let channel = Channel::from_shared(fixture.grpc(0)).unwrap().connect().await.unwrap();
-    let metadata = metadata
-        .iter()
-        .map(|(key, value)| (*key, MetadataValue::try_from(*value).unwrap()))
-        .collect();
-    EventsClient::with_interceptor(channel, WithMetadata(metadata))
-}
-
-/// Returns a client of the first server for `context`.
-async fn client(fixture: &Fixture, context: &str) -> Events {
-    client_with(fixture, &[(CONTEXT_METADATA_KEY, context)]).await
-}
 
 type Tagged = DcbEventStoreClient<InterceptedService<Channel, InContext>>;
 
@@ -95,21 +63,6 @@ async fn store(client: &mut Tagged, events: impl IntoIterator<Item = (&str, Vec<
 async fn store_many(client: &mut Tagged, count: usize) {
     let events = (0..count).map(|index| ("Placed", Vec::new(), if index % 2 == 0 { "0" } else { "1" }));
     store(client, events).await;
-}
-
-/// Selects the events of `names` with the tag `order` of `order`, if given.
-fn criterion(names: &[&str], order: Option<&str>) -> Criterion {
-    Criterion {
-        tags: order.map(order_tag).into_iter().collect(),
-        names: names.iter().map(|name| (*name).to_owned()).collect(),
-    }
-}
-
-fn order_tag(order: &str) -> Tag {
-    Tag {
-        key: b"order".to_vec(),
-        value: order.as_bytes().to_vec(),
-    }
 }
 
 /// Creates the context calls apply to that name none, as the caller that presents `token`.
@@ -264,7 +217,7 @@ async fn events_stored_through_axon_servers_protocol_come_back_unchanged() {
             }),
         },
     ];
-    let mut client = client(&fixture, "orders").await;
+    let mut client = client(&fixture, 0, "orders").await;
 
     let mut with_tags = read(
         &mut client,
@@ -312,7 +265,7 @@ async fn a_read_returns_what_it_asks_for_and_where_it_ended() {
         ],
     )
     .await;
-    let mut client = client(&fixture, "orders").await;
+    let mut client = client(&fixture, 0, "orders").await;
     let one = || vec![criterion(&[], Some("1"))];
     let all = ReadRequest::default;
 
@@ -429,7 +382,7 @@ async fn a_read_returns_what_it_asks_for_and_where_it_ended() {
     }
 
     fixture.context("empty").await;
-    let mut empty = client_with(&fixture, &[(CONTEXT_METADATA_KEY, "empty")]).await;
+    let mut empty = client_with(&fixture, 0, &[(CONTEXT_METADATA_KEY, "empty")]).await;
     assert_eq!(positions(&mut empty, all()).await, (vec![], Some(0)));
 }
 
@@ -439,7 +392,7 @@ async fn a_long_read_comes_whole_and_in_order() {
     let fixture = Fixture::start().await;
     let mut tagged = DcbEventStoreClient::new(fixture.context("orders").await);
     store_many(&mut tagged, usize::try_from(EVENTS).unwrap()).await;
-    let mut client = client(&fixture, "orders").await;
+    let mut client = client(&fixture, 0, "orders").await;
 
     let every: Vec<i64> = (0..EVENTS).collect();
     let even: Vec<i64> = (0..EVENTS).step_by(2).collect();
@@ -480,7 +433,7 @@ async fn a_read_of_large_events_comes_in_replies_a_client_takes() {
     let mut tagged = DcbEventStoreClient::new(fixture.context("orders").await);
     let sizes = [MIB / 2, MIB / 4, MIB / 2, 3 * MIB, 10, MIB / 2, MIB / 2, 10];
     store(&mut tagged, sizes.iter().map(|size| ("Placed", vec![7; *size], "1"))).await;
-    let mut client = client(&fixture, "orders").await;
+    let mut client = client(&fixture, 0, "orders").await;
 
     let replies = read(&mut client, ReadRequest::default()).await;
 
@@ -502,7 +455,7 @@ async fn a_read_whose_context_is_deleted_under_it_fails_and_says_no_position() {
     let mut tagged = DcbEventStoreClient::new(fixture.context("orders").await);
     // Far more than what is on its way to a client that does not read.
     store(&mut tagged, (0..1_500).map(|_| ("Placed", vec![7; 32 * 1024], "1"))).await;
-    let mut client = client(&fixture, "orders").await;
+    let mut client = client(&fixture, 0, "orders").await;
     let mut replies = client.read(ReadRequest::default()).await.unwrap().into_inner();
     assert!(next(&mut replies).await.next.is_none());
 
@@ -527,7 +480,7 @@ async fn a_read_whose_context_is_deleted_under_it_fails_and_says_no_position() {
 async fn what_makes_no_sense_and_what_is_not_built_is_refused() {
     let fixture = Fixture::start().await;
     fixture.context("orders").await;
-    let mut events = client(&fixture, "orders").await;
+    let mut events = client(&fixture, 0, "orders").await;
     let all = ReadRequest::default;
 
     for (request, expected) in [
@@ -540,6 +493,14 @@ async fn what_makes_no_sense_and_what_is_not_built_is_refused() {
             Code::InvalidArgument,
         ),
         (ReadRequest { limit: -1, ..all() }, Code::InvalidArgument),
+        // No event has such a name, and the database takes no text with it.
+        (
+            ReadRequest {
+                criteria: vec![criterion(&["a\0b"], None)],
+                ..all()
+            },
+            Code::InvalidArgument,
+        ),
         (
             ReadRequest {
                 backward: true,
@@ -559,14 +520,12 @@ async fn what_makes_no_sense_and_what_is_not_built_is_refused() {
         let refusal = events.read(request.clone()).await.expect_err("the read is refused");
         assert_eq!(refusal.code(), expected, "{request:?}: {refusal}");
     }
-    let refusal = events.append(AppendRequest::default()).await.unwrap_err();
-    assert_eq!(refusal.code(), Code::Unimplemented);
     let refusal = events.find(FindRequest::default()).await.unwrap_err();
     assert_eq!(refusal.code(), Code::Unimplemented);
     let refusal = events.is_handled(Handled::default()).await.unwrap_err();
     assert_eq!(refusal.code(), Code::Unimplemented);
 
-    let mut nowhere = client(&fixture, "nowhere").await;
+    let mut nowhere = client(&fixture, 0, "nowhere").await;
     let refusal = nowhere.read(all()).await.expect_err("there is no such context");
     assert_eq!(refusal.code(), Code::NotFound, "{refusal}");
 }
@@ -580,7 +539,7 @@ async fn a_read_asks_for_no_more_tags_and_names_than_the_limit() {
     });
     fixture.add_server().await;
     fixture.context("orders").await;
-    let mut client = client(&fixture, "orders").await;
+    let mut client = client(&fixture, 0, "orders").await;
     let asking = |criteria| ReadRequest {
         criteria,
         ..ReadRequest::default()
@@ -608,7 +567,7 @@ async fn a_call_needs_a_token_where_the_server_asks_for_one() {
     let read = |metadata: Vec<(&'static str, &'static str)>| {
         let fixture = &fixture;
         async move {
-            let mut client = client_with(fixture, &metadata).await;
+            let mut client = client_with(fixture, 0, &metadata).await;
             match client.read(ReadRequest::default()).await {
                 Ok(_) => Code::Ok,
                 Err(refusal) => refusal.code(),
@@ -683,7 +642,7 @@ async fn a_read_needs_the_role_to_read_in_its_context() {
         async move {
             let bearer = format!("Bearer {token}");
             let metadata = [(CONTEXT_METADATA_KEY, context), ("authorization", bearer.as_str())];
-            let mut client = client_with(fixture, &metadata).await;
+            let mut client = client_with(fixture, 0, &metadata).await;
             match client.read(ReadRequest::default()).await {
                 Ok(_) => Code::Ok,
                 Err(refusal) => refusal.code(),
@@ -717,7 +676,7 @@ async fn a_read_needs_the_role_to_read_in_its_context() {
 async fn a_call_is_counted_under_its_method_and_a_made_up_one_under_none() {
     let fixture = Fixture::start_as("native-metrics", Access::open()).await;
     fixture.context(DEFAULT_CONTEXT).await;
-    let mut client = client_with(&fixture, &[]).await;
+    let mut client = client_with(&fixture, 0, &[]).await;
     read(&mut client, ReadRequest::default()).await;
     client.read(ReadRequest::default()).await.unwrap();
     client
@@ -759,7 +718,7 @@ async fn a_client_that_leaves_ends_its_read() {
     let fixture = Fixture::start().await;
     let mut tagged = DcbEventStoreClient::new(fixture.context("orders").await);
     store(&mut tagged, (0..1_500).map(|_| ("Placed", vec![7; 32 * 1024], "1"))).await;
-    let mut client = client(&fixture, "orders").await;
+    let mut client = client(&fixture, 0, "orders").await;
 
     // Were they to go on, they would hold the few connections the node reads through.
     for _ in 0..64 {

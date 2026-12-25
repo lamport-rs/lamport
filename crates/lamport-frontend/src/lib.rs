@@ -14,6 +14,7 @@ mod access;
 mod admin;
 mod aggregate;
 mod api;
+mod appends;
 mod cancel;
 mod clients;
 mod commands;
@@ -66,6 +67,7 @@ use tonic::service::Routes;
 use tonic::transport::ClientTlsConfig;
 use tonic::{Request, Status};
 
+pub use crate::appends::{AppendCall, Appends};
 pub use crate::clients::{ClientSettings, Clients};
 pub use crate::commands::CommandSettings;
 pub use crate::control::{Control, ProcessorSettings};

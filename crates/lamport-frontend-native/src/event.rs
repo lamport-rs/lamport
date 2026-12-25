@@ -7,12 +7,112 @@
 use std::collections::HashMap;
 
 use lamport_eventstore::record;
-use lamport_persistence::{Criterion, Stored, Tag};
+use lamport_persistence::{Criterion, NewDcbEvent, Stored, Tag};
 use prost::Message as _;
 use tonic::Status;
 
-use crate::proto;
 use crate::proto::value::Kind;
+use crate::{Limits, proto};
+
+/// The most bytes in the name of an event, and in the key and the value of a tag together. An
+/// event is found by them, and the database takes no key longer than a third of its page.
+const LONGEST_KEY: usize = 2_048;
+
+/// Refuses criteria that no event can match, or that ask for more than `limits` allow. `more`
+/// is how many searches are made beside them.
+///
+/// Each is a search of its own to the database, one that asks for nothing included.
+pub(crate) fn check_criteria<'a>(
+    criteria: impl Iterator<Item = &'a proto::Criterion>,
+    more: usize,
+    limits: Limits,
+) -> Result<(), Status> {
+    let mut terms = more;
+    for criterion in criteria {
+        criterion.names.iter().try_for_each(|name| check_name(name))?;
+        terms += (criterion.tags.len() + criterion.names.len()).max(1);
+    }
+    let most = limits.criteria_terms;
+    if terms > most {
+        return Err(Status::resource_exhausted(format!(
+            "the criteria have {terms} tags and names, more than the {most} this server allows"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a name that the database cannot hold.
+fn check_name(name: &str) -> Result<(), Status> {
+    if name.len() > LONGEST_KEY || name.contains('\0') {
+        return Err(Status::invalid_argument(format!(
+            "the name of an event has more than {LONGEST_KEY} bytes, or a null character"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses an event that cannot be stored as it is.
+pub(crate) fn check_event(event: &proto::Event) -> Result<(), Status> {
+    check_name(&event.name)?;
+    if event
+        .tags
+        .iter()
+        .any(|tag| tag.key.len() + tag.value.len() > LONGEST_KEY)
+    {
+        return Err(Status::invalid_argument(format!(
+            "the key and the value of a tag have more than {LONGEST_KEY} bytes"
+        )));
+    }
+    if let Some((key, _)) = event.metadata.iter().find(|(_, value)| value.kind.is_none()) {
+        return Err(Status::invalid_argument(format!(
+            "the metadata {key:?} has no value of a kind this server knows"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `event` as it is stored.
+pub(crate) fn new_event(event: &proto::Event) -> NewDcbEvent {
+    let mut text = HashMap::new();
+    let mut typed = HashMap::new();
+    for (key, value) in &event.metadata {
+        let kind = match &value.kind {
+            Some(Kind::Text(value)) => {
+                text.insert(key.clone(), value.clone());
+                continue;
+            }
+            Some(Kind::Integer(integer)) => record::value::Kind::Integer(*integer),
+            Some(Kind::Boolean(boolean)) => record::value::Kind::Boolean(*boolean),
+            Some(Kind::Real(real)) => record::value::Kind::Real(*real),
+            Some(Kind::Binary(binary)) => record::value::Kind::Binary(
+                record::Binary {
+                    r#type: binary.r#type.clone(),
+                    version: binary.version.clone(),
+                    data: binary.data.clone(),
+                }
+                .encode_to_vec(),
+            ),
+            None => continue,
+        };
+        typed.insert(key.clone(), record::Value { kind: Some(kind) });
+    }
+    let body = record::Event {
+        identifier: event.identifier.clone(),
+        timestamp: event.time,
+        name: event.name.clone(),
+        version: event.version.clone(),
+        payload: event.payload.clone(),
+        metadata: text,
+        opaque_metadata: Vec::new(),
+        typed_metadata: typed,
+    };
+    NewDcbEvent {
+        timestamp: event.time,
+        name: event.name.clone(),
+        tags: event.tags.iter().cloned().map(stored_tag).collect(),
+        body: body.encode_to_vec(),
+    }
+}
 
 /// Returns the criteria of a request as the store takes them.
 pub(crate) fn criteria(criteria: Vec<proto::Criterion>) -> Vec<Criterion> {
@@ -32,7 +132,7 @@ fn stored_tag(tag: proto::Tag) -> Tag {
     }
 }
 
-fn shown_tag(tag: Tag) -> proto::Tag {
+pub(crate) fn shown_tag(tag: Tag) -> proto::Tag {
     proto::Tag {
         key: tag.key,
         value: tag.value,

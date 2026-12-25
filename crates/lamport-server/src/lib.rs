@@ -13,6 +13,7 @@
 //! [`Config::shutdown_delay`], and only then stops taking calls. Clients that have not left
 //! [`Config::shutdown_drain`] later are left behind.
 
+mod appends;
 mod health;
 mod tls;
 
@@ -41,9 +42,12 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tonic::service::Routes;
 use tonic::transport::server::TcpIncoming;
-use tonic::transport::{Server, ServerTlsConfig};
+use tonic::transport::{ClientTlsConfig, Server, ServerTlsConfig};
+use tonic_health::pb::health_server::{Health as HealthService, HealthServer};
+use tonic_health::server::HealthReporter;
 use tower::ServiceExt as _;
 
+use crate::appends::ThroughLeader;
 pub use crate::tls::Tls;
 #[cfg(feature = "ui")]
 pub use lamport_ui::SsoSettings;
@@ -228,11 +232,34 @@ fn serve_grpc(
     Ok(())
 }
 
-/// Returns the limits of Lamport's own protocol, which are those of `limits` it has a use for.
-fn native_limits(limits: Limits) -> native::Limits {
-    native::Limits {
+/// Returns the gRPC health service and what reports to it. Until the first check, the node
+/// does not serve.
+async fn health_reporting() -> (HealthReporter, HealthServer<impl HealthService>) {
+    let (reporter, service) = tonic_health::server::health_reporter();
+    reporter
+        .set_service_status("", tonic_health::ServingStatus::NotServing)
+        .await;
+    (reporter, service)
+}
+
+/// Builds the services of Lamport's own protocol, traced and measured as those of the other.
+///
+/// Its appends reach the leader of their context over TLS with `internode`, if given.
+fn native_router(
+    events: &Arc<EventStore>,
+    leaders: &Arc<Leaders>,
+    internode: Option<ClientTlsConfig>,
+    access: &Access,
+    limits: Limits,
+) -> axum::Router {
+    let leader = Arc::new(ThroughLeader::new(leaders, internode));
+    let limits = native::Limits {
         criteria_terms: limits.criteria_terms,
-    }
+        append_events: limits.append_events,
+        append_bytes: limits.append_bytes,
+    };
+    let services = native::router(events, leader, access.clone(), limits);
+    observed(services, leaders.node(), native::CONTEXT_METADATA_KEY, native::serves)
 }
 
 /// Returns `routes` with the calls of Lamport's own protocol answered by `native`.
@@ -421,12 +448,9 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         config.commands,
         config.limits,
     );
+    let native = native_router(&events, &leaders, internode_tls.clone(), &config.access, config.limits);
     let health = Arc::new(Health::new(Arc::clone(&events), Arc::clone(&leaders)));
-    let (reporter, health_service) = tonic_health::server::health_reporter();
-    // Until the first check, the node does not serve.
-    reporter
-        .set_service_status("", tonic_health::ServingStatus::NotServing)
-        .await;
+    let (reporter, health_service) = health_reporting().await;
     // The health service is added after access control is laid over the frontend's
     // services, so it stays open.
     let routes = grpc_routes(
@@ -441,10 +465,13 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         config.limits,
     )
     .add_service(health_service);
-    let native = native::router(&events, config.access.clone(), native_limits(config.limits));
-    let native = observed(native, &node.name, native::CONTEXT_METADATA_KEY, native::serves);
-    let routes = with_native(routes, native);
-    serve_grpc(&mut tasks, grpc_listener, grpc_tls, routes, &draining)?;
+    serve_grpc(
+        &mut tasks,
+        grpc_listener,
+        grpc_tls,
+        with_native(routes, native),
+        &draining,
+    )?;
     let router = http_router(Arc::clone(&events), &control, &leaders, config.access.clone())
         .merge(health::router(Arc::clone(&health), &node.name));
     #[cfg(feature = "ui")]

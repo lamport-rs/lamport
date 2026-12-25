@@ -17,9 +17,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tracing::Instrument as _;
 
-use crate::event::{criteria, shown_event};
-use crate::proto::{self, ReadReply, ReadRequest, StoredEvent};
-use crate::{Limits, status, unbuilt};
+use crate::event::{check_criteria, criteria, shown_event};
+use crate::proto::{ReadReply, ReadRequest, StoredEvent};
+use crate::{Limits, REQUEST_BYTES, status, unbuilt};
 
 /// Events read from the database at a time.
 const PAGE: i64 = 256;
@@ -101,13 +101,11 @@ fn check(request: &ReadRequest, limits: Limits) -> Result<(), Status> {
     if let Some((field, _)) = not_negative.iter().find(|(_, value)| *value < 0) {
         return Err(Status::invalid_argument(format!("`{field}` is below 0")));
     }
-    // One that asks for nothing is a search of its own like any other.
-    let terms = |criterion: &proto::Criterion| (criterion.tags.len() + criterion.names.len()).max(1);
-    let terms: usize = request.criteria.iter().map(terms).sum();
-    let most = limits.criteria_terms;
-    if terms > most {
+    check_criteria(request.criteria.iter(), 0, limits)?;
+    let bytes = request.encoded_len();
+    if bytes > REQUEST_BYTES {
         return Err(Status::resource_exhausted(format!(
-            "the criteria have {terms} tags and names, more than the {most} this server allows"
+            "the request has {bytes} bytes, more than the {REQUEST_BYTES} this server allows"
         )));
     }
     let unserved = [

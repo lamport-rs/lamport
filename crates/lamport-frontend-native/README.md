@@ -10,9 +10,11 @@ A client of this protocol sees the events that clients of Axon Server's protocol
 
 | Call | Served |
 | --- | --- |
+| `Events.Append` | With conditions that start at one position, and `write_id`, through any node |
+| `Events.Append` with `handled`, `messages`, or conditions with different `next` | Not yet: `UNIMPLEMENTED` |
 | `Events.Read` | Forward, by criteria, positions and limit, with or without tags |
 | `Events.Read` with `backward`, `follow` or `snapshot` | Not yet: `UNIMPLEMENTED` |
-| `Events.Append`, `Events.Find`, `Events.IsHandled` | Not yet: `UNIMPLEMENTED` |
+| `Events.Find`, `Events.IsHandled` | Not yet: `UNIMPLEMENTED` |
 
 ## Calling it
 
@@ -30,4 +32,22 @@ grpcurl -plaintext -import-path proto -proto events.proto \
   localhost:8124 lamport.v1.Events/Read
 ```
 
-Reading needs the role `read` in the context. A call without a valid token is `UNAUTHENTICATED`, one the caller's roles do not allow is `PERMISSION_DENIED`, and one to a method this server does not have is `UNIMPLEMENTED` to any known caller, so a client can tell an older server from a missing role.
+## Deciding on what was read
+
+A read ends with `next`: the position up to which the client has seen every event that matches. An append that was decided on the read names it, with the same criteria, and is stored only if nothing that matches was stored since:
+
+```json
+{
+  "events": [{"identifier": "…", "name": "OrderPaid", "tags": [{"key": "…", "value": "…"}]}],
+  "conditions": [{"next": 42, "criteria": [{"tags": [{"key": "…", "value": "…"}]}]}],
+  "write_id": "…"
+}
+```
+
+If something was, the reply is a `Conflict` with the first event in the way, not an error: read on from `next` and decide again. A condition without criteria allows nothing at all to be stored since.
+
+An append without an answer may have been stored. Send it again under the same `write_id`, to any node, within 10 minutes: it is stored once, and answered as the first time.
+
+## Who may call
+
+Reading needs the role `read` in the context, appending the role `write`. A call without a valid token is `UNAUTHENTICATED`, one the caller's roles do not allow is `PERMISSION_DENIED`, and one to a method this server does not have is `UNIMPLEMENTED` to any known caller, so a client can tell an older server from a missing role.

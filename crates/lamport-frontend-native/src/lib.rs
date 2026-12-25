@@ -10,6 +10,7 @@
 pub mod proto;
 
 mod access;
+mod append;
 mod event;
 mod read;
 
@@ -19,12 +20,13 @@ use lamport_eventstore::EventStore;
 use lamport_persistence::Error;
 use lamport_security::authentication::Authentication;
 use tonic::service::Routes;
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 
 use crate::proto::events_server::{Events, EventsServer};
 use crate::proto::{AppendReply, AppendRequest, FindReply, FindRequest, Handled, IsHandledReply, ReadRequest};
 
 pub use crate::access::serves;
+pub use crate::append::{Append, ToLeader};
 
 /// How the path of every call of this protocol begins, whatever its service.
 pub const PATHS: &str = "/lamport.v1.";
@@ -38,28 +40,66 @@ pub const DEFAULT_CONTEXT: &str = "default";
 /// The most a client may ask for in one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Tags and event names in the criteria of a read.
+    /// Tags and event names in the criteria of a read, or of all conditions of an append.
     pub criteria_terms: usize,
+    /// Events in one append.
+    pub append_events: usize,
+    /// Bytes in the events of one append.
+    pub append_bytes: usize,
 }
+
+/// The most bytes in a request beside the events of an append: what gRPC allows a message
+/// unless told otherwise.
+const REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bytes a request may have beside those that are counted: the name of an append, and what
+/// tells the fields of the request apart.
+const UNCOUNTED_BYTES: usize = 1024 * 1024;
 
 /// Builds the services of this protocol over `events`.
 ///
+/// Appends are made by the leader of their context, which `leader` gets them to.
+///
 /// Every call needs what `access` asks of it, one to a method or a service there is none of
 /// included: that one is `UNIMPLEMENTED` to every caller that is known.
-pub fn router(events: &Arc<EventStore>, access: Authentication, limits: Limits) -> axum::Router {
+pub fn router(
+    events: &Arc<EventStore>,
+    leader: Arc<dyn ToLeader>,
+    access: Authentication,
+    limits: Limits,
+) -> axum::Router {
+    let largest = limits.append_bytes.saturating_add(REQUEST_BYTES + UNCOUNTED_BYTES);
     let service = EventsServer::new(Service {
         store: Arc::clone(events),
+        leader,
         limits,
-    });
+    })
+    .max_decoding_message_size(largest);
     Routes::new(service)
         .prepare()
         .into_axum_router()
+        .layer(axum::middleware::from_fn(too_large))
         .layer(axum::middleware::from_fn_with_state(access, access::check))
+}
+
+/// Answers an append that was refused before it was received whole, for its size, with the
+/// status of every other refusal of that kind. The transport says that something is out of
+/// range, which no answer to an append says otherwise.
+async fn too_large(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let append = request.uri().path().ends_with("/Append");
+    let response = next.run(request).await;
+    match Status::from_header_map(response.headers()) {
+        Some(refusal) if append && refusal.code() == Code::OutOfRange => {
+            Status::resource_exhausted(refusal.message()).into_http()
+        }
+        _ => response,
+    }
 }
 
 /// The service for events.
 struct Service {
     store: Arc<EventStore>,
+    leader: Arc<dyn ToLeader>,
     limits: Limits,
 }
 
@@ -67,8 +107,10 @@ struct Service {
 impl Events for Service {
     type ReadStream = read::Replies;
 
-    async fn append(&self, _request: Request<AppendRequest>) -> Result<Response<AppendReply>, Status> {
-        Err(unbuilt("Append"))
+    async fn append(&self, request: Request<AppendRequest>) -> Result<Response<AppendReply>, Status> {
+        let context = access::context_of(&request)?;
+        let append = Append::new(&self.store, context, request, self.limits)?;
+        self.leader.append(&append).await.map(Response::new)
     }
 
     async fn read(&self, request: Request<ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {

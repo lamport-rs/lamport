@@ -134,6 +134,10 @@ name = "native"
 path = "native.rs"
 
 [[test]]
+name = "native_appends"
+path = "native_appends.rs"
+
+[[test]]
 name = "processors"
 path = "processors.rs"
 

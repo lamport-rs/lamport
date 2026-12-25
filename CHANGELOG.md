@@ -9,7 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Event store with DCB on PostgreSQL
 - Snapshots
 - Lamport's own protocol, `lamport.v1`, on the gRPC port. Not stable: it may change in any release. So far it
-  reads events, by criteria, positions and limit (`crates/lamport-frontend-native/README.md`)
+  reads events, by criteria, positions and limit, and appends them under conditions, through any node
+  (`crates/lamport-frontend-native/README.md`)
 - Persistent streams
 - Event processor administration
 - Web UI

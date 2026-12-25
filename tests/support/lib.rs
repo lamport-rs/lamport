@@ -17,6 +17,7 @@
 pub mod commands;
 pub mod connector;
 pub mod identity;
+pub mod native;
 pub mod pki;
 pub mod queries;
 

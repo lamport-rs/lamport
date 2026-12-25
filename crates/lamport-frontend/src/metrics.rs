@@ -81,6 +81,11 @@ pub const APPEND: Family = Family {
     errors: Some("lamport_events_append_errors_total"),
 };
 
+/// Counter: appends over Lamport's own protocol that were refused because a condition did not
+/// hold, which is an answer there. Those of Axon Server's clients are failed appends with the
+/// status `CANCELLED`.
+pub const APPEND_CONFLICTS: &str = "lamport_events_append_conflicts_total";
+
 /// Reading the events of an aggregate; the unit of work is an aggregate read.
 pub const READ_AGGREGATE: Family = Family {
     duration: Some("lamport_aggregate_read_duration_seconds"),
@@ -377,6 +382,10 @@ fn describe_leadership() {
         "Writes this node sent on again because the call failed on its way to the leader or back"
     );
     describe_counter!(
+        APPEND_CONFLICTS,
+        "Appends over Lamport's own protocol refused because a condition did not hold"
+    );
+    describe_counter!(
         WRITES_FENCED,
         "Writes the database refused because this node's term as leader had ended"
     );
@@ -509,6 +518,14 @@ impl Operation {
             (crate::route::Written::Here, _) => self.finish(result, units),
             (crate::route::Written::There, Ok(_)) => self.done(0),
             (crate::route::Written::There, Err(_)) => {}
+        }
+    }
+
+    /// Records that the append was refused because a condition did not hold, for a frontend
+    /// that answers so. The leader counts it, and nobody else.
+    pub(crate) fn conflicted(self, written: crate::route::Written) {
+        if written == crate::route::Written::Here {
+            counter!(APPEND_CONFLICTS, &self.labels()).increment(1);
         }
     }
 

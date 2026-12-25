@@ -13,7 +13,8 @@
 //   NOT_FOUND           no such context
 //   INVALID_ARGUMENT    a request that makes no sense, whatever is stored
 //   RESOURCE_EXHAUSTED  a request larger than the server's limits
-//   UNAVAILABLE         no node leads the context at the moment
+//   UNAVAILABLE         no node that leads the context answered in time. An append may be
+//                       stored all the same: send it again under its `write_id`
 //   UNIMPLEMENTED       a method, or a field of a request, that this server does not know how
 //                       to serve yet
 //
@@ -36,7 +37,7 @@ service Events {
   rpc IsHandled(Handled) returns (IsHandledReply);
 }
 
-// A label of an event, by which it is found.
+// A label of an event, by which it is found. Key and value have at most 2048 bytes together.
 message Tag {
   bytes key = 1;
   bytes value = 2;
@@ -67,7 +68,7 @@ message Event {
   // When its writer says it happened, in milliseconds since the Unix epoch.
   int64 time = 2;
 
-  // What kind of event it is.
+  // What kind of event it is: at most 2048 bytes, without a null character.
   string name = 3;
 
   // The version of its payload.
@@ -140,17 +141,19 @@ message Message {
 message AppendRequest {
   repeated Event events = 1;
 
-  // All of them have to hold.
+  // All of them have to hold. They start at one position: conditions with different `next`
+  // are not served yet.
   repeated Condition conditions = 2;
 
-  // The first append that names a message is stored, and no later one.
+  // The first append that names a message is stored, and no later one. Not served yet.
   repeated Handled handled = 3;
 
-  // Names this append: sent again under the same name within 10 minutes, it is stored once
-  // and answered as the first time. 1 to 128 visible ASCII characters.
+  // Names this append among those of the context: sent again under the same name within 10
+  // minutes, to any node, it is stored once and answered as the first time. One without
+  // events is decided anew. 1 to 128 visible ASCII characters.
   string write_id = 4;
 
-  // Messages to deliver, stored in the same transaction.
+  // Messages to deliver, stored in the same transaction. Not served yet.
   repeated Message messages = 5;
 }
 
@@ -173,7 +176,8 @@ message Appended {
 
 // A condition does not hold. Nothing is stored.
 message Conflict {
-  // Which conditions, by their index in the request.
+  // The conditions that `event` breaks, by their index in the request. Later events may break
+  // others. Those that start beyond the head, if that is why.
   repeated int32 conditions = 1;
 
   // The first event in the way. None if a condition starts beyond the head, or if the event
