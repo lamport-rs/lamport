@@ -6,7 +6,7 @@
 //! scenario comes down to the refusal the connector is given, and to the events being left
 //! as they were.
 
-use lamport_frontend::proto::compat::TRANSFORMATION_NOT_SUPPORTED;
+use lamport_frontend::proto::compat::{ERROR_CODE_METADATA_KEY, OTHER_ERROR_CODE};
 use lamport_frontend::proto::grpc::SerializedObject;
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::event_transformation_service_client::EventTransformationServiceClient;
@@ -47,9 +47,13 @@ async fn with_events() -> (Target, Transformer) {
     (target, transformer)
 }
 
+/// Asserts what a client acts on, the status and the error code. The wording is each server's own.
 fn assert_not_supported(refusal: &Status) {
     assert_eq!(refusal.code(), Code::Cancelled);
-    assert_eq!(refusal.message(), TRANSFORMATION_NOT_SUPPORTED);
+    assert_eq!(
+        refusal.metadata().get(ERROR_CODE_METADATA_KEY).expect("an error code"),
+        OTHER_ERROR_CODE
+    );
 }
 
 /// Starts a transformation the way the connector does, and expects the refusal.

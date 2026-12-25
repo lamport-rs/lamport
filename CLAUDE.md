@@ -236,8 +236,9 @@ docker compose -f docker/cluster/compose.yaml up                         # three
 ### Acceptance tests
 
 - **The Rust scenarios** in `tests/`: the event integration tests of the Java connector, rewritten in Rust scenario for scenario (`event_handling.rs`, `dcb_end_to_end.rs`, `dcb_snapshot_channel.rs`, `event_transformation.rs`). They run in `cargo test --workspace`, on both engines and with several nodes.
-  - Every test of those files names its scenario as ``Connector scenario: `Class#method` ``. `tests/scenarios.rs` lists the connector's 66 scenarios and fails if one has no test. When the connector gains a scenario, add it to that list and write its test.
-  - The bar is Axon Server: a scenario asserts what Axon Server does on a DCB context, which is not always what the connector's own assertion expects. Check a new or changed scenario against Axon Server before trusting it:
+  - `classic_event_handling.rs` and `classic_event_transformation.rs` hold 18 of the scenarios again, as Axon Server answers them on a classic context. Lamport has none yet, so they are `#[ignore]`d with what each waits for, and run against Axon Server with `-- --ignored` (`tests/README.md`).
+  - Every test of those files names its scenario as ``Connector scenario: `Class#method` ``. `tests/scenarios.rs` lists the connector's 66 scenarios and fails if one has no test on a DCB context, or one of the 18 has none on a classic context. When the connector gains a scenario, add it to that list and write its test.
+  - The bar is Axon Server: a scenario asserts what Axon Server does on a DCB context, which is not always what the connector's own assertion expects. Compare the status and the error code, not the message, unless a client compares it. Check a new or changed scenario against Axon Server before trusting it:
 
     ```bash
     docker run -d --name axonserver -p 8024:8024 -p 8124:8124 -e AXONIQ_AXONSERVER_DEVMODE_ENABLED=true \
