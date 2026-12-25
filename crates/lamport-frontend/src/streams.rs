@@ -357,7 +357,7 @@ struct Connection {
     closing: BTreeMap<i32, Closing>,
     /// The segment that was read for last.
     read: i32,
-    /// When the claim on the segments was last renewed.
+    /// When the claim on the segments was last renewed, or was to be.
     renewed: Instant,
     replies: mpsc::Sender<Result<StreamSignal, Status>>,
 }
@@ -367,32 +367,40 @@ impl Connection {
     /// waits is not gone, unless it does for [`CLOSE_TIMEOUT`].
     ///
     /// The two run side by side, because both may need a connection to the database, and
-    /// `work` may have the last.
+    /// `work` may have the last. A renewal that has begun is waited for, also when `work` is
+    /// done: given up, it would keep its connection until the database is through with it,
+    /// and the next signal of a slow client would begin another.
     async fn holding<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Unfinished> {
-        let mut renewed = self.renewed;
-        let renewing = async {
-            let mut due = renewed + REFRESH_INTERVAL;
-            loop {
-                tokio::time::sleep_until(due).await;
-                let asked = Instant::now();
-                match self.store.store().renew_stream_connection(&self.id).await {
-                    Ok(true) => renewed = asked,
-                    Ok(false) => return,
-                    // What keeps the database from answering shows at the next look.
-                    Err(_) => {}
-                }
-                due = asked + REFRESH_INTERVAL;
+        let mut work = pin!(work);
+        let mut late = pin!(tokio::time::sleep(CLOSE_TIMEOUT));
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut work => return Ok(done),
+                () = self.replies.closed() => return Err(Unfinished::Over),
+                () = &mut late => return Err(Unfinished::Late),
+                () = tokio::time::sleep_until(self.renewed + REFRESH_INTERVAL) => {}
             }
-        };
-        let outcome = tokio::select! {
-            biased;
-            done = work => Ok(done),
-            () = renewing => Err(Unfinished::Over),
-            () = self.replies.closed() => Err(Unfinished::Over),
-            () = tokio::time::sleep(CLOSE_TIMEOUT) => Err(Unfinished::Late),
-        };
-        self.renewed = renewed;
-        outcome
+            self.renewed = Instant::now();
+            let mut renewing = pin!(self.store.store().renew_stream_connection(&self.id));
+            let mut done = None;
+            let renewed = loop {
+                tokio::select! {
+                    biased;
+                    renewed = &mut renewing => break renewed,
+                    outcome = &mut work, if done.is_none() => done = Some(outcome),
+                    () = self.replies.closed() => return Err(Unfinished::Over),
+                    () = &mut late => return done.ok_or(Unfinished::Late),
+                }
+            };
+            // What keeps the database from answering shows at the next look.
+            if matches!(renewed, Ok(false)) {
+                return Err(Unfinished::Over);
+            }
+            if let Some(done) = done {
+                return Ok(done);
+            }
+        }
     }
 
     /// Sends the client a signal, and holds the segments while the client leaves no room for
@@ -425,15 +433,6 @@ impl Connection {
                 false
             }
         }
-    }
-
-    /// Renews the claim on the segments. Returns `false` when the others took this connection
-    /// for gone.
-    async fn renew(&mut self) -> Result<bool, Status> {
-        let asked = Instant::now();
-        let renewed = self.store.store().renew_stream_connection(&self.id).await;
-        self.renewed = asked;
-        renewed.map_err(status)
     }
 
     /// Recomputes this connection's segments and tells the client what changed.
@@ -563,16 +562,18 @@ impl Connection {
     /// Reads a batch of events for the segment `number` and sends it those that are its own,
     /// as far as the client takes them in the time between two looks.
     ///
-    /// That time begins once they are read. However long that took, some are sent if the
-    /// segment is still this connection's: what is left is read again.
+    /// That time begins once they are read. If that took longer than the time between two
+    /// looks, the connection looks at its segments first, and some are sent if this one is
+    /// still its own, however long it took: what is left is read again.
     ///
     /// Returns how many were read, or `None` when the client has gone away, or the others
     /// took this connection for gone.
     async fn deliver_batch(&mut self, number: i32) -> Result<Option<i64>, Status> {
         let segments = u64::try_from(self.definition.segments.max(1)).unwrap_or(1);
-        let Some(next) = self.held.get(&number).map(|held| held.next) else {
+        let Some((next, epoch)) = self.held.get(&number).map(|held| (held.next, held.epoch)) else {
             return Ok(Some(0));
         };
+        let began = Instant::now();
         let (store, context) = (Arc::clone(&self.store), self.context.clone());
         let mut reading = pin!(async {
             let batch = store
@@ -590,8 +591,14 @@ impl Connection {
             // The others may have the segments now, if they are quicker.
             Err(Unfinished::Late) => reading.await?,
         };
-        if self.renewed.elapsed() >= REFRESH_INTERVAL && !self.renew().await? {
-            return Ok(None);
+        if began.elapsed().max(self.renewed.elapsed()) >= REFRESH_INTERVAL {
+            if !self.rebalance().await? {
+                return Ok(None);
+            }
+            // It may be another's now, or begin anew.
+            if self.held.get(&number).is_none_or(|held| held.epoch != epoch) {
+                return Ok(Some(read));
+            }
         }
         let mut cut_short = false;
         let until = Instant::now() + REFRESH_INTERVAL;

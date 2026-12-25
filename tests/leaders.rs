@@ -3101,24 +3101,48 @@ async fn a_session_gives_up_on_a_locked_context_and_keeps_what_it_leads() {
     assert_eq!(second.free(&groups).await.unwrap(), ["orders"]);
 }
 
-/// Only the wait has a limit: a group with many contexts takes its time.
-#[tokio::test]
-async fn a_session_leads_a_group_whose_contexts_take_long_to_mark() {
+/// Returns a store with a group `sales` of `contexts` contexts, each of which takes half a
+/// second to mark, and its fixture.
+async fn slow_sales(contexts: usize) -> (Fixture, Store) {
     let (fixture, store) = sessions("orders").await;
-    for context in ["sales-1", "sales-2", "sales-3"] {
-        store.create_context_in(context, "sales").await.unwrap();
+    for number in 0..contexts {
+        store
+            .create_context_in(&format!("sales-{number}"), "sales")
+            .await
+            .unwrap();
     }
     fixture
         .in_database(
             "CREATE FUNCTION slowly() RETURNS trigger LANGUAGE plpgsql AS \
              $$ BEGIN PERFORM pg_sleep(0.5); RETURN NEW; END $$; \
-             CREATE TRIGGER slowly BEFORE UPDATE ON contexts FOR EACH ROW EXECUTE FUNCTION slowly()",
+             CREATE TRIGGER slowly BEFORE UPDATE ON contexts FOR EACH ROW \
+             WHEN (NEW.name LIKE 'sales-%') EXECUTE FUNCTION slowly()",
         )
         .await;
+    (fixture, store)
+}
+
+/// The limit of the wait is not one for the work: a group with many contexts takes its time.
+#[tokio::test]
+async fn a_session_leads_a_group_whose_contexts_take_long_to_mark() {
+    let (_fixture, store) = slow_sales(3).await;
     let mut session = store.leader_session("node", Duration::from_secs(3)).await.unwrap();
     let elected = session.try_lead("sales", "http://node").await.unwrap();
     assert!(elected.is_some(), "nobody holds the contexts");
     assert!(session.resign("sales").await.unwrap());
+}
+
+/// A node gives up a session that does not answer in time, and with it its other groups.
+#[tokio::test]
+async fn a_session_gives_up_on_a_group_that_takes_too_long_to_mark() {
+    let (_fixture, store) = slow_sales(8).await;
+    let timeout = Duration::from_secs(3);
+    let mut session = store.leader_session("node", timeout).await.unwrap();
+    session.try_lead("orders", "http://node").await.unwrap().unwrap();
+    let elected = tokio::time::timeout(timeout, session.try_lead("sales", "http://node")).await;
+    assert_eq!(elected.expect("the session gives up in time").unwrap(), None);
+    assert!(session.leads("orders"));
+    session.check().await.unwrap();
 }
 
 /// The time a change of leader waits is for all the contexts of a group together. Each is

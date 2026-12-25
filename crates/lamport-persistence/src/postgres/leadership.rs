@@ -47,6 +47,17 @@ fn term_patience(timeout: Duration) -> u128 {
     (timeout.as_millis() / 3).max(1)
 }
 
+/// How long, in milliseconds, a change of term may take in all, on a session that may go
+/// unanswered for `timeout`. The node gives up one that does, and with it all its groups, so
+/// this ends before, with time left for the commit.
+fn term_limit(timeout: Duration) -> i64 {
+    // More than fits the setting is as good as no limit.
+    i32::try_from(timeout.as_millis() * 3 / 4)
+        .unwrap_or(i32::MAX)
+        .max(1)
+        .into()
+}
+
 /// Returns the options of the leader session of `node`, which may go unanswered for `timeout`.
 fn leader_options(options: PgConnectOptions, node: &str, timeout: Duration) -> PgConnectOptions {
     let cut_off = timeout.max(NODE_CUT_OFF).as_millis().to_string();
@@ -111,16 +122,20 @@ const SELECT_LEADERS: &str = "SELECT c.name, g.name, g.epoch, g.node_id, g.endpo
 /// nobody out but this. The caller holds the lock of the group's row, which keeps a context
 /// from joining the group with the epoch of the term before.
 ///
-/// The transaction's `statement_timeout` is for the wait, and is over with it: a group may
-/// have more contexts than are marked in that time.
-async fn mark_term(connection: &mut PgConnection, group: &str, epoch: i64) -> sqlx::Result<()> {
+/// The transaction's `statement_timeout` is for the wait. A group may have more contexts than
+/// are marked in that time, so marking them has what is left of `limit` milliseconds since the
+/// transaction began.
+async fn mark_term(connection: &mut PgConnection, group: &str, epoch: i64, limit: i64) -> sqlx::Result<()> {
     sqlx::query(
         "WITH locked AS ( \
              SELECT name FROM contexts WHERE replication_group = $1 ORDER BY name FOR UPDATE \
          ) \
-         SELECT set_config('statement_timeout', '0', true), count(*) FROM locked",
+         SELECT count(*), set_config('statement_timeout', GREATEST(1, \
+             $2 - (EXTRACT(EPOCH FROM clock_timestamp() - transaction_timestamp()) * 1000)::bigint)::text, true) \
+         FROM locked",
     )
     .bind(group)
+    .bind(limit)
     .execute(&mut *connection)
     .await?;
     sqlx::query(
@@ -178,6 +193,7 @@ impl Leadership for Postgres {
         Ok(Box::new(Session {
             connection,
             patience: term_patience(timeout).to_string(),
+            limit: term_limit(timeout),
         }))
     }
 }
@@ -188,6 +204,8 @@ struct Session {
     connection: PgConnection,
     /// How long a change of term waits for all the contexts of its group, in milliseconds.
     patience: String,
+    /// How long a change of term may take in all, in milliseconds.
+    limit: i64,
 }
 
 impl Session {
@@ -226,7 +244,7 @@ impl Session {
             term.rollback().await?;
             return Ok(None);
         };
-        mark_term(&mut term, group, epoch).await?;
+        mark_term(&mut term, group, epoch, self.limit).await?;
         term.commit().await?;
         Ok(Some(epoch))
     }
@@ -245,7 +263,7 @@ impl Session {
         .fetch_optional(&mut *term)
         .await?;
         if let Some(vacated) = vacated {
-            mark_term(&mut term, group, vacated).await?;
+            mark_term(&mut term, group, vacated, self.limit).await?;
         }
         term.commit().await
     }

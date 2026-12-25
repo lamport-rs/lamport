@@ -1108,6 +1108,92 @@ async fn a_connection_that_was_taken_for_gone_while_it_read_sends_nothing() {
     assert_eq!(end.unwrap(), None);
 }
 
+/// The segment is not the one it read for any more, and may be another client's.
+#[tokio::test]
+async fn a_connection_sends_nothing_of_a_stream_that_was_divided_anew_while_it_read() {
+    let (fixture, server) = one_event_far_from_the_start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let everything = properties(1, "SequentialPolicy", 0);
+    let mut connection = Connection::open(&mut client, "divided", "worker", Some(everything)).await;
+    let mut locked = Locked::events(&fixture).await;
+    connection.opened(1, 1_000).await;
+    locked.until_waited_for().await;
+    let update = UpdateStreamRequest {
+        stream_id: "divided".to_owned(),
+        segments: 2,
+        stream_name: String::new(),
+    };
+    assert_ends(&mut client.update_stream(update).await.unwrap().into_inner()).await;
+    // Longer than a turn.
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    locked.release().await;
+
+    assert_eq!(connection.closed(1).await, [0]);
+    assert_eq!(connection.opened(2, 0).await, [0, 1]);
+}
+
+/// A node has few connections to the database, and a slow client makes room again and again.
+#[tokio::test]
+async fn a_claim_is_renewed_once_at_a_time_while_its_client_is_slow() {
+    const EVENTS: usize = 256;
+    let fixture = Fixture::start().await;
+    let mut store = EventStoreClient::new(fixture.context("orders").await);
+    let body = "x".repeat(64 * 1_024);
+    for start in (0..EVENTS).step_by(32) {
+        let events = (start..start + 32).map(|number| event(&format!("{number} {body}"), 0));
+        store
+            .append_event(tokio_stream::iter(events.collect::<Vec<_>>()))
+            .await
+            .unwrap();
+    }
+    let mut client = PersistentStreamServiceClient::new(fixture.narrow_channel("orders").await);
+    let everything = properties(1, "SequentialPolicy", 0);
+    let mut slow = Connection::open(&mut client, "shared", "slow", Some(everything)).await;
+    slow.opened(1, 0).await;
+    // The next renewal is due while events are sent, which they are for 2 seconds.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut holder = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+    sqlx::raw_sql("BEGIN; SELECT FROM persistent_stream_connections FOR UPDATE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    slow.send(Action::Requests(Requests {
+        segment: 0,
+        requests: 1_000,
+    }))
+    .await;
+
+    let mut tokens = Vec::new();
+    let mut most = 0;
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < Duration::from_secs(3) {
+        if let Ok(signal) = tokio::time::timeout(Duration::from_millis(20), slow.signals.message()).await {
+            tokens.push(token_of(signal.unwrap().expect("the stream goes on")));
+        }
+        let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
+            .fetch_one(&mut holder)
+            .await
+            .unwrap();
+        most = most.max(waiting);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(most, 1, "renewals under way at the same time");
+
+    sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+    while tokens.len() < EVENTS {
+        tokens.push(token_of(next(&mut slow.signals).await));
+    }
+    assert!(tokens.into_iter().eq(0..i64::try_from(EVENTS).unwrap()));
+}
+
+/// Returns the token of the event that `signal` carries.
+fn token_of(signal: StreamSignal) -> i64 {
+    let Some(Signal::Event(delivered)) = signal.r#type else {
+        panic!("expected an event, got {signal:?}")
+    };
+    delivered.event.expect("an event signal carries the event").token
+}
+
 /// One segment that is far behind does not keep the events of the others back.
 #[tokio::test]
 async fn the_segments_of_a_connection_take_turns() {
