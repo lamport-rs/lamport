@@ -252,7 +252,43 @@ struct State<Q, R, S, U> {
     /// Counts the queries asked, by context and name, which takes turns among the instances of
     /// an application. One count for all of them would send queries that are always asked in the
     /// same order to the same instances. Holds only names that a handler is subscribed to.
-    turns: HashMap<String, HashMap<String, usize>>,
+    turns: HashMap<String, HashMap<String, Turns>>,
+}
+
+/// The ways handlers are chosen for the queries of one name.
+#[derive(Clone, Copy)]
+enum Choice {
+    /// One instance of each application.
+    Each,
+    /// One handler in all.
+    One,
+    /// One instance of each application among those that hold a subscription.
+    Initial,
+}
+
+/// Whose turn it is for the queries of one name.
+///
+/// Each way of choosing has a count of its own: a client that asks for a name in two ways in
+/// turn would otherwise ask the same instance the same way each time.
+struct Turns([usize; 3]);
+
+impl Turns {
+    /// Returns the turns of a name that starts at `first`, whichever way it is asked for.
+    const fn starting_at(first: usize) -> Self {
+        Self([first; 3])
+    }
+
+    /// Moves the turn of `choice` on and returns it.
+    const fn next(&mut self, choice: Choice) -> usize {
+        let Self([each, one, initial]) = self;
+        let turn = match choice {
+            Choice::Each => each,
+            Choice::One => one,
+            Choice::Initial => initial,
+        };
+        *turn = turn.wrapping_add(1);
+        *turn
+    }
 }
 
 struct Connected<Q, S> {
@@ -476,25 +512,45 @@ impl<Q, R, S, U> State<Q, R, S, U> {
         here.chain(there).collect()
     }
 
-    /// Returns whose turn it is for the queries named `name` in `context`, and moves it on.
-    /// Returns `None` if nobody is subscribed to them.
-    fn turn(&mut self, context: &str, name: &str) -> Option<usize> {
-        if named(&self.subscribers, context, name).is_empty() && named(&self.elsewhere, context, name).is_empty() {
+    /// Returns whether a handler of any node is subscribed to the queries named `name` in
+    /// `context`.
+    fn handled(&self, context: &str, name: &str) -> bool {
+        !named(&self.subscribers, context, name).is_empty() || !named(&self.elsewhere, context, name).is_empty()
+    }
+
+    /// Returns whose turn it is for the queries named `name` in `context` that are asked by
+    /// `choice`, and moves it on. Returns `None` if nobody is subscribed to them.
+    ///
+    /// Each name starts one further than the one before it. Names that are asked together,
+    /// as those of a page are, would otherwise all be at the same instance's turn each time.
+    fn turn(&mut self, context: &str, name: &str, choice: Choice) -> Option<usize> {
+        if !self.handled(context, name) {
             return None;
         }
         // Looked up first, so that only the first query of a name costs the names' copies.
-        let known = self.turns.get_mut(context).and_then(|names| names.get_mut(name));
-        let turn = match known {
-            Some(turn) => turn,
-            None => self
-                .turns
-                .entry(context.to_owned())
-                .or_default()
-                .entry(name.to_owned())
-                .or_default(),
-        };
-        *turn = turn.wrapping_add(1);
-        Some(*turn)
+        if let Some(turns) = self.turns.get_mut(context).and_then(|names| names.get_mut(name)) {
+            return Some(turns.next(choice));
+        }
+        let names = self.turns.entry(context.to_owned()).or_default();
+        let first = names.len();
+        let turns = names
+            .entry(name.to_owned())
+            .or_insert_with(|| Turns::starting_at(first));
+        Some(turns.next(choice))
+    }
+
+    /// Forgets the turns of the name `name` in `context` if nobody is subscribed to it any
+    /// more.
+    fn forget_turns_of(&mut self, context: &str, name: &str) {
+        if self.handled(context, name) {
+            return;
+        }
+        if let Some(names) = self.turns.get_mut(context) {
+            names.remove(name);
+            if names.is_empty() {
+                self.turns.remove(context);
+            }
+        }
     }
 
     /// Forgets the turns of the names nobody is subscribed to any more.
@@ -785,7 +841,8 @@ impl<Q, R, S, U> Queries<Q, R, S, U> {
         Q: Clone,
     {
         let mut state = self.state();
-        let turn = state.turn(context, &query.name)?;
+        let choice = if query.single { Choice::One } else { Choice::Each };
+        let turn = state.turn(context, &query.name, choice)?;
         let mut subscribed = state.subscribed(context, &query.name);
         let chosen = if subscribed.is_empty() {
             return None;
@@ -1101,10 +1158,11 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
                 names.remove(name);
             }
         }
+        let context = handler.context.clone();
         if names.is_empty() {
-            subscribers.remove(&handler.context);
+            subscribers.remove(&context);
         }
-        state.forget_turns();
+        state.forget_turns_of(&context, name);
         self.bus.subscriptions.send_replace(());
     }
 
@@ -1456,7 +1514,7 @@ impl<Q, R, S: Clone, U> Watch<Q, R, S, U> {
         let asked = watching.asked.clone();
         // Its handlers may hold the subscription and be subscribed to the name no longer.
         let turn = asked
-            .and_then(|(context, name)| state.turn(&context, &name))
+            .and_then(|(context, name)| state.turn(&context, &name, Choice::Initial))
             .unwrap_or(0);
         let watching = state.watches.get(&self.subscription);
         let handlers = watching.into_iter().flat_map(|watching| &watching.handlers);
@@ -1802,6 +1860,52 @@ mod tests {
                 let asked = format!("subscription {name}");
                 assert_eq!(sent_to.iter().filter(|line| **line == asked).count(), 5, "{sent_to:?}");
             }
+        }
+    }
+
+    #[test]
+    fn queries_of_many_names_asked_together_are_shared_by_the_instances_each_time() {
+        let bus = Arc::new(Bus::new());
+        let (first, mut first_sent) = handler(&bus, "a-1", "a", "name-0", 1000);
+        let (second, mut second_sent) = handler(&bus, "a-2", "a", "name-0", 1000);
+        let names: Vec<_> = (0..10).map(|number| format!("name-{number}")).collect();
+        for name in &names {
+            first.subscribe(name);
+            second.subscribe(name);
+        }
+
+        for _page in 0..4 {
+            for name in &names {
+                let _sender = ask(&bus, "context", &query(name, name)).expect("handlers");
+            }
+            let counts = [&mut first_sent, &mut second_sent].map(|received| {
+                let received = sent(received);
+                received.iter().filter(|line| line.starts_with("cancel")).count()
+            });
+            assert_eq!(counts, [5, 5]);
+        }
+    }
+
+    #[test]
+    fn a_name_asked_in_two_ways_in_turn_is_shared_by_the_instances_each_way() {
+        let bus = Arc::new(Bus::new());
+        let (_first, mut first_sent) = handler(&bus, "a-1", "a", "name", 1000);
+        let (_second, mut second_sent) = handler(&bus, "a-2", "a", "name", 1000);
+        let subscriber = bus
+            .watch("context", "name", "s", (&"subscribe", "unsubscribe"), |_| {})
+            .expect("handlers");
+
+        for _ in 0..10 {
+            let _all = ask(&bus, "context", &query("all", "name")).expect("handlers");
+            let _one = ask(&bus, "context", &single("one", "name")).expect("handlers");
+            subscriber.initial(&"initial");
+            let _one_more = ask(&bus, "context", &single("one", "name")).expect("handlers");
+        }
+
+        for received in [sent(&mut first_sent), sent(&mut second_sent)] {
+            let count = |of: &str| received.iter().filter(|line| *line == of).count();
+            let counts = [count("cancel all"), count("cancel one"), count("subscription initial")];
+            assert_eq!(counts, [5, 10, 5]);
         }
     }
 
