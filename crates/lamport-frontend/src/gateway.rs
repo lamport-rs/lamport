@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lamport_eventstore::EventStore;
+use lamport_eventstore::{EventStore, Leaders};
 use lamport_gateway::{Elsewhere, QuerySubscription, Subscription};
 use lamport_persistence::{HandlerElsewhere, HandlerKind, HandlerRecord};
 use tokio::sync::watch;
@@ -38,22 +38,29 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// Creates the buses of the node `node`, which remembers answered commands in the
+    /// Creates the buses of a node, which remembers answered commands in the
     /// database of `events` as `settings` says.
     ///
-    /// The other nodes reach this one at `endpoint`, and this one speaks TLS to them with
+    /// `leaders` is this node's part in the leadership of contexts, which knows the contexts
+    /// there are. The other nodes reach this one at `endpoint`, and this one speaks TLS to them with
     /// `internode`, if given.
     #[must_use]
     pub fn new(
         events: Arc<EventStore>,
-        node: &str,
+        leaders: &Arc<Leaders>,
         endpoint: String,
         internode: Option<ClientTlsConfig>,
         settings: CommandSettings,
     ) -> Self {
+        let node = leaders.node();
         Self {
-            commands: Arc::new(Commands::new(Arc::clone(&events), node, internode.clone(), settings)),
-            queries: Arc::new(Queries::new(node, internode)),
+            commands: Arc::new(Commands::new(
+                Arc::clone(&events),
+                Arc::clone(leaders),
+                internode.clone(),
+                settings,
+            )),
+            queries: Arc::new(Queries::new(Arc::clone(leaders), internode)),
             events,
             node: node.to_owned(),
             endpoint,

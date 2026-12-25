@@ -574,11 +574,45 @@ fn with_code<'a>(node: &'a str, name: &'a str, code: &'a str) -> [(&'static str,
     [node, context, name, (metric::CODE_LABEL, code)]
 }
 
+/// Waits until the node has heard of the context `default`, by calling `send` until an error
+/// of `family` with `code` is counted there.
+///
+/// A node hears of a new context a moment after it was created, and until then counts what
+/// nobody handles there under no context. `send` sends something nobody handles.
+async fn heard_of_default(fixture: &Fixture, node: &str, family: &Family, code: &str, send: impl AsyncFn()) {
+    let errors = family.errors.unwrap();
+    let counted = |scraped: &str| sample(scraped, errors, &with_code(node, "", code)).is_some();
+    let sending = async {
+        loop {
+            send().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let scraped = tokio::select! {
+        scraped = scrape_until(fixture, counted) => scraped,
+        () = sending => unreachable!("it is sent until it is counted"),
+    };
+    assert!(counted(&scraped), "the node hears of the context");
+}
+
+/// Waits until the node has heard of `default`, counting nothing as a query.
+async fn heard_by_commands(fixture: &Fixture, node: &str, channel: &common::ContextChannel) {
+    let send = async || drop(dispatch(channel, command("", "nobody")).await);
+    heard_of_default(fixture, node, &metric::COMMAND, "AXONIQ-4000", send).await;
+}
+
+/// Waits until the node has heard of `default`, counting nothing as a command.
+async fn heard_by_queries(fixture: &Fixture, node: &str, channel: &common::ContextChannel) {
+    let send = async || drop(ask(channel, query("", "nobody")).drain().await);
+    heard_of_default(fixture, node, &metric::QUERY, "AXONIQ-5000", send).await;
+}
+
 #[tokio::test]
 async fn commands_are_measured_by_the_names_that_have_handlers() {
     let node = "commands-0";
     let fixture = Fixture::start_as("commands", Access::open()).await;
     let channel = fixture.context("default").await;
+    heard_by_queries(&fixture, node, &channel).await;
     let mut handler = commands::handler_of(&channel, "book").await;
     let answered = async |handler: &mut commands::Handler, id: &str| {
         let sent = start(&channel, command(id, "book"));
@@ -688,6 +722,7 @@ async fn queries_are_measured_by_the_names_that_have_handlers() {
     let node = "queries-0";
     let fixture = Fixture::start_as("queries", Access::open()).await;
     let channel = fixture.context("default").await;
+    heard_by_commands(&fixture, node, &channel).await;
     let mut handler = queries::Handler::of(&channel, "one", "app", "seats").await;
 
     let mut answered = ask(&channel, query("q-1", "seats"));
@@ -736,6 +771,37 @@ async fn queries_are_measured_by_the_names_that_have_handlers() {
     assert_eq!(sample(&scraped, metric::QUERY_HANDLERS, &seats), Some(1.0));
     assert_eq!(sample(&scraped, metric::QUERIES_WAITING, &seats), Some(0.0));
     assert!(!scraped.contains("made-up"), "a name nobody handles is no label");
+}
+
+#[tokio::test]
+async fn errors_in_a_context_there_is_not_are_counted_under_no_context() {
+    let node = "nowhere-0";
+    let fixture = Fixture::start_as("nowhere", Access::open()).await;
+    for name in ["no-context-1", "no-context-2"] {
+        let channel = fixture.channel(name).await;
+        assert_eq!(
+            dispatch(&channel, command("c-1", "book")).await.error_code,
+            "AXONIQ-4000"
+        );
+        ask(&channel, query("q-1", "seats")).drain().await;
+    }
+    // Where the context exists, its errors are its own.
+    let channel = fixture.context("default").await;
+    heard_by_commands(&fixture, node, &channel).await;
+    let scraped = scrape(&fixture).await;
+
+    for (family, code) in [(metric::COMMAND, "AXONIQ-4000"), (metric::QUERY, "AXONIQ-5000")] {
+        let errors = family.errors.unwrap();
+        let [node, _, name, code] = with_code(node, "", code);
+        let labels = [node, (metric::CONTEXT_LABEL, ""), name, code];
+        assert!(sample(&scraped, errors, &labels) >= Some(2.0), "{errors}");
+        assert!(
+            !scraped
+                .lines()
+                .any(|line| line.starts_with(errors) && line.contains("no-context")),
+            "{errors}"
+        );
+    }
 }
 
 #[tokio::test]

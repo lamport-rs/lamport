@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use lamport_eventstore::Leaders;
 use lamport_gateway::proto::query_handlers_client::QueryHandlersClient;
 use lamport_gateway::proto::query_handlers_server::QueryHandlers;
 use lamport_gateway::proto::{
@@ -76,18 +77,21 @@ type Relay = lamport_gateway::Relay<QueryRequest, QueryResponse, SubscriptionQue
 pub(crate) struct Queries {
     bus: Arc<Bus>,
     node: Arc<str>,
+    /// Which contexts there are, for the metrics.
+    leaders: Arc<Leaders>,
     /// Connections to the other nodes. A query takes as long as its handlers do, so calls
     /// on them are not limited; a connection that broke ends them.
     nodes: Arc<Nodes>,
 }
 
 impl Queries {
-    /// Creates the query service of the node named `node`, with nobody connected. It speaks
+    /// Creates the query service of the node of `leaders`, with nobody connected. It speaks
     /// TLS to the other nodes with `internode`, if given.
-    pub(crate) fn new(node: &str, internode: Option<ClientTlsConfig>) -> Self {
+    pub(crate) fn new(leaders: Arc<Leaders>, internode: Option<ClientTlsConfig>) -> Self {
         Self {
             bus: Arc::new(Bus::new()),
-            node: Arc::from(node),
+            node: Arc::from(leaders.node()),
+            leaders,
             nodes: Arc::new(Nodes::new(internode, None)),
         }
     }
@@ -274,7 +278,7 @@ impl QueryService for Queries {
             },
         );
         let Some(asked) = asked else {
-            measured.answered("", NO_HANDLER_FOR_QUERY_CODE);
+            measured.unhandled(self.leaders.knows(&context), NO_HANDLER_FOR_QUERY_CODE);
             let nobody = failed(
                 &id,
                 NO_HANDLER_FOR_QUERY_CODE,

@@ -28,7 +28,7 @@ use crate::streams::{Assignment, SegmentStatus, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
     AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, ContextSummary, EventCacheUsage, HandlerElsewhere,
-    HandlerRecord, HeldCommand, NodeRecord, OpenCommand, Reclaimed, Result, Stored,
+    HandlerRecord, HeldCommand, NodeRecord, OpenCommands, Reclaimed, Result, Stored,
 };
 
 /// A database engine: every concern of the store, and where it reads events from.
@@ -259,7 +259,7 @@ pub(crate) trait Commands {
     async fn end_command(&self, context: &str, id: &str, hold: i64) -> Result<()>;
     async fn held_commands(&self, node: &str) -> Result<Vec<HeldCommand>>;
     async fn accepted_command_counts(&self) -> Result<Vec<AcceptedCount>>;
-    async fn open_commands(&self, context: &str, limit: i64) -> Result<Vec<OpenCommand>>;
+    async fn open_commands(&self, context: &str, limit: i64) -> Result<OpenCommands>;
     async fn release_commands(&self, node: &str) -> Result<()>;
     async fn release_command(&self, context: &str, id: &str, hold: i64) -> Result<()>;
     async fn claim_commands(
@@ -290,6 +290,16 @@ pub(crate) fn as_millis(duration: Duration) -> i64 {
 /// Returns the duration of `millis`, none if negative.
 pub(crate) fn from_millis(millis: i64) -> Duration {
     Duration::from_millis(u64::try_from(millis).unwrap_or(0))
+}
+
+/// Returns `names`, each with how many accepted commands `context` has of it, as counts.
+pub(crate) fn counted(context: &str, names: Vec<(String, i64)>) -> Vec<AcceptedCount> {
+    let of = |(name, commands)| AcceptedCount {
+        context: context.to_owned(),
+        name,
+        commands,
+    };
+    names.into_iter().map(of).collect()
 }
 
 /// Returns the duration of `seconds`, none if negative.

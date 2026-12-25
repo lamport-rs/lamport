@@ -144,6 +144,19 @@ pub struct AcceptedCount {
     pub commands: i64,
 }
 
+/// The accepted commands of a context that have not ended, as those who look after the system
+/// see them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCommands {
+    /// How long an accepted command is given to handlers, or `None` if the context accepts
+    /// none any more.
+    pub deadline: Option<Duration>,
+    /// How many there are of each name, in the order of the names.
+    pub names: Vec<AcceptedCount>,
+    /// The oldest of them, oldest first.
+    pub oldest: Vec<OpenCommand>,
+}
+
 /// An accepted command that has not ended, as those who look after the system see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenCommand {
@@ -1544,13 +1557,14 @@ impl Store {
         self.engine.accepted_command_counts().await
     }
 
-    /// Returns at most `limit` of the accepted commands of `context` that have not ended,
-    /// oldest first.
+    /// Returns the accepted commands of `context` that have not ended: how many there are of
+    /// each name, and the `limit` oldest.
     ///
     /// # Errors
     ///
-    /// Returns an error if the database fails.
-    pub async fn open_commands(&self, context: &str, limit: i64) -> Result<Vec<OpenCommand>> {
+    /// Returns [`Error::UnknownContext`] if the context does not exist, or an error if the
+    /// database fails.
+    pub async fn open_commands(&self, context: &str, limit: i64) -> Result<OpenCommands> {
         self.engine.open_commands(context, limit).await
     }
 

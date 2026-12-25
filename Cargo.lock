@@ -2333,6 +2333,8 @@ dependencies = [
  "lamport-security",
  "lamport-telemetry",
  "metrics",
+ "metrics-exporter-prometheus",
+ "metrics-util",
  "prost",
  "protoc-bin-vendored",
  "serde_json",

@@ -17,7 +17,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use lamport_eventstore::EventStore;
 use lamport_eventstore::record;
-use lamport_persistence::{ContextSummary, Error, HandlerElsewhere, HandlerKind};
+use lamport_persistence::{Error, HandlerElsewhere, HandlerKind};
 use serde_json::{Value, json};
 
 use crate::access::Caller;
@@ -214,18 +214,14 @@ async fn accept_commands(
 /// Lists the accepted commands of a context that have not ended: how many there are of each
 /// name, and the oldest of them.
 async fn open_commands(State(store): Store, Path(context): Path<String>) -> Result<Json<Value>, Failure> {
-    let store = store.store();
-    let deadline = known(store, &context).await?.command_deadline;
-    let names: Vec<Value> = store
-        .accepted_command_counts()
-        .await?
+    let open = store.store().open_commands(&context, OPEN_COMMANDS_SHOWN).await?;
+    let names: Vec<Value> = open
+        .names
         .into_iter()
-        .filter(|counted| counted.context == context)
         .map(|counted| json!({ "name": counted.name, "commands": counted.commands }))
         .collect();
-    let oldest: Vec<Value> = store
-        .open_commands(&context, OPEN_COMMANDS_SHOWN)
-        .await?
+    let oldest: Vec<Value> = open
+        .oldest
         .into_iter()
         .map(|command| {
             json!({
@@ -238,7 +234,7 @@ async fn open_commands(State(store): Store, Path(context): Path<String>) -> Resu
         })
         .collect();
     Ok(Json(json!({
-        "deadlineMs": deadline.map(millis),
+        "deadlineMs": open.deadline.map(millis),
         "names": names,
         "oldest": oldest,
     })))
@@ -247,7 +243,8 @@ async fn open_commands(State(store): Store, Path(context): Path<String>) -> Resu
 /// Lists the handlers of the commands and the queries of a context, on every node.
 async fn handlers(State(store): Store, Path(context): Path<String>) -> Result<Json<Value>, Failure> {
     let store = store.store();
-    known(store, &context).await?;
+    // Reading the head first reports a context that does not exist as such.
+    store.next_position(&context).await?;
     let (mut commands, mut queries) = (Vec::new(), Vec::new());
     for HandlerElsewhere { node, handler, .. } in store.handlers(&context).await? {
         match handler.kind {
@@ -266,13 +263,6 @@ async fn handlers(State(store): Store, Path(context): Path<String>) -> Result<Js
         }
     }
     Ok(Json(json!({ "commands": commands, "queries": queries })))
-}
-
-/// Returns what is known of `context`, or that there is none.
-async fn known(store: &lamport_persistence::Store, context: &str) -> Result<ContextSummary, Failure> {
-    let contexts = store.context_summaries().await?;
-    let known = contexts.into_iter().find(|known| known.name == context);
-    known.ok_or_else(|| Error::UnknownContext(context.to_owned()).into())
 }
 
 /// Returns `duration` in milliseconds.

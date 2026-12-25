@@ -491,7 +491,7 @@ async fn the_accepted_commands_that_have_not_ended_are_listed_with_the_node_that
     store.register_node("two", "localhost", 8125, 9025).await.unwrap();
     let hour = Duration::from_secs(3600);
     let listed = async |limit| {
-        let open = store.open_commands("c", limit).await.unwrap();
+        let open = store.open_commands("c", limit).await.unwrap().oldest;
         assert!(open.iter().all(|command| command.age < hour / 2), "{open:?}");
         open.into_iter()
             .map(|OpenCommand { id, name, node, .. }| (id, name, node))
@@ -517,12 +517,44 @@ async fn the_accepted_commands_that_have_not_ended_are_listed_with_the_node_that
             row("e", Some("one"))
         ]
     );
-    let open = store.open_commands("c", 10).await.unwrap();
+    let open = store.open_commands("c", 10).await.unwrap().oldest;
     assert!(open[0].remaining <= hour && open[0].remaining > hour / 2);
     assert_eq!(open[3].remaining, Duration::ZERO);
     store.end_command("c", "e", expired).await.unwrap();
     assert_eq!(listed(2).await, [row("b", Some("one")), row("a", Some("two"))]);
-    assert_eq!(store.open_commands("nowhere", 10).await.unwrap(), []);
+    assert!(matches!(
+        store.open_commands("nowhere", 10).await,
+        Err(Error::UnknownContext(_))
+    ));
+
+    // The oldest are those of all names together, and every name is counted however few are
+    // listed. What another context accepted is its own.
+    store.create_context("other").await.unwrap();
+    assert!(store.set_command_deadline("c", Some(hour)).await.unwrap());
+    for (context, id, name) in [("c", "f", "cancel"), ("c", "g", "book"), ("other", "h", "book")] {
+        store
+            .accept_command("two", context, id, name, b"body", hour)
+            .await
+            .unwrap();
+    }
+    let open = store.open_commands("c", 4).await.unwrap();
+    assert_eq!(open.deadline, Some(hour));
+    let names: Vec<_> = open
+        .names
+        .iter()
+        .map(|of| (&*of.context, &*of.name, of.commands))
+        .collect();
+    assert_eq!(names, [("c", "book", 4), ("c", "cancel", 1)]);
+    let oldest: Vec<_> = open
+        .oldest
+        .iter()
+        .map(|command| (&*command.id, &*command.name))
+        .collect();
+    assert_eq!(oldest, [("b", "book"), ("a", "book"), ("c", "book"), ("f", "cancel")]);
+    for id in ["f", "g"] {
+        let (name, answer) = (if id == "f" { "cancel" } else { "book" }, b"answer");
+        store.finish_command("c", id, name, answer).await.unwrap();
+    }
 
     // A node that is gone sees nothing through.
     store.remove_node("one").await.unwrap();

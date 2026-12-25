@@ -8,11 +8,11 @@ use async_trait::async_trait;
 use sqlx::Row as _;
 
 use crate::cluster::NODE_TIMEOUT_SECONDS;
-use crate::engine::{Commands, as_millis, from_millis, from_seconds};
+use crate::engine::{Commands, as_millis, counted, from_millis, from_seconds};
 use crate::postgres::Postgres;
 use crate::{
     AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, OpenCommand,
-    Result,
+    OpenCommands, Result,
 };
 
 #[async_trait]
@@ -212,21 +212,41 @@ impl Commands for Postgres {
             .collect()
     }
 
-    async fn open_commands(&self, context: &str, limit: i64) -> Result<Vec<OpenCommand>> {
+    async fn open_commands(&self, context: &str, limit: i64) -> Result<OpenCommands> {
+        // Looked up once for the statements below. If the context is deleted meanwhile, they
+        // still find its commands until the reclaimer removes them, and never another
+        // context's: an identifier is not used again.
+        let found = sqlx::query("SELECT id, command_deadline_ms FROM contexts WHERE name = $1")
+            .bind(context)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| Error::UnknownContext(context.to_owned()))?;
+        let (id, deadline): (i64, Option<i64>) = (found.try_get(0)?, found.try_get(1)?);
+        let names: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT name, count(*) FROM accepted_commands WHERE context_id = $1 GROUP BY name ORDER BY name",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        // The oldest are looked for among the oldest of each name, which the index is in the
+        // order of: a context may have a great many while a handler is away.
         let rows = sqlx::query(
             "SELECT a.id, a.name, n.name, extract(epoch FROM now() - a.accepted_at)::float8, \
              extract(epoch FROM a.deadline_at - now())::float8 \
-             FROM accepted_commands a LEFT JOIN nodes n \
-             ON n.name = a.node AND n.seen_at > now() - make_interval(secs => $3) \
-             WHERE a.context_id = (SELECT id FROM contexts WHERE name = $1) \
-             ORDER BY a.accepted_at, a.id LIMIT $2",
+             FROM unnest($2::text[]) AS named (name) CROSS JOIN LATERAL ( \
+               SELECT o.id, o.name, o.node, o.accepted_at, o.deadline_at FROM accepted_commands o \
+               WHERE o.context_id = $1 AND o.name = named.name ORDER BY o.accepted_at, o.id LIMIT $3 \
+             ) a LEFT JOIN nodes n ON n.name = a.node AND n.seen_at > now() - make_interval(secs => $4) \
+             ORDER BY a.accepted_at, a.id LIMIT $3",
         )
-        .bind(context)
+        .bind(id)
+        .bind(names.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())
         .bind(limit)
         .bind(NODE_TIMEOUT_SECONDS)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter()
+        let oldest = rows
+            .iter()
             .map(|row| {
                 Ok(OpenCommand {
                     id: row.try_get(0)?,
@@ -236,7 +256,12 @@ impl Commands for Postgres {
                     remaining: from_seconds(row.try_get(4)?),
                 })
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok(OpenCommands {
+            deadline: deadline.map(from_millis),
+            names: counted(context, names),
+            oldest,
+        })
     }
 
     async fn release_commands(&self, node: &str) -> Result<()> {

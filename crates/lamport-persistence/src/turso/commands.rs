@@ -6,12 +6,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::cluster::NODE_TIMEOUT_SECONDS;
-use crate::engine::{Commands, as_millis, from_millis, from_seconds};
+use crate::engine::{Commands, as_millis, counted, from_millis, from_seconds};
 use crate::turso::sql::Sql;
 use crate::turso::{Turso, now};
 use crate::{
     AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, OpenCommand,
-    Result,
+    OpenCommands, Result,
 };
 
 #[async_trait]
@@ -261,7 +261,27 @@ impl Commands for Turso {
             .collect()
     }
 
-    async fn open_commands(&self, context: &str, limit: i64) -> Result<Vec<OpenCommand>> {
+    async fn open_commands(&self, context: &str, limit: i64) -> Result<OpenCommands> {
+        let rows = self
+            .db
+            .query(Sql::new("SELECT command_deadline_ms FROM contexts WHERE name = ").bind(context))
+            .await?;
+        let deadline = rows
+            .first()
+            .ok_or_else(|| Error::UnknownContext(context.to_owned()))?
+            .opt_int(0)?;
+        let rows = self
+            .db
+            .query(
+                Sql::new("SELECT name, count(*) FROM accepted_commands WHERE context = ")
+                    .bind(context)
+                    .push(" GROUP BY name ORDER BY name"),
+            )
+            .await?;
+        let names = rows
+            .iter()
+            .map(|row| Ok((row.text(0)?, row.int(1)?)))
+            .collect::<Result<_>>()?;
         let at = now();
         let rows = self
             .db
@@ -277,7 +297,8 @@ impl Commands for Turso {
                 .bind(limit),
             )
             .await?;
-        rows.iter()
+        let oldest = rows
+            .iter()
             .map(|row| {
                 Ok(OpenCommand {
                     id: row.text(0)?,
@@ -287,7 +308,12 @@ impl Commands for Turso {
                     remaining: from_seconds(row.real(4)? - at),
                 })
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok(OpenCommands {
+            deadline: deadline.map(from_millis),
+            names: counted(context, names),
+            oldest,
+        })
     }
 
     async fn release_commands(&self, node: &str) -> Result<()> {

@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use lamport_eventstore::EventStore;
+use lamport_eventstore::{EventStore, Leaders};
 use lamport_gateway::proto::command_handlers_client::CommandHandlersClient;
 use lamport_gateway::proto::command_handlers_server::CommandHandlers;
 use lamport_gateway::proto::{self as between, CommandCall, CommandOutcome, command_outcome};
@@ -198,6 +198,8 @@ impl Memory {
 /// commands that were answered.
 #[derive(Debug)]
 pub(crate) struct Commands {
+    /// Which contexts there are, for the metrics.
+    leaders: Arc<Leaders>,
     handling: Arc<Handling>,
     memory: Arc<Memory>,
     settings: CommandSettings,
@@ -206,18 +208,19 @@ pub(crate) struct Commands {
 }
 
 impl Commands {
-    /// Creates the command bus of the node `node`, which remembers answered commands in the
+    /// Creates the command bus of the node of `leaders`, which remembers answered commands in the
     /// database of `events` as `settings` says.
     ///
     /// It speaks TLS to the other nodes with `internode`, if given.
     pub(crate) fn new(
         events: Arc<EventStore>,
-        node: &str,
+        leaders: Arc<Leaders>,
         internode: Option<ClientTlsConfig>,
         settings: CommandSettings,
     ) -> Self {
-        let node: Arc<str> = Arc::from(node);
+        let node: Arc<str> = Arc::from(leaders.node());
         Self {
+            leaders,
             handling: Arc::new(Handling {
                 bus: Arc::new(Bus::new()),
                 node: Arc::clone(&node),
@@ -686,12 +689,12 @@ impl CommandService for Commands {
         // A handler that comes or goes meanwhile makes the name one that has a handler too.
         let handled = self.handling.bus.handles(&context, &name);
         let response = self.answered(context.clone(), metadata, command).await;
-        let shown = if handled {
-            &name
+        let code = &response.error_code;
+        if handled || self.handling.bus.handles(&context, &name) {
+            measured.answered(&name, code);
         } else {
-            self.handling.shown(&context, &name)
-        };
-        measured.answered(shown, &response.error_code);
+            measured.unhandled(self.leaders.knows(&context), code);
+        }
         Ok(Response::new(response))
     }
 }

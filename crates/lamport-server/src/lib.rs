@@ -341,7 +341,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     let clients = Arc::new(Clients::new(Arc::clone(&events), node.clone(), config.clients));
     let gateway = Gateway::new(
         Arc::clone(&events),
-        &node.name,
+        &leaders,
         endpoint,
         internode_tls.clone(),
         config.commands,

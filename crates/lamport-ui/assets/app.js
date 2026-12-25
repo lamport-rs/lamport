@@ -646,18 +646,22 @@
 
   // ---- Commands and queries ---------------------------------------------------------
 
-  // Says how long `ms` milliseconds are, in the largest unit that has at least one of them.
+  // Says how long `ms` milliseconds are, in the largest unit that has at least one of them
+  // and the one below it.
   function span(ms) {
-    for (const [unit, size] of [["d", 86400000], ["h", 3600000], ["min", 60000]]) {
-      if (ms >= size) return `${Math.floor(ms / size)} ${unit}`;
-    }
-    return `${Math.floor(ms / 1000)} s`;
+    const units = [["d", 86400000], ["h", 3600000], ["min", 60000], ["s", 1000]];
+    const largest = units.findIndex(([, size]) => ms >= size);
+    if (largest < 0) return `${ms} ms`;
+    const [[unit, size], below] = units.slice(largest);
+    const rest = below ? Math.floor((ms % size) / below[1]) : 0;
+    return `${Math.floor(ms / size)} ${unit}${rest ? ` ${rest} ${below[0]}` : ""}`;
   }
 
   function requestsPage() {
     const context = currentContext();
     if (!context) return noContext();
     const body = h("div");
+    let loading = false;
     const mono = (text) => h("td", { class: "mono", text });
     const table = (columns, rows) => h("table", null, h("thead", null, h("tr", null, columns.map((column) => h("th", { text: column })))), h("tbody", null, rows));
     const card = (title, extra, content) => h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: title }), h("span", { class: "grow" }), extra), content);
@@ -686,6 +690,8 @@
     }
 
     async function load() {
+      if (loading) return;
+      loading = true;
       try {
         const [handlers, accepted] = await Promise.all([api(`${contextPath()}/handlers`), api(`${contextPath()}/commands`)]);
         body.replaceChildren(
@@ -707,6 +713,8 @@
         );
       } catch (error) {
         body.replaceChildren(h("div", { class: "error-box", text: error.message }));
+      } finally {
+        loading = false;
       }
     }
 

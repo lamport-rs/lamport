@@ -277,6 +277,13 @@ impl Leaders {
         })
     }
 
+    /// Returns whether `context` exists, as far as this node has heard. It looks nothing up:
+    /// a context created a moment ago on another node may not be known yet.
+    #[must_use]
+    pub fn knows(&self, context: &str) -> bool {
+        self.state().groups.contains_key(context)
+    }
+
     /// Returns where the leader of `context` is.
     ///
     /// The answer comes from the cache; the registry is read for a context that is not in

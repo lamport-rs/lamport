@@ -123,8 +123,9 @@ pub const SNAPSHOT_READ: Family = Family {
 
 /// Commands sent to this node; the unit of work is a command answered with success.
 ///
-/// All but the commands in progress are by name ([`NAME_LABEL`]). Errors are counted by their code ([`CODE_LABEL`]). A command
-/// sent on to a handler of another node is measured by the node it was sent to.
+/// All but the commands in progress are by name ([`NAME_LABEL`]). Errors are counted by their
+/// code ([`CODE_LABEL`]). A command sent on to a handler of another node is measured by the
+/// node it was sent to.
 pub const COMMAND: Family = Family {
     duration: Some("lamport_commands_duration_seconds"),
     active: "lamport_commands_active",
@@ -132,8 +133,8 @@ pub const COMMAND: Family = Family {
     errors: Some("lamport_commands_errors_total"),
 };
 
-/// Queries asked of this node, by name, as commands are. A query's duration is the time
-/// until its last response.
+/// Queries asked of this node, by name, as commands are. A query lasts until its handlers
+/// have completed it, or its sender left after a response.
 pub const QUERY: Family = Family {
     duration: Some("lamport_queries_duration_seconds"),
     active: "lamport_queries_active",
@@ -143,8 +144,10 @@ pub const QUERY: Family = Family {
 
 /// Label naming the command or the query a metric is about.
 ///
-/// It is empty for a name that has no handler: only the names of handlers are labels, so that senders cannot make up series.
-/// [`COMMANDS_ACCEPTED`] alone names commands without one, which is what it is there to show.
+/// It is empty for a name that has no handler: only the names of handlers are labels, so that
+/// senders cannot make up series. The context of such a request is empty too if there is no
+/// such context, except on the gauge of those in progress, which ages out. [`COMMANDS_ACCEPTED`] alone names commands without a handler, which is what
+/// it is there to show.
 pub const NAME_LABEL: &str = "name";
 
 /// Label carrying the error code of a command or a query, or `other` for a code that is not
@@ -378,15 +381,6 @@ fn describe_leadership() {
     );
 }
 
-/// The families, nodes, and contexts that operations have been measured for. Their gauges
-/// of operations in progress are refreshed at every rendering while the context exists.
-type Measured = HashSet<(Family, String, String)>;
-
-fn measured() -> &'static Mutex<Measured> {
-    static MEASURED: OnceLock<Mutex<Measured>> = OnceLock::new();
-    MEASURED.get_or_init(Mutex::default)
-}
-
 fn labels(node: &str, context: &str) -> [(&'static str, String); 2] {
     [(NODE_LABEL, node.to_owned()), (CONTEXT_LABEL, context.to_owned())]
 }
@@ -398,20 +392,16 @@ fn labels(node: &str, context: &str) -> [(&'static str, String); 2] {
 /// nothing more, which is right for a call the client abandoned.
 pub(crate) struct Operation {
     family: &'static Family,
-    node: String,
-    context: String,
+    active: Open,
     started: Instant,
 }
 
 impl Operation {
     /// Starts measuring an operation of `family` on `context`.
     pub(crate) fn start(family: &'static Family, node: &str, context: &str) -> Self {
-        ready();
-        gauge!(family.active, &labels(node, context)).increment(1.0);
         Self {
             family,
-            node: node.to_owned(),
-            context: context.to_owned(),
+            active: Open::new(family.active, node, context),
             started: Instant::now(),
         }
     }
@@ -419,7 +409,7 @@ impl Operation {
     /// Records that the operation succeeded, having done `units` units of the family's work.
     pub(crate) fn done(self, units: usize) {
         let seconds = self.started.elapsed().as_secs_f64();
-        let labels = labels(&self.node, &self.context);
+        let labels = self.active.labels();
         let units = u64::try_from(units).unwrap_or(u64::MAX);
         if let Some(duration) = self.family.duration {
             histogram!(duration, &labels).record(seconds);
@@ -427,25 +417,32 @@ impl Operation {
         if let Some(count) = self.family.count {
             counter!(count, &labels).increment(units);
         }
-        self.keep_reporting();
     }
 
-    /// Has the gauge of operations in progress reported for as long as the context exists.
-    fn keep_reporting(&self) {
-        measured().lock().unwrap_or_else(PoisonError::into_inner).insert((
-            *self.family,
-            self.node.clone(),
-            self.context.clone(),
-        ));
-    }
-
-    /// Records that the command or the query named `name` was answered with the error
-    /// `code`, or without an error if that is empty.
-    ///
-    /// `name` is empty for one that has no handler ([`NAME_LABEL`]).
+    /// Records that the command or the query named `name`, which has a handler, was answered
+    /// with the error `code`, or without an error if that is empty.
     pub(crate) fn answered(self, name: &str, code: &str) {
+        self.settled(self.active.labels(), name, code);
+    }
+
+    /// Records that a command or a query whose name has no handler was answered with the
+    /// error `code`, or without an error if that is empty.
+    ///
+    /// Its name is the sender's own, and so is its context unless that `exists`: neither is
+    /// a label of what is recorded here ([`NAME_LABEL`]). The gauge of those in progress
+    /// did carry the context meanwhile, and ages out.
+    pub(crate) fn unhandled(self, exists: bool, code: &str) {
+        let [node, context] = self.active.labels();
+        let context = if exists {
+            context
+        } else {
+            (CONTEXT_LABEL, String::new())
+        };
+        self.settled([node, context], "", code);
+    }
+
+    fn settled(&self, [node, context]: [(&'static str, String); 2], name: &str, code: &str) {
         let seconds = self.started.elapsed().as_secs_f64();
-        let [node, context] = labels(&self.node, &self.context);
         let name = (NAME_LABEL, name.to_owned());
         if code.is_empty() {
             let labels = [node, context, name];
@@ -459,18 +456,14 @@ impl Operation {
             let code = (CODE_LABEL, code_label(code).to_owned());
             counter!(errors, &[node, context, name, code]).increment(1);
         }
-        self.keep_reporting();
     }
 
     /// Records that the operation failed with `status`.
     pub(crate) fn failed(self, status: &tonic::Status) {
         if let Some(errors) = self.family.errors {
-            let labels = [
-                (NODE_LABEL, self.node.clone()),
-                (CONTEXT_LABEL, self.context.clone()),
-                (STATUS_LABEL, crate::observe::status_name(status.code()).to_owned()),
-            ];
-            counter!(errors, &labels).increment(1);
+            let [node, context] = self.active.labels();
+            let status = (STATUS_LABEL, crate::observe::status_name(status.code()).to_owned());
+            counter!(errors, &[node, context, status]).increment(1);
         }
     }
 
@@ -510,16 +503,9 @@ pub(crate) fn recalled(node: &str, context: &str, name: &str) {
     counter!(COMMANDS_RECALLED, &[node, context, (NAME_LABEL, name.to_owned())]).increment(1);
 }
 
-impl Drop for Operation {
-    fn drop(&mut self) {
-        gauge!(self.family.active, &labels(&self.node, &self.context)).decrement(1.0);
-    }
-}
-
 /// An application connected to a context. Dropping it records the disconnect.
 pub(crate) struct Application {
-    node: String,
-    context: String,
+    connection: Open,
     component: String,
     connected: Instant,
 }
@@ -527,52 +513,72 @@ pub(crate) struct Application {
 impl Application {
     /// Records that the application `component` connected to `context`.
     pub(crate) fn connected(node: &str, context: &str, component: &str) -> Self {
-        ready();
         let application = Self {
-            node: node.to_owned(),
-            context: context.to_owned(),
+            connection: Open::new(CLIENTS_CONNECTED, node, context),
             component: component.to_owned(),
             connected: Instant::now(),
         };
-        gauge!(CLIENTS_CONNECTED, &labels(node, context)).increment(1.0);
         counter!(CLIENT_CONNECTS, &application.labels()).increment(1);
         application
     }
 
     fn labels(&self) -> [(&'static str, String); 3] {
-        [
-            (NODE_LABEL, self.node.clone()),
-            (COMPONENT_LABEL, self.component.clone()),
-            (CONTEXT_LABEL, self.context.clone()),
-        ]
+        let [node, context] = self.connection.labels();
+        [node, (COMPONENT_LABEL, self.component.clone()), context]
     }
 }
 
 impl Drop for Application {
     fn drop(&mut self) {
         let labels = self.labels();
-        gauge!(CLIENTS_CONNECTED, &crate::metrics::labels(&self.node, &self.context)).decrement(1.0);
         counter!(CLIENT_DISCONNECTS, &labels).increment(1);
         histogram!(CLIENT_CONNECTION_DURATION, &labels).record(self.connected.elapsed().as_secs_f64());
     }
 }
 
-/// Something open on this node for as long as the value lives, counted by a gauge.
+/// What a gauge counts as open or in progress: the gauge, the node, and the context.
+type Counted = (&'static str, String, String);
+
+/// How many there are of everything counted by an [`Open`].
+///
+/// The recorder forgets a gauge that did not change for a while, and would start it again
+/// from zero when what it counts ends. So the gauges are only ever set to what is counted
+/// here, when it changes and at every rendering.
+fn counted() -> &'static Mutex<HashMap<Counted, u32>> {
+    static COUNTED: OnceLock<Mutex<HashMap<Counted, u32>>> = OnceLock::new();
+    COUNTED.get_or_init(Mutex::default)
+}
+
+/// Something open or in progress on this node for as long as the value lives, counted by a
+/// gauge.
 pub(crate) struct Open {
-    gauge: &'static str,
-    node: String,
-    context: String,
+    counted: Counted,
 }
 
 impl Open {
     fn new(gauge: &'static str, node: &str, context: &str) -> Self {
         ready();
-        gauge!(gauge, &labels(node, context)).increment(1.0);
-        Self {
-            gauge,
-            node: node.to_owned(),
-            context: context.to_owned(),
-        }
+        let open = Self {
+            counted: (gauge, node.to_owned(), context.to_owned()),
+        };
+        open.count(|open| open.saturating_add(1));
+        open
+    }
+
+    /// Changes how many there are, and sets the gauge to it.
+    fn count(&self, change: impl FnOnce(u32) -> u32) {
+        let gauge = gauge!(self.counted.0, &self.labels());
+        let key = self.counted.clone();
+        let mut counted = counted().lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counted.entry(key).or_default();
+        *count = change(*count);
+        // Set under the lock, so that the last change is what the gauge is left at.
+        gauge.set(f64::from(*count));
+    }
+
+    fn labels(&self) -> [(&'static str, String); 2] {
+        let (_, node, context) = &self.counted;
+        labels(node, context)
     }
 
     /// Counts a tracking stream as open until the returned value is dropped.
@@ -593,7 +599,7 @@ impl Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
-        gauge!(self.gauge, &labels(&self.node, &self.context)).decrement(1.0);
+        self.count(|open| open.saturating_sub(1));
     }
 }
 
@@ -748,6 +754,19 @@ fn set_requests(node: &str, snapshot: &Snapshot) {
     set_named(node, values);
 }
 
+/// Sets the gauges of what is open and in progress, `existing` being the contexts there are.
+///
+/// A context that exists goes on reporting zero when nothing is. The gauges of one that was
+/// deleted, or never was, age out of the rendering once nothing is open in it.
+fn refresh_open<'a>(node: &str, existing: impl Iterator<Item = &'a str>) {
+    let existing: HashSet<&str> = existing.collect();
+    let mut counted = counted().lock().unwrap_or_else(PoisonError::into_inner);
+    counted.retain(|(_, of, context), open| *open > 0 || of != node || existing.contains(context.as_str()));
+    for ((gauge, of, context), open) in counted.iter() {
+        gauge!(*gauge, &labels(of, context)).set(f64::from(*open));
+    }
+}
+
 /// Renders every metric in the Prometheus text format, after refreshing the gauges that
 /// describe stored state from `snapshot`.
 #[allow(clippy::cast_precision_loss, reason = "tokens and counts stay far below 2^53")]
@@ -813,22 +832,69 @@ pub(crate) fn render(node: &str, snapshot: &Snapshot) -> String {
 
     set_requests(node, snapshot);
 
-    let mut all = measured().lock().unwrap_or_else(PoisonError::into_inner);
-    // A deleted context stops being refreshed, so its gauges age out of the rendering.
-    all.retain(|(_, measured_node, context)| {
-        measured_node != node || snapshot.positions.iter().any(|(existing, ..)| existing == context)
-    });
-    for (family, measured_node, context) in all.iter() {
-        // Touch the gauge so that an idle but existing context keeps reporting zero.
-        gauge!(family.active, &labels(measured_node, context)).increment(0.0);
-    }
-    drop(all);
+    refresh_open(node, snapshot.positions.iter().map(|(context, ..)| context.as_str()));
     lamport_telemetry::prometheus().render()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::code_label;
+    use std::time::Duration;
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use metrics_util::MetricKindMask;
+
+    use super::{
+        Application, CLIENTS_CONNECTED, COMMAND, Open, Operation, STREAM_CONNECTIONS, SUBSCRIPTION_QUERIES,
+        TRACKING_STREAMS, code_label, refresh_open,
+    };
+
+    /// The recorder forgets a gauge that did not change for a while, and would count it from
+    /// zero when it changes again.
+    #[test]
+    fn what_stays_open_for_longer_than_an_unchanged_gauge_is_kept_goes_on_being_counted() {
+        let kept = Duration::from_millis(1);
+        let recorder = PrometheusBuilder::new()
+            .idle_timeout(MetricKindMask::GAUGE, Some(kept))
+            .build_recorder();
+        let rendered = recorder.handle();
+        let gauges = [
+            COMMAND.active,
+            SUBSCRIPTION_QUERIES,
+            TRACKING_STREAMS,
+            STREAM_CONNECTIONS,
+            CLIENTS_CONNECTED,
+        ];
+        let read = |existing: &[&str]| {
+            for _ in 0..3 {
+                refresh_open("aging", existing.iter().copied());
+                rendered.render();
+                std::thread::sleep(kept * 5);
+            }
+            refresh_open("aging", existing.iter().copied());
+            let text = rendered.render();
+            gauges.map(|gauge| {
+                let series = format!("{gauge}{{node=\"aging\",context=\"orders\"}} ");
+                let value = text.lines().find_map(|line| line.strip_prefix(&series))?;
+                value.parse::<f64>().ok()
+            })
+        };
+
+        metrics::with_local_recorder(&recorder, || {
+            let open = (
+                Operation::start(&COMMAND, "aging", "orders"),
+                Open::subscription_query("aging", "orders"),
+                Open::tracking_stream("aging", "orders"),
+                Open::stream_connection("aging", "orders"),
+                Application::connected("aging", "orders", "app"),
+            );
+            assert_eq!(read(&["orders"]), [Some(1.0); 5]);
+            // Its context may be deleted before it ends.
+            assert_eq!(read(&[]), [Some(1.0); 5]);
+            drop(open);
+            assert_eq!(read(&["orders"]), [Some(0.0); 5]);
+            assert_eq!(read(&[]), [None; 5]);
+        });
+    }
 
     #[test]
     fn a_code_that_is_not_the_protocols_shares_one_label_with_all_others() {

@@ -34,6 +34,10 @@ lamport-persistence = { path = "../lamport-persistence" }
 lamport-security = { path = "../lamport-security" }
 lamport-telemetry = { path = "../lamport-telemetry" }
 
+[dev-dependencies]
+metrics-exporter-prometheus = { workspace = true }
+metrics-util = { workspace = true }
+
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }
 tonic-prost-build = { workspace = true }
