@@ -780,11 +780,16 @@ async fn run_connection(
     let filter = Expression::stored(&definition.filter, DELIVERED_EVENT).map_err(cancelled)?;
 
     let id = Uuid::new_v4().to_string();
-    store
+    if let Err(error) = store
         .store()
         .connect_to_stream(&context, &open.stream_id, &id, &open.client_id)
         .await
-        .map_err(|error| stream_status(&context, &open.stream_id, error))?;
+    {
+        // It may be stored all the same, if only the answer was lost, and would have a share of
+        // the segments then.
+        store.leave_stream(&context, &open.stream_id, &id).await;
+        return Err(stream_status(&context, &open.stream_id, error));
+    }
     let _open = Open::stream_connection(&node, &context);
     let mut connection = Connection {
         store: Arc::clone(&store),
@@ -805,15 +810,10 @@ async fn run_connection(
         Ok(false) => Ok(()),
         Err(error) => Err(error),
     };
-    // Before the client is told, who may take long to read it: the segments are free by now.
+    // Before the client is told, who may take long to read it: the segments are free by now,
+    // unless the database is away.
     let stream_id = &connection.definition.stream_id;
-    if let Err(error) = store
-        .store()
-        .disconnect_from_stream(&connection.context, stream_id, &connection.id)
-        .await
-    {
-        tracing::warn!(name: "streams.disconnect.failed", error = %error, "cannot remove a stream connection");
-    }
+    store.leave_stream(&connection.context, stream_id, &connection.id).await;
     for segment in connection.held.keys() {
         let closed = StreamSignal {
             segment: *segment,

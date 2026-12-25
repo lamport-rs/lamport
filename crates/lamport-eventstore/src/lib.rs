@@ -48,6 +48,12 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 /// replica is asked again after it failed.
 const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 
+/// How long passes before a connection that could not leave its persistent stream is removed again.
+const LEAVE_AGAIN: Duration = Duration::from_secs(1);
+
+/// How long is waited for that at most.
+const LEAVE_PATIENCE: Duration = Duration::from_secs(2);
+
 /// How often a node looks whether the replica shows the appends it has heard of, while it
 /// does not.
 const REPLICA_POLL: Duration = Duration::from_millis(10);
@@ -208,6 +214,41 @@ impl EventStore {
     #[must_use]
     pub fn watch_stream(&self, context: &str, stream_id: &str) -> watch::Receiver<u64> {
         self.stream_changes.subscribe(format!("{context}/{stream_id}"))
+    }
+
+    /// Removes the connection named `connection` from a persistent stream, which leaves its
+    /// segments to others. It must not use them any more.
+    ///
+    /// A removal that fails is made again until it works or this node is gone, because nobody
+    /// else can tell that the connection has ended: they take it for gone only after 10 seconds,
+    /// counted from when the database is back. This waits a moment for it, and returns before it
+    /// is done if the database is away.
+    pub async fn leave_stream(self: &Arc<Self>, context: &str, stream_id: &str, connection: &str) {
+        let events = Arc::downgrade(self);
+        let (context, stream_id, connection) = (context.to_owned(), stream_id.to_owned(), connection.to_owned());
+        let leaving = tokio::spawn(async move {
+            let mut told = false;
+            while let Some(events) = events.upgrade() {
+                let left = events
+                    .store
+                    .disconnect_from_stream(&context, &stream_id, &connection)
+                    .await;
+                drop(events);
+                let Err(error) = left else { return };
+                if !std::mem::replace(&mut told, true) {
+                    tracing::warn!(
+                        name: "eventstore.stream.leave.failed",
+                        stream = %stream_id,
+                        context = %context,
+                        error = %error,
+                        "cannot remove a connection of {{stream}} in {{context}}; trying again until it is gone",
+                    );
+                }
+                tokio::time::sleep(LEAVE_AGAIN).await;
+            }
+        });
+        // It goes on if the time is up.
+        let _done_or_late = tokio::time::timeout(LEAVE_PATIENCE, leaving).await;
     }
 
     /// Returns a receiver of the identifiers of the platform connections an instruction
