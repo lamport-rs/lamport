@@ -432,17 +432,20 @@ impl Leaders {
             return;
         }
         if state.held.get(&group).is_some_and(|held| *held != epoch) {
-            // Another term began while this node believed it was leading: it lost the lock
-            // without noticing, which only a lost session explains.
             state.held.remove(&group);
-            self.losses.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                name: "leaders.superseded",
-                group,
-                node = self.node,
-                epoch,
-                "lost the leadership of {{group}}: its term with epoch {{epoch}} began elsewhere",
-            );
+            // With a leader, another term began while this node believed it was leading: it lost
+            // the lock without noticing, which only a lost session explains. Without one, the
+            // group was deleted and made anew, and nobody took the lead from this node.
+            if node.is_some() {
+                self.losses.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    name: "leaders.superseded",
+                    group,
+                    node = self.node,
+                    epoch,
+                    "lost the leadership of {{group}}: its term with epoch {{epoch}} began elsewhere",
+                );
+            }
             let _full_means_one_is_coming = self.requests.try_send(Request::Reconcile);
         }
         let now = Instant::now();
@@ -1135,6 +1138,7 @@ mod tests {
         (anew.node, anew.endpoint) = (None, None);
         leaders.learn(anew, later().await);
         assert_eq!(leaders.cached("orders"), Some(Located::Vacant { epoch: 61 }));
+        assert_eq!(leaders.losses(), 0, "nobody took the lead from this node");
     }
 
     /// A context may be created, and its first append be on its way, while this node reads a
