@@ -31,8 +31,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and conditions of a filter, the tags and names a read or a condition asks for, the events and bytes of an
   append, the bytes of the appends that wait to be written, the names a handler subscribes to, the reports of
   an application's event processors, and what handlers send for a query while its sender does not read. More
-  is refused as `CANCELLED` (`RESOURCE_EXHAUSTED` over Lamport's own protocol), an instruction by its
-  acknowledgement, and a query ends with `AXONIQ-5002`
+  is refused as `CANCELLED` (`RESOURCE_EXHAUSTED` over Lamport's own protocol, and over both for the bytes
+  that wait), an instruction by its acknowledgement, and a query ends with `AXONIQ-5002`. The first append
+  refused because too many wait is logged
 - Long replies read and sent in pages: the events of an aggregate, its snapshots, and
   `GET /api/v1/contexts/{context}/aggregates/{id}` (`from`, `limit`, `next`)
 - Prometheus metrics and OpenTelemetry export. Counters and durations name only methods the node serves,

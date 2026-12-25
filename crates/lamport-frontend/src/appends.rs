@@ -101,12 +101,8 @@ impl Appends {
 
 /// Returns `failure` without anything of Axon Server's protocol.
 fn plain(failure: &Status) -> Status {
-    let coded = failure.metadata().get(ERROR_CODE_METADATA_KEY);
-    let code = match coded {
+    let code = match failure.metadata().get(ERROR_CODE_METADATA_KEY) {
         Some(code) if code == NO_LEADER_CODE => Code::Unavailable,
-        // Too many appends wait. A condition that does not hold is no failure here.
-        Some(_) if failure.code() == Code::Cancelled => Code::ResourceExhausted,
-        // An answer.
         _ => failure.code(),
     };
     Status::new(code, failure.message())
