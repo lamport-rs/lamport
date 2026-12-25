@@ -46,7 +46,8 @@ pub(crate) struct Write {
     pub(crate) receipt: Option<String>,
     /// Identifier of the command whose handling made the append, if it is known. The
     /// command is recorded with the events, and the append is refused if the command has a
-    /// record already: its events were appended before, or it was answered.
+    /// record already: its events were appended before, or it was answered. An append
+    /// without events records nothing.
     pub(crate) command: Option<String>,
     /// The marker and the criteria of the consistency condition, if there is one.
     pub(crate) condition: Option<(i64, Vec<Criterion>)>,
@@ -452,9 +453,10 @@ pub(crate) struct Decision<'a> {
     pub(crate) outcomes: Vec<Result<Appended>>,
     /// The events accepted, with the positions they get.
     pub(crate) accepted: Vec<(i64, &'a NewDcbEvent)>,
-    /// The identifiers of the appends accepted under one, with the positions they got.
+    /// The identifiers of the appends of events accepted under one, with the positions
+    /// they got.
     pub(crate) issued: Vec<(&'a str, Appended)>,
-    /// The identifiers of the commands whose appends were accepted.
+    /// The identifiers of the commands whose events were accepted.
     pub(crate) commands: Vec<&'a str>,
     /// The position the context hands out next once the transaction is committed.
     pub(crate) next: i64,
@@ -527,6 +529,12 @@ pub(crate) fn decide<'a>(
             next += 1;
         }
         let appended = Appended { first, next };
+        outcomes.push(Ok(appended));
+        if write.events.is_empty() {
+            // It changed nothing, so there is nothing to keep it from being made again. A
+            // record would say that its command's events are stored.
+            continue;
+        }
         if let Some(id) = write.receipt.as_deref() {
             // The same append may be waiting twice, sent again while the first was queued.
             receipts.insert(id.to_owned(), appended);
@@ -537,7 +545,6 @@ pub(crate) fn decide<'a>(
             recorded.insert(id.to_owned());
             commands.push(id);
         }
-        outcomes.push(Ok(appended));
     }
     Decision {
         outcomes,
@@ -699,6 +706,22 @@ mod tests {
         );
         assert_eq!(decision.commands, ["new", "other"]);
         assert_eq!(decision.issued, [("b", Appended { first: 12, next: 14 })]);
+    }
+
+    #[test]
+    fn an_append_without_events_records_nothing_whatever_shares_its_transaction() {
+        let empty = Write {
+            events: Vec::new(),
+            ..of_command("empty", Some("a"))
+        };
+        let writes = [&empty, &write(None, None, None), &empty];
+        let decision = decide("c", LOCKED, Before::default(), &[false; 3], &writes);
+
+        let outcomes: Vec<_> = decision.outcomes.into_iter().map(Result::unwrap).collect();
+        assert_eq!(outcomes[0], Appended { first: 10, next: 10 });
+        assert_eq!(outcomes[2], Appended { first: 12, next: 12 });
+        assert_eq!(decision.commands, Vec::<&str>::new());
+        assert_eq!(decision.issued, []);
     }
 
     #[test]

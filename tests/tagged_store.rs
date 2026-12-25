@@ -254,6 +254,27 @@ async fn an_append_is_rejected_when_matching_events_exist_at_or_after_its_marker
 }
 
 #[tokio::test]
+async fn an_append_without_events_is_answered_by_its_condition() {
+    let fixture = Fixture::start().await;
+    let mut store = DcbEventStoreClient::new(fixture.context("courses").await);
+    let course = tag("course", "a");
+    let event = tagged("e0", "created", 1, std::slice::from_ref(&course));
+    append(&mut store, None, vec![event]).await.unwrap();
+    let unchanged_since = |marker| {
+        Some(ConsistencyCondition {
+            consistency_marker: marker,
+            criterion: vec![criterion(&[], std::slice::from_ref(&course))],
+        })
+    };
+
+    let met = append(&mut store, unchanged_since(1), Vec::new()).await.unwrap();
+    assert_eq!((met.transaction_size, met.consistency_marker), (0, 1));
+    let refused = append(&mut store, unchanged_since(0), Vec::new()).await.unwrap_err();
+    assert_eq!(refused.code(), Code::Cancelled);
+    assert_eq!(refused.message(), CONSISTENCY_CONDITION_NOT_MET);
+}
+
+#[tokio::test]
 async fn concurrent_conditional_appends_admit_exactly_one_writer_per_marker() {
     let fixture = Fixture::start().await;
     let channel = fixture.context("courses").await;

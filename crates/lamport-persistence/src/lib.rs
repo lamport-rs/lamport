@@ -616,7 +616,8 @@ impl Store {
     ///
     /// With `receipt`, the append is written at most once however often it is made under
     /// that identifier: a repetition is answered with the positions of the first time. That
-    /// is for an append whose first answer may have been lost on the way.
+    /// is for an append whose first answer may have been lost on the way. One without events
+    /// writes nothing to answer from, so its condition is judged anew each time.
     ///
     /// # Errors
     ///
@@ -650,7 +651,7 @@ impl Store {
     /// A command appends once: the append is refused if the command has a record already,
     /// because its events were appended before or because it was answered. So a command
     /// that is handled twice stores its events once. An append made again under its
-    /// `receipt` is still answered as the first time.
+    /// `receipt` is still answered as the first time. One without events records neither.
     ///
     /// # Errors
     ///

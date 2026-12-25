@@ -758,6 +758,76 @@ async fn a_command_is_recorded_once_and_answered_from_its_record(subject: Subjec
     assert_eq!(store.command("c", "id").await.unwrap().record, None);
 }
 
+/// An append made again finds the events it stored the first time, which its own condition
+/// asks about. What it is told is that its command has a record, whatever its criteria: a
+/// client answers a condition that is not met by handling the command once more.
+async fn an_append_of_a_recorded_command_is_refused_for_its_record_before_its_condition(subject: Subject) {
+    let store = subject.store().await;
+    let tags = [tag("k", "1"), tag("l", "2")];
+    let criteria = [
+        by_tag(tag("k", "1")),
+        vec![Criterion {
+            names: Vec::new(),
+            tags: tags.to_vec(),
+        }],
+        vec![Criterion {
+            names: vec!["a".to_owned()],
+            tags: Vec::new(),
+        }],
+    ];
+    for (criteria, command) in criteria.into_iter().zip(["one tag", "two tags", "a name"]) {
+        let marker = store.next_position("c").await.unwrap();
+        let append =
+            |events| store.append_dcb_events_of("c", None, None, command, Some((marker, criteria.clone())), events);
+        append(vec![event("a", &tags)]).await.unwrap();
+        for events in [vec![event("a", &tags)], Vec::new()] {
+            let again = append(events).await;
+            assert!(
+                matches!(again, Err(Error::CommandRecorded { .. })),
+                "{command}: {again:?}"
+            );
+        }
+    }
+    assert_eq!(store.next_position("c").await.unwrap(), 3);
+}
+
+/// Appends made at the same time share a transaction, and none is told anything else for it:
+/// one of a recorded command is refused beside another that stores its event, whether it has
+/// events of its own or a condition that is not met.
+async fn an_append_of_a_recorded_command_is_refused_whatever_shares_its_transaction(subject: Subject) {
+    let store = subject.store().await;
+    let violated = Some((
+        0,
+        vec![Criterion {
+            names: vec!["a".to_owned()],
+            tags: Vec::new(),
+        }],
+    ));
+    let append = |command: &'static str, condition: Option<(i64, Vec<Criterion>)>, events| {
+        store.append_dcb_events_of("c", None, None, command, condition, events)
+    };
+    append("done", None, vec![event("a", &[])]).await.unwrap();
+    let (stored, empty, stale, new) = tokio::join!(
+        store.append_dcb_events("c", None, None, None, vec![event("b", &[])]),
+        append("done", None, Vec::new()),
+        append("done", violated.clone(), vec![event("a", &[])]),
+        append("new", violated, vec![event("a", &[])]),
+    );
+    stored.unwrap();
+    assert_eq!(store.next_position("c").await.unwrap(), 2);
+    assert!(matches!(empty, Err(Error::CommandRecorded { .. })), "{empty:?}");
+    assert!(matches!(stale, Err(Error::CommandRecorded { .. })), "{stale:?}");
+    assert!(matches!(new, Err(Error::ConditionNotMet)), "{new:?}");
+
+    let (stored, empty) = tokio::join!(
+        store.append_dcb_events("c", None, None, None, vec![event("b", &[])]),
+        append("done", None, Vec::new()),
+    );
+    stored.unwrap();
+    assert_eq!(store.next_position("c").await.unwrap(), 3);
+    assert!(matches!(empty, Err(Error::CommandRecorded { .. })), "{empty:?}");
+}
+
 async fn the_events_of_a_command_are_appended_once_and_recorded_with_it(subject: Subject) {
     let store = subject.store().await;
     let of = |command: &'static str, receipt: Option<&'static str>, name: &'static str| {
@@ -976,6 +1046,32 @@ async fn tags_are_added_and_removed_and_listed_newest_first(subject: Subject) {
         store.add_dcb_tags("x", None, 0, &[tag("k", "1")]).await,
         Err(Error::UnknownContext(_))
     ));
+}
+
+/// An append without events stores nothing, so no statement that stores can check its
+/// condition: one that names a single tag was once reported as met for that reason.
+async fn an_append_without_events_is_refused_when_its_condition_is_not_met(subject: Subject) {
+    let store = subject.store().await;
+    store
+        .append_dcb_events("c", None, None, None, vec![event("a", &[tag("k", "1")])])
+        .await
+        .unwrap();
+    let named = vec![Criterion {
+        names: vec!["a".to_owned()],
+        tags: vec![tag("k", "1")],
+    }];
+    for criteria in [by_tag(tag("k", "1")), named] {
+        let refused = store
+            .append_dcb_events("c", None, None, Some((0, criteria.clone())), Vec::new())
+            .await;
+        assert!(matches!(refused, Err(Error::ConditionNotMet)), "{refused:?}");
+        let met = store
+            .append_dcb_events("c", None, None, Some((1, criteria)), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!((met.first_sequence, met.head), (1, 1));
+    }
+    assert_eq!(store.next_position("c").await.unwrap(), 1);
 }
 
 /// Conditions are decided alike whether the node that appends knows the events since their
@@ -1796,6 +1892,8 @@ on_every_engine!(
     the_accepted_commands_that_have_not_ended_are_listed_with_the_node_that_has_them,
     the_handlers_of_a_context_are_listed_whatever_node_they_are_connected_to,
     the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another,
+    an_append_of_a_recorded_command_is_refused_for_its_record_before_its_condition,
+    an_append_of_a_recorded_command_is_refused_whatever_shares_its_transaction,
     the_events_of_a_command_are_appended_once_and_recorded_with_it,
     events_are_found_by_name_and_tags_and_read_with_their_tags,
     an_event_holds_each_of_its_tags_once_in_the_order_given,
@@ -1809,6 +1907,7 @@ on_every_engine!(
     the_tags_of_events_far_apart_and_close_together_are_read,
     a_store_that_does_not_wait_for_the_disk_stores_and_reads_as_ever,
     events_matching_either_of_two_tag_pairs_are_read_page_by_page,
+    an_append_without_events_is_refused_when_its_condition_is_not_met,
     conditions_hold_on_what_was_appended_and_tagged_since,
     the_events_appended_last_are_read_from_memory_as_from_the_database,
     tagged_events_read_again_are_those_the_database_holds_now,
@@ -1947,6 +2046,24 @@ async fn postgres_a_leader_session_connects_to_its_own_url() {
         event_cache: None,
     };
     Store::open(&not_a_url).await.unwrap_err();
+}
+
+/// A node takes a condition as met from the events it wrote itself. That holds only if no
+/// other node appended since, which an append without events has to ask about.
+#[tokio::test]
+async fn postgres_an_append_without_events_sees_what_another_node_appended_since() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    let other = subject.open().await;
+    for node in [&store, &other] {
+        node.append_dcb_events("c", None, None, None, vec![event("a", &[tag("k", "1")])])
+            .await
+            .unwrap();
+    }
+    let refused = store
+        .append_dcb_events("c", None, None, Some((1, by_tag(tag("k", "1")))), Vec::new())
+        .await;
+    assert!(matches!(refused, Err(Error::ConditionNotMet)), "{refused:?}");
 }
 
 /// What a node holds in memory of the events it appended last is no longer read past its end

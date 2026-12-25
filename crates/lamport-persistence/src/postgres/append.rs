@@ -56,8 +56,10 @@ impl Writer {
     /// own.
     ///
     /// Returns `None`, having stored nothing, when the context is no longer where this node
-    /// left it, or when an append would be refused for a reason that a head this node does
-    /// not know may have caused: then the appends must be written under the lock.
+    /// left it, when an append would be refused for a reason that a head this node does not
+    /// know may have caused, when the appends accepted have no events, or when an append's
+    /// command has a record that decides instead: then the appends must be written under
+    /// the lock.
     async fn write_from<'a>(
         &self,
         context: &str,
@@ -92,9 +94,31 @@ impl Writer {
         if unsure {
             return Ok(None);
         }
+        // The statement asks for records of the commands whose events it stores, and of no
+        // others. The other appends may have been made before, and be refused for the events
+        // they stored then. Those events were committed with the record, so a condition that
+        // saw them was read before the record is looked for here, and finds it.
+        let unasked: Vec<&Write> = writes
+            .iter()
+            .zip(&decision.outcomes)
+            .filter(|(write, outcome)| match outcome {
+                Ok(_) => write.events.is_empty(),
+                Err(error) => matches!(error, Error::ConditionNotMet),
+            })
+            .map(|(write, _)| *write)
+            .collect();
+        let recorded = recorded_commands(&mut connection, context, &unasked)
+            .await
+            .map_err(before)?;
+        if !recorded.is_empty() {
+            return Ok(None);
+        }
         if !decision.stores {
-            // Every append was refused for events that are stored, whatever the position.
-            return Ok(Some(Written::outcomes(decision.outcomes)));
+            // Refused for events that are stored, an append is refused whatever the position.
+            // One accepted without events is not decided yet: what it was taken to meet is
+            // for the statement that stores to confirm, and there is nothing to store.
+            let refused = decision.outcomes.iter().all(Result::is_err);
+            return Ok(refused.then(|| Written::outcomes(decision.outcomes)));
         }
         let moved = store(
             &mut connection,
@@ -274,7 +298,7 @@ async fn written_before(
 /// Reads which of the commands that `writes` name have a record. Costs nothing for appends
 /// that name none.
 async fn recorded_commands(
-    tx: &mut sqlx::PgConnection,
+    connection: &mut sqlx::PgConnection,
     context: &str,
     writes: &[&Write],
 ) -> sqlx::Result<HashSet<String>> {
@@ -287,7 +311,7 @@ async fn recorded_commands(
     )
     .bind(context)
     .bind(&ids)
-    .fetch_all(tx)
+    .fetch_all(connection)
     .await?;
     Ok(recorded.into_iter().collect())
 }
