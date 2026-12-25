@@ -144,9 +144,6 @@ struct State {
     known: HashMap<String, Term>,
     /// The groups this node leads, with the epoch of its term.
     held: HashMap<String, i64>,
-    /// Nodes that were seen to be replaced as leader of a group they had not given up,
-    /// until the elector takes note of them.
-    replaced: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -412,14 +409,6 @@ impl Leaders {
             );
             let _full_means_one_is_coming = self.requests.try_send(Request::Reconcile);
         }
-        // A leader that is followed by another without a vacancy in between did not give the
-        // group up: it lost its session, and may well be gone altogether.
-        if let Some(before) = state.known.get(&group).and_then(|known| known.node.clone())
-            && node.as_ref().is_some_and(|after| *after != before)
-            && before != self.node
-        {
-            state.replaced.push(before);
-        }
         state.known.insert(group.clone(), Term { epoch, node, endpoint });
         state.groups.insert(context, group);
         drop(state);
@@ -499,7 +488,6 @@ impl Leaders {
             paused: HashMap::new(),
             vacant: HashMap::new(),
             serving: Vec::new(),
-            gone: HashMap::new(),
             shed_at: None,
             pruned_at: Instant::now(),
         };
@@ -539,11 +527,9 @@ struct Elector<'a> {
     paused: HashMap<String, Instant>,
     /// Groups seen without a leader, and since when.
     vacant: HashMap<String, Instant>,
-    /// Names of the nodes that were serving at the last look, this one included.
+    /// Names of the nodes that were serving and could lead at the last look, this one
+    /// included.
     serving: Vec<String>,
-    /// Nodes found to have left a group they were registered as leading with its lock free,
-    /// and when: they are gone, whatever their registration says, until they refresh it.
-    gone: HashMap<String, Instant>,
     /// When this node last handed a group over to even out who leads what.
     shed_at: Option<Instant>,
     /// When this node last removed old records of appends sent on between nodes.
@@ -637,7 +623,7 @@ impl Elector<'_> {
     }
 
     /// Returns how many groups a node leads when the groups are spread evenly over the
-    /// nodes that are serving, or no bound if this node does not even them out.
+    /// nodes that serve and can lead, or no bound if this node does not even them out.
     fn share(&self) -> usize {
         if !self.leaders.settings.balance {
             return usize::MAX;
@@ -810,20 +796,6 @@ impl Elector<'_> {
                 return;
             }
         };
-        // A free lock on a group that is registered to a node means that node's session
-        // ended without the node giving the group up: the node is gone, or cut off. So does
-        // a node that was replaced without having given the group up.
-        let now = Instant::now();
-        for node in std::mem::take(&mut leaders.state().replaced) {
-            self.gone.insert(node, now);
-        }
-        for group in &free {
-            if let Some(Some(node)) = registered.get(group)
-                && *node != leaders.node
-            {
-                self.gone.insert(node.clone(), now);
-            }
-        }
         for group in free {
             self.stand(&group).await;
         }
@@ -832,8 +804,12 @@ impl Elector<'_> {
         }
     }
 
-    /// Hands one group over if this node leads more than its share and a node that is
-    /// serving leads so few that it is better off there.
+    /// Hands one group over if this node leads more than its share and a node that serves
+    /// and can lead has so few that it is better off there.
+    ///
+    /// A registration says that a node serves, and its leader session that it can lead. A
+    /// node without a session would not take what it is left, and a node that died or was
+    /// cut off has none from the moment its groups are free.
     ///
     /// Nobody decides for the cluster who leads what. Each node gives up what it has too
     /// much of, the nodes that lead less than their share take what was given up at once,
@@ -841,30 +817,27 @@ impl Elector<'_> {
     /// each group is registered to.
     async fn even_out(&mut self, registered: &HashMap<String, Option<String>>) {
         let leaders = self.leaders;
-        match leaders.events.store().nodes().await {
-            Ok(nodes) => {
-                // A node found gone counts again once it has refreshed its registration
-                // since. Until its registration is stale, that is the only sign of it.
-                self.gone.retain(|name, at| {
-                    nodes.iter().any(|node| {
-                        node.name == *name
-                            && i64::try_from(at.elapsed().as_secs()).unwrap_or(i64::MAX) <= node.seconds_since_seen
-                    })
-                });
-                self.serving = nodes
-                    .into_iter()
-                    .filter(|node| {
-                        node.name == leaders.node
-                            || (node.seconds_since_seen < NODE_LIVE_SECONDS && !self.gone.contains_key(&node.name))
-                    })
-                    .map(|node| node.name)
-                    .collect();
-            }
+        let others: Vec<String> = match leaders.events.store().nodes().await {
+            Ok(nodes) => nodes
+                .into_iter()
+                .filter(|node| node.name != leaders.node && node.seconds_since_seen < NODE_LIVE_SECONDS)
+                .map(|node| node.name)
+                .collect(),
             Err(error) => {
                 tracing::warn!(name: "leaders.nodes.unreadable", error = %error, "cannot read the node registry");
                 return;
             }
-        }
+        };
+        let limit = self.limit();
+        let Some(session) = self.session.as_mut() else { return };
+        self.serving = match bounded(limit, session.present(&others)).await {
+            Ok(present) => present.into_iter().map(str::to_owned).collect(),
+            Err(error) => {
+                self.lost(&error);
+                return;
+            }
+        };
+        self.serving.push(leaders.node.clone());
         let pause = leaders.settings.election_interval * SHED_EVERY;
         if self.shed_at.is_some_and(|at| at.elapsed() < pause) {
             return;

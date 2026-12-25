@@ -45,6 +45,9 @@ pub(crate) trait LeaderLocks: std::fmt::Debug + Send + Sync {
     /// Tells for each of `groups` whether no session holds its lock.
     async fn free(&mut self, groups: &[String]) -> Result<Vec<bool>>;
 
+    /// Tells for each of `nodes` whether it has a leader session open.
+    async fn present(&mut self, nodes: &[String]) -> Result<Vec<bool>>;
+
     /// Checks that the session still holds what it took.
     async fn check(&mut self) -> Result<()>;
 
@@ -114,6 +117,24 @@ impl LeaderSession {
             .zip(free)
             .filter(|(_, free)| *free)
             .map(|(group, _)| group.as_str())
+            .collect())
+    }
+
+    /// Returns those of `nodes` that have a leader session open: the nodes that can lead.
+    ///
+    /// A node can serve and be registered without one, and then takes no group it is left.
+    /// A node whose session ended, however it ended, is not among them any more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails; the session should then be given up.
+    pub async fn present<'a>(&mut self, nodes: &'a [String]) -> Result<Vec<&'a str>> {
+        let present = self.locks.present(nodes).await?;
+        Ok(nodes
+            .iter()
+            .zip(present)
+            .filter(|(_, present)| *present)
+            .map(|(node, _)| node.as_str())
             .collect())
     }
 

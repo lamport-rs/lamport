@@ -91,12 +91,15 @@ async fn connection(fixture: &Fixture) -> sqlx::PgConnection {
         .expect("the database is reachable")
 }
 
-/// Returns how many advisory locks are held in the database.
+/// Returns how many locks of replication groups are held in the database. The lock that
+/// shows a node's leader session is open is a shared one.
 async fn advisory_locks(fixture: &Fixture) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted")
-        .fetch_one(&mut connection(fixture).await)
-        .await
-        .expect("the locks are listed")
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' AND granted",
+    )
+    .fetch_one(&mut connection(fixture).await)
+    .await
+    .expect("the locks are listed")
 }
 
 /// Prefix of the application name PostgreSQL shows for a node's leader session, followed by
@@ -1866,6 +1869,129 @@ async fn nodes_that_even_out_end_up_leading_the_same_number_of_contexts() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    // It comes back and gets its share, and then dies without giving anything up.
+    let again = fixture.start_again(2).await;
+    for (crash, expected) in [(false, [2, 2, 2]), (true, [3, 3, 0])] {
+        if crash {
+            fixture.crash(again);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while spread(&store.context_leaders().await.unwrap()) != expected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the contexts are spread as {expected:?} in time"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// A node serves and registers without a leader session, but cannot take what it is given.
+#[tokio::test]
+async fn a_group_is_not_handed_to_a_node_that_cannot_lead() {
+    let evening_out = || LeaderSettings {
+        balance: true,
+        ..Fixture::leader_settings()
+    };
+    let mut fixture = Fixture::without_servers("unable", Access::open()).await;
+    fixture.add_server_with(evening_out(), None).await;
+    let store = store(&fixture).await;
+    for context in ["a", "b"] {
+        fixture.context(context).await;
+        any_leader(&store, context).await;
+    }
+    let before = store.context_leaders().await.unwrap();
+
+    let (_, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let session = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    session.disable();
+    fixture.open_leader_sessions_at(Some(format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
+        session.port()
+    )));
+    fixture.add_server_with(evening_out(), None).await;
+    tokio::time::sleep(ELECTION_INTERVAL * 12).await;
+    assert_eq!(store.context_leaders().await.unwrap(), before);
+    let scrape = scrape(&fixture, 0).await;
+    assert_eq!(
+        sample(&scrape, "lamport_leader_handovers_total", &[(NODE_LABEL, "unable-0")]),
+        0.0
+    );
+
+    // Once it can lead, it gets its share.
+    session.enable();
+    leader(&store, "b", |leader| name(leader) == "unable-1").await;
+    assert_eq!(name(&any_leader(&store, "a").await), "unable-0");
+}
+
+/// A node that gave a group up may be seen to be followed by another at once, as if it had
+/// lost the group. It still leads, and still counts.
+#[tokio::test]
+async fn a_node_that_handed_a_group_over_still_counts() {
+    let mut fixture = Fixture::without_servers("counts", Access::open()).await;
+    let store = store(&fixture).await;
+    for context in ["a", "b", "c", "d", "e", "f"] {
+        assert!(store.create_context(context).await.unwrap());
+    }
+    let timeout = Duration::from_secs(60);
+    let mut first = store.leader_session("fake-1", timeout).await.unwrap();
+    let _second = store.leader_session("fake-2", timeout).await.unwrap();
+    for group in ["d", "e", "f"] {
+        assert!(first.try_lead(group, "http://fake-1").await.unwrap().is_some());
+    }
+    // Nobody else is registered, so the server leads the rest and keeps it.
+    fixture
+        .add_server_with(
+            LeaderSettings {
+                balance: true,
+                ..Fixture::leader_settings()
+            },
+            None,
+        )
+        .await;
+    for context in ["a", "b", "c"] {
+        leader(&store, context, |leader| name(leader) == "counts-0").await;
+    }
+
+    // The server sees the handover of `f` in one look.
+    let mut connection = connection(&fixture).await;
+    sqlx::raw_sql(
+        "BEGIN; \
+         INSERT INTO nodes (name, host_name, grpc_port, http_port, seen_at) \
+             SELECT name, 'localhost', 1, 1, now() - interval '60 seconds' \
+             FROM (VALUES ('fake-1'), ('fake-2')) AS fakes (name); \
+         UPDATE replication_groups SET epoch = nextval('replication_group_epochs'), \
+             node_id = 'fake-2', endpoint = 'http://fake-2' WHERE name = 'f'; \
+         UPDATE contexts SET leader_epoch = (SELECT epoch FROM replication_groups WHERE name = 'f') \
+             WHERE name = 'f'; \
+         SELECT pg_notify('lamport_leaders', 'f'); \
+         COMMIT",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    tokio::time::sleep(ELECTION_INTERVAL * 3).await;
+
+    // Three nodes serve now, for as long as these registrations count: two groups each.
+    sqlx::query("UPDATE nodes SET seen_at = now() - interval '2 seconds' WHERE name LIKE 'fake-%'")
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    let counted = tokio::time::Instant::now();
+    loop {
+        let scrape = scrape(&fixture, 0).await;
+        let handovers = sample(&scrape, "lamport_leader_handovers_total", &[(NODE_LABEL, "counts-0")]);
+        if handovers > 0.0 {
+            assert_eq!(handovers, 1.0);
+            break;
+        }
+        assert!(
+            counted.elapsed() < Duration::from_secs(5),
+            "the server hands a group over while all three count"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 // ---- The storage layer: locks, terms, and the fence --------------------------------------
@@ -2681,7 +2807,8 @@ async fn the_database_ends_the_session_of_a_node_that_vanished() {
         .await
         .unwrap();
     let sessions = "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'lamport-leader/vanishing'";
-    let context_locks = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1";
+    let context_locks =
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND mode = 'ExclusiveLock'";
     let ordinary_locks = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 2";
     assert_eq!(fixture.in_database(sessions).await, "1");
     assert_eq!(fixture.in_database(context_locks).await, "1");

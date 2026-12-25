@@ -4,6 +4,9 @@
 //! pool, whose connections come and go, nor through anything that hands a session to
 //! another client between transactions. When the session ends, however it ends, PostgreSQL
 //! releases its locks and another node can take over.
+//!
+//! The session also holds a lock named after its node, a shared one that nobody ever waits
+//! for: while it is held, the node can lead. It says so without a row that could go stale.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -21,6 +24,9 @@ use crate::postgres::{Postgres, without_idle_transactions};
 /// Prefix of the text an advisory lock key is derived from, followed by the group name.
 const LOCK_PREFIX: &str = "lamport/group-leader/";
 
+/// Prefix of the text the key of a node's own lock is derived from, followed by its name.
+const NODE_LOCK_PREFIX: &str = "lamport/leader-node/";
+
 /// Prefix of the application name of a leader session, followed by the node name. It is
 /// what tells the session apart from the node's other connections in `pg_stat_activity`.
 const LEADER_SESSION_PREFIX: &str = "lamport-leader/";
@@ -28,6 +34,11 @@ const LEADER_SESSION_PREFIX: &str = "lamport-leader/";
 /// Returns the advisory lock of the replication group `group`.
 fn lock_of(group: &str) -> PgAdvisoryLock {
     PgAdvisoryLock::new(format!("{LOCK_PREFIX}{group}"))
+}
+
+/// Returns the advisory lock that shows that the node `node` has a leader session.
+fn lock_of_node(node: &str) -> PgAdvisoryLock {
+    PgAdvisoryLock::new(format!("{NODE_LOCK_PREFIX}{node}"))
 }
 
 fn context_leader(row: &sqlx::postgres::PgRow) -> Result<ContextLeader> {
@@ -115,7 +126,7 @@ impl Leadership for Postgres {
         // for a session. A third of the time idle, then two probes a third apart.
         let seconds = timeout.as_secs().max(1) + u64::from(timeout.subsec_nanos() > 0);
         let third = seconds.div_ceil(3).to_string();
-        let connection = without_idle_transactions(options)
+        let mut connection = without_idle_transactions(options)
             .application_name(&format!("{LEADER_SESSION_PREFIX}{node}"))
             .options([
                 ("tcp_keepalives_idle", third.as_str()),
@@ -124,6 +135,12 @@ impl Leadership for Postgres {
                 ("tcp_user_timeout", (seconds * 1000).to_string().as_str()),
             ])
             .connect()
+            .await?;
+        // Shared, so that a node that starts again does not wait for what is left of its
+        // last session. SQLx takes a lock by its name in exclusive mode only.
+        sqlx::query("SELECT pg_advisory_lock_shared($1)")
+            .bind(lock_of_node(node).key().as_bigint())
+            .execute(&mut connection)
             .await?;
         Ok(Box::new(Session { connection }))
     }
@@ -135,22 +152,41 @@ struct Session {
     connection: PgConnection,
 }
 
-#[async_trait]
-impl LeaderLocks for Session {
-    async fn free(&mut self, groups: &[String]) -> Result<Vec<bool>> {
+impl Session {
+    /// Returns the keys of the advisory locks that any session of the database holds.
+    async fn held(&mut self) -> Result<HashSet<i64>> {
         // An advisory lock taken by one 64-bit key shows as the two halves of the key.
-        let held: HashSet<i64> = sqlx::query_scalar(
+        let held = sqlx::query_scalar(
             "SELECT (classid::bigint << 32) | objid::bigint FROM pg_locks \
              WHERE locktype = 'advisory' AND objsubid = 1 AND granted \
              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
         )
         .fetch_all(&mut self.connection)
-        .await?
-        .into_iter()
-        .collect();
+        .await?;
+        Ok(held.into_iter().collect())
+    }
+}
+
+#[async_trait]
+impl LeaderLocks for Session {
+    async fn free(&mut self, groups: &[String]) -> Result<Vec<bool>> {
+        let held = self.held().await?;
         Ok(groups
             .iter()
             .map(|group| lock_of(group).key().as_bigint().is_none_or(|key| !held.contains(&key)))
+            .collect())
+    }
+
+    async fn present(&mut self, nodes: &[String]) -> Result<Vec<bool>> {
+        let held = self.held().await?;
+        Ok(nodes
+            .iter()
+            .map(|node| {
+                lock_of_node(node)
+                    .key()
+                    .as_bigint()
+                    .is_some_and(|key| held.contains(&key))
+            })
             .collect())
     }
 

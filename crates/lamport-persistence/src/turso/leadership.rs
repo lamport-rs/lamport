@@ -131,6 +131,11 @@ impl LeaderLocks for Session {
         Ok(groups.iter().map(|group| !locks.contains(group)).collect())
     }
 
+    async fn present(&mut self, nodes: &[String]) -> Result<Vec<bool>> {
+        // The process that has the database is the only node, and leads in it.
+        Ok(vec![true; nodes.len()])
+    }
+
     async fn check(&mut self) -> Result<()> {
         Ok(())
     }

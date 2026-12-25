@@ -1213,6 +1213,9 @@ async fn a_leader_writes_in_its_term_and_is_fenced_out_of_the_next(subject: Subj
 
     let mut other = store.leader_session("other", Duration::from_secs(5)).await.unwrap();
     assert_eq!(other.try_lead("c", "http://other").await.unwrap(), None);
+    // Both can lead, whether or not they do.
+    let nodes = ["node".to_owned(), "other".to_owned()];
+    assert_eq!(session.present(&nodes).await.unwrap(), ["node", "other"]);
 
     let leader = store.context_leader("c").await.unwrap().unwrap();
     assert_eq!((leader.epoch, leader.node.as_deref()), (epoch, Some("node")));
@@ -2096,6 +2099,31 @@ async fn postgres_what_a_deleted_context_stored_is_removed_in_batches() {
     assert_eq!(rows, [3, 3, 1, 3, 3, 1, 1]);
     assert_eq!(steps.last(), Some(&Reclaimed::Context));
     assert_eq!(rows_of(&subject, 1).await, (0, 0, 0, false));
+}
+
+#[tokio::test]
+async fn postgres_a_node_is_present_for_as_long_as_its_leader_session() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    let timeout = Duration::from_secs(5);
+    let nodes = ["one".to_owned(), "two".to_owned(), "never".to_owned()];
+    let mut one = store.leader_session("one", timeout).await.unwrap();
+    let two = store.leader_session("two", timeout).await.unwrap();
+    // A node that starts again does not wait for what is left of its last session.
+    let two_again = store.leader_session("two", timeout).await.unwrap();
+    assert_eq!(one.present(&nodes).await.unwrap(), ["one", "two"]);
+
+    two.close().await.unwrap();
+    assert_eq!(one.present(&nodes).await.unwrap(), ["one", "two"]);
+    drop(two_again);
+    // PostgreSQL releases the locks once it notices that the connection has ended.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while one.present(&nodes).await.unwrap() != ["one"] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a node without a session is not present");
 }
 
 /// The leader session connects where the database says, which may be elsewhere than the
