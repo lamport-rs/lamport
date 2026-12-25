@@ -11,7 +11,7 @@ use lamport_frontend::proto::grpc::event::dcb::{
     self, AppendEventsRequest, ConsistencyCondition, GetHeadRequest, TaggedEvent,
 };
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
-use lamport_frontend::proto::grpc::event::{QueryEventsRequest, QueryEventsResponse};
+use lamport_frontend::proto::grpc::event::{GetEventsRequest, QueryEventsRequest, QueryEventsResponse};
 use lamport_frontend::proto::grpc::query::query_provider_outbound::Request as FromQueryHandler;
 use lamport_frontend::proto::grpc::query::query_service_client::QueryServiceClient;
 use lamport_frontend::proto::grpc::query::subscription_query_request::Request as FromSubscriber;
@@ -649,4 +649,45 @@ async fn what_a_sender_leaves_unread_is_held_up_to_the_limit() {
     let sending = fixture.channel_to(other, "orders").await;
     overrun_a_query(sending.clone(), &channel).await;
     overrun_a_subscription(sending, &channel).await;
+}
+
+#[tokio::test]
+async fn permits_beyond_what_can_be_counted_are_as_good_as_all_there_are() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel.clone());
+    let append = |payload: &str| tokio_stream::iter([event(payload, 1)]);
+    store.append_event(append("a")).await.unwrap();
+
+    let events = |permits| GetEventsRequest {
+        number_of_permits: permits,
+        ..GetEventsRequest::default()
+    };
+    let rows = |permits| QueryEventsRequest {
+        query: "token >= 0".to_owned(),
+        live_events: true,
+        number_of_permits: permits,
+        ..QueryEventsRequest::default()
+    };
+    let (more_events, asked) = tokio::sync::mpsc::unbounded_channel();
+    more_events.send(events(i64::MAX)).unwrap();
+    let asked = tokio_stream::wrappers::UnboundedReceiverStream::new(asked);
+    let mut tracked = store.list_events(asked).await.unwrap().into_inner();
+    let (more_rows, asked) = tokio::sync::mpsc::unbounded_channel();
+    more_rows.send(rows(i64::MAX)).unwrap();
+    let asked = tokio_stream::wrappers::UnboundedReceiverStream::new(asked);
+    let mut queried = store.query_events(asked).await.unwrap().into_inner();
+    assert_eq!(common::next(&mut tracked).await.token, 0);
+    // The columns, then the row and the count of rows, in whichever messages they come.
+    common::take(&mut queried, 2).await;
+
+    for permits in [i64::MAX, i64::MAX, -1, i64::MIN] {
+        more_events.send(events(permits)).unwrap();
+        more_rows.send(rows(permits)).unwrap();
+    }
+    // The permits arrive apart from the append, so it is made once they have.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    store.append_event(append("b")).await.unwrap();
+    assert_eq!(common::next(&mut tracked).await.token, 1);
+    common::next(&mut queried).await;
 }

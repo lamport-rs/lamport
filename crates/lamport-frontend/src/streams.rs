@@ -33,7 +33,7 @@ use crate::events::load;
 use crate::expression::{DELIVERED_EVENT, Delivered, Expression};
 use crate::limits::Limits;
 use crate::metrics::{Delivery, Open, delivered};
-use crate::{READ_BATCH, ReplyStream, coded, context_of, reply_all, reply_channel, status};
+use crate::{READ_BATCH, ReplyStream, add_permits, coded, context_of, reply_all, reply_channel, status};
 
 /// Initial position that means "start after the newest event".
 const HEAD_POSITION: i64 = -99;
@@ -446,7 +446,7 @@ impl Connection {
         match request {
             Some(Inbound::Requests(requests)) => {
                 if let Some(held) = self.held.get_mut(&requests.segment) {
-                    held.permits += i64::from(requests.requests);
+                    add_permits(&mut held.permits, requests.requests.into());
                 }
             }
             Some(Inbound::AcknowledgeProgress(progress)) if progress.position != SEGMENT_DONE_MARKER => {

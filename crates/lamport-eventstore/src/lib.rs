@@ -24,6 +24,7 @@ pub mod health;
 mod leaders;
 mod reclaim;
 pub mod record;
+mod watches;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +36,7 @@ use tokio::sync::{Notify, broadcast, watch};
 
 pub use crate::leaders::{LeaderSettings, Leaders, Located};
 pub use crate::reclaim::ReclaimSettings;
+use crate::watches::Watches;
 
 /// How often a node refreshes its registration.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
@@ -69,17 +71,17 @@ pub struct EventStore {
     store: Store,
     /// The store as streams of events read it: from the replica, if there is one.
     reader: Store,
-    /// One change counter per context that has, or had, a stream watching it.
-    changes: Mutex<HashMap<String, watch::Sender<u64>>>,
+    /// One change counter per context a stream watches.
+    changes: Watches,
     /// The same for the streams that read from the replica: counted once the replica shows
     /// the change. Unused without a replica.
-    read_changes: Mutex<HashMap<String, watch::Sender<u64>>>,
+    read_changes: Watches,
     /// The contexts appended to since the replica was last seen to show all of them.
     behind: Mutex<HashSet<String>>,
     /// Told when `behind` gains a context.
     lagging: Notify,
     /// One change counter per persistent stream, keyed by `context/stream`.
-    stream_changes: Mutex<HashMap<String, watch::Sender<u64>>>,
+    stream_changes: Watches,
     /// Identifiers of the platform connections an instruction waits for, as they are announced.
     instructions: broadcast::Sender<Arc<str>>,
     /// Identifiers of the instructions a client answered, as they are announced.
@@ -127,11 +129,11 @@ impl EventStore {
         Self {
             reader: store.reader(),
             store,
-            changes: Mutex::new(HashMap::new()),
-            read_changes: Mutex::new(HashMap::new()),
+            changes: Watches::new(),
+            read_changes: Watches::new(),
             behind: Mutex::new(HashSet::new()),
             lagging: Notify::new(),
-            stream_changes: Mutex::new(HashMap::new()),
+            stream_changes: Watches::new(),
             instructions: broadcast::channel(ANNOUNCEMENT_BUFFER).0,
             instruction_results: broadcast::channel(ANNOUNCEMENT_BUFFER).0,
             context_changes: broadcast::channel(ANNOUNCEMENT_BUFFER).0,
@@ -200,11 +202,7 @@ impl EventStore {
     /// The receiver reports its channel as closed when the context is deleted.
     #[must_use]
     pub fn watch(&self, context: &str) -> watch::Receiver<u64> {
-        let mut changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
-        changes
-            .entry(context.to_owned())
-            .or_insert_with(|| watch::channel(0).0)
-            .subscribe()
+        self.changes.subscribe(context.to_owned())
     }
 
     /// Returns a receiver that changes whenever [`EventStore::reads`] shows something newly
@@ -217,22 +215,14 @@ impl EventStore {
         if from_leader || !self.store.replicated() {
             return self.watch(context);
         }
-        let mut changes = self.read_changes.lock().unwrap_or_else(PoisonError::into_inner);
-        changes
-            .entry(context.to_owned())
-            .or_insert_with(|| watch::channel(0).0)
-            .subscribe()
+        self.read_changes.subscribe(context.to_owned())
     }
 
     /// Returns a receiver that changes whenever a persistent stream is redefined, reset, or
     /// deleted, or a connection to it comes or goes, on any node.
     #[must_use]
     pub fn watch_stream(&self, context: &str, stream_id: &str) -> watch::Receiver<u64> {
-        let mut changes = self.stream_changes.lock().unwrap_or_else(PoisonError::into_inner);
-        changes
-            .entry(format!("{context}/{stream_id}"))
-            .or_insert_with(|| watch::channel(0).0)
-            .subscribe()
+        self.stream_changes.subscribe(format!("{context}/{stream_id}"))
     }
 
     /// Returns a receiver of the identifiers of the platform connections an instruction
@@ -273,26 +263,15 @@ impl EventStore {
     }
 
     fn stream_changed(&self, key: &str) {
-        let changes = self.stream_changes.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(sender) = changes.get(key) {
-            sender.send_modify(|count| *count += 1);
-        }
+        self.stream_changes.changed(key);
     }
 
     /// Wakes every stream and everything waiting on an instruction on this node, for when
     /// changes may have gone unnoticed.
     fn changed_everywhere(&self) {
-        for map in [&self.changes, &self.stream_changes] {
-            let changes = map.lock().unwrap_or_else(PoisonError::into_inner);
-            for sender in changes.values() {
-                sender.send_modify(|count| *count += 1);
-            }
-        }
-        let watched: Vec<String> = {
-            let changes = self.read_changes.lock().unwrap_or_else(PoisonError::into_inner);
-            changes.keys().cloned().collect()
-        };
-        self.await_replica(watched);
+        self.changes.changed_everywhere();
+        self.stream_changes.changed_everywhere();
+        self.await_replica(self.read_changes.names());
         // Nobody listening is not a failure.
         let _ignored = self.instructions.send(Arc::from(""));
         let _ignored = self.instruction_results.send(Arc::from(""));
@@ -302,9 +281,8 @@ impl EventStore {
 
     /// Ends the streams on this node that watch `context`.
     fn removed(&self, context: &str) {
-        for map in [&self.changes, &self.read_changes] {
-            map.lock().unwrap_or_else(PoisonError::into_inner).remove(context);
-        }
+        self.changes.remove(context);
+        self.read_changes.remove(context);
         // Kept for the reclaimer if it is busy, so that it looks again when it is done.
         self.deletions.notify_one();
     }
@@ -390,13 +368,8 @@ impl EventStore {
                 }
                 !reached
             });
-            {
-                let changes = self.read_changes.lock().unwrap_or_else(PoisonError::into_inner);
-                for context in &caught_up {
-                    if let Some(sender) = changes.get(context) {
-                        sender.send_modify(|count| *count += 1);
-                    }
-                }
+            for context in &caught_up {
+                self.read_changes.changed(context);
             }
             self.await_replica(caught_up.into_iter().filter(|context| again.remove(context)));
             if !awaited.is_empty() {
@@ -503,12 +476,7 @@ impl EventStore {
     }
 
     fn changed(&self, context: &str) {
-        {
-            let changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(sender) = changes.get(context) {
-                sender.send_modify(|count| *count += 1);
-            }
-        }
+        self.changes.changed(context);
         self.await_replica([context.to_owned()]);
     }
 

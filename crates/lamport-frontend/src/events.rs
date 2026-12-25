@@ -32,8 +32,8 @@ use crate::record::{shown_metadata, stored_event, stored_snapshot, value_text};
 use crate::route::Routing;
 use crate::time::iso_instant;
 use crate::{
-    READ_BATCH, REPLY_BUFFER, ReplyStream, SNAPSHOT_BATCH, after_first_reply, coded, context_of, reply_channel,
-    reply_pages, status,
+    READ_BATCH, REPLY_BUFFER, ReplyStream, SNAPSHOT_BATCH, add_permits, after_first_reply, coded, context_of,
+    reply_channel, reply_pages, status,
 };
 use lamport_eventstore::record;
 
@@ -279,7 +279,7 @@ impl Flow {
     async fn take(&mut self) -> bool {
         while self.permits <= 0 {
             match self.inbound.message().await {
-                Ok(Some(more)) => self.permits += more.number_of_permits,
+                Ok(Some(more)) => add_permits(&mut self.permits, more.number_of_permits),
                 Ok(None) | Err(_) => return false,
             }
         }
@@ -511,7 +511,7 @@ async fn run_query(
             tokio::select! {
                 wake = changes.changed() => if wake.is_err() { return Ok(()) },
                 message = rows.flow.inbound.message() => match message {
-                    Ok(Some(more)) => rows.flow.permits += more.number_of_permits,
+                    Ok(Some(more)) => add_permits(&mut rows.flow.permits, more.number_of_permits),
                     Ok(None) | Err(_) => return Ok(()),
                 },
                 () = rows.replies.closed() => return Ok(()),
@@ -567,7 +567,7 @@ async fn run_event_stream(
         tokio::select! {
             wake = changes.changed() => if wake.is_err() { return Ok(()) },
             message = inbound.message() => match message {
-                Ok(Some(more)) => permits += more.number_of_permits,
+                Ok(Some(more)) => add_permits(&mut permits, more.number_of_permits),
                 Ok(None) | Err(_) => return Ok(()),
             },
             () = replies.closed() => return Ok(()),

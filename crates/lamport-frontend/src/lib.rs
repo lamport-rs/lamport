@@ -191,6 +191,12 @@ fn reply_channel<T: Send + 'static>() -> (mpsc::Sender<Result<T, Status>>, Reply
     (sender, Box::pin(ReceiverStream::new(receiver)))
 }
 
+/// Adds the permits a client gives to the ones it has left. Permits below zero take none away,
+/// and more than can be counted are as many as can be.
+fn add_permits(left: &mut i64, given: i64) {
+    *left = left.saturating_add(given.max(0));
+}
+
 /// Returns the client-facing half of a reply stream once it has a first reply, or has ended.
 ///
 /// Until this returns, the call has sent the client nothing, not even response headers; a
