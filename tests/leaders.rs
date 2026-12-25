@@ -3176,7 +3176,9 @@ async fn vanish_holding_locks(fixture: &Fixture, node: &Store, vanish: impl Asyn
         segments: 1,
     };
     node.create_stream("orders", &definition, -1).await.unwrap();
-    node.connect_to_stream("orders", "s", "one", "client").await.unwrap();
+    node.connect_to_stream("orders", "s", "one", "client", None)
+        .await
+        .unwrap();
     assert_eq!(fixture.in_database(UNLOCKED).await, "2");
 
     let hold = fixture.in_database(

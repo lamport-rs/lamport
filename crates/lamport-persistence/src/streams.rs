@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use crate::{Error, Result};
+
 /// Seconds without a refresh after which a connection is considered gone.
 ///
 /// Connections refresh every couple of seconds, so this tolerates a few missed refreshes
@@ -124,12 +126,29 @@ pub(crate) fn stream_key(context: &str, stream_id: &str) -> String {
     format!("{context}/{stream_id}")
 }
 
+/// Refuses to have a stream with a selection start after `position` in a context whose next
+/// event gets the position `head`, if there is no such event.
+///
+/// What the caller looked up before may be of another context of the name by now.
+pub(crate) fn check_start(selection: Option<&[u8]>, position: i64, head: i64) -> Result<()> {
+    if selection.is_some() && position >= head {
+        return Err(Error::StartAhead {
+            next: position + 1,
+            head,
+        });
+    }
+    Ok(())
+}
+
 /// Returns how many of `segments` the connection `connection` is to hold among the live
-/// `connections`, ordered by identifier: an equal share each, the first ones taking the
-/// remainder.
+/// `connections` that serve the stream, ordered by identifier: an equal share each, the first
+/// ones taking the remainder. One that is not among them is to hold none.
 pub(crate) fn share(segments: i32, connections: &[String], connection: &str) -> i64 {
+    let Some(rank) = connections.iter().position(|id| id == connection) else {
+        return 0;
+    };
     let count = i32::try_from(connections.len()).unwrap_or(i32::MAX).max(1);
-    let rank = i32::try_from(connections.iter().position(|id| id == connection).unwrap_or(0)).unwrap_or(i32::MAX);
+    let rank = i32::try_from(rank).unwrap_or(i32::MAX);
     i64::from(segments / count + i32::from(rank < segments % count))
 }
 
@@ -191,6 +210,6 @@ mod tests {
             .map(|connection| share(5, &connections, connection))
             .collect();
         assert_eq!(shares, [2, 2, 1]);
-        assert_eq!(share(5, &[], "a"), 5);
+        assert_eq!(share(5, &connections, "d"), 0);
     }
 }

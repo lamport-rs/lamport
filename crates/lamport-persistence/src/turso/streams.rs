@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use crate::engine::Streams;
 use crate::streams::{
     Assignment, CLOSE_TIMEOUT, CONNECTION_GAP_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus,
-    SelectionChange, StreamDefinition, give_up, new_incarnation, read_past, share, stream_key,
+    SelectionChange, StreamDefinition, check_start, give_up, new_incarnation, read_past, share, stream_key,
 };
 use crate::turso::sql::Sql;
 use crate::turso::{Turso, Tx, now};
@@ -240,6 +240,7 @@ impl Streams for Turso {
             }
             return Ok(false);
         }
+        check_start(definition.selection.as_deref(), position, head_of(&tx, context).await?)?;
         tx.execute(
             Sql::new(
                 "INSERT INTO persistent_streams (context, stream_id, name, segments, policy, policy_parameters, filter, selection, incarnation) VALUES (",
@@ -398,10 +399,11 @@ impl Streams for Turso {
 
     async fn reset_stream(&self, context: &str, stream_id: &str, position: i64) -> Result<()> {
         let mut tx = self.db.begin().await?;
-        if stream_of(&tx, context, stream_id).await?.is_none() {
+        let Some(stream) = stream_of(&tx, context, stream_id).await? else {
             tx.rollback().await?;
             return Err(Error::UnknownStream(stream_key(context, stream_id)));
-        }
+        };
+        check_start(stream.selection.as_deref(), position, head_of(&tx, context).await?)?;
         tx.execute(
             Sql::new("UPDATE persistent_stream_segments SET replay_until = MAX(replay_until, position), position = ")
                 .bind(position)
@@ -419,7 +421,14 @@ impl Streams for Turso {
         tx.commit().await
     }
 
-    async fn connect_to_stream(&self, context: &str, stream_id: &str, connection: &str, client_id: &str) -> Result<()> {
+    async fn connect_to_stream(
+        &self,
+        context: &str,
+        stream_id: &str,
+        connection: &str,
+        client_id: &str,
+        selection: Option<&[u8]>,
+    ) -> Result<()> {
         let mut tx = self.db.begin().await?;
         if stream_of(&tx, context, stream_id).await?.is_none() {
             tx.rollback().await?;
@@ -427,7 +436,7 @@ impl Streams for Turso {
         }
         let at = now();
         tx.execute(
-            Sql::new("INSERT INTO persistent_stream_connections (id, context, stream_id, client_id, seen_at, steady_since) VALUES (")
+            Sql::new("INSERT INTO persistent_stream_connections (id, context, stream_id, client_id, selection, seen_at, steady_since) VALUES (")
                 .bind(connection)
                 .push(", ")
                 .bind(context)
@@ -435,6 +444,8 @@ impl Streams for Turso {
                 .bind(stream_id)
                 .push(", ")
                 .bind(client_id)
+                .push(", ")
+                .bind(selection.map(<[u8]>::to_vec))
                 .push(", ")
                 .bind(at)
                 .push(", ")
@@ -520,11 +531,21 @@ impl Streams for Turso {
         let mut freed = tx.execute(&overdue).await? > 0;
 
         let connections: Vec<String> = tx
-            .query(of_stream("SELECT id FROM persistent_stream_connections", context, stream_id).push(" ORDER BY id"))
+            .query(
+                of_stream(
+                    "SELECT id, selection FROM persistent_stream_connections",
+                    context,
+                    stream_id,
+                )
+                .push(" ORDER BY id"),
+            )
             .await?
             .iter()
-            .map(|row| row.text(0))
-            .collect::<Result<_>>()?;
+            .map(|row| Ok((row.text(0)?, row.opt_blob(1)?)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(id, selection)| (selection == stream.selection).then_some(id))
+            .collect();
         let share = share(stream.segments, &connections, connection);
         freed |= take_share(&tx, context, stream_id, connection, share, unconfirmed).await?;
 

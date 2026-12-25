@@ -174,7 +174,14 @@ pub(crate) trait Streams {
     ) -> Result<()>;
     async fn change_selection(&self, context: &str, stream_id: &str, change: SelectionChange<'_>) -> Result<bool>;
     async fn reset_stream(&self, context: &str, stream_id: &str, position: i64) -> Result<()>;
-    async fn connect_to_stream(&self, context: &str, stream_id: &str, connection: &str, client_id: &str) -> Result<()>;
+    async fn connect_to_stream(
+        &self,
+        context: &str,
+        stream_id: &str,
+        connection: &str,
+        client_id: &str,
+        selection: Option<&[u8]>,
+    ) -> Result<()>;
     async fn disconnect_from_stream(&self, context: &str, stream_id: &str, connection: &str) -> Result<()>;
     async fn renew_stream_connection(&self, connection: &str) -> Result<bool>;
     async fn rebalance_stream(

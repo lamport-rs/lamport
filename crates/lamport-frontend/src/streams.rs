@@ -718,7 +718,7 @@ async fn run_connection(
     let id = Uuid::new_v4().to_string();
     store
         .store()
-        .connect_to_stream(&context, &open.stream_id, &id, &open.client_id)
+        .connect_to_stream(&context, &open.stream_id, &id, &open.client_id, None)
         .await
         .map_err(|error| stream_status(&context, &open.stream_id, error))?;
     let _open = Open::stream_connection(&node, &context);

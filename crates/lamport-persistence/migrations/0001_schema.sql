@@ -233,6 +233,8 @@ CREATE TABLE persistent_stream_connections (
     context   text NOT NULL,
     stream_id text NOT NULL,
     client_id text NOT NULL,
+    -- The selection of the stream it serves. It has no share of a stream with another one.
+    selection bytea,
     seen_at   timestamptz NOT NULL DEFAULT now(),
     -- Since when it refreshes seen_at without a gap. After one, the others may have had the
     -- same gap, as when the database was away, and it does not take them for gone at once.

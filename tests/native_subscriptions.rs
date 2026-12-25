@@ -641,8 +641,9 @@ async fn a_listing_shows_how_far_each_segment_is_who_has_it_and_what_failed() {
 
     let store = Store::connect(fixture.database_url()).await.unwrap();
     let (context, name, connection) = ("orders", "mails", "c-1");
+    let selection = store.stream(context, name).await.unwrap().unwrap().selection;
     store
-        .connect_to_stream(context, name, connection, "mailer-1")
+        .connect_to_stream(context, name, connection, "mailer-1", selection.as_deref())
         .await
         .unwrap();
     let held = store
