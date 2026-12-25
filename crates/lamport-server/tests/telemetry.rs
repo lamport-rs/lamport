@@ -1,8 +1,8 @@
 //! OpenTelemetry export, end to end: the server binary sends metrics, traces, and logs to a
 //! collector over OTLP.
 //!
-//! This is the one integration test outside the `tests/` crate at the repository root: it
-//! runs the `lamport` binary, which Cargo only hands to the tests of the crate that builds it.
+//! It is not in the `tests/` crate at the repository root because it runs the `lamport`
+//! binary, which Cargo only hands to the tests of the crate that builds it.
 
 use lamport_tests as common;
 

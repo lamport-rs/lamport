@@ -40,7 +40,7 @@
 //! | `LAMPORT_UI_AUTH_*` | How the web UI signs its users in with an OIDC identity provider, as for the standalone UI server (`lamport-ui`): `LAMPORT_UI_AUTH_PROVIDER_URL`, `LAMPORT_UI_AUTH_CLIENT_ID`, `LAMPORT_UI_AUTH_CLIENT_SECRET`, `LAMPORT_UI_AUTH_CALLBACK_URL` (this node's `/auth/sso/callback`), `LAMPORT_UI_AUTH_SCOPES`, `LAMPORT_UI_AUTH_USE_ID_TOKEN_AS_BEARER`, `LAMPORT_UI_AUTH_PROVIDER_CA_CERT` | none: users type a token where one is required |
 //! | `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector to export metrics, traces, and logs to | none: no export |
 //! | `LAMPORT_SHUTDOWN_DELAY_MS` | How long a node that is asked to stop reports that it does not serve (`/health`, the gRPC health service) before it stops taking calls; set it to the time the load balancer takes to notice | 0 |
-//! | `LAMPORT_SHUTDOWN_DRAIN_MS` | How long the node then waits for clients to finish and leave before it stops without them. Axon clients stay connected, so a node with clients takes this long to stop. Keep it and the delay together well under the time the container runtime allows before it kills the node, which `docker stop --timeout` and Kubernetes' `terminationGracePeriodSeconds` set | 1000 |
+//! | `LAMPORT_SHUTDOWN_DRAIN_MS` | How long the node then waits for clients to finish and leave before it stops without them. It refuses connections meanwhile and leads no context: another node takes the appends, and a server that runs alone fails them. Axon clients stay connected, so a node with clients takes this long to stop. Keep it and the delay together well under the time the container runtime allows before it kills the node, which `docker stop --timeout` and Kubernetes' `terminationGracePeriodSeconds` set | 1000 |
 //! | `LAMPORT_LOG_LEVEL` | Most detailed level logged: `trace`, `debug`, `info`, `warn`, `error`, `off` | `info` |
 //! | `LAMPORT_NODE_NAME` | Name of this node, unique in a cluster | `lamport` |
 //! | `LAMPORT_HOST_NAME` | Host name clients are told to use | `localhost` |
@@ -395,6 +395,44 @@ fn tls() -> Result<Tls, Box<dyn Error>> {
     })
 }
 
+/// Lets the process have as many files open as it may. Every connection takes one.
+///
+/// Docker and systemd start it with 1024, and leave it to the process to ask for more.
+#[cfg(unix)]
+fn raise_open_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    /// The most files a process may have open on macOS, whatever its limit says.
+    const OPEN_MAX: u64 = 10_240;
+
+    let limit = getrlimit(Resource::Nofile);
+    let most = if cfg!(target_vendor = "apple") {
+        Some(limit.maximum.map_or(OPEN_MAX, |maximum| maximum.min(OPEN_MAX)))
+    } else {
+        limit.maximum
+    };
+    // Without a number there is no limit.
+    let (before, after) = (limit.current.unwrap_or(u64::MAX), most.unwrap_or(u64::MAX));
+    if before >= after {
+        return;
+    }
+    let raised = Rlimit { current: most, ..limit };
+    match setrlimit(Resource::Nofile, raised) {
+        Ok(()) => tracing::info!(
+            name: "server.open_files.raised",
+            before,
+            after,
+            "raised the limit of open files from {{before}} to {{after}}",
+        ),
+        Err(error) => tracing::warn!(
+            name: "server.open_files.kept",
+            before,
+            error = %error,
+            "cannot raise the limit of open files; there can be fewer than {{before}} connections",
+        ),
+    }
+}
+
 /// Completes when the process is asked to stop.
 async fn stop_signal() {
     let interrupt = tokio::signal::ctrl_c();
@@ -573,8 +611,17 @@ fn development(file: Option<PathBuf>) -> Result<Config, Box<dyn Error>> {
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ended = runtime.block_on(run());
+    // Dropped, it would wait for every thread that is blocked, as looking up the name of the
+    // database blocks one for as long as the resolver takes.
+    runtime.shutdown_background();
+    ended
+}
+
+/// Runs what the command line asks for until it ends or is asked to stop.
+async fn run() -> Result<(), Box<dyn Error>> {
     lamport_server::security::tls::install_default_provider();
     let config = match mode(std::env::args().skip(1)).map_err(|error| format!("{error}\n{USAGE}"))? {
         Mode::Help => {
@@ -593,6 +640,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if telemetry.exporting() {
         tracing::info!(name: "server.telemetry.exporting", "exporting metrics, traces, and logs over OTLP");
     }
+    #[cfg(unix)]
+    raise_open_files();
 
     if let Database::Embedded { path } = &config.database {
         let kept = path.as_ref().map_or_else(
@@ -605,12 +654,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "development server: one process, its data {{kept}}; not for production, never part of a cluster",
         );
     }
-    let config = Config {
-        access: access().await?,
-        ..config
+    let starting = async {
+        let access = access().await?;
+        Ok::<_, Box<dyn Error>>(lamport_server::start(Config { access, ..config }).await?)
     };
-    let running = lamport_server::start(config).await?;
-    let stopped = running.run_until(stop_signal()).await;
+    let stop = stop_signal();
+    tokio::pin!(stop);
+    let running = tokio::select! {
+        // First, so that it listens for the signal from here on. As the first process of a
+        // container, the server gets none that it does not listen for, and the start waits for
+        // as long as the database or another node's migration takes.
+        biased;
+        () = &mut stop => {
+            tracing::info!(name: "server.stopping", "stop requested before the server had started");
+            telemetry.shutdown();
+            return Ok(());
+        }
+        running = starting => running?,
+    };
+    let stopped = running.run_until(stop).await;
     telemetry.shutdown();
     stopped?;
     Ok(())

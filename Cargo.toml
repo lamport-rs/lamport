@@ -25,6 +25,7 @@ repository = "https://github.com/lamport-rs/lamport"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false }
 base64 = "0.22"
+futures-util = { version = "0.3", default-features = false }
 h2 = "0.4"
 http-body = "1"
 hyper-util = { version = "0.1", default-features = false }
@@ -43,6 +44,7 @@ protoc-bin-vendored = "3"
 rcgen = "0.14"
 regex = "1"
 reqwest = { version = "0.13", default-features = false }
+rustix = "1"
 rustls = { version = "0.23", default-features = false }
 rustls-pki-types = "1"
 serde = "1"

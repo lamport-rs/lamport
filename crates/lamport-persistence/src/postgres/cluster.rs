@@ -240,7 +240,7 @@ impl Cluster for Postgres {
         .bind(host_name)
         .bind(grpc_port)
         .bind(http_port)
-        .execute(&self.pool)
+        .execute(&self.append_pool)
         .await?;
         Ok(())
     }
@@ -248,7 +248,7 @@ impl Cluster for Postgres {
     async fn remove_node(&self, name: &str) -> Result<()> {
         sqlx::query("DELETE FROM nodes WHERE name = $1")
             .bind(name)
-            .execute(&self.pool)
+            .execute(&self.append_pool)
             .await?;
         Ok(())
     }

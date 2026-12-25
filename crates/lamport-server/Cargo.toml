@@ -16,7 +16,8 @@ name = "lamport"
 path = "src/main.rs"
 
 [dependencies]
-axum = { workspace = true, features = ["http1", "http2", "json", "tokio"] }
+axum = { workspace = true, features = ["http1", "http2", "json", "tokio", "tracing"] }
+futures-util = { workspace = true }
 mimalloc = { workspace = true }
 rustls = { workspace = true }
 serde_json = { workspace = true }
@@ -35,6 +36,9 @@ lamport-frontend-native = { path = "../lamport-frontend-native" }
 lamport-persistence = { path = "../lamport-persistence" }
 lamport-security = { path = "../lamport-security" }
 lamport-telemetry = { path = "../lamport-telemetry" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
 
 [features]
 default = ["ui"]

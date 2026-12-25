@@ -195,5 +195,5 @@ servers in the test process; `Target` is what the connector scenarios run agains
 `subscribe` reads a server stream in the background, which a test needs because a stream of
 events sends nothing, not even response headers, before its first event.
 
-One integration test lives elsewhere: `crates/lamport-server/tests/telemetry.rs` runs the
-`lamport` binary, which Cargo only hands to the tests of the crate that builds it.
+The tests that run the `lamport` binary live elsewhere, in `crates/lamport-server/tests`
+(`process.rs`, `telemetry.rs`): Cargo only hands it to the tests of the crate that builds it.
