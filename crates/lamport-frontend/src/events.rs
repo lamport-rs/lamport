@@ -469,7 +469,8 @@ async fn run_query(
         return query_first(reads, &context, &mut rows, limit).await;
     }
 
-    let mut changes = store.watch_reads(&context, from_leader);
+    // Only a live query goes on to hear of changes, and it listens from before its first read.
+    let changes = first.live_events.then(|| store.watch_reads(&context, from_leader));
     let head = reads.next_position(&context).await.map_err(status)?;
     let mut before = head;
     loop {
@@ -488,11 +489,11 @@ async fn run_query(
     if !rows.send_count().await {
         return Ok(());
     }
-    if !first.live_events {
+    let Some(mut changes) = changes else {
         // Only a query that ends says that it has sent everything there is.
         let _client_gone = !rows.send(Data::FilesCompleted(Confirmation { success: true })).await;
         return Ok(());
-    }
+    };
 
     let mut position = head;
     loop {
