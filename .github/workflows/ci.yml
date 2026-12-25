@@ -3,8 +3,10 @@
 name: CI
 
 on:
+  # Every branch but the release branches, which the release workflow runs these checks for.
   push:
-    branches: [main]
+    branches-ignore: ["release/**"]
+  # Only for forks, by the condition of each job: a branch of this repository is checked when it is pushed.
   pull_request:
   schedule:
     - cron: "17 5 * * *"
@@ -17,7 +19,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A newer push replaces the run of an older one, except on main and in a release.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.workflow == 'CI' && github.event_name == 'push' && github.ref != 'refs/heads/main') }}
 
 env:
   CARGO_INCREMENTAL: 0
@@ -29,7 +32,7 @@ env:
 
 jobs:
   fmt:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -41,7 +44,7 @@ jobs:
       - run: cargo fmt --check
 
   clippy:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -55,6 +58,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   deny:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -80,7 +84,7 @@ jobs:
         run: cargo deny check bans licenses sources
 
   test:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

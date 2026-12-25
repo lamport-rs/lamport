@@ -43,7 +43,7 @@ cargo test --workspace
 cargo deny check      # advisories, licences, duplicate versions, sources: deny.toml
 ```
 
-CI (`.github/workflows/ci.yml`) runs all four on every push to `main` and every pull request, and the connector scenarios on Turso; it checks advisories again every day. Ignore an advisory in `deny.toml` only with a reason that says why Lamport is not affected.
+CI (`.github/workflows/ci.yml`) runs all four on every push to a branch and on pull requests from forks, and the connector scenarios on Turso; it checks advisories again every day. Ignore an advisory in `deny.toml` only with a reason that says why Lamport is not affected.
 
 Protos compile with a vendored `protoc`, so no system `protoc` is needed.
 
