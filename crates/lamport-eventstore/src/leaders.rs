@@ -80,12 +80,13 @@ impl LeaderSettings {
     /// vanished. Otherwise such a write is refused, and its client has to send it again.
     ///
     /// The database looks at a silent session every third of the timeout, in whole seconds,
-    /// and gives it up at the third look. The other nodes find the group free at their next
-    /// election.
+    /// and gives it up at the first look, but for the very first, at which the timeout is
+    /// over. The other nodes find the group free at their next election.
     #[must_use]
     pub fn waits_for_successor(&self) -> bool {
         let seconds = self.session_timeout.as_secs().max(1) + u64::from(self.session_timeout.subsec_nanos() > 0);
-        let given_up = Duration::from_secs(3 * seconds.div_ceil(3));
+        let third = seconds.div_ceil(3);
+        let given_up = Duration::from_secs(third * seconds.div_ceil(third).max(2));
         self.leader_wait > given_up + self.election_interval
     }
 }
@@ -978,5 +979,13 @@ mod tests {
         assert!(waits(10_001, 7000, 1000));
         assert!(!waits(10_000, 7000, 1000));
         assert!(!waits(8000, 5000, 2000));
+
+        // 4 seconds are looked at after 2 and 4, and 1 and 2 seconds after 1 and 2.
+        assert!(waits(5001, 4000, 1000));
+        assert!(!waits(5000, 4000, 1000));
+        assert!(waits(3001, 1000, 1000));
+        assert!(!waits(3000, 1000, 1000));
+        assert!(waits(3001, 2000, 1000));
+        assert!(!waits(3000, 2000, 1000));
     }
 }
