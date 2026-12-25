@@ -519,7 +519,6 @@ async fn what_makes_no_sense_and_what_is_not_built_is_refused() {
             },
             Code::Unimplemented,
         ),
-        (ReadRequest { follow: true, ..all() }, Code::Unimplemented),
         (
             ReadRequest {
                 snapshot: Some(b"o-1".to_vec()),

@@ -12,6 +12,7 @@
 //   PERMISSION_DENIED   the caller's roles do not allow the call in this context
 //   NOT_FOUND           no such context
 //   INVALID_ARGUMENT    a request that makes no sense, whatever is stored, or cannot be decoded
+//   OUT_OF_RANGE        a read that follows from beyond the head: the context was made again
 //   RESOURCE_EXHAUSTED  a request larger than the server's limits
 //   UNAVAILABLE         no node that leads the context answered in time
 //   INTERNAL            the server failed, or its database did
@@ -228,7 +229,8 @@ message ReadRequest {
   // Return the events with their tags.
   bool tags = 6;
 
-  // Do not end at the head: go on with events as they are stored.
+  // Do not end at the head: go on with events as they are stored. Such a read has no end, so
+  // neither `before` nor `limit`. It is answered at once, also without an event.
   bool follow = 7;
 
   // Begin with the newest snapshot under this key, and go on with the events after it.
@@ -247,6 +249,9 @@ message ReadReply {
   // It is the position after the last event if the limit ended the read, and otherwise the
   // head, or `before` if that is lower. So it is never beyond the head, and can be below
   // `from`. It comes with the last reply. A read that broke off has none.
+  //
+  // A read that follows says it with every reply, and has a reply whenever it grew. After a
+  // break, follow from the last one: no event is missed, and none comes twice.
   optional int64 next = 3;
 }
 

@@ -13,7 +13,8 @@ A client of this protocol sees the events that clients of Axon Server's protocol
 | `Events.Append` | With conditions that start at one position, and `write_id`, through any node |
 | `Events.Append` with `handled`, `messages`, or conditions with different `next` | Not yet: `UNIMPLEMENTED` |
 | `Events.Read` | Forward, by criteria, positions and limit, with or without tags |
-| `Events.Read` with `backward`, `follow` or `snapshot` | Not yet: `UNIMPLEMENTED` |
+| `Events.Read` with `follow` | Goes on past the head, with events as they are stored |
+| `Events.Read` with `backward` or `snapshot` | Not yet: `UNIMPLEMENTED` |
 | `Events.Find`, `Events.IsHandled` | Not yet: `UNIMPLEMENTED` |
 
 ## Calling it
@@ -51,6 +52,16 @@ A `Conflict` without an event, whose `head` is below the `next` of the condition
 An append that is answered `UNAVAILABLE` or `INTERNAL`, or not at all, may have been stored. Send it again under the same `write_id`, to any node, within 10 minutes: it is stored once, and answered as the first time. Give every append a `write_id` of its own. A different append under a used one is not stored, and gets the first one's answer.
 
 An event needs a name and a version, because Axon Framework cannot read one without. The server fills in neither, and no time.
+
+## Following
+
+A read with `follow` does not end at the head. It has no end, so `before` and `limit` are refused with it.
+
+- **First reply** at once, also without an event
+- **`next`** with every reply, and a reply whenever it grew, also when nothing that was stored matched. Keep it, and follow from there after a break: no event is missed, and none comes twice
+- **From beyond the head**: `OUT_OF_RANGE`. The context was deleted and made again under its name, so start over
+- **Context deleted**: ends with `NOT_FOUND`
+- **With a replica of the database** (`LAMPORT_REPLICA_DATABASE_URL`), events come once the replica shows them
 
 ## Limits
 

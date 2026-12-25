@@ -18,11 +18,12 @@ use tonic::Status;
 use tracing::Instrument as _;
 
 use crate::event::{check_names, criteria, shown_event};
+use crate::follow::follow;
 use crate::proto::{ReadReply, ReadRequest, StoredEvent};
 use crate::{status, unbuilt};
 
 /// Events read from the database at a time.
-const PAGE: i64 = 256;
+pub(crate) const PAGE: i64 = 256;
 
 /// The most bytes of events in one reply, unless a single event is larger. Well below the
 /// 4 MiB that clients of gRPC take in one message unless told otherwise.
@@ -33,7 +34,7 @@ const REPLY_BYTES: usize = 1024 * 1024;
 const FIELD_BYTES: usize = 6;
 
 /// Replies kept for a client that has not taken them.
-const REPLY_BUFFER: usize = 2;
+pub(crate) const REPLY_BUFFER: usize = 2;
 
 /// The replies to one read.
 pub(crate) type Replies = Pin<Box<dyn Stream<Item = Result<ReadReply, Status>> + Send>>;
@@ -54,6 +55,9 @@ pub(crate) async fn read(store: &Arc<EventStore>, context: String, request: Read
         criteria: criteria(request.criteria),
         tags: request.tags,
     };
+    if request.follow {
+        return follow(store, selection, request.from).await;
+    }
     let bound = request.before.unwrap_or(i64::MAX);
     let mut progress = Progress::new(request.from, bound, request.limit);
     let page = progress.page();
@@ -97,9 +101,13 @@ fn check(request: &ReadRequest) -> Result<(), Status> {
         return Err(Status::invalid_argument(format!("`{field}` is below 0")));
     }
     check_names(&request.criteria)?;
+    if request.follow && (request.before.is_some() || request.limit != 0) {
+        return Err(Status::invalid_argument(
+            "a read that follows has no end, so neither `before` nor `limit`",
+        ));
+    }
     let unserved = [
         ("`backward`", request.backward),
-        ("`follow`", request.follow),
         ("`snapshot`", request.snapshot.is_some()),
     ];
     match unserved.iter().find(|(_, asked)| *asked) {
@@ -109,10 +117,10 @@ fn check(request: &ReadRequest) -> Result<(), Status> {
 }
 
 /// What a read returns, and from where.
-struct Selection {
-    context: String,
-    criteria: Vec<Criterion>,
-    tags: bool,
+pub(crate) struct Selection {
+    pub(crate) context: String,
+    pub(crate) criteria: Vec<Criterion>,
+    pub(crate) tags: bool,
 }
 
 impl Selection {
@@ -173,7 +181,7 @@ impl Selection {
     }
 
     /// Returns `events` as they are replied, with their tags if the client asked for them.
-    async fn shown(&self, store: &Store, mut events: Vec<Stored>) -> Result<Vec<StoredEvent>, Status> {
+    pub(crate) async fn shown(&self, store: &Store, mut events: Vec<Stored>) -> Result<Vec<StoredEvent>, Status> {
         if self.tags {
             let without: Vec<i64> = events
                 .iter()
@@ -243,14 +251,14 @@ impl Progress {
     }
 }
 
-fn count(events: &[Stored]) -> i64 {
+pub(crate) fn count(events: &[Stored]) -> i64 {
     i64::try_from(events.len()).unwrap_or(i64::MAX)
 }
 
 /// Divides `events` into replies a client takes, the last of them with `next`.
 ///
 /// There is always one if the read ended.
-fn replies(events: Vec<StoredEvent>, next: Option<i64>) -> Vec<ReadReply> {
+pub(crate) fn replies(events: Vec<StoredEvent>, next: Option<i64>) -> Vec<ReadReply> {
     let mut replies = Vec::new();
     let mut reply = ReadReply::default();
     // What `next` takes.

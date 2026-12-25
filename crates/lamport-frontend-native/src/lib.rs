@@ -12,6 +12,7 @@ pub mod proto;
 mod access;
 mod append;
 mod event;
+mod follow;
 mod read;
 mod request;
 
