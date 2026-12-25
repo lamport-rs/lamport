@@ -17,7 +17,7 @@ use tonic::{Code, Status};
 use crate::metrics::{APPEND, Operation};
 use crate::proto::WRITE_ID_METADATA_KEY;
 use crate::proto::compat::{ERROR_CODE_METADATA_KEY, NO_LEADER_CODE};
-use crate::route::{FORWARDED_BY_KEY, Routing, in_transit};
+use crate::route::{FORWARDED_BY_KEY, Routing};
 
 /// The call of a client that appends.
 #[derive(Debug, Clone, Copy)]
@@ -104,8 +104,6 @@ fn plain(failure: &Status) -> Status {
     let coded = failure.metadata().get(ERROR_CODE_METADATA_KEY);
     let code = match coded {
         Some(code) if code == NO_LEADER_CODE => Code::Unavailable,
-        // A call that broke on its way to the leader or back, whose code says how it broke.
-        None if in_transit(failure) => Code::Unavailable,
         // Too many appends wait. A condition that does not hold is no failure here.
         Some(_) if failure.code() == Code::Cancelled => Code::ResourceExhausted,
         // An answer.
@@ -127,9 +125,10 @@ mod tests {
     fn a_failure_is_unavailable_if_no_leader_answered_and_what_the_leader_said_otherwise() {
         for (failure, expected) in [
             (no_leader("orders"), Code::Unavailable),
-            (Status::cancelled("the connection ended"), Code::Unavailable),
-            (Status::unknown("the connection ended"), Code::Unavailable),
-            (Status::deadline_exceeded("no answer"), Code::Unavailable),
+            (
+                coded(Status::unavailable("the write may be stored"), OTHER_ERROR_CODE),
+                Code::Unavailable,
+            ),
             (
                 coded(Status::internal("the database failed"), OTHER_ERROR_CODE),
                 Code::Internal,

@@ -10,7 +10,7 @@ use lamport_tests as common;
 use common::log::{Line, Log};
 use common::pki::Pki;
 use common::{EVENTUALLY, Fixture, Proxy, event};
-use lamport_frontend::proto::compat::{ERROR_CODE_METADATA_KEY, NO_LEADER_CODE};
+use lamport_frontend::proto::compat::{ERROR_CODE_METADATA_KEY, NO_LEADER_CODE, OTHER_ERROR_CODE};
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_persistence::{LeaderSession, Store};
 use lamport_server::{Access, LeaderSettings, Tls};
@@ -233,4 +233,42 @@ async fn a_leader_whose_certificate_is_not_trusted_is_logged_with_that() {
 
     let line = only(&log, SILENT);
     assert!(line.field("cause").contains("certificate"), "{line:?}");
+}
+
+/// The leader may have made the append, so its client must not take the answer for a refusal:
+/// those are `CANCELLED`, or carry the code for a context without a leader.
+#[tokio::test]
+async fn an_append_whose_call_broke_is_answered_as_one_that_may_be_stored() {
+    let relay = Proxy::unbound().await;
+    let mut fixture = Fixture::without_servers("broke", Access::open()).await;
+    let first = fixture.add_server_with(settings(), Some(relay.port())).await;
+    relay.forward_to(&fixture.grpc(first));
+    fixture.context("orders").await;
+    until_led_by(&fixture, first).await;
+    let second = fixture.add_server_with(settings(), None).await;
+    append(&fixture, second).await.unwrap();
+
+    // The leader gets the append and makes it, and its answer is lost.
+    relay.mute();
+    let (answer, ()) = tokio::join!(append(&fixture, second), async {
+        let store = store(&fixture).await;
+        let asked = tokio::time::Instant::now();
+        while store.next_position("orders").await.unwrap() < 2 {
+            assert!(asked.elapsed() < EVENTUALLY, "the leader makes the append");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        relay.refuse();
+        relay.disable();
+    });
+
+    let broken = answer.unwrap_err();
+    assert_eq!(broken.code(), Code::Unavailable, "{broken:?}");
+    assert_eq!(
+        broken.metadata().get(ERROR_CODE_METADATA_KEY).unwrap(),
+        OTHER_ERROR_CODE
+    );
+    assert_eq!(
+        broken.message(),
+        "the leader of the context orders did not answer: the write may be stored"
+    );
 }

@@ -38,6 +38,7 @@ use std::time::Duration;
 
 use crate::proto::compat::{
     ACCESS_TOKEN_METADATA_KEY, CLIENT_ID_METADATA_KEY, CONTEXT_METADATA_KEY, ERROR_CODE_METADATA_KEY, NO_LEADER_CODE,
+    OTHER_ERROR_CODE,
 };
 use crate::proto::{COMMAND_ID_METADATA_KEY, WRITE_ID_MAX_LENGTH, WRITE_ID_METADATA_KEY};
 use hyper_util::rt::TokioIo;
@@ -251,7 +252,7 @@ pub(crate) enum Written {
 
 /// Whether `failure`, which carries no error code and so is not an answer of the leader,
 /// is that of a call that failed on its way there or back.
-pub(crate) fn in_transit(failure: &Status) -> bool {
+fn in_transit(failure: &Status) -> bool {
     matches!(
         failure.code(),
         Code::Unavailable | Code::Unknown | Code::Internal | Code::Cancelled | Code::DeadlineExceeded | Code::Aborted
@@ -603,7 +604,7 @@ impl Routing {
                             // The time a write waits is for a leader, not for an answer. A
                             // leader that had its time to answer does not get it again.
                             once_more = began < deadline && !caused_by::<tonic::TimeoutExpired>(&failure);
-                            unanswered = Some(relayed(&failure));
+                            unanswered = Some(may_be_stored(context));
                         }
                     }
                 }
@@ -632,6 +633,18 @@ impl Routing {
             };
         }
     }
+}
+
+/// The status of a write to `context` whose call to the leader broke, so that nobody knows
+/// here whether it was made. However it broke, the client hears the same: what the transport
+/// says could be taken for a refusal, which stores nothing.
+fn may_be_stored(context: &str) -> Status {
+    coded(
+        Status::unavailable(format!(
+            "the leader of the context {context} did not answer: the write may be stored"
+        )),
+        OTHER_ERROR_CODE,
+    )
 }
 
 /// The status of a write to `context` that no leader answered in time.
