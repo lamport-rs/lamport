@@ -24,7 +24,7 @@ use lamport_gateway::proto::{
     self as between, QueryCall, QueryReply, SubscriptionCall, SubscriptionReply, query_call, query_reply,
     subscription_call,
 };
-use lamport_gateway::{Deliveries, Delivery, Elsewhere, Query, Reply, Told};
+use lamport_gateway::{Deliveries, Delivery, Elsewhere, Query, Reply, Told, Unread};
 use prost::Message as _;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -91,7 +91,11 @@ impl Queries {
     /// TLS to the other nodes with `internode`, if given.
     pub(crate) fn new(leaders: Arc<Leaders>, internode: Option<ClientTlsConfig>, limits: Limits) -> Self {
         Self {
-            bus: Arc::new(Bus::new()),
+            bus: Arc::new(Bus::bounded(Unread {
+                bytes: limits.unread_bytes,
+                response: QueryResponse::encoded_len,
+                update: SubscriptionQueryResponse::encoded_len,
+            })),
             node: Arc::from(leaders.node()),
             leaders,
             nodes: Arc::new(Nodes::new(internode, None)),
@@ -204,6 +208,15 @@ fn response(reply: Reply<QueryResponse>, id: &str, name: &str, node: &str) -> Qu
             id,
             QUERY_DISPATCH_ERROR_CODE,
             format!("too many queries wait for {}", named(&client)),
+            node,
+        ),
+        Reply::Unread { client } => failed(
+            id,
+            QUERY_DISPATCH_ERROR_CODE,
+            format!(
+                "too much of what {} sent for the query {name} was not read",
+                named(&client)
+            ),
             node,
         ),
     }
@@ -472,6 +485,10 @@ impl Line {
                         let refused = response(Reply::Overloaded { client }, &id, &name, &self.node);
                         handler.respond(&id, refused, true);
                     }
+                    query_reply::Reply::Unread(between::Handler { client }) => {
+                        let refused = response(Reply::Unread { client }, &id, &name, &self.node);
+                        handler.respond(&id, refused, true);
+                    }
                     query_reply::Reply::Lost(_) => return None,
                 }
             }
@@ -528,7 +545,10 @@ impl Line {
                 .into_inner();
             loop {
                 match replies.message().await {
-                    Ok(Some(SubscriptionReply { update })) => {
+                    Ok(Some(SubscriptionReply { unread: true, .. })) => {
+                        handler.overrun(&subscribed.subscription_identifier);
+                    }
+                    Ok(Some(SubscriptionReply { update, .. })) => {
                         let update = SubscriptionQueryResponse::decode(update.as_slice()).ok()?;
                         handler.update(&subscribed.subscription_identifier, update);
                     }
@@ -609,6 +629,7 @@ fn replied(reply: Reply<QueryResponse>) -> QueryReply {
             Reply::Response(response) => query_reply::Reply::Response(response.encode_to_vec()),
             Reply::HandlerLost { client } => query_reply::Reply::Lost(handler(client)),
             Reply::Overloaded { client } => query_reply::Reply::Overloaded(handler(client)),
+            Reply::Unread { client } => query_reply::Reply::Unread(handler(client)),
         }),
     }
 }
@@ -637,6 +658,11 @@ impl Stream for Watched {
         watch.poll_next(cx).map(|told| match told {
             Some(Told::Update(update)) => Some(Ok(SubscriptionReply {
                 update: update.encode_to_vec(),
+                unread: false,
+            })),
+            Some(Told::Unread) => Some(Ok(SubscriptionReply {
+                update: Vec::new(),
+                unread: true,
             })),
             Some(Told::OutOfPermits) | None => None,
         })
@@ -857,6 +883,10 @@ impl Subscriber {
                 },
                 Some(told) = next(&mut self.watch) => match told {
                     Told::Update(update) => Ok(update),
+                    Told::Unread => Err(coded(
+                        Status::cancelled("the subscriber left too much of what its handlers send unread"),
+                        OTHER_ERROR_CODE,
+                    )),
                     Told::OutOfPermits => Err(coded(
                         Status::cancelled("the subscriber has no permit left for what its handlers send"),
                         OTHER_ERROR_CODE,

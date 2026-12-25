@@ -29,6 +29,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
+use std::sync::atomic::{AtomicUsize, Ordering as Memory};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -113,6 +114,42 @@ pub enum Reply<R> {
         /// The handler, as it named itself.
         client: String,
     },
+    /// A handler sent more than the bus holds for a sender that does not read it, and no
+    /// handler answered after that. That handler was told that the query is over.
+    Unread {
+        /// The handler, as it named itself.
+        client: String,
+    },
+}
+
+/// How much of what handlers send for one query, or one subscription query, a bus holds until
+/// it is read.
+///
+/// The allowance of responses does not bound that: a handler may not keep to it, and says
+/// nothing of how large each is. What comes when nothing is held is taken whatever its size.
+pub struct Unread<R, U> {
+    /// The most bytes held.
+    pub bytes: usize,
+    /// Returns the size of a response.
+    pub response: fn(&R) -> usize,
+    /// Returns the size of what is sent for a subscription query.
+    pub update: fn(&U) -> usize,
+}
+
+impl<R, U> Clone for Unread<R, U> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R, U> Copy for Unread<R, U> {}
+
+impl<R, U> fmt::Debug for Unread<R, U> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unread")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What the subscriber of a subscription query is told.
@@ -123,6 +160,9 @@ pub enum Told<U> {
     /// A handler sent something the subscriber had no permit for. The subscription has
     /// ended, and its handlers are told.
     OutOfPermits,
+    /// Handlers sent more than the bus holds for a subscriber that does not read it. The
+    /// subscription has ended, and its handlers are told.
+    Unread,
 }
 
 /// The subscription of a query handler connected to a node, as other nodes are told of it.
@@ -175,6 +215,7 @@ pub struct Queries<Q, R, S, U> {
     instance: String,
     /// Changes with every subscription that begins, ends, or changes.
     subscriptions: watch::Sender<()>,
+    unread: Unread<R, U>,
 }
 
 impl<Q, R, S, U> fmt::Debug for Queries<Q, R, S, U> {
@@ -264,9 +305,32 @@ impl<Q> Ord for Waiting<Q> {
     }
 }
 
+/// How many bytes wait to be read by one sender or subscriber. What adds to it does so under
+/// the lock of the bus; reading takes from it without.
+#[derive(Clone, Default)]
+struct Held(Arc<AtomicUsize>);
+
+impl Held {
+    /// Adds `size` bytes if no more than `most` are held then, or if none are now, and
+    /// returns whether it did.
+    fn add(&self, size: usize, most: usize) -> bool {
+        let held = self.0.load(Memory::Relaxed);
+        if held > 0 && held.saturating_add(size) > most {
+            return false;
+        }
+        self.0.fetch_add(size, Memory::Relaxed);
+        true
+    }
+
+    fn read(&self, size: usize) {
+        self.0.fetch_sub(size, Memory::Relaxed);
+    }
+}
+
 /// A query whose sender still waits.
 struct Open<R> {
     id: String,
+    held: Held,
     /// Where the sender reads, with the connection each reply came from. `None` once every
     /// handler the query was given to is done with it.
     replies: Option<mpsc::UnboundedSender<(u64, Reply<R>)>>,
@@ -301,10 +365,11 @@ impl<R> Open<R> {
 /// A subscription query whose subscriber is still there.
 struct Watching<S, U> {
     id: String,
+    held: Held,
     /// The handlers that were told of the subscription.
     handlers: Vec<u64>,
     permits: u64,
-    /// Where the subscriber reads. `None` once it was told that it is out of permits.
+    /// Where the subscriber reads. `None` once it was told why the subscription ended.
     updates: Option<mpsc::UnboundedSender<Told<U>>>,
     /// What tells a handler that the subscription has ended. `None` once they were told,
     /// after which nothing is passed on.
@@ -424,18 +489,15 @@ impl<Q, R, S, U> State<Q, R, S, U> {
 
     /// Opens a query for the handlers `connections`, and returns its number and where its
     /// replies are read.
-    fn open(
-        &mut self,
-        id: &str,
-        connections: &[u64],
-        relayed: bool,
-    ) -> (u64, mpsc::UnboundedReceiver<(u64, Reply<R>)>) {
+    fn open(&mut self, id: &str, connections: &[u64], relayed: bool) -> (u64, Replies<R>) {
         let number = self.number();
         let (replies, read) = mpsc::unbounded_channel();
+        let held = Held::default();
         self.queries.insert(
             number,
             Open {
                 id: id.to_owned(),
+                held: held.clone(),
                 replies: Some(replies),
                 pending: connections.iter().map(|connection| (*connection, 0)).collect(),
                 sent: Vec::new(),
@@ -443,7 +505,7 @@ impl<Q, R, S, U> State<Q, R, S, U> {
                 relayed,
             },
         );
-        (number, read)
+        (number, Replies { read, held })
     }
 
     /// Begins a subscription query of the handlers `connections`, and returns its number
@@ -455,7 +517,7 @@ impl<Q, R, S, U> State<Q, R, S, U> {
         subscribe: &S,
         unsubscribe: S,
         relayed: bool,
-    ) -> (u64, mpsc::UnboundedReceiver<Told<U>>)
+    ) -> (u64, Updates<U>)
     where
         S: Clone,
     {
@@ -468,10 +530,12 @@ impl<Q, R, S, U> State<Q, R, S, U> {
             }
         }
         let (updates, read) = mpsc::unbounded_channel();
+        let held = Held::default();
         self.watches.insert(
             number,
             Watching {
                 id: id.to_owned(),
+                held: held.clone(),
                 handlers: connections,
                 permits: if relayed { u64::MAX } else { 0 },
                 updates: Some(updates),
@@ -479,7 +543,15 @@ impl<Q, R, S, U> State<Q, R, S, U> {
                 relayed,
             },
         );
-        (number, read)
+        (number, Updates { read, held })
+    }
+
+    /// Returns the subscription query that the handler `connection` holds and means by `id`.
+    fn watched(&self, connection: u64, id: &str) -> Option<u64> {
+        let watch = *self.handlers.get(&connection)?.watched.get(id)?;
+        let watching = self.watches.get(&watch)?;
+        let holds = watching.unsubscribe.is_some() && watching.handlers.contains(&connection);
+        holds.then_some(watch)
     }
 
     /// Sends the handler `connection` the queries it has permits for.
@@ -538,6 +610,42 @@ impl<Q, R, S, U> State<Q, R, S, U> {
         }
     }
 
+    /// Ends the query `query`, named `id`, at the handler `connection`: it has more unread than
+    /// the bus holds. The handler is told as if the sender were gone, and has failed it.
+    fn overrun(&mut self, query: u64, id: &str, connection: u64) {
+        let Some(handler) = self.handlers.get_mut(&connection) else {
+            return;
+        };
+        if let Some(open) = handler.open.get_mut(id) {
+            open.retain(|held| *held != query);
+            if open.is_empty() {
+                handler.open.remove(id);
+            }
+        }
+        let _gone = handler.deliveries.send(Delivery::Cancel { query: id.to_owned() });
+        let client = handler.client.clone();
+        if let Some(open) = self.queries.get_mut(&query) {
+            // It has been told, and is not told again when the sender leaves.
+            open.sent.retain(|sent| *sent != connection);
+        }
+        self.done(query, connection, Some(Reply::Unread { client }));
+    }
+
+    /// Ends the subscription query `watch` for the reason its subscriber is told.
+    fn end(&mut self, watch: u64, why: Told<U>)
+    where
+        S: Clone,
+    {
+        if let Some(updates) = self
+            .watches
+            .get_mut(&watch)
+            .and_then(|watching| watching.updates.take())
+        {
+            let _gone = updates.send(why);
+        }
+        self.unwatch(watch);
+    }
+
     /// Tells its handlers that the subscription query `watch` has ended, once.
     fn unwatch(&mut self, watch: u64)
     where
@@ -558,10 +666,22 @@ impl<Q, R, S, U> State<Q, R, S, U> {
 }
 
 impl<Q, R, S, U> Queries<Q, R, S, U> {
-    /// Creates a bus nobody is connected to.
+    /// Creates a bus nobody is connected to, which holds whatever is not read.
     #[must_use]
     pub fn new() -> Self {
+        Self::bounded(Unread {
+            bytes: usize::MAX,
+            response: |_| 0,
+            update: |_| 0,
+        })
+    }
+
+    /// Creates a bus nobody is connected to, which holds no more than `unread` for a sender or
+    /// a subscriber.
+    #[must_use]
+    pub fn bounded(unread: Unread<R, U>) -> Self {
         Self {
+            unread,
             state: Mutex::new(State {
                 handlers: HashMap::new(),
                 subscribers: HashMap::new(),
@@ -948,7 +1068,12 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
     /// handler of the query is done with it, and passed on then unless a handler answered
     /// after it; of several errors the latest is kept. A response to a query the handler
     /// does not hold is dropped.
+    ///
+    /// If the sender left so much unread that the bus does not hold the response too, the
+    /// handler is done with the query: it is told that the query is over, and the sender that
+    /// it failed.
     pub fn respond(&self, id: &str, response: R, failed: bool) {
+        let size = (self.bus.unread.response)(&response);
         let mut state = self.bus.state();
         let Some(query) = state
             .handlers
@@ -966,6 +1091,8 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
         }
         if failed && !open.relayed {
             open.failure = Some((self.connection, Reply::Response(response)));
+        } else if !open.held.add(size, self.bus.unread.bytes) {
+            state.overrun(query, id, self.connection);
         } else {
             open.pass(self.connection, Reply::Response(response));
         }
@@ -991,8 +1118,9 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
 
     /// Passes what the handler sends for the subscription query `id` on to its subscriber.
     ///
-    /// It costs the subscriber a permit. With none left, the subscription ends: the
-    /// subscriber is told why, and the handlers that it has ended.
+    /// It costs the subscriber a permit. With none left, or with more unread than the bus
+    /// holds, the subscription ends: the subscriber is told why, and the handlers that it has
+    /// ended.
     ///
     /// Returns whether the handler holds that subscription. What it sends for one that has
     /// ended, or that it was not told of, is dropped, and `false` says that the handler is
@@ -1001,25 +1129,20 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
     where
         S: Clone,
     {
+        let size = (self.bus.unread.update)(&update);
         let mut state = self.bus.state();
-        let Some(watch) = state
-            .handlers
-            .get(&self.connection)
-            .and_then(|handler| handler.watched.get(id).copied())
-        else {
+        let Some(watch) = state.watched(self.connection, id) else {
             return false;
         };
         let Some(watching) = state.watches.get_mut(&watch) else {
             return false;
         };
-        if watching.unsubscribe.is_none() || !watching.handlers.contains(&self.connection) {
-            return false;
-        }
         if watching.permits == 0 {
-            if let Some(updates) = watching.updates.take() {
-                let _gone = updates.send(Told::OutOfPermits);
-            }
-            state.unwatch(watch);
+            state.end(watch, Told::OutOfPermits);
+            return true;
+        }
+        if !watching.held.add(size, self.bus.unread.bytes) {
+            state.end(watch, Told::Unread);
             return true;
         }
         watching.permits -= 1;
@@ -1027,6 +1150,20 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
             let _gone = updates.send(Told::Update(update));
         }
         true
+    }
+}
+
+impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
+    /// Ends the subscription query `id`, as the handler's own node holds more of what the
+    /// handler sent for it than it may.
+    pub fn overrun(&self, id: &str)
+    where
+        S: Clone,
+    {
+        let mut state = self.bus.state();
+        if let Some(watch) = state.watched(self.connection, id) {
+            state.end(watch, Told::Unread);
+        }
     }
 }
 
@@ -1072,11 +1209,23 @@ impl<Q, R, S, U> Drop for QueryHandler<Q, R, S, U> {
     }
 }
 
+/// Where the sender of a query reads the replies, each with the connection it came from.
+struct Replies<R> {
+    read: mpsc::UnboundedReceiver<(u64, Reply<R>)>,
+    held: Held,
+}
+
+/// Where a subscriber reads what it is told.
+struct Updates<U> {
+    read: mpsc::UnboundedReceiver<Told<U>>,
+    held: Held,
+}
+
 /// The sender's side of a query. Dropping it ends the query.
 pub struct Asked<Q, R, S, U> {
     bus: Arc<Queries<Q, R, S, U>>,
     query: u64,
-    replies: mpsc::UnboundedReceiver<(u64, Reply<R>)>,
+    replies: Replies<R>,
     /// The handler whose response was returned last and has not counted as taken yet.
     taken: Option<u64>,
 }
@@ -1102,10 +1251,11 @@ impl<Q, R, S, U> Asked<Q, R, S, U> {
     /// Polls for the next reply to the query, as [`next`](Self::next) waits for it.
     pub fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<Reply<R>>> {
         self.took();
-        let received = ready!(self.replies.poll_recv(context));
+        let received = ready!(self.replies.read.poll_recv(context));
         Poll::Ready(received.map(|(from, reply)| {
-            if matches!(reply, Reply::Response(_)) {
+            if let Reply::Response(response) = &reply {
                 self.taken = Some(from);
+                self.replies.held.read((self.bus.unread.response)(response));
             }
             reply
         }))
@@ -1187,7 +1337,7 @@ impl<Q, R, S, U> Drop for Asked<Q, R, S, U> {
 pub struct Watch<Q, R, S: Clone, U> {
     bus: Arc<Queries<Q, R, S, U>>,
     subscription: u64,
-    updates: mpsc::UnboundedReceiver<Told<U>>,
+    updates: Updates<U>,
 }
 
 impl<Q, R, S: Clone, U> fmt::Debug for Watch<Q, R, S, U> {
@@ -1200,14 +1350,18 @@ impl<Q, R, S: Clone, U> fmt::Debug for Watch<Q, R, S, U> {
 
 impl<Q, R, S: Clone, U> Watch<Q, R, S, U> {
     /// Waits for what a handler sends next. Returns `None` when nothing more will come:
-    /// after [`Told::OutOfPermits`], or once the handler of another node's subscription left.
+    /// after the reason the subscription ended, or once the handler of another node's subscription left.
     pub async fn next(&mut self) -> Option<Told<U>> {
-        self.updates.recv().await
+        poll_fn(|context| self.poll_next(context)).await
     }
 
     /// Polls for what a handler sends next, as [`next`](Self::next) waits for it.
     pub fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<Option<Told<U>>> {
-        self.updates.poll_recv(context)
+        let received = ready!(self.updates.read.poll_recv(context));
+        if let Some(Told::Update(update)) = &received {
+            self.updates.held.read((self.bus.unread.update)(update));
+        }
+        Poll::Ready(received)
     }
 
     /// Lets the bus pass the subscriber `permits` more of what handlers send.
@@ -1267,12 +1421,13 @@ impl<Q, R, S: Clone, U> Drop for Watch<Q, R, S, U> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
 
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::{
         Asked, Delivery, Elsewhere, FIRST_RESPONSES, MAX_WAITING, MORE_RESPONSES, Queries, Query, QueryHandler,
-        QuerySubscription, Queue, Relay, Reply, Told, Watch,
+        QuerySubscription, Queue, Relay, Reply, Told, Unread, Watch,
     };
 
     type Bus = Queries<&'static str, &'static str, &'static str, &'static str>;
@@ -1337,11 +1492,27 @@ mod tests {
     fn replies(asked: &mut Sender) -> (Vec<Reply<&'static str>>, bool) {
         let mut seen = Vec::new();
         loop {
-            match asked.replies.try_recv() {
+            match asked.replies.read.try_recv() {
                 Ok((_, reply)) => seen.push(reply),
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return (seen, false),
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return (seen, true),
             }
+        }
+    }
+
+    /// Returns what reads the next reply of `asked` as its sender does, if there is one now.
+    fn reader(asked: &mut Sender) -> impl FnMut() -> Option<Reply<&'static str>> {
+        || match asked.poll_next(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(reply) => reply,
+            Poll::Pending => None,
+        }
+    }
+
+    /// Reads what the subscriber is told next, if there is anything now.
+    fn updated(subscriber: &mut Subscriber) -> Option<Told<&'static str>> {
+        match subscriber.poll_next(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(told) => told,
+            Poll::Pending => None,
         }
     }
 
@@ -1350,6 +1521,111 @@ mod tests {
             "query body".to_owned(),
             format!("{FIRST_RESPONSES} responses to {connection}"),
         ]
+    }
+
+    /// Creates a bus that holds 10 bytes for a sender or a subscriber.
+    fn holding_ten() -> Arc<Bus> {
+        Arc::new(Bus::bounded(Unread {
+            bytes: 10,
+            response: |response| response.len(),
+            update: |update| update.len(),
+        }))
+    }
+
+    #[test]
+    fn a_handler_is_done_with_a_query_once_its_sender_left_too_much_unread() {
+        let bus = holding_ten();
+        let (greedy, mut deliveries) = handler(&bus, "greedy", "a", "name", 5);
+        let mut sender = ask(&bus, "context", &query("q-1", "name")).expect("handlers");
+        assert_eq!(sent(&mut deliveries), asked("q-1"));
+
+        greedy.respond("q-1", "12345", false);
+        greedy.respond("q-1", "67890", false);
+        assert_eq!(sent(&mut deliveries), Vec::<String>::new());
+        greedy.respond("q-1", "1", false);
+        assert_eq!(sent(&mut deliveries), ["cancel q-1"]);
+        greedy.respond("q-1", "after", false);
+        greedy.complete("q-1");
+
+        let client = "greedy".to_owned();
+        let read = [
+            Reply::Response("12345"),
+            Reply::Response("67890"),
+            Reply::Unread { client },
+        ];
+        assert_eq!(replies(&mut sender), (read.to_vec(), true));
+        drop(sender);
+        assert_eq!(sent(&mut deliveries), Vec::<String>::new(), "it was told already");
+        // The handler goes on with other queries.
+        let _next = ask(&bus, "context", &query("q-2", "name")).expect("handlers");
+        assert_eq!(sent(&mut deliveries), asked("q-2"));
+    }
+
+    #[test]
+    fn what_a_sender_read_is_held_no_more_and_one_response_may_be_of_any_size() {
+        let bus = holding_ten();
+        let (large, mut deliveries) = handler(&bus, "large", "a", "name", 5);
+        let mut sender = ask(&bus, "context", &query("q-1", "name")).expect("handlers");
+        let mut next = reader(&mut sender);
+        assert_eq!(next(), None);
+        for _ in 0..5 {
+            large.respond("q-1", "more than ten bytes", false);
+            assert_eq!(next(), Some(Reply::Response("more than ten bytes")));
+        }
+        drop(next);
+        assert_eq!(sent(&mut deliveries), asked("q-1"));
+    }
+
+    #[test]
+    fn what_a_sender_leaves_unread_counts_for_all_its_handlers_and_ends_one() {
+        let bus = holding_ten();
+        let (first, mut first_sent) = handler(&bus, "a-1", "a", "name", 5);
+        let (second, mut second_sent) = handler(&bus, "b-1", "b", "name", 5);
+        let mut sender = ask(&bus, "context", &query("q-1", "name")).expect("handlers");
+        assert_eq!(
+            (sent(&mut first_sent), sent(&mut second_sent)),
+            (asked("q-1"), asked("q-1"))
+        );
+
+        first.respond("q-1", "12345678", false);
+        second.respond("q-1", "123", false);
+        assert_eq!(sent(&mut second_sent), ["cancel q-1"]);
+        assert_eq!(sent(&mut first_sent), Vec::<String>::new());
+        // The other handler goes on; its answer drops the failure, as any answer does.
+        first.respond("q-1", "90", false);
+        first.complete("q-1");
+        let read = vec![Reply::Response("12345678"), Reply::Response("90")];
+        assert_eq!(replies(&mut sender), (read, true));
+    }
+
+    #[test]
+    fn a_subscription_ends_once_its_subscriber_left_too_much_unread() {
+        let bus = holding_ten();
+        let (greedy, mut deliveries) = handler(&bus, "greedy", "a", "name", 5);
+        let mut subscriber = watch(&bus, "name", "s-1").expect("handlers");
+        subscriber.permit(100);
+        assert!(greedy.update("s-1", "12345"));
+        assert!(greedy.update("s-1", "67890"));
+        assert_eq!(sent(&mut deliveries), ["subscription subscribe"]);
+        assert!(greedy.update("s-1", "1"));
+        assert_eq!(sent(&mut deliveries), ["subscription unsubscribe"]);
+        assert!(!greedy.update("s-1", "after"));
+        let mut told = Vec::new();
+        while let Ok(update) = subscriber.updates.read.try_recv() {
+            told.push(update);
+        }
+        assert_eq!(told, [Told::Update("12345"), Told::Update("67890"), Told::Unread]);
+
+        // One that is read goes on, and one whose handler's node says so ends.
+        let mut subscriber = watch(&bus, "name", "s-2").expect("handlers");
+        subscriber.permit(100);
+        for _ in 0..5 {
+            assert!(greedy.update("s-2", "more than ten bytes"));
+            assert_eq!(updated(&mut subscriber), Some(Told::Update("more than ten bytes")));
+        }
+        greedy.overrun("s-2");
+        assert_eq!(updated(&mut subscriber), Some(Told::Unread));
+        assert!(!greedy.update("s-2", "after"));
     }
 
     #[test]
@@ -1660,8 +1936,8 @@ mod tests {
         // A handler that leaves is not the subscriber's concern.
         let mut left_alone = watch(&bus, "name", "s-3").expect("handlers");
         drop(updating);
-        left_alone.updates.try_recv().unwrap_err();
-        assert!(!left_alone.updates.is_closed());
+        left_alone.updates.read.try_recv().unwrap_err();
+        assert!(!left_alone.updates.read.is_closed());
     }
 
     /// The subscriptions of `bus` as a node reached at `endpoint` is known for them.

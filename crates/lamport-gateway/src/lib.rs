@@ -26,5 +26,5 @@ pub mod proto {
 
 pub use crate::commands::{Command, Commands, Elsewhere, Handler, Outcome, Queue, Subscription};
 pub use crate::queries::{
-    Asked, Deliveries, Delivery, Queries, Query, QueryHandler, QuerySubscription, Relay, Reply, Told, Watch,
+    Asked, Deliveries, Delivery, Queries, Query, QueryHandler, QuerySubscription, Relay, Reply, Told, Unread, Watch,
 };

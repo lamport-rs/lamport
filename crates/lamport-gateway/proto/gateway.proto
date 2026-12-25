@@ -89,6 +89,9 @@ message QueryReply {
     Handler lost = 2;
     // Too many queries wait for the handler. The query was not given to it.
     Handler overloaded = 3;
+    // The handler sent more than its node holds for a caller that does not read it. The
+    // handler was told that the query is over.
+    Handler unread = 4;
   }
 }
 
@@ -111,4 +114,7 @@ message Subscription {
 message SubscriptionReply {
   // What the handler sent for the subscription, in the form of its protocol.
   bytes update = 1;
+  // The handler sent more than its node holds for a caller that does not read it. This is the
+  // last message, without an update.
+  bool unread = 2;
 }

@@ -33,6 +33,9 @@ pub struct Limits {
     /// Bytes in such a name, and in the names a handler gives itself and its application, at
     /// most [`Limits::HIGHEST_SUBSCRIPTION_NAME_BYTES`].
     pub subscription_name_bytes: usize,
+    /// Bytes of what handlers sent for one query, or one subscription query, that its sender
+    /// has not read yet. One response or update is taken whatever its size.
+    pub unread_bytes: usize,
 }
 
 impl Limits {
@@ -56,6 +59,7 @@ impl Default for Limits {
             append_bytes: 64 * 1_024 * 1_024,
             subscriptions: 10_000,
             subscription_name_bytes: 1_024,
+            unread_bytes: 64 * 1_024 * 1_024,
         }
     }
 }

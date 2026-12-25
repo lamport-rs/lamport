@@ -13,6 +13,9 @@ use lamport_frontend::proto::grpc::event::dcb::{
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{QueryEventsRequest, QueryEventsResponse};
 use lamport_frontend::proto::grpc::query::query_provider_outbound::Request as FromQueryHandler;
+use lamport_frontend::proto::grpc::query::query_service_client::QueryServiceClient;
+use lamport_frontend::proto::grpc::query::subscription_query_request::Request as FromSubscriber;
+use lamport_frontend::proto::grpc::query::{SubscriptionQuery, SubscriptionQueryRequest};
 use lamport_frontend::proto::grpc::streams::persistent_stream_service_client::PersistentStreamServiceClient;
 use lamport_frontend::proto::grpc::streams::stream_request::Request as Action;
 use lamport_frontend::proto::grpc::streams::{
@@ -545,4 +548,105 @@ async fn a_call_names_no_context_longer_than_a_context_may_be() {
         (Code::InvalidArgument, Some(OTHER_ERROR_CODE)),
         "{refused:?}"
     );
+}
+
+/// Sends 100 responses of 64 KiB for a query whose sender reads none, and checks that the
+/// handler is told to stop and the sender why.
+async fn overrun_a_query(sending: ContextChannel, handling: &ContextChannel) {
+    let mut handler = queries::Handler::of(handling, "greedy", "app", "all").await;
+    // The other node hears of the handler a moment later.
+    let (mut responses, query) = loop {
+        let mut client = QueryServiceClient::new(sending.clone());
+        let asked = queries::asking_for("q-1", "all", -1);
+        let opened = tokio::spawn(async move { client.query(asked).await });
+        if let Some(query) = handler.query_soon().await {
+            // The sender's call returns with the first response.
+            handler.respond(&query, 0).await;
+            break (opened.await.unwrap().unwrap().into_inner(), query);
+        }
+    };
+    for number in 1..=100 {
+        let mut response = handler.response(&query, number);
+        response.payload = Some(queries::payload(&"x".repeat(64 * 1_024)));
+        handler.send(Some(FromQueryHandler::QueryResponse(response)), "").await;
+    }
+    handler.cancelled("q-1").await;
+
+    let responses = drain(&mut responses).await;
+    let (last, passed) = responses.split_last().expect("responses");
+    assert_eq!(last.error_code, "AXONIQ-5002", "{last:?}");
+    assert!((16..100).contains(&passed.len()), "{} responses", passed.len());
+    assert!(passed.iter().all(|response| response.error_code.is_empty()));
+    // The handler goes on with other queries.
+    let mut next = queries::ask(handling, queries::asking_for("q-2", "all", -1));
+    let query = handler.query().await;
+    handler.answer(&query).await;
+    assert_eq!(queries::text_of(&next.next().await), "greedy (1)");
+}
+
+/// Does the same with updates to a subscription query.
+async fn overrun_a_subscription(sending: ContextChannel, handling: &ContextChannel) {
+    let mut handler = queries::Handler::of(handling, "greedy", "app", "changes").await;
+    let subscription = SubscriptionQuery {
+        subscription_identifier: "s-1".to_owned(),
+        query_request: Some(queries::query("q-1", "changes")),
+        ..SubscriptionQuery::default()
+    };
+    let permits = SubscriptionQueryRequest {
+        request: Some(FromSubscriber::FlowControl(SubscriptionQuery {
+            number_of_permits: 1_000,
+            ..subscription.clone()
+        })),
+    };
+    let subscribe = SubscriptionQueryRequest {
+        request: Some(FromSubscriber::Subscribe(subscription)),
+    };
+    let mut updates = loop {
+        let requests = tokio_stream::iter([permits.clone(), subscribe.clone()]).chain(tokio_stream::pending());
+        let mut client = QueryServiceClient::new(sending.clone());
+        let updates = client.subscription(requests).await.unwrap().into_inner();
+        if let Some(FromSubscriber::Subscribe(_)) = handler.said_soon().await {
+            break updates;
+        }
+    };
+    for number in 0..300 {
+        let mut update = handler.update("s-1", number);
+        update.message_identifier = "x".repeat(64 * 1_024);
+        handler.publish(update).await;
+    }
+    assert!(matches!(handler.said().await, FromSubscriber::Unsubscribe(_)));
+    let mut passed = 0;
+    let refused = loop {
+        match updates.message().await {
+            Ok(update) => assert!(update.is_some(), "the subscription does not end well"),
+            Err(refused) => break refused,
+        }
+        passed += 1;
+    };
+    assert_eq!(
+        refusal(&refused),
+        (Code::Cancelled, Some(OTHER_ERROR_CODE)),
+        "{refused:?}"
+    );
+    assert!((16..300).contains(&passed), "{passed} updates");
+}
+
+#[tokio::test]
+async fn what_a_sender_leaves_unread_is_held_up_to_the_limit() {
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    fixture.limit_clients(Limits {
+        unread_bytes: 1_024 * 1_024,
+        ..Limits::default()
+    });
+    fixture.add_server().await;
+    let channel = fixture.context("orders").await;
+    overrun_a_query(channel.clone(), &channel).await;
+    overrun_a_subscription(channel.clone(), &channel).await;
+    if common::embedded() {
+        return;
+    }
+    let other = fixture.add_server().await;
+    let sending = fixture.channel_to(other, "orders").await;
+    overrun_a_query(sending.clone(), &channel).await;
+    overrun_a_subscription(sending, &channel).await;
 }
