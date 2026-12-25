@@ -31,7 +31,7 @@ use lamport_frontend::proto::grpc::event::dcb::{
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{GetEventsRequest, GetLastTokenRequest};
 use lamport_persistence::{ContextLeader, Error, NewDcbEvent, Store, StreamDefinition};
-use lamport_server::{Access, LeaderSettings};
+use lamport_server::{Access, LeaderSettings, Limits};
 use prost::Message as _;
 use sqlx::Connection as _;
 use tokio_stream::StreamExt as _;
@@ -1524,11 +1524,17 @@ async fn appends_whose_calls_break_between_the_nodes_are_sent_again_and_written_
 
 /// Two servers: the first leads `orders` and is reached by the second through a relay, and
 /// has its leader session through another. The second lets a write wait for `leader_wait`.
+/// Both hold their clients to `limits`.
 ///
 /// Returns the relay between the servers, that of the session, and a channel to the second
 /// server, over which a write was just sent on: the connection between them is there.
-async fn led_through_relays(prefix: &str, leader_wait: Duration) -> (Fixture, Proxy, Proxy, ContextChannel) {
+async fn led_through_relays(
+    prefix: &str,
+    leader_wait: Duration,
+    limits: Limits,
+) -> (Fixture, Proxy, Proxy, ContextChannel) {
     let mut fixture = Fixture::without_servers(prefix, Access::open()).await;
+    fixture.limit_clients(limits);
     let (_, address) = fixture.database_url().rsplit_once('@').unwrap();
     let session = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
     let between = Proxy::unbound().await;
@@ -1562,7 +1568,8 @@ async fn led_through_relays(prefix: &str, leader_wait: Duration) -> (Fixture, Pr
 /// keep-alive. By then its successor has led for seconds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_leaves_a_leader_that_went_silent_for_its_successor() {
-    let (fixture, between, session, channel) = led_through_relays("silent", Duration::from_secs(20)).await;
+    let (fixture, between, session, channel) =
+        led_through_relays("silent", Duration::from_secs(20), Limits::default()).await;
 
     // The leader gets the write and makes it, and its answer never arrives.
     session.stall();
@@ -1588,7 +1595,7 @@ async fn a_write_leaves_a_leader_that_went_silent_for_its_successor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_that_breaks_after_its_time_to_wait_is_sent_once_more() {
     let wait = Duration::from_millis(500);
-    let (fixture, between, _session, channel) = led_through_relays("late", wait).await;
+    let (fixture, between, _session, channel) = led_through_relays("late", wait, Limits::default()).await;
 
     between.stall();
     let write = tokio::spawn(append(channel, "during"));
@@ -1599,6 +1606,44 @@ async fn a_write_that_breaks_after_its_time_to_wait_is_sent_once_more() {
 
     assert_eq!(write.await.unwrap().unwrap().sequence_of_the_first_event, 1);
     assert_eq!(stored(&store(&fixture).await, "orders").await, ["before", "during"]);
+}
+
+/// The leader may be at an append whose call broke, and have no room for it a second time. The
+/// refusal of the second is about the second only: the client must not be told that nothing
+/// is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_sent_again_to_a_leader_without_room_gets_the_answer_of_the_first() {
+    let limits = Limits {
+        waiting_append_bytes: 10_000,
+        ..Limits::default()
+    };
+    let (fixture, between, _session, channel) = led_through_relays("roomless", Duration::from_secs(8), limits).await;
+    let mut holder = hold(&fixture, "orders").await;
+
+    // There is room for one such append.
+    let large = "x".repeat(7_000);
+    let write = tokio::spawn({
+        let large = large.clone();
+        async move { append(channel, &large).await }
+    });
+    let mut looking = connection(&fixture).await;
+    let blocked = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'";
+    let asked = tokio::time::Instant::now();
+    while sqlx::query_scalar::<_, i64>(blocked)
+        .fetch_one(&mut looking)
+        .await
+        .unwrap()
+        == 0
+    {
+        assert!(asked.elapsed() < EVENTUALLY, "the append waits for the context");
+    }
+    between.disable();
+    between.enable();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sqlx::raw_sql("ROLLBACK").execute(&mut holder).await.unwrap();
+
+    assert_eq!(write.await.unwrap().unwrap().sequence_of_the_first_event, 1);
+    assert_eq!(stored(&store(&fixture).await, "orders").await, ["before", &large]);
 }
 
 // ---- A client whose own call goes unanswered ----------------------------------------------

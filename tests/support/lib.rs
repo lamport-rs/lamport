@@ -1154,6 +1154,25 @@ async fn relay_connection(
     }
 }
 
+/// Relays the connections made to `listener`.
+async fn accept(
+    listener: tokio::net::TcpListener,
+    state: tokio::sync::watch::Sender<Relay>,
+    target: tokio::sync::watch::Sender<String>,
+) {
+    loop {
+        let Ok((client, _)) = listener.accept().await else {
+            return;
+        };
+        let relay = state.subscribe();
+        if *relay.borrow() == Relay::Cut {
+            continue;
+        }
+        let upstream = target.borrow().clone();
+        tokio::spawn(relay_connection(client, upstream, relay));
+    }
+}
+
 impl Proxy {
     /// Starts relaying to the server at `upstream`, given as `http://host:port`.
     pub async fn start(upstream: &str) -> Self {
@@ -1171,20 +1190,7 @@ impl Proxy {
         let address = listener.local_addr().expect("the relay has an address");
         let (relay, _) = tokio::sync::watch::channel(Relay::Open);
         let (upstream, _) = tokio::sync::watch::channel(String::new());
-        let (state, target) = (relay.clone(), upstream.clone());
-        let task = tokio::spawn(async move {
-            loop {
-                let Ok((client, _)) = listener.accept().await else {
-                    return;
-                };
-                let relay = state.subscribe();
-                if *relay.borrow() == Relay::Cut {
-                    continue;
-                }
-                let upstream = target.borrow().clone();
-                tokio::spawn(relay_connection(client, upstream, relay));
-            }
-        });
+        let task = tokio::spawn(accept(listener, relay.clone(), upstream.clone()));
         Self {
             address,
             relay,
@@ -1242,10 +1248,21 @@ impl Proxy {
         self.relay.send_replace(Relay::Forgotten);
     }
 
-    /// Refuses the connections made from now on, for good, as a host does on which no database
-    /// runs. Those there are stay.
+    /// Refuses the connections made from now on, as a host does on which no database runs.
+    /// Those there are stay.
     pub fn refuse(&self) {
         self.task.abort();
+    }
+
+    /// Takes connections again after [`Proxy::refuse`].
+    pub async fn admit(&mut self) {
+        while !self.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let listener = tokio::net::TcpListener::bind(self.address)
+            .await
+            .expect("the relay binds again");
+        self.task = tokio::spawn(accept(listener, self.relay.clone(), self.upstream.clone()));
     }
 
     /// Accepts connections again. The connections that were stalled are closed.

@@ -2,6 +2,8 @@
 //! one of the channels below, sent in the transaction that made it and delivered to every
 //! node when it commits.
 
+use std::io::ErrorKind;
+
 use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPool, PgPoolOptions, PgRow};
 use sqlx::{Acquire, Connection as _, Row};
@@ -12,7 +14,7 @@ use crate::cluster::{
 };
 use crate::engine::Cluster;
 use crate::postgres::connections::{ANSWER, Connections, QUIET, is_host_gone};
-use crate::postgres::{ALIVE_TIMEOUT, Postgres, alive, answered_within};
+use crate::postgres::{Postgres, alive, answered_within};
 use crate::{Change, Result};
 
 /// Notification channel for appends. The payload is the position the appends left the
@@ -131,12 +133,19 @@ async fn listen(pool: &PgPool) -> sqlx::Result<PgListener> {
     Ok(listener)
 }
 
-/// Whether the database at `options` answers a connection with a refusal, as one that starts or
-/// has no connection left does. A pool doesn't tell: it tries again until its time is up.
-async fn refuses_connections(options: &PgConnectOptions) -> bool {
-    match answered_within(ALIVE_TIMEOUT, PgConnection::connect_with(options)).await {
-        Ok(_connection) => false,
-        Err(error) => !is_host_gone(&error),
+/// Connects to the database at `options` once, and fails with its refusal if it refuses, as one
+/// that starts or has no connection left does.
+///
+/// A pool doesn't tell: it tries again until its time is up, less and less often, and so
+/// misses a database that is there again.
+async fn admitted(options: &PgConnectOptions) -> sqlx::Result<()> {
+    match PgConnection::connect_with(options).await {
+        Ok(connection) => connection.close().await,
+        // How a database that stops refuses the connections it had not accepted yet.
+        Err(sqlx::Error::Io(error)) if error.kind() == ErrorKind::ConnectionReset => {
+            Err(sqlx::Error::Io(ErrorKind::ConnectionRefused.into()))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -185,11 +194,15 @@ impl Cluster for Postgres {
             .max_lifetime(None)
             .connect_lazy_with(options.clone());
         let host = [self.pool.clone(), self.append_pool.clone()];
-        match answered_within(ANSWER, listen(&pool)).await {
+        let subscribed = match answered_within(ANSWER, admitted(&options)).await {
+            Ok(()) => answered_within(ANSWER, listen(&pool)).await,
+            Err(error) => Err(error),
+        };
+        match subscribed {
             Ok(notifications) => Ok(Box::new(Listener { notifications, host })),
             Err(error) => {
                 // Nothing would tell of a host that vanished while there is no subscription.
-                if is_host_gone(&error) && !refuses_connections(&options).await {
+                if is_host_gone(&error) {
                     give_up(&host);
                 }
                 Err(error.into())

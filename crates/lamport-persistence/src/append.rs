@@ -67,9 +67,14 @@ impl Write {
         self.events.iter().map(NewDcbEvent::size).sum()
     }
 
-    /// Returns about how many bytes the append takes in memory.
+    /// Returns about how many bytes the append takes in memory, what it asks for included. The
+    /// request it came in is not: only the frontend knows it.
     fn cost(&self) -> usize {
-        self.events.iter().map(tail::cost).sum()
+        let events: usize = self.events.iter().map(tail::cost).sum();
+        let criteria = self.condition.iter().flat_map(|(_, criteria)| criteria);
+        let condition: usize = criteria.map(Criterion::cost).sum();
+        let names = [&self.receipt, &self.command].into_iter().flatten();
+        std::mem::size_of::<Job>() + events + condition + names.map(String::len).sum::<usize>()
     }
 }
 
@@ -176,12 +181,24 @@ pub(crate) enum Failure {
     Unavailable {
         /// What the database, or the way to it, failed with.
         error: Error,
-        /// Whether no connection to the database was to be had in the time there is for it.
-        /// The next transaction would wait as long, to no avail.
-        unreachable: bool,
+        /// Whether there was a connection to the database.
+        link: Link,
     },
     /// The commit failed, which leaves it unknown whether the appends were stored.
     Commit(Error),
+}
+
+/// Whether there was a connection to write a transaction of appends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// There was one, whatever became of it.
+    Up,
+    /// There was none: the host was given up, or could not be reached, before the time there is
+    /// for a connection was over. The next host may take one at once.
+    Lost,
+    /// There was none in the time there is for it. The next transaction would wait as long, to
+    /// no avail.
+    Down,
 }
 
 /// What a transaction of appends stored, once it is committed.
@@ -469,7 +486,7 @@ impl Together<'_> {
     /// What becomes of `writes` appends that share `failure`.
     fn failed(writes: usize, failure: Failure) -> Self {
         let uncertain = matches!(failure, Failure::Commit(_));
-        let gave_up = matches!(failure, Failure::Unavailable { unreachable: true, .. });
+        let gave_up = matches!(failure, Failure::Unavailable { link: Link::Down, .. });
         let (Failure::BeforeCommit(error) | Failure::Unavailable { error, .. } | Failure::Commit(error)) = failure;
         let shared = Arc::new(error);
         Self {
@@ -493,7 +510,7 @@ async fn write_together<'a, B: Batch>(
     match batch.write_together(context, writes).await {
         Err(Failure::Unavailable {
             error,
-            unreachable: false,
+            link: Link::Up | Link::Lost,
         }) => {
             tracing::warn!(
                 name: "store.append.repeated",
@@ -502,7 +519,18 @@ async fn write_together<'a, B: Batch>(
                 error = %error,
                 "the database failed a transaction of appends; writing it once more"
             );
-            batch.write_together(context, writes).await
+            match batch.write_together(context, writes).await {
+                // Twice in a row there was no host to connect to, so what waits would not find
+                // one either.
+                Err(Failure::Unavailable {
+                    error,
+                    link: Link::Lost,
+                }) => Err(Failure::Unavailable {
+                    error,
+                    link: Link::Down,
+                }),
+                outcome => outcome,
+            }
         }
         outcome => outcome,
     }
@@ -750,7 +778,7 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::{
-        Appended, Appends, Batch, Before, Failure, Locked, Queue, QueueGuard, Room, Write, Written, decide,
+        Appended, Appends, Batch, Before, Failure, Link, Locked, Queue, QueueGuard, Room, Write, Written, decide,
         stored_violations, unproven, violated_by_accepted, with_proven,
     };
     use crate::dcb::{Criterion, NewDcbEvent, Tag};
@@ -1066,7 +1094,7 @@ mod tests {
             |_, _| {
                 Some(Failure::Unavailable {
                     error: failed("unreachable"),
-                    unreachable: true,
+                    link: Link::Down,
                 })
             },
             named("1"),
@@ -1085,7 +1113,7 @@ mod tests {
             |call, _| {
                 (call == 2).then(|| Failure::Unavailable {
                     error: failed("a deadlock"),
-                    unreachable: false,
+                    link: Link::Up,
                 })
             },
             named("1"),
@@ -1103,7 +1131,7 @@ mod tests {
             |call, _| {
                 (call > 1).then(|| Failure::Unavailable {
                     error: failed("no more connections"),
-                    unreachable: false,
+                    link: Link::Up,
                 })
             },
             named("1"),
@@ -1113,6 +1141,49 @@ mod tests {
         let (calls, outcomes) = waiting.settle().await;
         assert_eq!(sizes(&calls), [1, 9, 9]);
         assert_eq!(outcomes.iter().filter(|outcome| outcome.is_err()).count(), 9);
+    }
+
+    #[tokio::test]
+    async fn everything_waiting_is_answered_when_the_next_host_cannot_be_reached_either() {
+        let waiting = Waiting::behind(
+            |_, _| {
+                Some(Failure::Unavailable {
+                    error: failed("given up"),
+                    link: Link::Lost,
+                })
+            },
+            named("1"),
+            nine(),
+        )
+        .await;
+        let (calls, outcomes) = waiting.settle().await;
+        assert_eq!(sizes(&calls), [1, 1], "once more, as the next host may answer");
+        assert_eq!(outcomes.len(), 10);
+        assert!(outcomes.iter().all(Result::is_err));
+    }
+
+    #[test]
+    fn an_append_costs_what_it_asks_for_as_well() {
+        let plain = named("1").cost();
+        let asking = Write {
+            condition: Some((
+                0,
+                vec![Criterion {
+                    names: vec!["n".repeat(1_000)],
+                    tags: vec![Tag {
+                        key: vec![0; 1_000],
+                        value: vec![0; 1_000],
+                    }],
+                }],
+            )),
+            ..named("1")
+        };
+        assert!(asking.cost() >= plain + 3_000, "{} and {plain}", asking.cost());
+        let nothing = Write {
+            events: Vec::new(),
+            ..named("1")
+        };
+        assert!(nothing.cost() > 0, "many that hold nothing take memory too");
     }
 
     #[tokio::test]
@@ -1142,7 +1213,7 @@ mod tests {
                 2 => Some(Failure::BeforeCommit(failed("text the database does not take"))),
                 _ => Some(Failure::Unavailable {
                     error: failed("unreachable"),
-                    unreachable: true,
+                    link: Link::Down,
                 }),
             },
             named("1"),

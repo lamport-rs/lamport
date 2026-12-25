@@ -62,6 +62,11 @@ pub(crate) const FORWARDED_BY_KEY: &str = "lamport-forwarded-by";
 /// lead the context. The value is the name of the node that refuses. Nothing was written.
 const NOT_LEADER_KEY: &str = "lamport-not-leader";
 
+/// Response metadata key of the refusal of an append that was sent to a leader without room
+/// for it. The value is the name of the leader. It did not look whether the append is stored
+/// already, from an earlier call.
+const NO_ROOM_KEY: &str = "lamport-no-room";
+
 /// Request metadata passed on with a call, besides the keys the client protocol defines:
 /// the bearer form of the access token, the trace the call belongs to, and the command an
 /// append belongs to.
@@ -456,7 +461,8 @@ impl Routing {
     /// unknown context; or, if no leader accepted the write within the time writes wait for
     /// one, the status for a context without a leader, or the failure of the last attempt
     /// to reach one. A write that broke on its way is made once more even if that time is up,
-    /// so it takes at most that time, two calls, and a look at the registry.
+    /// so it takes at most that time, two calls, and a look at the registry. What a leader
+    /// without room for it says then is no outcome, because the write may be stored.
     pub(crate) async fn write<T, L, LF, R, RF>(
         &self,
         context: &str,
@@ -502,6 +508,8 @@ impl Routing {
                         crate::metrics::fenced(node, context);
                         self.leaders.renounce(context, *epoch);
                     }
+                    Err(Error::TooManyAppends) if unanswered.is_some() => {}
+                    Err(Error::TooManyAppends) if forwarded => return (Err(no_room(node)), Written::Here),
                     outcome => return (outcome.map_err(status), Written::Here),
                 },
                 Located::There { endpoint, epoch, .. } if !forwarded => {
@@ -511,6 +519,8 @@ impl Routing {
                             crate::metrics::forwarded(node, context);
                             return (Ok(reply), Written::There);
                         }
+                        Sent::Answered(Err(answer))
+                            if unanswered.is_some() && answer.metadata().contains_key(NO_ROOM_KEY) => {}
                         Sent::Answered(Err(answer)) => return (Err(relayed(&answer)), Written::There),
                         Sent::Untaken => {}
                         Sent::Broken(failure) => {
@@ -570,9 +580,23 @@ fn named(inbound: &MetadataMap) -> Result<Option<String>, Status> {
 
 /// The refusal of a call that was sent on to this node, which does not lead the context.
 fn not_leader(node: &str, context: &str) -> Status {
-    let mut refusal = Status::unavailable(format!("{node} does not lead {context}"));
+    marked(
+        Status::unavailable(format!("{node} does not lead {context}")),
+        NOT_LEADER_KEY,
+        node,
+    )
+}
+
+/// The refusal of a call that was sent on to this node, which has no room for the append.
+fn no_room(node: &str) -> Status {
+    marked(status(Error::TooManyAppends), NO_ROOM_KEY, node)
+}
+
+/// Returns `refusal` with the name of the node that refuses under `key`, for the node that
+/// sent the call on.
+fn marked(mut refusal: Status, key: &'static str, node: &str) -> Status {
     if let Ok(node) = MetadataValue::try_from(node) {
-        refusal.metadata_mut().insert(NOT_LEADER_KEY, node);
+        refusal.metadata_mut().insert(key, node);
     }
     refusal
 }

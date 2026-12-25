@@ -37,7 +37,7 @@ The fence relies on row locks of three strengths on the context row, all of them
 
 A host that vanishes closes nothing, and a node that waits for the answer to a statement would wait for ever. The connection on which a node hears of changes is its sign of life: when nothing came for five seconds the node asks for one, and without an answer in another five it opens a new pool, and every statement on the old one ends with an error. The same happens when that connection is reset, or when no new one is answered. After a failover the node therefore goes on with the new primary within some ten seconds, and does not need the name of the database to change. A slow statement on a database that answers is never cut off.
 
-An append whose commit was on its way then may be stored or not, as with any broken connection. A database that closes the connection or refuses a new one is there, and nothing is given up. Not covered is a single connection of the pool that loses its way on the network, with a statement under way, while the others are fine.
+An append whose commit was on its way then may be stored or not, as with any broken connection. A database that closes the connection, refuses a new one or takes it is there, and nothing is given up. Not covered is a single connection of the pool that loses its way on the network, with a statement under way, while the others are fine.
 
 ### Append receipts
 

@@ -351,6 +351,58 @@ async fn a_database_that_takes_no_connection_ends_no_statement() {
     assert_eq!(contexts.len(), 0);
 }
 
+/// A database that restarts takes no connection for some seconds, and then is there again.
+#[tokio::test]
+async fn a_database_that_takes_connections_again_ends_no_statement() {
+    let fixture = Fixture::without_servers("node", Access::open()).await;
+    let (mut relay, relayed) = relay_to(&fixture).await;
+    let store = Store::connect(&relayed).await.unwrap();
+    let mut lock = Lock::on(&fixture, "contexts").await;
+    let reading = store.clone();
+    let waiting = tokio::spawn(async move { reading.contexts().await });
+    lock.holds_up(1).await;
+
+    relay.refuse();
+    let subscribing = tokio::spawn(async move {
+        while store.changes().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    relay.admit().await;
+    tokio::time::timeout(NOTICED, subscribing)
+        .await
+        .expect("the node subscribes again")
+        .unwrap();
+    lock.release().await;
+    waiting.await.unwrap().expect("the statement is answered");
+}
+
+/// Far more than one transaction takes, so that they would be given up one after another.
+#[tokio::test]
+async fn appends_are_answered_together_when_no_host_takes_the_place_of_the_one_that_vanished() {
+    let node = Behind::start().await;
+    node.store.create_context("orders").await.unwrap();
+    let mut lock = Lock::on(&node.fixture, "append_receipts").await;
+    let appending = |number: usize| {
+        let store = node.store.clone();
+        tokio::spawn(async move { append(&store, &number.to_string()).await })
+    };
+    let mut appends = vec![appending(0)];
+    lock.holds_up(1).await;
+    appends.extend((1..=1_100).map(appending));
+    tokio::task::yield_now().await;
+
+    node.relay.stall();
+    tokio::time::timeout(Duration::from_secs(35), async {
+        for append in appends {
+            append.await.unwrap().expect_err("there is no database");
+        }
+    })
+    .await
+    .expect("everything that waits is answered");
+}
+
 /// The replica has a host of its own, on which nobody listens.
 #[tokio::test]
 async fn a_node_whose_replica_went_silent_goes_on_with_the_next() {

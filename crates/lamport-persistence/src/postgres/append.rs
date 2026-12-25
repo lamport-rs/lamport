@@ -25,7 +25,7 @@ use sqlx::Row as _;
 use tokio::sync::Notify;
 
 use crate::Error;
-use crate::append::{self, Batch, Decision, Durability, Failure, Locked, Write, Written};
+use crate::append::{self, Batch, Decision, Durability, Failure, Link, Locked, Write, Written};
 use crate::dcb::NewDcbEvent;
 use crate::known::Known;
 use crate::postgres::cluster::APPENDED_CHANNEL;
@@ -69,7 +69,7 @@ impl Writer {
         head: Locked,
         writes: &[&'a Write],
     ) -> std::result::Result<Option<Written<'a>>, Failure> {
-        let mut connection = self.pool.acquire().await.map_err(before_commit)?;
+        let mut connection = self.pool.acquire().await.map_err(without_connection)?;
         // Conditions this node knows to be met from the events it wrote are asked about no
         // further: the statement that stores finds the position where this node left it, or
         // stores nothing. Of the rest, conditions of one tag each, as an aggregate's are, are
@@ -141,7 +141,7 @@ impl Writer {
 
     /// Writes `writes` to `context` in a transaction that locks the context first.
     async fn write_locked<'a>(&self, context: &str, writes: &[&'a Write]) -> std::result::Result<Written<'a>, Failure> {
-        let mut tx = self.pool.begin().await.map_err(before_commit)?;
+        let mut tx = self.pool.begin().await.map_err(without_connection)?;
         let events = writes.iter().flat_map(|write| &write.events);
         allow_transfer(&mut tx, events.map(NewDcbEvent::size).sum())
             .await
@@ -149,10 +149,7 @@ impl Writer {
         let mut locked = match lock_context_for(&mut tx, context, self.durability).await {
             Ok(locked) => locked,
             Err(error @ Error::Database(_)) => {
-                return Err(Failure::Unavailable {
-                    error,
-                    unreachable: false,
-                });
+                return Err(Failure::Unavailable { error, link: Link::Up });
             }
             Err(_) => {
                 return Ok(Written::outcomes(
@@ -289,13 +286,27 @@ fn fault(error: &sqlx::Error) -> Refusal {
 /// The failure of a statement that commits nothing, of a transaction that will not be
 /// committed now.
 fn before_commit(error: sqlx::Error) -> Failure {
-    if fault(&error) == Refusal::Append {
+    // The driver refuses a statement with more parameters than fit before it sends it. Alone, an
+    // append within its limits has fewer.
+    if fault(&error) == Refusal::Append || matches!(error, sqlx::Error::Protocol(_)) {
         return Failure::BeforeCommit(error.into());
     }
-    let unreachable = matches!(error, sqlx::Error::PoolTimedOut);
     Failure::Unavailable {
         error: error.into(),
-        unreachable,
+        link: Link::Up,
+    }
+}
+
+/// The failure to get a connection for a transaction.
+fn without_connection(error: sqlx::Error) -> Failure {
+    let link = match error {
+        sqlx::Error::PoolTimedOut => Link::Down,
+        sqlx::Error::Database(_) => Link::Up,
+        _ => Link::Lost,
+    };
+    Failure::Unavailable {
+        error: error.into(),
+        link,
     }
 }
 
@@ -306,7 +317,7 @@ fn while_committing(error: sqlx::Error) -> Failure {
         Refusal::Append => Failure::BeforeCommit(error.into()),
         Refusal::Statement => Failure::Unavailable {
             error: error.into(),
-            unreachable: false,
+            link: Link::Up,
         },
         Refusal::Unknown => Failure::Commit(error.into()),
     }
@@ -626,8 +637,8 @@ async fn announce_due(pool: Connections, due: Arc<Mutex<Due>>, wake: Arc<Notify>
 
 #[cfg(test)]
 mod tests {
-    use super::{Due, Refusal, before_commit, owe, refusal, while_committing};
-    use crate::append::Failure;
+    use super::{Due, Refusal, before_commit, owe, refusal, while_committing, without_connection};
+    use crate::append::{Failure, Link};
 
     #[test]
     fn a_refusal_is_one_appends_only_for_what_an_append_can_cause() {
@@ -653,13 +664,29 @@ mod tests {
         let broken = || sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into());
         assert!(matches!(
             before_commit(broken()),
-            Failure::Unavailable { unreachable: false, .. }
-        ));
-        assert!(matches!(
-            before_commit(sqlx::Error::PoolTimedOut),
-            Failure::Unavailable { unreachable: true, .. }
+            Failure::Unavailable { link: Link::Up, .. }
         ));
         assert!(matches!(while_committing(broken()), Failure::Commit(_)));
+    }
+
+    #[test]
+    fn a_host_that_was_given_up_is_told_from_a_database_that_failed() {
+        let link = |error| match without_connection(error) {
+            Failure::Unavailable { link, .. } => link,
+            other => panic!("{other:?}"),
+        };
+        let given_up = std::io::ErrorKind::ConnectionAborted;
+        assert_eq!(link(sqlx::Error::Io(given_up.into())), Link::Lost);
+        assert_eq!(link(sqlx::Error::PoolTimedOut), Link::Down);
+    }
+
+    /// The driver refuses a statement with more parameters than fit, before it sends anything.
+    #[test]
+    fn appends_whose_conditions_do_not_fit_in_one_statement_are_split() {
+        let too_many = || sqlx::Error::Protocol("too many arguments for query".to_owned());
+        assert!(matches!(before_commit(too_many()), Failure::BeforeCommit(_)));
+        // What came back while it was committed may have been stored.
+        assert!(matches!(while_committing(too_many()), Failure::Commit(_)));
     }
 
     #[test]

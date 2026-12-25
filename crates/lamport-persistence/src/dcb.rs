@@ -19,6 +19,14 @@ pub struct Criterion {
 }
 
 impl Criterion {
+    /// Returns about how many bytes it takes in memory.
+    pub(crate) fn cost(&self) -> usize {
+        let names: usize = self.names.iter().map(|name| name.len() + size_of::<String>()).sum();
+        let tags = self.tags.iter();
+        let tags: usize = tags.map(|tag| tag.key.len() + tag.value.len() + size_of::<Tag>()).sum();
+        size_of::<Self>() + names + tags
+    }
+
     /// Whether `event` carries all of the tags and, if names are given, one of the names.
     pub(crate) fn matches(&self, event: &NewDcbEvent) -> bool {
         (self.names.is_empty() || self.names.contains(&event.name))

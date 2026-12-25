@@ -60,7 +60,7 @@ More than a limit is refused as `RESOURCE_EXHAUSTED`: what one request holds bef
 | --- | --- |
 | Events of an append | `LAMPORT_LIMIT_APPEND_EVENTS`, `LAMPORT_LIMIT_APPEND_BYTES`; each tag and entry of metadata counts 128 bytes more |
 | Tags and names in the criteria of a read or an append | `LAMPORT_LIMIT_CRITERIA_TERMS` |
-| Appends of all clients that wait to be written | `LAMPORT_LIMIT_WAITING_APPEND_BYTES`. Nothing is stored; send the append again later |
+| Appends of all clients that wait to be written | `LAMPORT_LIMIT_WAITING_APPEND_BYTES`. Nothing of this call is stored; send the append again later, under its `write_id` if an earlier call went unanswered |
 | Conditions of an append, any other request | 4 MiB |
 
 The name of an event, and the key and value of a tag it carries together, have at most 2,048 bytes. More is `INVALID_ARGUMENT`.
