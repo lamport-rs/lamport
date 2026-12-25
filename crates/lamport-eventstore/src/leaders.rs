@@ -57,7 +57,8 @@ pub struct LeaderSettings {
     /// How long the leader session may go unanswered, in either direction, before it is
     /// given up. A session that does not answer cannot be told from one that is gone: the
     /// node stops leading through it after this time, and the database releases the locks
-    /// of a node that vanished after this time. Whole seconds; at least one.
+    /// of a node that has not used its session for this time, because it vanished or its
+    /// process stands still. The node uses it at least three times as often.
     pub session_timeout: Duration,
     /// Whether the node hands replication groups over to nodes that lead fewer, so that the
     /// leaders of the groups are spread over the nodes.
@@ -79,15 +80,17 @@ impl LeaderSettings {
     /// Returns whether a write waits long enough for the successor of a leader whose host
     /// vanished. Otherwise such a write is refused, and its client has to send it again.
     ///
-    /// The database looks at a silent session every third of the timeout, in whole seconds,
-    /// and gives it up at the first look, but for the very first, at which the timeout is
-    /// over. The other nodes find the group free at their next election.
+    /// The database gives the leader's session up once it was not used for the timeout, and
+    /// the other nodes find the group free at their next election.
     #[must_use]
     pub fn waits_for_successor(&self) -> bool {
-        let seconds = self.session_timeout.as_secs().max(1) + u64::from(self.session_timeout.subsec_nanos() > 0);
-        let third = seconds.div_ceil(3);
-        let given_up = Duration::from_secs(third * seconds.div_ceil(third).max(2));
-        self.leader_wait > given_up + self.election_interval
+        self.leader_wait > self.session_timeout + self.election_interval
+    }
+
+    /// Returns the longest a node waits, between two uses of its leader session, for anything
+    /// else: two such waits in a row still leave the session in use in time.
+    fn patience(&self) -> Duration {
+        self.session_timeout / 3
     }
 }
 
@@ -496,6 +499,10 @@ impl Leaders {
         let mut announcements = self.events.context_changes();
         let mut tick = tokio::time::interval(self.settings.election_interval);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // The database ends a session that is not used, so it is used whatever the elections
+        // do. `interval` takes no period of zero.
+        let mut using = tokio::time::interval(self.settings.patience().max(Duration::from_millis(1)));
+        using.set_missed_tick_behavior(MissedTickBehavior::Delay);
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
@@ -508,12 +515,14 @@ impl Leaders {
                     }
                     Request::Reconcile => elector.reconcile().await,
                 },
+                // Before the announcements, of which there may be no end.
+                _ = using.tick() => elector.use_session().await,
+                _ = tick.tick() => elector.reconcile().await,
                 announced = announcements.recv() => match announced {
                     Ok(name) if !name.is_empty() => elector.observe(&name).await,
                     Ok(_) | Err(RecvError::Lagged(_)) => elector.reconcile().await,
                     Err(RecvError::Closed) => break,
                 },
-                _ = tick.tick() => elector.reconcile().await,
             }
         }
         elector.close().await;
@@ -545,18 +554,18 @@ impl Drop for Elector<'_> {
     }
 }
 
-/// Why an operation on the leader session came to nothing.
+/// Why an operation of the elector on the database came to nothing.
 #[derive(Debug, thiserror::Error)]
 enum SessionFailure {
-    /// The session did not answer in time.
-    #[error("the session did not answer in time")]
+    /// There was no answer in time.
+    #[error("the database did not answer in time")]
     Unanswered,
     /// The database failed the operation.
     #[error(transparent)]
     Storage(#[from] lamport_persistence::Error),
 }
 
-/// Bounds an operation on the leader session by `limit`.
+/// Bounds an operation on the database by `limit`.
 async fn bounded<T>(
     limit: Duration,
     operation: impl Future<Output = Result<T>>,
@@ -571,6 +580,24 @@ impl Elector<'_> {
     /// How long one operation on the leader session may take.
     fn limit(&self) -> Duration {
         self.leaders.settings.session_timeout
+    }
+
+    /// Uses the session, if there is one, so that the database does not take the node for
+    /// gone. If it turns out to have ended, the node looks at everything at once.
+    async fn use_session(&mut self) {
+        let limit = self.limit();
+        if let Some(session) = self.session.as_mut()
+            && let Err(error) = bounded(limit, session.check()).await
+        {
+            self.lost(&error);
+            self.reconcile().await;
+        }
+    }
+
+    /// Reads something that is not on the session, for no longer than the session may go
+    /// unused meanwhile.
+    async fn read<T>(&self, operation: impl Future<Output = Result<T>>) -> std::result::Result<T, SessionFailure> {
+        bounded(self.leaders.settings.patience(), operation).await
     }
 
     /// Gives up the session after a failure, and with it every term of this node.
@@ -710,7 +737,7 @@ impl Elector<'_> {
     /// replication group whose leader changed.
     async fn observe(&mut self, name: &str) {
         let leaders = self.leaders;
-        let registry = match leaders.events.store().leaders_named(name).await {
+        let registry = match self.read(leaders.events.store().leaders_named(name)).await {
             Ok(registry) => registry,
             Err(error) => {
                 tracing::warn!(name: "leaders.registry.unreadable", name, error = %error, "cannot read the leader registry");
@@ -744,7 +771,7 @@ impl Elector<'_> {
     async fn reconcile(&mut self) {
         let connected = self.connected().await;
         let leaders = self.leaders;
-        let registry = match leaders.events.store().context_leaders().await {
+        let registry = match self.read(leaders.events.store().context_leaders()).await {
             Ok(registry) => registry,
             Err(error) => {
                 tracing::warn!(name: "leaders.registry.unreadable", error = %error, "cannot read the leader registry");
@@ -819,7 +846,7 @@ impl Elector<'_> {
     /// each group is registered to.
     async fn even_out(&mut self, registered: &HashMap<String, Option<String>>) {
         let leaders = self.leaders;
-        let others: Vec<String> = match leaders.events.store().nodes().await {
+        let others: Vec<String> = match self.read(leaders.events.store().nodes()).await {
             Ok(nodes) => nodes
                 .into_iter()
                 .filter(|node| node.name != leaders.node && node.seconds_since_seen < NODE_LIVE_SECONDS)
@@ -881,13 +908,8 @@ impl Elector<'_> {
             return;
         }
         self.pruned_at = Instant::now();
-        if let Err(error) = self
-            .leaders
-            .events
-            .store()
-            .prune_append_receipts(RECEIPT_RETENTION)
-            .await
-        {
+        let store = self.leaders.events.store();
+        if let Err(error) = self.read(store.prune_append_receipts(RECEIPT_RETENTION)).await {
             tracing::warn!(name: "leaders.receipts.unpruned", error = %error, "cannot remove old append receipts");
         }
     }
@@ -961,19 +983,10 @@ mod tests {
         };
         assert!(LeaderSettings::default().waits_for_successor());
 
-        // 5 seconds are looked at after 2, 4, and 6, and 7 seconds after 3, 6, and 9.
-        assert!(waits(7001, 5000, 1000));
-        assert!(!waits(7000, 5000, 1000));
-        assert!(waits(10_001, 7000, 1000));
-        assert!(!waits(10_000, 7000, 1000));
-        assert!(!waits(8000, 5000, 2000));
-
-        // 4 seconds are looked at after 2 and 4, and 1 and 2 seconds after 1 and 2.
-        assert!(waits(5001, 4000, 1000));
-        assert!(!waits(5000, 4000, 1000));
-        assert!(waits(3001, 1000, 1000));
-        assert!(!waits(3000, 1000, 1000));
-        assert!(waits(3001, 2000, 1000));
-        assert!(!waits(3000, 2000, 1000));
+        // The session is given up after its timeout, and the next election comes after that.
+        assert!(waits(6001, 5000, 1000));
+        assert!(!waits(6000, 5000, 1000));
+        assert!(waits(7001, 5000, 2000));
+        assert!(!waits(7000, 5000, 2000));
     }
 }

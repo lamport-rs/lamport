@@ -81,9 +81,10 @@ const SLOWEST_TRANSFER: usize = 1 << 20;
 /// The database is not asked to give up on a connection that does not answer. It would close
 /// one that was cut off for a moment, and the node, which reads on it without a time limit,
 /// would never learn of it: not where it listens for changes, nor where it waits for the
-/// answer to a statement. The leader session asks for that, because each use of it is bounded.
-/// This limit leaves one such case: if the answer to a statement of a transaction is lost in a
-/// cut of minutes, the session is gone when the network is back, and the node waits on.
+/// answer to a statement. Only the leader session is ended when it goes unused, as each use of
+/// it is bounded. This limit leaves one such case: if the answer to a statement of a transaction
+/// is lost in a cut of minutes, the session is gone when the network is back, and the node waits
+/// on.
 fn without_idle_transactions(options: PgConnectOptions) -> PgConnectOptions {
     let patience = TRANSACTION_PATIENCE.as_millis().to_string();
     options.options([("idle_in_transaction_session_timeout", patience)])

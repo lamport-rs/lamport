@@ -85,6 +85,9 @@ pub(crate) trait LeaderLocks: std::fmt::Debug + Send + Sync {
 
 /// The session a node holds its group locks on.
 ///
+/// The database ends a session that is not used for as long as it may go unanswered, so the
+/// node has to use it more often than that: [`LeaderSession::check`] does.
+///
 /// Dropping the session ends it, which releases every lock it holds.
 #[derive(Debug)]
 pub struct LeaderSession {

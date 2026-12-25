@@ -125,19 +125,14 @@ impl Leadership for Postgres {
             Some(options) => options.0.clone(),
             None => (*self.pool.connect_options()).clone(),
         };
-        // The server probes an idle session and gives up on one that does not acknowledge
-        // what it was sent, so that a node that vanished without closing its connection
-        // loses its locks after `timeout` rather than after hours. Any user may set these
-        // for a session. A third of the time idle, then two probes a third apart.
-        let seconds = timeout.as_secs().max(1) + u64::from(timeout.subsec_nanos() > 0);
-        let third = seconds.div_ceil(3).to_string();
         let mut connection = without_idle_transactions(options)
             .application_name(&format!("{LEADER_SESSION_PREFIX}{node}"))
             .options([
-                ("tcp_keepalives_idle", third.as_str()),
-                ("tcp_keepalives_interval", third.as_str()),
-                ("tcp_keepalives_count", "2"),
-                ("tcp_user_timeout", (seconds * 1000).to_string().as_str()),
+                // The server ends a session that nobody used for `timeout`, and with it the
+                // locks: the node vanished, or its process stands still, and its host may
+                // still answer for the connection. A node that runs uses its session more
+                // often than that. Any user may set this for a session.
+                ("idle_session_timeout", timeout.as_millis().max(1).to_string().as_str()),
                 // A change of term waits for the group's row and then for the rows of its
                 // contexts, which a write in flight may hold for longer than the session may
                 // go unanswered. Given up then, the session would hold the locks of all its

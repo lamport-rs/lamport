@@ -48,8 +48,9 @@ const NOT_LEADER_KEY: &str = "lamport-not-leader";
 /// Appends made to each context by the test of appends made at once.
 const APPENDS: usize = 90;
 
-/// How long the storage-layer tests let a leader session go unanswered.
-const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the storage-layer tests let a leader session go unanswered, or unused: longer
+/// than any of them takes.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a node that stepped down stays out of the election of the context.
 const STEP_DOWN_PAUSE: Duration = Duration::from_millis(2 * 250);
@@ -1773,17 +1774,8 @@ async fn a_node_that_cannot_reach_its_session_stops_leading() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Nobody leads now, and an append says so rather than being written by a node that
-    // cannot know whether it still may.
-    assert_eq!(store.context_leader("orders").await.unwrap(), Some(first.clone()));
-    let refusal = append(fixture.channel_to(0, "orders").await, "during")
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.metadata().get(ERROR_CODE_METADATA_KEY).unwrap(), NO_LEADER_CODE);
-
-    // The session ends at last, as it does when the database gives up on it; the lock is
-    // free and the other node takes over.
-    relay.disable();
+    // The database gives up on a session that nobody uses any more, so the lock is free and
+    // the other node takes over, although nothing was closed.
     let second = leader(&store, "orders", |leader| leader.epoch > first.epoch).await;
     assert_eq!(name(&second), fixture.node(other));
     append(fixture.channel_to(0, "orders").await, "after").await.unwrap();
@@ -1814,6 +1806,60 @@ async fn a_context_that_stays_locked_costs_its_node_no_other_group() {
     append(fixture.channel("b").await, "after").await.unwrap();
     step_down(&fixture, 0, "b").await;
     leader(&store, "b", |leader| leader.epoch > led[1].epoch).await;
+}
+
+/// A node uses its session often enough to keep it, whatever else it has to do and however
+/// seldom it looks at the registry.
+#[tokio::test]
+async fn a_leader_with_nothing_to_do_keeps_its_session() {
+    let mut fixture = Fixture::without_servers("idle", Access::open()).await;
+    fixture
+        .add_server_with(
+            LeaderSettings {
+                election_interval: Duration::from_secs(3600),
+                session_timeout: Duration::from_secs(1),
+                ..Fixture::leader_settings()
+            },
+            None,
+        )
+        .await;
+    let store = store(&fixture).await;
+    fixture.context("orders").await;
+    let first = any_leader(&store, "orders").await;
+    let session = "SELECT pid FROM pg_stat_activity WHERE application_name = 'lamport-leader/idle-0'";
+    let backend = fixture.in_database(session).await;
+    assert_ne!(backend, "");
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(fixture.in_database(session).await, backend);
+    assert_eq!(store.context_leader("orders").await.unwrap(), Some(first));
+    let scrape = scrape(&fixture, 0).await;
+    assert_eq!(
+        sample(&scrape, "lamport_leader_losses_total", &[(NODE_LABEL, "idle-0")]),
+        0.0
+    );
+}
+
+/// A node that looks at the registry once an hour finds out all the same that its session
+/// ended, and takes its groups back.
+#[tokio::test]
+async fn a_leader_notices_the_end_of_its_session_without_waiting_for_an_election() {
+    let mut fixture = Fixture::without_servers("noticed", Access::open()).await;
+    fixture
+        .add_server_with(
+            LeaderSettings {
+                election_interval: Duration::from_secs(3600),
+                session_timeout: Duration::from_secs(1),
+                ..Fixture::leader_settings()
+            },
+            None,
+        )
+        .await;
+    let store = store(&fixture).await;
+    fixture.context("orders").await;
+    let first = any_leader(&store, "orders").await;
+    assert_eq!(end_leader_session(&fixture, "noticed-0").await, 1);
+    leader(&store, "orders", |leader| leader.epoch > first.epoch).await;
 }
 
 // ---- Leaders spread over the nodes -------------------------------------------------------
@@ -2914,6 +2960,33 @@ async fn the_database_ends_the_session_of_a_node_that_vanished() {
     assert_eq!(fixture.in_database(ordinary_locks).await, "1");
     // The node, for its part, has not been told anything; that is what the fence is for.
     assert!(vanishing.leads("orders"));
+}
+
+/// The host of a process that froze still answers for its connections, so nothing but the
+/// silence of its session tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_database_ends_the_session_of_a_node_that_froze() {
+    let (fixture, store) = sessions("orders").await;
+    let (user, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let relay = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let node = Store::connect(&format!("{user}@127.0.0.1:{}/postgres", relay.port()))
+        .await
+        .unwrap();
+    let mut frozen = node.leader_session("frozen", Duration::from_secs(2)).await.unwrap();
+    frozen.try_lead("orders", "http://frozen").await.unwrap().unwrap();
+    let mut other = store.leader_session("other", SESSION_TIMEOUT).await.unwrap();
+    relay.stall();
+
+    let froze = tokio::time::Instant::now();
+    let groups = ["orders".to_owned()];
+    while other.free(&groups).await.unwrap().is_empty() {
+        assert!(
+            froze.elapsed() < Duration::from_secs(6),
+            "the lock is free soon after the session's timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(other.try_lead("orders", "http://other").await.unwrap().is_some());
 }
 
 /// Counts which of the rows of the context `orders` and of its stream `s` nobody has locked.
