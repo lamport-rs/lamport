@@ -30,8 +30,9 @@ pub struct Limits {
     pub append_bytes: usize,
     /// Names of commands, or of queries, that one connection of a handler is subscribed to.
     pub subscriptions: usize,
-    /// Bytes in such a name, and in the names a handler gives itself and its application, at
-    /// most [`Limits::HIGHEST_SUBSCRIPTION_NAME_BYTES`].
+    /// Bytes in such a name, and in the names a client gives itself, its application, its
+    /// version, its event processors, and their token stores, at most
+    /// [`Limits::HIGHEST_SUBSCRIPTION_NAME_BYTES`].
     pub subscription_name_bytes: usize,
     /// Bytes of what handlers sent for one query, or one subscription query, that its sender
     /// has not read yet, as the node holds them. One response or update is taken whatever its

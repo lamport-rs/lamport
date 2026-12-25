@@ -813,3 +813,101 @@ async fn an_application_reports_no_more_than_the_limits() {
     let ended = application.told.message().await.expect_err("the name is too long");
     assert_eq!(refusal(&ended), (Code::Cancelled, Some(OTHER_ERROR_CODE)), "{ended:?}");
 }
+
+#[tokio::test]
+async fn a_subscriber_is_heard_while_it_leaves_updates_unread() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut handler = queries::Handler::of(&channel, "handler", "app", "changes").await;
+    let subscription = SubscriptionQuery {
+        subscription_identifier: "s-1".to_owned(),
+        query_request: Some(queries::query("q-1", "changes")),
+        ..SubscriptionQuery::default()
+    };
+    let permits = |permits| SubscriptionQueryRequest {
+        request: Some(FromSubscriber::FlowControl(SubscriptionQuery {
+            number_of_permits: permits,
+            ..SubscriptionQuery::default()
+        })),
+    };
+    let (says, said) = tokio::sync::mpsc::unbounded_channel();
+    says.send(permits(32)).unwrap();
+    let subscribe = FromSubscriber::Subscribe(subscription);
+    says.send(SubscriptionQueryRequest {
+        request: Some(subscribe),
+    })
+    .unwrap();
+    let said = tokio_stream::wrappers::UnboundedReceiverStream::new(said);
+    let mut client = QueryServiceClient::new(channel.clone());
+    let mut updates = client.subscription(said).await.unwrap().into_inner();
+    assert!(matches!(handler.said().await, FromSubscriber::Subscribe(_)));
+
+    // More than the connection takes in while nobody reads.
+    let large = |number| {
+        let mut update = handler.update("s-1", number);
+        update.message_identifier = "x".repeat(256 * 1_024);
+        update
+    };
+    for number in 0..32 {
+        handler.publish(large(number)).await;
+    }
+    let pause = std::time::Duration::from_millis(500);
+    tokio::time::sleep(pause).await;
+    says.send(permits(16)).unwrap();
+    tokio::time::sleep(pause).await;
+    handler.publish(large(32)).await;
+    assert_eq!(common::take(&mut updates, 33).await.len(), 33);
+
+    // It is heard when it leaves, too.
+    for number in 33..48 {
+        handler.publish(large(number)).await;
+    }
+    tokio::time::sleep(pause).await;
+    drop(says);
+    assert!(matches!(handler.said().await, FromSubscriber::Unsubscribe(_)));
+}
+
+#[tokio::test]
+async fn an_answer_of_another_application_does_not_hide_that_one_was_cut_off_on_its_node() {
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    if common::embedded() {
+        return;
+    }
+    fixture.add_server().await;
+    fixture.limit_clients(Limits {
+        unread_bytes: 1,
+        ..Limits::default()
+    });
+    let limited = fixture.add_server().await;
+    let sending = fixture.context("orders").await;
+    let handling = fixture.channel_to(limited, "orders").await;
+    let mut greedy = queries::Handler::of(&handling, "greedy", "greedy", "all").await;
+    let mut modest = queries::Handler::of(&sending, "modest", "modest", "all").await;
+
+    // Until the sender's node knows both handlers.
+    let mut asked = 0;
+    let (mut responses, query, other) = loop {
+        asked += 1;
+        assert!(asked < 100, "the handlers do not learn of each other");
+        let id = format!("q-{asked}");
+        let mut responses = queries::ask(&sending, queries::asking_for(&id, "all", -1));
+        let query = modest.query().await;
+        if let Some(other) = greedy.query_soon().await {
+            break (responses, query, other);
+        }
+        modest.answer(&query).await;
+        responses.drain().await;
+    };
+    // Faster than its node passes them on.
+    for number in 0..200 {
+        let mut response = greedy.response(&other, number);
+        response.payload = Some(queries::payload(&"x".repeat(64 * 1_024)));
+        greedy.send(Some(FromQueryHandler::QueryResponse(response)), "").await;
+    }
+    greedy.cancelled(&other.message_identifier).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    modest.answer(&query).await;
+    let responses = responses.drain().await;
+    let last = responses.last().expect("responses");
+    assert_eq!(last.error_code, "AXONIQ-5002", "{} responses", responses.len());
+}

@@ -12,6 +12,7 @@
 //! here carries what passes between the relay and the handler, in Lamport's own protocol
 //! (`lamport_gateway::proto`), which the handler's node serves here as well.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -47,6 +48,7 @@ use crate::proto::grpc::query::query_provider_inbound::Request as ToHandler;
 use crate::proto::grpc::query::query_provider_outbound::Request as FromHandler;
 use crate::proto::grpc::query::query_service_server::QueryService;
 use crate::proto::grpc::query::subscription_query_request::Request as FromSubscriber;
+use crate::proto::grpc::query::subscription_query_response::Response as Sent;
 use crate::proto::grpc::query::{
     QueryFlowControl, QueryProviderInbound, QueryProviderOutbound, QueryReference, QueryRequest, QueryResponse,
     QuerySubscription, SubscriptionQuery, SubscriptionQueryRequest, SubscriptionQueryResponse,
@@ -93,8 +95,8 @@ impl Queries {
         Self {
             bus: Arc::new(Bus::bounded(Unread {
                 bytes: limits.unread_bytes,
-                response: held,
-                update: held,
+                response: held_response,
+                update: held_update,
             })),
             node: Arc::from(leaders.node()),
             leaders,
@@ -486,10 +488,7 @@ impl Line {
                         let refused = response(Reply::Overloaded { client }, &id, &name, &self.node);
                         handler.respond(&id, refused, true);
                     }
-                    query_reply::Reply::Unread(between::Handler { client }) => {
-                        let refused = response(Reply::Unread { client }, &id, &name, &self.node);
-                        handler.respond(&id, refused, true);
-                    }
+                    query_reply::Reply::Unread(between::Handler { client }) => handler.cut_off(&id, client),
                     query_reply::Reply::Lost(_) => return None,
                 }
             }
@@ -857,10 +856,35 @@ impl Connection {
     }
 }
 
-/// Returns about how many bytes a node needs to hold `message` until it is read. A small one
-/// takes far more than it does on the wire.
-fn held<M: prost::Message>(message: &M) -> usize {
-    size_of::<M>() + message.encoded_len()
+/// Returns about how many bytes a node needs to hold `response` until it is read: what it is on
+/// the wire, and what each of its parts takes in memory however little it says.
+fn held_response(response: &QueryResponse) -> usize {
+    size_of::<QueryResponse>() + response.encoded_len() + parts_of_response(response)
+}
+
+/// Returns the same for what a handler sends for a subscription query.
+fn held_update(update: &SubscriptionQueryResponse) -> usize {
+    let parts = match &update.response {
+        Some(Sent::InitialResult(response)) => parts_of_response(response),
+        Some(Sent::Update(update)) => entries(&update.meta_data) + details(update.error_message.as_ref()),
+        Some(Sent::CompleteExceptionally(failure)) => details(failure.error_message.as_ref()),
+        Some(Sent::Complete(_)) | None => 0,
+    };
+    size_of::<SubscriptionQueryResponse>() + update.encoded_len() + parts
+}
+
+fn parts_of_response(response: &QueryResponse) -> usize {
+    entries(&response.meta_data)
+        + details(response.error_message.as_ref())
+        + response.processing_instructions.len() * size_of::<ProcessingInstruction>()
+}
+
+fn entries(meta_data: &HashMap<String, MetaDataValue>) -> usize {
+    meta_data.len() * size_of::<(String, MetaDataValue)>()
+}
+
+fn details(error: Option<&ErrorMessage>) -> usize {
+    error.map_or(0, |error| error.details.len() * size_of::<String>())
 }
 
 /// A subscriber's stream: one subscription query.
@@ -880,6 +904,12 @@ struct Subscriber {
 impl Subscriber {
     async fn serve(mut self, mut requests: Streaming<SubscriptionQueryRequest>) {
         loop {
+            // What handlers send stays with the bus, where it counts, until there is room for
+            // it. The subscriber is heard meanwhile: it may give permits, or leave.
+            let sent = async {
+                let _room = self.replies.reserve().await.ok()?;
+                next(&mut self.watch).await
+            };
             let told = tokio::select! {
                 request = requests.message() => match request {
                     Ok(Some(request)) => match self.take(request) {
@@ -888,7 +918,7 @@ impl Subscriber {
                     },
                     Ok(None) | Err(_) => return,
                 },
-                Some(told) = next(&mut self.watch) => match told {
+                Some(told) = sent => match told {
                     Told::Update(update) => Ok(update),
                     Told::Unread => Err(coded(
                         Status::cancelled("the subscriber left too much of what its handlers send unread"),
@@ -984,10 +1014,10 @@ async fn next(watch: &mut Option<Watch>) -> Option<Told<SubscriptionQueryRespons
 mod tests {
     use std::time::Duration;
 
-    use super::{as_handled, held, single};
+    use super::{as_handled, held_response, held_update, single};
     use crate::proto::grpc::meta_data_value::Data;
     use crate::proto::grpc::query::{QueryRequest, QueryResponse, SubscriptionQueryResponse};
-    use crate::proto::grpc::{MetaDataValue, ProcessingInstruction, ProcessingKey};
+    use crate::proto::grpc::{ErrorMessage, MetaDataValue, ProcessingInstruction, ProcessingKey};
 
     fn with(instructions: Vec<(ProcessingKey, Data)>) -> QueryRequest {
         QueryRequest {
@@ -1004,13 +1034,22 @@ mod tests {
 
     #[test]
     fn a_message_without_content_counts_as_the_memory_it_takes() {
-        assert!(held(&QueryResponse::default()) >= size_of::<QueryResponse>());
-        assert!(held(&SubscriptionQueryResponse::default()) >= size_of::<SubscriptionQueryResponse>());
+        assert!(held_response(&QueryResponse::default()) >= size_of::<QueryResponse>());
+        assert!(held_update(&SubscriptionQueryResponse::default()) >= size_of::<SubscriptionQueryResponse>());
         let named = QueryResponse {
             message_identifier: "x".repeat(1_000),
             ..QueryResponse::default()
         };
-        assert!(held(&named) >= size_of::<QueryResponse>() + 1_000);
+        assert!(held_response(&named) >= size_of::<QueryResponse>() + 1_000);
+        // Entries that are empty on the wire are not in memory.
+        let detailed = QueryResponse {
+            error_message: Some(ErrorMessage {
+                details: vec![String::new(); 1_000],
+                ..ErrorMessage::default()
+            }),
+            ..QueryResponse::default()
+        };
+        assert!(held_response(&detailed) >= 1_000 * size_of::<String>());
     }
 
     #[test]

@@ -211,17 +211,16 @@ impl EventStore {
     ///
     /// The receiver reports its channel as closed when the context is deleted.
     ///
-    /// The replica is followed for a context nothing watched until now: an append to it that
-    /// was never announced here is one nothing else would tell its first stream of.
+    /// The replica is followed for the context each time: while it is behind, the stream reads
+    /// less than there is, and if the append was never announced here nothing else would tell it
+    /// of the rest.
     #[must_use]
     pub fn watch_reads(&self, context: &str, from_leader: bool) -> watch::Receiver<u64> {
         if from_leader || !self.store.replicated() {
             return self.watch(context);
         }
-        let (reads, first) = self.read_changes.subscribe_first(context.to_owned());
-        if first {
-            self.await_replica([context.to_owned()]);
-        }
+        let reads = self.read_changes.subscribe(context.to_owned());
+        self.await_replica([context.to_owned()]);
         reads
     }
 

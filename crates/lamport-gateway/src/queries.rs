@@ -1107,6 +1107,20 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
         }
     }
 
+    /// Records that the handler's own node held more of its responses to the query `id` than it
+    /// may, and dropped the rest. The handler's client goes by the name `client`.
+    pub fn cut_off(&self, id: &str, client: String) {
+        let mut state = self.bus.state();
+        let query = state
+            .handlers
+            .get(&self.connection)
+            .and_then(|handler| handler.open.get(id))
+            .and_then(|open| open.front().copied());
+        if let Some(query) = query {
+            state.done(query, self.connection, Some(Reply::Unread { client }));
+        }
+    }
+
     /// Records that the handler has no more responses to the query `id`.
     pub fn complete(&self, id: &str) {
         let mut state = self.bus.state();

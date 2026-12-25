@@ -38,14 +38,9 @@ impl Watches {
     /// Returns a receiver that changes whenever `name` does, and is closed when `name` is
     /// removed.
     pub(crate) fn subscribe(&self, name: String) -> watch::Receiver<u64> {
-        self.subscribe_first(name).0
-    }
-
-    /// Does the same, and returns whether there was no counter for `name` before.
-    pub(crate) fn subscribe_first(&self, name: String) -> (watch::Receiver<u64>, bool) {
         let mut counters = self.counters();
         if let Some(counter) = counters.by_name.get(&name) {
-            return (counter.subscribe(), false);
+            return counter.subscribe();
         }
         if counters.by_name.len() >= counters.sweep_at {
             counters.by_name.retain(|_, counter| counter.receiver_count() > 0);
@@ -53,7 +48,7 @@ impl Watches {
         }
         let (counter, receiver) = watch::channel(0);
         counters.by_name.insert(name, counter);
-        (receiver, true)
+        receiver
     }
 
     /// Wakes what watches `name`.

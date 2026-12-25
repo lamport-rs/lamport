@@ -182,8 +182,16 @@ async fn a_stream_hears_of_an_append_nobody_announced_before_it_started() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // An append whose announcement was lost, as when the change feed was interrupted, while
-    // the replica is behind.
+    // Whether or not a stream watched the context here before.
+    let mut events = EventStoreClient::new(fixture.channel_to(reading, "orders").await);
+    let mut earlier = {
+        let mut events = events.clone();
+        subscribe(async move { events.list_events(tracking(false)).await })
+    };
+    assert_eq!(earlier.next().await.token, 0);
+    earlier.close();
+
+    // An append whose announcement was lost while the replica is behind.
     fixture.pause_replica().await;
     fixture
         .in_database(
@@ -193,7 +201,6 @@ async fn a_stream_hears_of_an_append_nobody_announced_before_it_started() {
              UPDATE contexts SET next_token = 2 WHERE name = 'orders'",
         )
         .await;
-    let mut events = EventStoreClient::new(fixture.channel_to(reading, "orders").await);
     let mut stream = subscribe(async move { events.list_events(tracking(false)).await });
     assert_eq!(stream.next().await.token, 0);
     stream.assert_quiet().await;
