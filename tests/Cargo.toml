@@ -36,6 +36,7 @@ lamport-ui = { path = "../crates/lamport-ui" }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["form", "http1", "query", "tokio"] }
+h2 = { workspace = true }
 sha2 = { workspace = true }
 lamport-persistence = { path = "../crates/lamport-persistence" }
 prost = { workspace = true }
@@ -118,6 +119,10 @@ path = "leaders.rs"
 [[test]]
 name = "limits"
 path = "limits.rs"
+
+[[test]]
+name = "silent_peers"
+path = "silent_peers.rs"
 
 [[test]]
 name = "metrics"

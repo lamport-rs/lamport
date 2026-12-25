@@ -46,6 +46,15 @@ pub use lamport_ui::SsoSettings;
 /// How often the recorder of metrics is tidied, whether or not the node is scraped.
 const METRICS_UPKEEP: Duration = Duration::from_secs(60);
 
+/// How long the connection of a client may be silent before the client is asked for a sign
+/// of life.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long the client may take to answer. Its commands are answered as lost and its
+/// segments go to others then, so it is longer than a Java client pauses to collect its
+/// garbage. Axon Server gives a silent client up after about 14 seconds.
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Failure to start or run the server.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -183,6 +192,9 @@ async fn stopped(mut stopping: watch::Receiver<bool>) {
 }
 
 /// Serves `routes` on `listener` until `draining` is set, over TLS with `tls` if given.
+///
+/// The connection of a client that went silent is given up, which ends its calls: a
+/// handler or a stream has no other way to learn that its client is gone.
 fn serve_grpc(
     tasks: &mut JoinSet<Result<(), Error>>,
     listener: TcpListener,
@@ -195,7 +207,9 @@ fn serve_grpc(
     // holds each one back until the client acknowledges the one before, which a client that
     // delays its acknowledgements turns into tens of milliseconds per call.
     let connections = TcpIncoming::from(listener).with_nodelay(Some(true));
-    let mut server = Server::builder();
+    let mut server = Server::builder()
+        .http2_keepalive_interval(Some(KEEP_ALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(KEEP_ALIVE_TIMEOUT));
     if let Some(tls) = tls {
         server = server.tls_config(tls)?;
     }

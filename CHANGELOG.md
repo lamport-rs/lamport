@@ -37,4 +37,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   answered from their record when sent again
 - Query bus: queries to one handler per application, streamed responses with permits, subscription
   queries
+- Clients that go silent without closing their connection are given up after 15 seconds: their commands
+  and queries are answered with `AXONIQ-4001`, and their segments go to others
 - Commands and queries across nodes: handlers reached whichever node they are connected to

@@ -13,7 +13,7 @@ use common::commands::{
     node_behind_a_relay, nodes, start, text_of,
 };
 use common::identity::Issuer;
-use common::{EVENTUALLY, Fixture};
+use common::{DEATH_NOTICED, EVENTUALLY, Fixture};
 use lamport_frontend::proto::compat::{ACCESS_TOKEN_METADATA_KEY, CONTEXT_METADATA_KEY};
 use lamport_frontend::proto::grpc::command::command_provider_inbound::Request as ToHandler;
 use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as FromHandler;
@@ -49,10 +49,6 @@ const FIRST_PAUSE: Duration = Duration::from_secs(1);
 
 /// How often a node looks for commands to claim.
 const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
-
-/// How long the nodes may take to give the commands of one that died to another: its
-/// registration goes stale after 10 seconds, and the others look every 5.
-const DEATH_NOTICED: Duration = Duration::from_secs(25);
 
 /// Returns the next command `handler` is sent within the time a lost one takes to be
 /// given to another.

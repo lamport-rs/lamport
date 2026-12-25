@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use lamport_security::tls::{ClientTls, ServerTls, TlsError};
+use lamport_security::tls::{ClientTls, HANDSHAKE_TIMEOUT, ServerTls, TlsError};
 use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
 
 /// The protocol the HTTP listener offers over TLS.
@@ -36,7 +36,9 @@ impl Tls {
         };
         grpc.check()?;
         let identity = grpc.identity.read()?;
-        let mut config = ServerTlsConfig::new().identity(Identity::from_pem(identity.cert, identity.key));
+        let mut config = ServerTlsConfig::new()
+            .identity(Identity::from_pem(identity.cert, identity.key))
+            .timeout(HANDSHAKE_TIMEOUT);
         if let Some(authorities) = grpc.client_ca_pem()? {
             config = config
                 .client_ca_root(Certificate::from_pem(authorities))

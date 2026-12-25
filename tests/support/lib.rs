@@ -52,6 +52,12 @@ pub const QUIET: Duration = Duration::from_millis(500);
 /// How long a test waits for something that must eventually happen.
 pub const EVENTUALLY: Duration = Duration::from_secs(10);
 
+/// How long the nodes may take to notice that a client or one of them went silent.
+///
+/// A connection is given up 15 seconds after it was last heard on; a node's registration
+/// goes stale after 10, and the others look every 5.
+pub const DEATH_NOTICED: Duration = Duration::from_secs(25);
+
 /// How long the servers of a fixture wait for a client to answer an instruction: short, so
 /// that a test of an unanswered one is quick.
 pub const INSTRUCTION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -577,7 +583,13 @@ impl Fixture {
 
     /// Returns a channel to a server whose calls apply to `context`.
     pub async fn channel_to(&self, server: usize, context: &str) -> ContextChannel {
-        let mut endpoint = Channel::from_shared(self.grpc(server)).expect("valid endpoint");
+        self.channel_through(&self.grpc(server), context).await
+    }
+
+    /// Returns a channel through `endpoint`, such as a [`Proxy`] in front of a server, whose
+    /// calls apply to `context`.
+    pub async fn channel_through(&self, endpoint: &str, context: &str) -> ContextChannel {
+        let mut endpoint = Channel::from_shared(endpoint.to_owned()).expect("valid endpoint");
         if let Some(tls) = &self.client_tls {
             endpoint = endpoint.tls_config(tls.clone()).expect("usable TLS settings");
         }

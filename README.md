@@ -94,6 +94,9 @@ Every node picks the same handler for a routing key.
   about 10 seconds. So are new ones for its handlers, until the other nodes forget them, about 15
   seconds after the node died. Send such a command again: if its events were stored, nothing runs
   twice
+- **Handler goes silent**, its connection still open: the same, 10 to 15 seconds after it was last heard.
+  Any client that does not answer the node's HTTP/2 pings within 10 seconds is disconnected, so a
+  pause that long, for garbage collection or in a debugger, ends its commands too
 - **Subscription query**: goes on with the handlers that are left. Its sender is not told that a
   handler or its node is gone
 - **Ports**: nodes reach each other at `LAMPORT_INTERNAL_HOST_NAME` and `LAMPORT_INTERNAL_GRPC_PORT`

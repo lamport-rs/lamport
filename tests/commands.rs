@@ -14,7 +14,7 @@ use common::commands::{
     Handler, answer_of, append, assert_done_without_result, command, dispatch, events_stored, handler_of,
     node_behind_a_relay, nodes, payload, start, start_once_known, text_of,
 };
-use common::{ContextChannel, Fixture, Target};
+use common::{ContextChannel, DEATH_NOTICED, Fixture, Target};
 use lamport_frontend::proto::grpc::command::command_provider_inbound::Request as Inbound;
 use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as Outbound;
 use lamport_frontend::proto::grpc::command::{Command, CommandResponse};
@@ -761,10 +761,6 @@ async fn finished(dispatch: JoinHandle<CommandResponse>) -> CommandResponse {
         .expect("the command is answered in time")
         .expect("the dispatch goes well")
 }
-
-/// How long the nodes may take to notice that one of them died: its registration goes
-/// stale after 10 seconds, and the others look every 5.
-const DEATH_NOTICED: Duration = Duration::from_secs(25);
 
 /// Waits until `channel`'s node answers that nobody handles `name`.
 async fn until_nobody_handles(channel: &ContextChannel, name: &str) {
