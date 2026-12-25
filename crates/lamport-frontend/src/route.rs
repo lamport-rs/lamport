@@ -24,11 +24,9 @@
 //! and tags need no such thing; storing or removing them twice is storing or removing them
 //! once.
 //!
-//! The connections to other nodes are made by [`dial`] rather than by the transport's own
-//! connector, for one reason: a connection that broke is made anew by the call that finds
-//! it broken, and that call must be able to tell "no connection could be made" from "the
-//! connection broke under the call", which only the latter counts as a write that may have
-//! been made. [`dial`] words its failure so that it can.
+//! A connection that broke is made anew by the call that finds it broken. Whether that
+//! failed, or the connection broke under the call, is told by the failure's cause
+//! ([`never_sent`]): only the latter counts as a write that may have been made.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -70,6 +68,12 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// How long connecting to another node may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long the TLS handshake with another node may take after that.
+///
+/// As long as a probe may go unanswered on a connection that is made: a node too busy to
+/// shake hands is given no less time, because a command that finds no connection is lost.
+const HANDSHAKE_TIMEOUT: Duration = KEEP_ALIVE;
+
 /// How long a call sent on to another node may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -77,33 +81,14 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// unanswered before the connection counts as broken.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-/// Start of the message of the failure to connect to another node, followed by the reason.
-const UNREACHABLE: &str = "no connection to the leader: ";
-
 /// Port of an `http` endpoint that does not name one.
 const DEFAULT_PORT: u16 = 80;
 
 /// Port of an `https` endpoint that does not name one.
 const DEFAULT_TLS_PORT: u16 = 443;
 
-/// The failure to connect to another node.
-#[derive(Debug)]
-struct Unreachable(std::io::Error);
-
-impl std::fmt::Display for Unreachable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{UNREACHABLE}{}", self.0)
-    }
-}
-
-impl std::error::Error for Unreachable {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
-    }
-}
-
 /// Connects to the node at `endpoint`.
-async fn dial(endpoint: Uri) -> Result<TokioIo<TcpStream>, Unreachable> {
+async fn dial(endpoint: Uri) -> std::io::Result<TokioIo<TcpStream>> {
     let address = (
         endpoint.host().unwrap_or_default().to_owned(),
         endpoint
@@ -114,19 +99,23 @@ async fn dial(endpoint: Uri) -> Result<TokioIo<TcpStream>, Unreachable> {
                 DEFAULT_PORT
             }),
     );
-    let connected = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
-        .await
-        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
-    let stream = connected.map_err(Unreachable)?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await??;
     // Calls are small frames written one after another; see the server's listener.
-    stream.set_nodelay(true).map_err(Unreachable)?;
+    stream.set_nodelay(true)?;
     Ok(TokioIo::new(stream))
 }
 
-/// Whether `failure` is that of a call for which no connection could be made, so that
-/// nothing of it was sent.
+/// Whether `failure` is that of a call for which no connection could be made, the TLS
+/// handshake included, so that nothing of it was sent.
 fn never_sent(failure: &Status) -> bool {
-    failure.code() == Code::Unavailable && failure.message().starts_with(UNREACHABLE)
+    let mut cause = std::error::Error::source(failure);
+    while let Some(error) = cause {
+        if error.is::<tonic::ConnectError>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// Where a write was decided: made, or refused.
@@ -180,7 +169,7 @@ impl Nodes {
         let mut configured = Endpoint::from_shared(endpoint.to_owned())?;
         if let Some(tls) = &self.tls {
             // The node presents its own certificate: that is what it is known by.
-            configured = configured.tls_config(tls.clone())?;
+            configured = configured.tls_config(tls.clone().timeout(HANDSHAKE_TIMEOUT))?;
         }
         if let Some(timeout) = self.call_timeout {
             configured = configured.timeout(timeout);
@@ -395,10 +384,13 @@ mod tests {
     use crate::proto::compat::{ERROR_CODE_METADATA_KEY, OTHER_ERROR_CODE};
     use crate::proto::grpc::event::GetLastTokenRequest;
     use crate::proto::grpc::event::event_store_client::EventStoreClient;
+    use std::time::Duration;
+
     use tonic::metadata::MetadataValue;
+    use tonic::transport::ClientTlsConfig;
     use tonic::{Code, Status};
 
-    use super::{NOT_LEADER_KEY, UNREACHABLE, dial, named, never_sent, not_leader, relayed};
+    use super::{NOT_LEADER_KEY, Nodes, dial, named, never_sent, not_leader, relayed};
 
     #[test]
     fn a_write_is_named_by_what_its_caller_sent_or_not_at_all() {
@@ -424,8 +416,7 @@ mod tests {
         }
     }
 
-    /// The channel reports a connection it could not make in the words of [`dial`], which is
-    /// what lets an append go to the next leader instead of failing.
+    /// What lets an append go to the next leader instead of failing.
     #[tokio::test]
     async fn a_connection_that_cannot_be_made_is_told_from_one_that_broke() {
         // A port nothing listens on: bound, then given back.
@@ -433,10 +424,8 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
 
-        let refused = dial(endpoint.parse().unwrap()).await.unwrap_err();
-        assert!(refused.to_string().starts_with(UNREACHABLE), "{refused}");
-        // Through the transport: a channel that is to connect on first use reports the
-        // failure of that connection as the failure of the call.
+        // A channel that is to connect on first use reports the failure of that connection as
+        // the failure of the call.
         let channel = tonic::transport::Endpoint::from_shared(endpoint)
             .unwrap()
             .connect_with_connector_lazy(tower::service_fn(dial));
@@ -447,7 +436,39 @@ mod tests {
         assert!(never_sent(&failure), "{failure:?}");
 
         assert!(!never_sent(&Status::unavailable("connection reset by peer")));
-        assert!(!never_sent(&Status::cancelled(format!("{UNREACHABLE}refused"))));
+    }
+
+    /// A listener that nobody accepts from: the kernel takes the connection, and then nothing
+    /// is said on it, as with a node that froze.
+    #[tokio::test]
+    async fn a_node_that_takes_a_connection_and_says_nothing_is_given_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}", listener.local_addr().unwrap());
+
+        let nodes = Nodes::new(Some(ClientTlsConfig::new()), None);
+        let connected = tokio::time::timeout(Duration::from_secs(9), nodes.channel(&endpoint)).await;
+        connected.expect("the node is given up").unwrap_err();
+    }
+
+    /// The handshake comes before the call, so a write whose connection fails in it was not made.
+    #[tokio::test]
+    async fn a_call_whose_connection_fails_in_the_handshake_was_never_sent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}", listener.local_addr().unwrap());
+        // Takes each connection and closes it.
+        let closing = tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+
+        let channel = tonic::transport::Endpoint::from_shared(endpoint)
+            .unwrap()
+            .tls_config(ClientTlsConfig::new())
+            .unwrap()
+            .connect_with_connector_lazy(tower::service_fn(dial));
+        let failure = EventStoreClient::new(channel)
+            .get_last_token(GetLastTokenRequest {})
+            .await
+            .unwrap_err();
+        closing.abort();
+        assert!(never_sent(&failure), "{failure:?}");
     }
 
     #[test]
