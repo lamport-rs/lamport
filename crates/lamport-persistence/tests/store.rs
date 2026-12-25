@@ -980,6 +980,32 @@ async fn tags_are_added_and_removed_and_listed_newest_first(subject: Subject) {
 
 /// Conditions are decided alike whether the node that appends knows the events since their
 /// marker or has to ask: by tag, by name, by both, and by a tag added to a stored event.
+/// An append without events stores nothing, so no statement that stores can check its
+/// condition: one that names a single tag was once reported as met for that reason.
+async fn an_append_without_events_is_refused_when_its_condition_is_not_met(subject: Subject) {
+    let store = subject.store().await;
+    store
+        .append_dcb_events("c", None, None, None, vec![event("a", &[tag("k", "1")])])
+        .await
+        .unwrap();
+    let named = vec![Criterion {
+        names: vec!["a".to_owned()],
+        tags: vec![tag("k", "1")],
+    }];
+    for criteria in [by_tag(tag("k", "1")), named] {
+        let refused = store
+            .append_dcb_events("c", None, None, Some((0, criteria.clone())), Vec::new())
+            .await;
+        assert!(matches!(refused, Err(Error::ConditionNotMet)), "{refused:?}");
+        let met = store
+            .append_dcb_events("c", None, None, Some((1, criteria)), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!((met.first_sequence, met.head), (1, 1));
+    }
+    assert_eq!(store.next_position("c").await.unwrap(), 1);
+}
+
 async fn conditions_hold_on_what_was_appended_and_tagged_since(subject: Subject) {
     let store = subject.store().await;
     let append = |condition: Option<(i64, Vec<Criterion>)>, name: &'static str, tags: Vec<Tag>| {
@@ -1806,6 +1832,7 @@ on_every_engine!(
     the_tags_of_events_far_apart_and_close_together_are_read,
     a_store_that_does_not_wait_for_the_disk_stores_and_reads_as_ever,
     events_matching_either_of_two_tag_pairs_are_read_page_by_page,
+    an_append_without_events_is_refused_when_its_condition_is_not_met,
     conditions_hold_on_what_was_appended_and_tagged_since,
     the_events_appended_last_are_read_from_memory_as_from_the_database,
     tagged_events_read_again_are_those_the_database_holds_now,
@@ -1944,6 +1971,24 @@ async fn postgres_a_leader_session_connects_to_its_own_url() {
         event_cache: None,
     };
     Store::open(&not_a_url).await.unwrap_err();
+}
+
+/// A node takes a condition as met from the events it wrote itself. That holds only if no
+/// other node appended since, which an append without events has to ask about.
+#[tokio::test]
+async fn postgres_an_append_without_events_sees_what_another_node_appended_since() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    let other = subject.open().await;
+    for node in [&store, &other] {
+        node.append_dcb_events("c", None, None, None, vec![event("a", &[tag("k", "1")])])
+            .await
+            .unwrap();
+    }
+    let refused = store
+        .append_dcb_events("c", None, None, Some((1, by_tag(tag("k", "1")))), Vec::new())
+        .await;
+    assert!(matches!(refused, Err(Error::ConditionNotMet)), "{refused:?}");
 }
 
 /// What a node holds in memory of the events it appended last is no longer read past its end

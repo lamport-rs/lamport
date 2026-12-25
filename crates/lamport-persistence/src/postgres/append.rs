@@ -56,8 +56,9 @@ impl Writer {
     /// own.
     ///
     /// Returns `None`, having stored nothing, when the context is no longer where this node
-    /// left it, or when an append would be refused for a reason that a head this node does
-    /// not know may have caused: then the appends must be written under the lock.
+    /// left it, when an append would be refused for a reason that a head this node does not
+    /// know may have caused, or when the appends accepted have no events: then the appends
+    /// must be written under the lock.
     async fn write_from<'a>(
         &self,
         context: &str,
@@ -93,8 +94,11 @@ impl Writer {
             return Ok(None);
         }
         if !decision.stores {
-            // Every append was refused for events that are stored, whatever the position.
-            return Ok(Some(Written::outcomes(decision.outcomes)));
+            // Refused for events that are stored, an append is refused whatever the position.
+            // One accepted without events is not decided yet: what it was taken to meet is
+            // for the statement that stores to confirm, and there is nothing to store.
+            let refused = decision.outcomes.iter().all(Result::is_err);
+            return Ok(refused.then(|| Written::outcomes(decision.outcomes)));
         }
         let moved = store(
             &mut connection,
