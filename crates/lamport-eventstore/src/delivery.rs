@@ -263,7 +263,7 @@ pub fn stable_hash(bytes: &[u8]) -> u64 {
 ///
 /// It is told what happens over `replies`, and what it sends comes over `requests`, whose end is
 /// how a consumer stops: what it confirmed before is still answered. By the time this returns its
-/// segments are free for others.
+/// segments are free for others, or are as soon as the database is back.
 ///
 /// `taking` says by when the consumer is to have taken what it was given last, and nothing while
 /// it waits for something. Only the caller knows: what the consumer left may fit into `replies`.
@@ -284,6 +284,9 @@ pub async fn consume<E>(
         .connect_to_stream(&context, &name, &connection, &consumer.name, Some(&consumer.selection))
         .await;
     if let Err(error) = connected {
+        if !error.is_refusal() {
+            store.leave_stream(&context, &name, &connection).await;
+        }
         // One database says so itself, the other that it refers to nothing.
         return match store.store().stream(&context, &name).await {
             Ok(None) => End::Deleted,
@@ -302,13 +305,7 @@ pub async fn consume<E>(
         taking,
     };
     let Err(end) = service.serve(requests, appended, changed).await;
-    if let Err(error) = store
-        .store()
-        .disconnect_from_stream(&context, &name, &service.connection)
-        .await
-    {
-        tracing::warn!(name: "delivery.disconnect.failed", error = %error, "cannot remove a consumer");
-    }
+    store.leave_stream(&context, &name, &service.connection).await;
     end
 }
 
