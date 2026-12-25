@@ -51,8 +51,8 @@ pub struct LeaderSettings {
     /// or a new group, sooner, because those are announced.
     pub election_interval: Duration,
     /// How long an append waits for its context to get a leader that accepts it before it
-    /// is refused. Longer than it takes to replace a leader whose host vanished, which is
-    /// the session timeout and an election interval; see [`LeaderSettings::waits_for_successor`].
+    /// is refused. Longer than it takes to replace a leader whose host vanished; see
+    /// [`LeaderSettings::waits_for_successor`].
     pub leader_wait: Duration,
     /// How long the leader session may go unanswered, in either direction, before it is
     /// given up. A session that does not answer cannot be told from one that is gone: the
@@ -78,9 +78,15 @@ impl Default for LeaderSettings {
 impl LeaderSettings {
     /// Returns whether a write waits long enough for the successor of a leader whose host
     /// vanished. Otherwise such a write is refused, and its client has to send it again.
+    ///
+    /// The database looks at a silent session every third of the timeout, in whole seconds,
+    /// and gives it up at the third look. The other nodes find the group free at their next
+    /// election.
     #[must_use]
     pub fn waits_for_successor(&self) -> bool {
-        self.leader_wait > self.session_timeout + self.election_interval
+        let seconds = self.session_timeout.as_secs().max(1) + u64::from(self.session_timeout.subsec_nanos() > 0);
+        let given_up = Duration::from_secs(3 * seconds.div_ceil(3));
+        self.leader_wait > given_up + self.election_interval
     }
 }
 
@@ -955,19 +961,22 @@ mod tests {
 
     #[test]
     fn writes_wait_for_a_successor_unless_the_settings_say_otherwise() {
-        let settings = LeaderSettings::default();
-        assert!(settings.waits_for_successor());
+        let waits = |leader_wait, session_timeout, election_interval| {
+            LeaderSettings {
+                leader_wait: Duration::from_millis(leader_wait),
+                session_timeout: Duration::from_millis(session_timeout),
+                election_interval: Duration::from_millis(election_interval),
+                balance: true,
+            }
+            .waits_for_successor()
+        };
+        assert!(LeaderSettings::default().waits_for_successor());
 
-        // Either of the times it takes to replace a leader may be set, too.
-        let patient = LeaderSettings {
-            session_timeout: settings.leader_wait,
-            ..settings.clone()
-        };
-        assert!(!patient.waits_for_successor());
-        let slow = LeaderSettings {
-            election_interval: settings.leader_wait,
-            ..settings
-        };
-        assert!(!slow.waits_for_successor());
+        // 5 seconds are looked at after 2, 4, and 6, and 7 seconds after 3, 6, and 9.
+        assert!(waits(7001, 5000, 1000));
+        assert!(!waits(7000, 5000, 1000));
+        assert!(waits(10_001, 7000, 1000));
+        assert!(!waits(10_000, 7000, 1000));
+        assert!(!waits(8000, 5000, 2000));
     }
 }

@@ -107,7 +107,7 @@ Every node picks the same handler for a routing key.
   about 10 seconds. So are new ones for its handlers, until the other nodes forget them, about 15
   seconds after the node died. Send such a command again: if its events were stored, nothing runs
   twice
-- **Handler goes silent**, its connection still open: the same, 10 to 15 seconds after it was last heard.
+- **Handler goes silent**, its connection still open: the same, 10 to 15 seconds after it went silent.
   Any client that does not answer the node's HTTP/2 pings within 10 seconds is disconnected, so a
   pause that long, for garbage collection or in a debugger, ends its commands too
 - **Subscription query**: goes on with the handlers that are left. Its sender is not told that a
@@ -130,8 +130,9 @@ stores them records the command, so events and record are stored together or not
 - **A second append under the same command**: refused with `ALREADY_EXISTS`, nothing stored
 - **One command, one append**: a handler that appends in several calls has only the first accepted
 
-One case is left in which a command answered by its handler runs again: the node its sender is connected
-to stops before it recorded the answer, and the handler stored no events under the command.
+A command whose handler stored no events under it can run again if Lamport couldn't record its answer: the
+node its sender is connected to stopped, lost the connection to the handler's node, or didn't reach the
+database.
 
 Lamport learns which command an append belongs to in two ways:
 
