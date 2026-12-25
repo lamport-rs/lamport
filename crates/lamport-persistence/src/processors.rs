@@ -11,7 +11,8 @@
 //! The client's answer is written to the row and announced the same way.
 //!
 //! A processor can be given a load balancing strategy. When its instances change, a
-//! rebalancing run becomes due, and whichever node claims the run first carries it out.
+//! rebalancing run becomes due, and whichever node claims the run first carries it out. The
+//! claim holds for a while only: a run that is not finished by then is due again.
 
 /// Seconds without a refresh after which a platform connection is considered gone.
 ///

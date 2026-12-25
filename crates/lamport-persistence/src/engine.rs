@@ -221,7 +221,8 @@ pub(crate) trait Platform {
     async fn balancing_strategies(&self, context: Option<&str>) -> Result<Vec<BalancingStrategy>>;
     async fn schedule_balances(&self, context: &str, processors: &[(String, String)], delay_seconds: f64)
     -> Result<()>;
-    async fn claim_due_balances(&self) -> Result<Vec<BalancingStrategy>>;
+    async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<BalancingStrategy>>;
+    async fn finish_balance(&self, context: &str, processor: &str, token_store: &str) -> Result<()>;
 }
 
 /// What nodes sharing the database need from it: changes and the node registry.

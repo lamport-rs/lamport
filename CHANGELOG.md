@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Snapshots
 - Persistent streams
 - Open streams hear of every append on every node, also after a failure of the database or of the leader
-- Event processor administration
+- Event processor administration. Rebalancing by a stored strategy is made again until it is done
 - Web UI
 - Development server without PostgreSQL (`start-dev`)
 - Access tokens, OIDC, and TLS, to PostgreSQL included

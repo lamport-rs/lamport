@@ -331,6 +331,9 @@ CREATE TABLE processor_balancing (
     -- When the processor is to be rebalanced, set when its instances change and cleared by
     -- the node that takes the run.
     balance_due_at timestamptz,
+    -- Until when the node that took the last run may be at it; none once the run is over. A
+    -- run that is not over by then is due again.
+    run_until      timestamptz,
     PRIMARY KEY (context, processor, token_store)
 );
 CREATE INDEX processor_balancing_due ON processor_balancing (balance_due_at) WHERE balance_due_at IS NOT NULL;

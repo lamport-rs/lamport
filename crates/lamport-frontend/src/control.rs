@@ -41,6 +41,10 @@ const BALANCE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// does not get them is given up: moving segments on a stale picture does harm.
 const STATUS_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a node has for a rebalancing run it took before the run is due again: the wait
+/// for the statuses, and as long again for the database.
+const RUN_LEASE: Duration = Duration::from_secs(20);
+
 /// How often a rebalancing run looks whether the fresh statuses have arrived.
 const STATUS_REFRESH_POLL: Duration = Duration::from_millis(200);
 
@@ -126,7 +130,7 @@ impl Control {
                 }
                 _ = balance.tick() => {
                     while runs.try_join_next().is_some() {}
-                    match self.events.store().claim_due_balances().await {
+                    match self.events.store().claim_due_balances(RUN_LEASE.as_secs_f64()).await {
                         Ok(due) => {
                             for run in due {
                                 let control = Arc::clone(&self);
@@ -145,27 +149,34 @@ impl Control {
 
     /// Carries out a rebalancing run: asks every instance for a fresh status and, once all
     /// have reported, balances the processor with its strategy.
+    ///
+    /// A run that comes to nothing is not finished, so it is made again, by this node or
+    /// another. That ends with the instance that does not answer: its last status is soon too
+    /// old for it to be asked.
     async fn rebalance(&self, run: BalancingStrategy) {
-        if !moves_segments(&run.strategy) {
-            return;
-        }
         let id = ProcessorId {
             context: run.context,
             name: run.processor,
             token_store: run.token_store,
         };
         let balanced = async {
-            if self.refresh(&id).await? {
-                self.balance(&id, &run.strategy).await
-            } else {
-                tracing::warn!(
-                    name: "control.rebalance.abandoned",
-                    processor = %id.name,
-                    context = %id.context,
-                    "not every instance of {{processor}} in {{context}} reported its status; not rebalancing",
-                );
-                Ok(())
+            if moves_segments(&run.strategy) {
+                if !self.refresh(&id).await? {
+                    tracing::warn!(
+                        name: "control.rebalance.abandoned",
+                        processor = %id.name,
+                        context = %id.context,
+                        "not every instance of {{processor}} in {{context}} reported its status; not rebalancing yet",
+                    );
+                    return Ok(());
+                }
+                self.balance(&id, &run.strategy).await?;
             }
+            self.events
+                .store()
+                .finish_balance(&id.context, &id.name, &id.token_store)
+                .await
+                .map_err(status)
         };
         if let Err(error) = balanced.await {
             tracing::warn!(name: "control.rebalance.failed", error = %error, "cannot rebalance a processor");

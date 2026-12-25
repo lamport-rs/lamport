@@ -462,22 +462,29 @@ impl Platform for Turso {
         tx.commit().await
     }
 
-    async fn claim_due_balances(&self) -> Result<Vec<BalancingStrategy>> {
+    async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<BalancingStrategy>> {
         let tx = self.db.begin().await?;
+        let now = now();
         let due = tx
             .query(
                 Sql::new(
                     "SELECT context, processor, token_store, strategy FROM processor_balancing \
-                     WHERE balance_due_at <= ",
+                     WHERE (balance_due_at <= ",
                 )
-                .bind(now())
-                .push(" ORDER BY balance_due_at LIMIT 16"),
+                .bind(now)
+                .push(" AND run_until IS NULL) OR run_until <= ")
+                .bind(now)
+                .push(" ORDER BY COALESCE(run_until, balance_due_at) LIMIT 16"),
             )
             .await?;
         let claimed: Vec<BalancingStrategy> = due.iter().map(balancing_strategy).collect::<Result<_>>()?;
         for strategy in &claimed {
             tx.execute(
-                Sql::new("UPDATE processor_balancing SET balance_due_at = NULL WHERE context = ")
+                Sql::new("UPDATE processor_balancing SET run_until = ")
+                    .bind(now + lease_seconds)
+                    .push(", balance_due_at = CASE WHEN balance_due_at > ")
+                    .bind(now)
+                    .push(" THEN balance_due_at END WHERE context = ")
                     .bind(strategy.context.as_str())
                     .push(" AND processor = ")
                     .bind(strategy.processor.as_str())
@@ -488,5 +495,19 @@ impl Platform for Turso {
         }
         tx.commit().await?;
         Ok(claimed)
+    }
+
+    async fn finish_balance(&self, context: &str, processor: &str, token_store: &str) -> Result<()> {
+        self.db
+            .execute(
+                Sql::new("UPDATE processor_balancing SET run_until = NULL WHERE context = ")
+                    .bind(context)
+                    .push(" AND processor = ")
+                    .bind(processor)
+                    .push(" AND token_store = ")
+                    .bind(token_store),
+            )
+            .await?;
+        Ok(())
     }
 }

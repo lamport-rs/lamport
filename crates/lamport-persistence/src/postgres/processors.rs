@@ -358,17 +358,34 @@ impl Platform for Postgres {
         Ok(())
     }
 
-    async fn claim_due_balances(&self) -> Result<Vec<BalancingStrategy>> {
+    async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<BalancingStrategy>> {
         let rows = sqlx::query(
-            "UPDATE processor_balancing SET balance_due_at = NULL \
+            "UPDATE processor_balancing \
+             SET run_until = now() + make_interval(secs => $1), \
+                 balance_due_at = CASE WHEN balance_due_at > now() THEN balance_due_at END \
              WHERE (context, processor, token_store) IN ( \
                SELECT context, processor, token_store FROM processor_balancing \
-               WHERE balance_due_at <= now() ORDER BY balance_due_at FOR UPDATE SKIP LOCKED LIMIT 16) \
+               WHERE (balance_due_at <= now() AND run_until IS NULL) OR run_until <= now() \
+               ORDER BY COALESCE(run_until, balance_due_at) FOR UPDATE SKIP LOCKED LIMIT 16) \
              RETURNING context, processor, token_store, strategy",
         )
+        .bind(lease_seconds)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(balancing_strategy).collect()
+    }
+
+    async fn finish_balance(&self, context: &str, processor: &str, token_store: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE processor_balancing SET run_until = NULL \
+             WHERE context = $1 AND processor = $2 AND token_store = $3",
+        )
+        .bind(context)
+        .bind(processor)
+        .bind(token_store)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 

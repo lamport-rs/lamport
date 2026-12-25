@@ -544,10 +544,10 @@ impl Connection {
         let reports = &self.reports.by_processor;
         let processors: Vec<(String, String)> = self
             .rebalance
-            .drain()
+            .iter()
             .filter_map(|processor| {
-                let token_store = reports.get(&processor)?.shape.token_store_identifier.clone();
-                Some((processor, token_store))
+                let token_store = reports.get(processor)?.shape.token_store_identifier.clone();
+                Some((processor.clone(), token_store))
             })
             .collect();
         let scheduled = self
@@ -555,8 +555,12 @@ impl Connection {
             .store()
             .schedule_balances(&self.context, &processors, self.balance_delay.as_secs_f64())
             .await;
-        if let Err(error) = scheduled {
-            tracing::warn!(name: "platform.schedule.failed", error = %error, "cannot set processors to be rebalanced");
+        match scheduled {
+            Ok(()) => self.rebalance.clear(),
+            // They stay for the next flush.
+            Err(error) => {
+                tracing::warn!(name: "platform.schedule.failed", error = %error, "cannot set processors to be rebalanced");
+            }
         }
     }
 

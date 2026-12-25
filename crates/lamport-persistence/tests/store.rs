@@ -1349,6 +1349,43 @@ async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject
     ));
 }
 
+async fn a_rebalancing_run_that_is_not_finished_is_due_again(subject: Subject) {
+    let store = subject.store().await;
+    let processor = [("p".to_owned(), "t".to_owned())];
+    let claimed = async |lease_seconds| store.claim_due_balances(lease_seconds).await.unwrap().len();
+    store
+        .set_balancing_strategy("c", "p", "t", "threadNumber")
+        .await
+        .unwrap();
+    assert_eq!(claimed(60.0).await, 0);
+
+    store.schedule_balances("c", &processor, 0.0).await.unwrap();
+    assert_eq!(claimed(0.0).await, 1);
+    assert_eq!(
+        claimed(60.0).await,
+        1,
+        "the node that took the run did not finish it in time"
+    );
+    assert_eq!(claimed(60.0).await, 0, "the run is under way");
+
+    // What changes during a run is balanced after it.
+    store.schedule_balances("c", &processor, 0.0).await.unwrap();
+    assert_eq!(claimed(60.0).await, 0);
+    store.finish_balance("c", "p", "t").await.unwrap();
+    assert_eq!(claimed(60.0).await, 1);
+    store.finish_balance("c", "p", "t").await.unwrap();
+    assert_eq!(claimed(60.0).await, 0);
+
+    // A run that is made again leaves a change that is due later where it is.
+    store.schedule_balances("c", &processor, 0.0).await.unwrap();
+    assert_eq!(claimed(0.0).await, 1);
+    store.schedule_balances("c", &processor, 60.0).await.unwrap();
+    assert_eq!(claimed(0.0).await, 1);
+    assert_eq!(claimed(60.0).await, 1);
+    store.finish_balance("c", "p", "t").await.unwrap();
+    assert_eq!(claimed(60.0).await, 0);
+}
+
 async fn instructions_reach_their_connection_and_answers_come_back(subject: Subject) {
     let store = subject.store().await;
     let mut changes = store.changes().await.unwrap();
@@ -1439,9 +1476,9 @@ async fn instructions_reach_their_connection_and_answers_come_back(subject: Subj
     ));
     store.send_instructions(&[instruction("k", true)]).await.unwrap();
     store.remove_platform_client("conn", 0.0).await.unwrap();
-    let due = store.claim_due_balances().await.unwrap();
+    let due = store.claim_due_balances(60.0).await.unwrap();
     assert_eq!(due.len(), 1);
-    assert_eq!(store.claim_due_balances().await.unwrap().len(), 0);
+    assert_eq!(store.claim_due_balances(60.0).await.unwrap().len(), 0);
     assert_eq!(store.processor_instances(None).await.unwrap().len(), 0);
     assert!(!store.report_processors("conn", &[]).await.unwrap().registered);
     assert_eq!(store.balancing_strategies(None).await.unwrap().len(), 1);
@@ -1905,6 +1942,7 @@ on_every_engine!(
     changes_are_announced_when_they_are_committed,
     the_segments_of_a_stream_are_shared_by_its_connections,
     instructions_reach_their_connection_and_answers_come_back,
+    a_rebalancing_run_that_is_not_finished_is_due_again,
     the_tags_of_events_far_apart_and_close_together_are_read,
     a_store_that_does_not_wait_for_the_disk_stores_and_reads_as_ever,
     events_matching_either_of_two_tag_pairs_are_read_page_by_page,

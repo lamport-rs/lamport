@@ -3,6 +3,8 @@
 //! run it as instructions, whichever nodes they are connected to. The web UI's JSON API does
 //! the same as the gRPC service.
 
+use std::time::Duration;
+
 use lamport_tests as common;
 
 use common::{ContextChannel, EVENTUALLY, Fixture, INSTRUCTION_TIMEOUT, QUIET, drain, next};
@@ -31,6 +33,9 @@ use tokio::task::JoinHandle;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status, Streaming};
+
+/// How long at most a rebalancing run that came to nothing waits to be made again.
+const RUN_AGAIN: Duration = Duration::from_secs(25);
 
 type Admin = EventProcessorAdminServiceClient<ContextChannel>;
 
@@ -141,6 +146,21 @@ impl Client {
     async fn assert_no_instruction(&mut self) {
         if let Ok(instruction) = tokio::time::timeout(QUIET, self.instructions.next()).await {
             panic!("expected no instruction, got {instruction:?}");
+        }
+    }
+
+    /// Asserts that the server asks for the release of no segment for a while.
+    async fn assert_no_release(&mut self) {
+        let release = async {
+            loop {
+                let instruction = self.next_instruction().await;
+                if matches!(instruction.request, Some(Outbound::ReleaseSegment(_))) {
+                    return instruction;
+                }
+            }
+        };
+        if let Ok(instruction) = tokio::time::timeout(QUIET, release).await {
+            panic!("expected no release, got {instruction:?}");
         }
     }
 
@@ -1126,6 +1146,76 @@ async fn a_joining_instance_is_given_segments_after_the_delay() {
     joining.assert_no_instruction().await;
 }
 
+/// An instance that does not answer at first leaves the processor uneven only for so long.
+#[tokio::test]
+async fn a_rebalancing_run_that_an_instance_did_not_answer_is_made_again() {
+    let fixture = Fixture::start().await;
+    let mut admin = Admin::new(fixture.context("orders").await);
+    let mut loaded = Client::connect(fixture.channel("orders").await, "billing-1", "billing").await;
+    let held = processor("invoices", &[(0, 4), (1, 4), (2, 4), (3, 4)]);
+    loaded.report(held.clone()).await;
+    listed_until(&mut admin, |processors| !processors.is_empty()).await;
+    set_strategy(&mut admin, "threadNumber").await.unwrap();
+    let mut joining = Client::connect(fixture.channel("orders").await, "billing-2", "billing").await;
+    joining.report(processor("invoices", &[])).await;
+
+    report_when_asked(&mut loaded, held.clone()).await;
+    let unanswered = joining.next_instruction().await;
+    assert!(
+        matches!(unanswered.request, Some(Outbound::RequestEventProcessorInfo(_))),
+        "{unanswered:?}"
+    );
+
+    let again = tokio::time::timeout(RUN_AGAIN, joining.instructions.next())
+        .await
+        .expect("the run is made again");
+    assert!(
+        matches!(
+            again,
+            Some(Ok(PlatformOutboundInstruction {
+                request: Some(Outbound::RequestEventProcessorInfo(_)),
+                ..
+            }))
+        ),
+        "{again:?}"
+    );
+    joining.report(processor("invoices", &[])).await;
+    report_when_asked(&mut loaded, held).await;
+    assert_eq!(released(&mut loaded).await.0, 3);
+    assert_eq!(released(&mut loaded).await.0, 2);
+}
+
+#[tokio::test]
+async fn a_change_the_database_did_not_take_is_rebalanced_later() {
+    let fixture = Fixture::start().await;
+    let mut admin = Admin::new(fixture.context("orders").await);
+    let mut loaded = Client::connect(fixture.channel("orders").await, "billing-1", "billing").await;
+    let held = processor("invoices", &[(0, 4), (1, 4), (2, 4), (3, 4)]);
+    loaded.report(held.clone()).await;
+    listed_until(&mut admin, |processors| !processors.is_empty()).await;
+    set_strategy(&mut admin, "threadNumber").await.unwrap();
+
+    let renamed = fixture.in_database("ALTER TABLE processor_balancing RENAME TO away");
+    assert_eq!(renamed.await, "ALTER TABLE");
+    let mut joining = Client::connect(fixture.channel("orders").await, "billing-2", "billing").await;
+    joining.report(processor("invoices", &[])).await;
+    tokio::time::timeout(EVENTUALLY, async {
+        let reported = "SELECT count(*) FROM processor_instances";
+        while fixture.in_database(reported).await != "2" {
+            tokio::time::sleep(QUIET).await;
+        }
+    })
+    .await
+    .expect("both instances have reported");
+    joining.assert_no_instruction().await;
+    let renamed = fixture.in_database("ALTER TABLE away RENAME TO processor_balancing");
+    assert_eq!(renamed.await, "ALTER TABLE");
+
+    report_when_asked(&mut loaded, held).await;
+    report_when_asked(&mut joining, processor("invoices", &[])).await;
+    assert_eq!(released(&mut loaded).await.0, 3);
+}
+
 #[tokio::test]
 async fn segments_are_rebalanced_when_a_client_leaves() {
     let fixture = Fixture::start().await;
@@ -1154,8 +1244,9 @@ async fn segments_are_rebalanced_when_a_client_leaves() {
     // By now the idle instance has threads to spare.
     report_when_asked(&mut idle, processor("invoices", &[])).await;
     assert_eq!(released(&mut staying).await.0, 1);
-    staying.assert_no_instruction().await;
-    idle.assert_no_instruction().await;
+    // The idle instance's threads changed, so another run asks for the status in a moment.
+    staying.assert_no_release().await;
+    idle.assert_no_release().await;
 }
 
 /// Returns the URL of the processor part of the first server's JSON API for the context `orders`.

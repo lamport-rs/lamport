@@ -1306,13 +1306,27 @@ impl Store {
         self.engine.schedule_balances(context, processors, delay_seconds).await
     }
 
-    /// Takes the rebalancing runs that are due. Each is taken by one node only.
+    /// Takes the rebalancing runs that are due, each for `lease_seconds`, and by one node only.
+    ///
+    /// The runs of a processor follow one another: while one is under way, no other is due.
+    /// A run that is not finished with [`Store::finish_balance`] by the end of its lease is
+    /// due again, as the node that took it may be gone.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn claim_due_balances(&self) -> Result<Vec<BalancingStrategy>> {
-        self.engine.claim_due_balances().await
+    pub async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<BalancingStrategy>> {
+        self.engine.claim_due_balances(lease_seconds).await
+    }
+
+    /// Records that the rebalancing run of a processor is over. A change of its instances
+    /// that came meanwhile is due then.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn finish_balance(&self, context: &str, processor: &str, token_store: &str) -> Result<()> {
+        self.engine.finish_balance(context, processor, token_store).await
     }
 }
 

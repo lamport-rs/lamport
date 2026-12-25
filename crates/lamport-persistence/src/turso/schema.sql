@@ -190,5 +190,6 @@ CREATE TABLE processor_balancing (
     token_store    TEXT NOT NULL,
     strategy       TEXT NOT NULL,
     balance_due_at REAL,
+    run_until      REAL,
     PRIMARY KEY (context, processor, token_store)
 );
