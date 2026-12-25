@@ -26,6 +26,9 @@ lamport-eventstore = { path = "../lamport-eventstore" }
 lamport-persistence = { path = "../lamport-persistence" }
 lamport-security = { path = "../lamport-security" }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
+
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }
 tonic-prost-build = { workspace = true }

@@ -29,8 +29,7 @@ impl Interceptor for WithMetadata {
 
 /// Returns a client of `server` whose calls carry `metadata`.
 pub async fn client_with(fixture: &Fixture, server: usize, metadata: &[(&'static str, &str)]) -> Events {
-    let endpoint = Channel::from_shared(fixture.grpc(server)).expect("valid endpoint");
-    let channel = endpoint.connect().await.expect("server accepts");
+    let channel = fixture.connect(&fixture.grpc(server)).await;
     let metadata = metadata
         .iter()
         .map(|(key, value)| (*key, MetadataValue::try_from(*value).expect("metadata is ASCII")))
@@ -65,6 +64,7 @@ pub fn order_event(name: &str, order: &str) -> Event {
         identifier: format!("{name}-{order}"),
         time: 1_000,
         name: name.to_owned(),
+        version: "1".to_owned(),
         tags: vec![order_tag(order)],
         ..Event::default()
     }

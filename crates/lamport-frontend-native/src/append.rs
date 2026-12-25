@@ -13,11 +13,11 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::transport::Channel;
 use tonic::{Extensions, Request, Status};
 
-use crate::event::{check_criteria, check_event, criteria, new_event, shown_event};
+use crate::event::{check_event, check_names, criteria, new_event, shown_event};
 use crate::proto::append_reply::Outcome;
 use crate::proto::events_client::EventsClient;
 use crate::proto::{self, AppendReply, AppendRequest, Appended, Conflict, EventInTheWay, StoredEvent};
-use crate::{CONTEXT_METADATA_KEY, Limits, REQUEST_BYTES, unbuilt};
+use crate::{CONTEXT_METADATA_KEY, unbuilt};
 
 /// The most characters in the name of an append.
 const LONGEST_WRITE_ID: usize = 128;
@@ -57,16 +57,14 @@ impl Append {
     ///
     /// # Errors
     ///
-    /// Returns the refusal of an append that makes no sense, is larger than `limits` allow, or
-    /// asks for what is not built.
+    /// Returns the refusal of an append that makes no sense, or asks for what is not built.
     pub(crate) fn new(
         store: &Arc<EventStore>,
         context: String,
         request: Request<AppendRequest>,
-        limits: Limits,
     ) -> Result<Self, Status> {
         let (metadata, _, request) = request.into_parts();
-        check(&request, limits)?;
+        check(&request)?;
         Ok(Self {
             store: Arc::clone(store),
             context,
@@ -147,7 +145,11 @@ impl Append {
             ..self.request.clone()
         };
         let call = Request::from_parts(metadata, Extensions::default(), request);
-        let reply = EventsClient::new(leader).append(call).await?;
+        let reply = EventsClient::new(leader)
+            // The tags of an event in the way have no limit of their own.
+            .max_decoding_message_size(usize::MAX)
+            .append(call)
+            .await?;
         Ok(reply.into_inner())
     }
 
@@ -227,8 +229,8 @@ fn indices(chosen: impl Iterator<Item = bool>) -> Vec<i32> {
         .collect()
 }
 
-/// Refuses an append that makes no sense, is too large, or asks for what is not built.
-fn check(request: &AppendRequest, limits: Limits) -> Result<(), Status> {
+/// Refuses an append that makes no sense, or asks for what is not built.
+fn check(request: &AppendRequest) -> Result<(), Status> {
     let write_id = request.write_id.as_bytes();
     if write_id.len() > LONGEST_WRITE_ID || !write_id.iter().all(u8::is_ascii_graphic) {
         return Err(Status::invalid_argument(format!(
@@ -239,49 +241,9 @@ fn check(request: &AppendRequest, limits: Limits) -> Result<(), Status> {
         return Err(Status::invalid_argument("`next` of a condition is below 0"));
     }
     request.events.iter().try_for_each(check_event)?;
-    // A condition without criteria is a search of its own like one with a criterion.
-    let bare = request
-        .conditions
-        .iter()
-        .filter(|condition| condition.criteria.is_empty());
-    let named = request.conditions.iter().flat_map(|condition| &condition.criteria);
-    check_criteria(named, bare.count(), limits)?;
-    check_size(request, limits)?;
-    if !request.handled.is_empty() {
-        return Err(unbuilt("`handled`"));
-    }
-    if !request.messages.is_empty() {
-        return Err(unbuilt("`messages`"));
-    }
+    check_names(request.conditions.iter().flat_map(|condition| &condition.criteria))?;
     if request.conditions.windows(2).any(|pair| pair[0].next != pair[1].next) {
         return Err(unbuilt("conditions with different `next`"));
-    }
-    Ok(())
-}
-
-/// Refuses an append that is larger than `limits` allow.
-///
-/// The name of the append is not counted: the node that sends an append on may add it, and the
-/// leader has to come to the same answer.
-fn check_size(request: &AppendRequest, limits: Limits) -> Result<(), Status> {
-    let (events, most) = (request.events.len(), limits.append_events);
-    if events > most {
-        return Err(Status::resource_exhausted(format!(
-            "the append has {events} events, more than the {most} this server allows"
-        )));
-    }
-    let bytes: usize = request.events.iter().map(prost::Message::encoded_len).sum();
-    let most = limits.append_bytes;
-    if bytes > most {
-        return Err(Status::resource_exhausted(format!(
-            "the events of the append have {bytes} bytes, more than the {most} this server allows"
-        )));
-    }
-    let conditions: usize = request.conditions.iter().map(prost::Message::encoded_len).sum();
-    if conditions > REQUEST_BYTES {
-        return Err(Status::resource_exhausted(format!(
-            "the conditions of the append have {conditions} bytes, more than the {REQUEST_BYTES} this server allows"
-        )));
     }
     Ok(())
 }

@@ -99,9 +99,9 @@ jobs:
       # runner's Docker.
       - name: Test the workspace (PostgreSQL and Turso in memory)
         run: cargo test --workspace
-      - name: Test the connector scenarios on Turso
+      - name: Test the connector scenarios and the native reads on Turso
         env:
           LAMPORT_TEST_ENGINE: turso
         run: >-
           cargo test -p lamport-tests --test event_handling --test dcb_end_to_end
-          --test dcb_snapshot_channel --test event_transformation
+          --test dcb_snapshot_channel --test event_transformation --test native

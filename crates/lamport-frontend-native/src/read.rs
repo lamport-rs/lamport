@@ -17,9 +17,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tracing::Instrument as _;
 
-use crate::event::{check_criteria, criteria, shown_event};
+use crate::event::{check_names, criteria, shown_event};
 use crate::proto::{ReadReply, ReadRequest, StoredEvent};
-use crate::{Limits, REQUEST_BYTES, status, unbuilt};
+use crate::{status, unbuilt};
 
 /// Events read from the database at a time.
 const PAGE: i64 = 256;
@@ -45,15 +45,10 @@ pub(crate) type Replies = Pin<Box<dyn Stream<Item = Result<ReadReply, Status>> +
 ///
 /// # Errors
 ///
-/// Returns the refusal of a request that makes no sense, asks for more than `limits` allow, or
-/// for what is not built, and the failure to read the first page.
-pub(crate) async fn read(
-    store: &Arc<EventStore>,
-    context: String,
-    request: ReadRequest,
-    limits: Limits,
-) -> Result<Replies, Status> {
-    check(&request, limits)?;
+/// Returns the refusal of a request that makes no sense or asks for what is not built, and the
+/// failure to read the first page.
+pub(crate) async fn read(store: &Arc<EventStore>, context: String, request: ReadRequest) -> Result<Replies, Status> {
+    check(&request)?;
     let selection = Selection {
         context,
         criteria: criteria(request.criteria),
@@ -91,8 +86,8 @@ pub(crate) async fn read(
     Ok(Box::pin(ReceiverStream::new(receiver)))
 }
 
-/// Refuses a request that makes no sense, is too large, or asks for what is not built.
-fn check(request: &ReadRequest, limits: Limits) -> Result<(), Status> {
+/// Refuses a request that makes no sense, or asks for what is not built.
+fn check(request: &ReadRequest) -> Result<(), Status> {
     let not_negative = [
         ("from", request.from),
         ("before", request.before.unwrap_or(0)),
@@ -101,13 +96,7 @@ fn check(request: &ReadRequest, limits: Limits) -> Result<(), Status> {
     if let Some((field, _)) = not_negative.iter().find(|(_, value)| *value < 0) {
         return Err(Status::invalid_argument(format!("`{field}` is below 0")));
     }
-    check_criteria(request.criteria.iter(), 0, limits)?;
-    let bytes = request.encoded_len();
-    if bytes > REQUEST_BYTES {
-        return Err(Status::resource_exhausted(format!(
-            "the request has {bytes} bytes, more than the {REQUEST_BYTES} this server allows"
-        )));
-    }
+    check_names(&request.criteria)?;
     let unserved = [
         ("`backward`", request.backward),
         ("`follow`", request.follow),
@@ -284,9 +273,11 @@ fn replies(events: Vec<StoredEvent>, next: Option<i64>) -> Vec<ReadReply> {
 
 #[cfg(test)]
 mod tests {
-    use lamport_persistence::Stored;
+    use lamport_persistence::{Store, Stored};
+    use tokio::sync::mpsc;
+    use tonic::Code;
 
-    use super::{PAGE, Progress};
+    use super::{PAGE, Progress, Selection, replies};
 
     fn events(positions: impl IntoIterator<Item = i64>) -> Vec<Stored> {
         let stored = |position| Stored {
@@ -351,5 +342,27 @@ mod tests {
         assert_eq!(Progress::new(0, i64::MAX, 3).page(), 3);
         assert_eq!(Progress::new(4, 6, 0).page(), 2);
         assert_eq!(Progress::new(i64::MAX, i64::MAX, 0).page(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_ends_once_its_client_left() {
+        let store = Store::embedded(None).await.unwrap();
+        // Reading on fails, as there is no such context.
+        let selection = Selection {
+            context: "nowhere".to_owned(),
+            criteria: Vec::new(),
+            tags: false,
+        };
+        let first = || replies(vec![crate::proto::StoredEvent::default()], None);
+        let progress = Progress::new(0, 1_000, 0);
+
+        let (sender, mut receiver) = mpsc::channel(2);
+        let read = selection.send_rest(&store, progress.clone(), first(), &sender).await;
+        assert_eq!(read.unwrap_err().code(), Code::NotFound);
+        assert!(receiver.recv().await.is_some());
+
+        drop(receiver);
+        let read = selection.send_rest(&store, progress, first(), &sender).await;
+        assert!(read.is_ok(), "nothing is read for a client that left: {read:?}");
     }
 }

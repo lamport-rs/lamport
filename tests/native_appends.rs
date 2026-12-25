@@ -17,8 +17,8 @@ use lamport_frontend_native::proto::append_reply::Outcome;
 use lamport_frontend_native::proto::handled::Of;
 use lamport_frontend_native::proto::value::Kind;
 use lamport_frontend_native::proto::{
-    AppendRequest, Appended, Binary, Condition, Conflict, Event, EventInTheWay, Handled, Message, ReadRequest, Tag,
-    Value,
+    AppendRequest, Appended, Binary, Condition, Conflict, Criterion, Event, EventInTheWay, Handled, Message,
+    ReadRequest, Tag, Value,
 };
 use lamport_persistence::Store;
 use lamport_server::{Access, LeaderSettings, Limits};
@@ -281,6 +281,14 @@ async fn an_append_that_makes_no_sense_is_refused_and_stores_nothing() {
         ("a name for the append with a space", under("w 1")),
         ("a name for the append that is no ASCII", under("w-\u{e9}")),
         ("a name for the append that is too long", under(&"w".repeat(129))),
+        ("an event without a name", event(many_names(""))),
+        (
+            "an event without a version, which Axon Framework cannot read",
+            event(Event {
+                version: String::new(),
+                ..named("e-1")
+            }),
+        ),
         ("an event name the database cannot hold", event(many_names("a\0b"))),
         ("an event name no index takes", event(many_names(&"n".repeat(2_049)))),
         ("a tag no index takes", event(tagged(1_024, 1_025))),
@@ -384,30 +392,68 @@ async fn an_append_holds_no_more_than_the_limits() {
     fixture.add_server().await;
     fixture.context("orders").await;
     let mut client = client(&fixture, 0, "orders").await;
+    let bare = || Event {
+        tags: Vec::new(),
+        ..named("e")
+    };
     let of = |bytes: usize| {
         let payload = Event {
             payload: vec![1; bytes],
-            ..Event::default()
+            ..bare()
         };
         appending(vec![payload], Vec::new())
+    };
+    let labelled = |tags: usize, entries: usize| {
+        let labelled = Event {
+            tags: vec![Tag::default(); tags],
+            metadata: (0..entries)
+                .map(|entry| {
+                    (
+                        entry.to_string(),
+                        Value {
+                            kind: Some(Kind::Boolean(true)),
+                        },
+                    )
+                })
+                .collect(),
+            ..bare()
+        };
+        appending(vec![labelled], Vec::new())
     };
     let refused = async |client: &mut Events, request| {
         let refusal = append(client, request).await.unwrap_err();
         assert_eq!(refusal.code(), Code::ResourceExhausted, "{refusal}");
     };
 
-    append(&mut client, appending(vec![Event::default(); 3], Vec::new()))
+    append(&mut client, appending(vec![bare(); 3], Vec::new()))
         .await
         .unwrap();
-    refused(&mut client, appending(vec![Event::default(); 4], Vec::new())).await;
+    refused(&mut client, appending(vec![bare(); 4], Vec::new())).await;
     append(&mut client, of(9_900)).await.unwrap();
     refused(&mut client, of(10_001)).await;
     // Refused before it is received whole.
     refused(&mut client, of(20_000_000)).await;
-    let terms = |count| appending(Vec::new(), vec![unchanged(4, &[]); count]);
+    // Small as they are to send, each takes memory and a row.
+    append(&mut client, labelled(35, 35)).await.unwrap();
+    refused(&mut client, labelled(80, 0)).await;
+    refused(&mut client, labelled(0, 80)).await;
+    let terms = |count| appending(Vec::new(), vec![unchanged(5, &[]); count]);
     append(&mut client, terms(2)).await.unwrap();
     refused(&mut client, terms(3)).await;
-    assert_eq!(stored(&mut client).await.len(), 4);
+    let sought = |bytes: usize| {
+        let tag = Tag {
+            key: vec![1; bytes],
+            value: Vec::new(),
+        };
+        let criteria = vec![Criterion {
+            tags: vec![tag],
+            names: Vec::new(),
+        }];
+        appending(Vec::new(), vec![Condition { next: 0, criteria }])
+    };
+    append(&mut client, sought(4 * 1024 * 1024 - 100)).await.unwrap();
+    refused(&mut client, sought(4 * 1024 * 1024)).await;
+    assert_eq!(stored(&mut client).await.len(), 5);
 }
 
 #[tokio::test]
@@ -535,6 +581,38 @@ async fn an_append_through_another_node_is_made_by_the_leader() {
         metric(&fixture, "lamport_events_append_conflicts_total", second).await,
         0.0
     );
+}
+
+#[tokio::test]
+async fn an_event_in_the_way_is_told_through_another_node_however_many_tags_it_has() {
+    let (_fixture, _relay, leader, other) = led_by_the_first("native-tags", Duration::from_secs(8)).await;
+    // More than a client of gRPC takes in one message unless told otherwise, as these are.
+    let (mut leader, mut other) = [leader, other]
+        .map(|client| client.max_decoding_message_size(usize::MAX))
+        .into();
+    let tags = (0..2_200_u16).map(|tag| Tag {
+        key: tag.to_be_bytes().to_vec(),
+        value: vec![7; 2_046],
+    });
+    let labelled = Event {
+        tags: tags.collect(),
+        ..named("e-1")
+    };
+    append(&mut leader, appending(vec![labelled], Vec::new()))
+        .await
+        .unwrap();
+
+    let conditional = || appending(vec![named("e-2")], vec![unchanged(0, &[])]);
+    let of_leader = append(&mut leader, conditional()).await.unwrap();
+    let of_other = append(&mut other, conditional()).await.unwrap();
+
+    let Outcome::Conflict(Conflict { event: Some(event), .. }) = &of_other else {
+        panic!("not a conflict with an event");
+    };
+    assert_eq!(event.tags.len(), 2_200);
+    // Not shown, for its size.
+    let alike = of_other == of_leader;
+    assert!(alike, "the leader's answer comes as it was given");
 }
 
 #[tokio::test]

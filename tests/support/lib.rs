@@ -592,13 +592,18 @@ impl Fixture {
     /// Returns a channel through `endpoint`, such as a [`Proxy`] in front of a server, whose
     /// calls apply to `context`.
     pub async fn channel_through(&self, endpoint: &str, context: &str) -> ContextChannel {
+        let channel = self.connect(endpoint).await;
+        let context = MetadataValue::try_from(context).expect("context is ASCII");
+        InterceptedService::new(channel, InContext(context))
+    }
+
+    /// Connects to `endpoint` as this fixture's clients do, over TLS if they speak it.
+    pub async fn connect(&self, endpoint: &str) -> Channel {
         let mut endpoint = Channel::from_shared(endpoint.to_owned()).expect("valid endpoint");
         if let Some(tls) = &self.client_tls {
             endpoint = endpoint.tls_config(tls.clone()).expect("usable TLS settings");
         }
-        let channel = endpoint.connect().await.expect("server accepts");
-        let context = MetadataValue::try_from(context).expect("context is ASCII");
-        InterceptedService::new(channel, InContext(context))
+        endpoint.connect().await.expect("server accepts")
     }
 
     /// Returns a channel to the first server whose calls apply to `context`.

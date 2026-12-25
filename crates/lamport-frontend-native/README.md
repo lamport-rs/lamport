@@ -38,7 +38,7 @@ A read ends with `next`: the position up to which the client has seen every even
 
 ```json
 {
-  "events": [{"identifier": "…", "name": "OrderPaid", "tags": [{"key": "…", "value": "…"}]}],
+  "events": [{"identifier": "…", "time": 1766664000000, "name": "OrderPaid", "version": "1", "tags": [{"key": "…", "value": "…"}]}],
   "conditions": [{"next": 42, "criteria": [{"tags": [{"key": "…", "value": "…"}]}]}],
   "write_id": "…"
 }
@@ -46,7 +46,23 @@ A read ends with `next`: the position up to which the client has seen every even
 
 If something was, the reply is a `Conflict` with the first event in the way, not an error: read on from `next` and decide again. A condition without criteria allows nothing at all to be stored since.
 
-An append without an answer may have been stored. Send it again under the same `write_id`, to any node, within 10 minutes: it is stored once, and answered as the first time.
+A `Conflict` without an event, whose `head` is below the `next` of the condition, says that the context was deleted and made again under its name. What the client read is gone: read from the start.
+
+An append that is answered `UNAVAILABLE` or `INTERNAL`, or not at all, may have been stored. Send it again under the same `write_id`, to any node, within 10 minutes: it is stored once, and answered as the first time. Give every append a `write_id` of its own. A different append under a used one is not stored, and gets the first one's answer.
+
+An event needs a name and a version, because Axon Framework cannot read one without. The server fills in neither, and no time.
+
+## Limits
+
+More than a limit is refused as `RESOURCE_EXHAUSTED`, before the request is decoded.
+
+| What | Limit |
+| --- | --- |
+| Events of an append | `LAMPORT_LIMIT_APPEND_EVENTS`, `LAMPORT_LIMIT_APPEND_BYTES`; each tag and entry of metadata counts 128 bytes more |
+| Tags and names in the criteria of a read or an append | `LAMPORT_LIMIT_CRITERIA_TERMS` |
+| Conditions of an append, any other request | 4 MiB |
+
+The name of an event, and the key and value of a tag it carries together, have at most 2,048 bytes. More is `INVALID_ARGUMENT`.
 
 ## Who may call
 

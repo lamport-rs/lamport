@@ -11,12 +11,15 @@
 //   UNAUTHENTICATED     no token, or one that is not valid
 //   PERMISSION_DENIED   the caller's roles do not allow the call in this context
 //   NOT_FOUND           no such context
-//   INVALID_ARGUMENT    a request that makes no sense, whatever is stored
+//   INVALID_ARGUMENT    a request that makes no sense, whatever is stored, or cannot be decoded
 //   RESOURCE_EXHAUSTED  a request larger than the server's limits
-//   UNAVAILABLE         no node that leads the context answered in time. An append may be
-//                       stored all the same: send it again under its `write_id`
+//   UNAVAILABLE         no node that leads the context answered in time
+//   INTERNAL            the server failed, or its database did
 //   UNIMPLEMENTED       a method, or a field of a request, that this server does not know how
 //                       to serve yet
+//
+// After UNAVAILABLE, INTERNAL, or no answer at all, an append may be stored all the same. Send
+// it again under its `write_id` to find out: it is stored once.
 //
 // What an application has to expect, such as a condition that does not hold, is an answer.
 syntax = "proto3";
@@ -62,16 +65,17 @@ message Value {
 }
 
 message Event {
-  // The identifier its writer gave the event.
+  // The identifier its writer gave the event. The server does not look for another of the same.
   string identifier = 1;
 
-  // When its writer says it happened, in milliseconds since the Unix epoch.
+  // When its writer says it happened, in milliseconds since the Unix epoch. The server does not
+  // fill it in: without it, the event happened in 1970.
   int64 time = 2;
 
-  // What kind of event it is: at most 2048 bytes, without a null character.
+  // What kind of event it is: 1 to 2048 bytes, without a null character.
   string name = 3;
 
-  // The version of its payload.
+  // The version of its payload, such as `1`. An event without one is refused.
   string version = 4;
 
   bytes payload = 5;
@@ -151,6 +155,10 @@ message AppendRequest {
   // Names this append among those of the context: sent again under the same name within 10
   // minutes, to any node, it is stored once and answered as the first time. One without
   // events is decided anew. 1 to 128 visible ASCII characters.
+  //
+  // Give every append a name of its own, such as a random UUID. What an append holds is not
+  // compared: another one under a name that was used is not stored, and gets the answer of the
+  // first. Appends that clients of Axon Server's protocol name count as well.
   string write_id = 4;
 
   // Messages to deliver, stored in the same transaction. Not served yet.
@@ -175,6 +183,10 @@ message Appended {
 }
 
 // A condition does not hold. Nothing is stored.
+//
+// With `event`, read on from the `next` of the condition and decide again. Without it, and with
+// `head` below that `next`, what was read is not what the context holds now: it was deleted and
+// made again under its name. Forget what was read, and read from the start.
 message Conflict {
   // The conditions that `event` breaks, by their index in the request. Later events may break
   // others. Those that start beyond the head, if that is why.

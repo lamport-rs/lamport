@@ -11,34 +11,17 @@ use lamport_persistence::{Criterion, NewDcbEvent, Stored, Tag};
 use prost::Message as _;
 use tonic::Status;
 
+use crate::proto;
 use crate::proto::value::Kind;
-use crate::{Limits, proto};
 
 /// The most bytes in the name of an event, and in the key and the value of a tag together. An
 /// event is found by them, and the database takes no key longer than a third of its page.
 const LONGEST_KEY: usize = 2_048;
 
-/// Refuses criteria that no event can match, or that ask for more than `limits` allow. `more`
-/// is how many searches are made beside them.
-///
-/// Each is a search of its own to the database, one that asks for nothing included.
-pub(crate) fn check_criteria<'a>(
-    criteria: impl Iterator<Item = &'a proto::Criterion>,
-    more: usize,
-    limits: Limits,
-) -> Result<(), Status> {
-    let mut terms = more;
-    for criterion in criteria {
-        criterion.names.iter().try_for_each(|name| check_name(name))?;
-        terms += (criterion.tags.len() + criterion.names.len()).max(1);
-    }
-    let most = limits.criteria_terms;
-    if terms > most {
-        return Err(Status::resource_exhausted(format!(
-            "the criteria have {terms} tags and names, more than the {most} this server allows"
-        )));
-    }
-    Ok(())
+/// Refuses criteria that no event can match.
+pub(crate) fn check_names<'a>(criteria: impl IntoIterator<Item = &'a proto::Criterion>) -> Result<(), Status> {
+    let mut names = criteria.into_iter().flat_map(|criterion| &criterion.names);
+    names.try_for_each(|name| check_name(name))
 }
 
 /// Refuses a name that the database cannot hold.
@@ -54,6 +37,10 @@ fn check_name(name: &str) -> Result<(), Status> {
 /// Refuses an event that cannot be stored as it is.
 pub(crate) fn check_event(event: &proto::Event) -> Result<(), Status> {
     check_name(&event.name)?;
+    // Axon Framework fails to read an event without either, and an event cannot be changed.
+    if event.name.is_empty() || event.version.is_empty() {
+        return Err(Status::invalid_argument("an event needs a name and a version"));
+    }
     if event
         .tags
         .iter()

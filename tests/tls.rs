@@ -12,6 +12,8 @@ use common::{Fixture, event};
 use lamport_frontend::proto::compat::CONTEXT_METADATA_KEY;
 use lamport_frontend::proto::grpc::event::GetLastTokenRequest;
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
+use lamport_frontend_native::proto::AppendRequest;
+use lamport_frontend_native::proto::append_reply::Outcome;
 use lamport_persistence::Store;
 use lamport_server::Access;
 use tonic::metadata::MetadataValue;
@@ -180,6 +182,18 @@ async fn an_append_is_sent_on_to_the_leader_over_tls_with_the_nodes_certificate(
             .unwrap(),
         0
     );
+
+    // Lamport's own protocol has connections between the nodes of its own.
+    let mut client = common::native::client(&fixture, follower, "orders").await;
+    let append = AppendRequest {
+        events: vec![common::native::order_event("Placed", "1")],
+        ..AppendRequest::default()
+    };
+    let reply = client.append(append).await.expect("the follower sends it on");
+    let Some(Outcome::Appended(appended)) = reply.into_inner().outcome else {
+        panic!("the append has no condition");
+    };
+    assert_eq!((appended.first, appended.next), (1, 2));
 }
 
 #[tokio::test]

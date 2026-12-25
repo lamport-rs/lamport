@@ -64,7 +64,7 @@
 //! | `LAMPORT_LIMIT_FILTER_TERMS` | Most conditions in such a filter; each value in the list of an `in` counts as one | 1024 |
 //! | `LAMPORT_LIMIT_CRITERIA_TERMS` | Most tags and event names in the criteria of one read, one stream of tagged events, or the condition of one append, 4096 at the highest | 1024 |
 //! | `LAMPORT_LIMIT_APPEND_EVENTS` | Most events in one append | 10000 |
-//! | `LAMPORT_LIMIT_APPEND_BYTES` | Most bytes in the events of one append | 67108864 |
+//! | `LAMPORT_LIMIT_APPEND_BYTES` | Most bytes in the events of one append. Over Lamport's own protocol, each tag and entry of metadata counts 128 bytes more | 67108864 |
 //! | `LAMPORT_LIMIT_SUBSCRIPTIONS` | Most names of commands, or of queries, that one connection of a handler is subscribed to | 10000 |
 //! | `LAMPORT_LIMIT_SUBSCRIPTION_NAME_BYTES` | Most bytes in such a name, and in the names of a client, its application, version, event processors and their token stores, 2048 at the highest | 1024 |
 //! | `LAMPORT_LIMIT_UNREAD_BYTES` | Most bytes of what handlers sent for one query or subscription query and its sender has not read yet, counted as the node holds them | 67108864 |

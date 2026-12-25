@@ -13,6 +13,7 @@ mod access;
 mod append;
 mod event;
 mod read;
+mod request;
 
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use lamport_eventstore::EventStore;
 use lamport_persistence::Error;
 use lamport_security::authentication::Authentication;
 use tonic::service::Routes;
-use tonic::{Code, Request, Response, Status};
+use tonic::{Request, Response, Status};
 
 use crate::proto::events_server::{Events, EventsServer};
 use crate::proto::{AppendReply, AppendRequest, FindReply, FindRequest, Handled, IsHandledReply, ReadRequest};
@@ -44,17 +45,10 @@ pub struct Limits {
     pub criteria_terms: usize,
     /// Events in one append.
     pub append_events: usize,
-    /// Bytes in the events of one append.
+    /// Bytes in the events of one append. Each of their tags and entries of metadata counts 128
+    /// bytes beside its own, for what it takes in memory.
     pub append_bytes: usize,
 }
-
-/// The most bytes in a request beside the events of an append: what gRPC allows a message
-/// unless told otherwise.
-const REQUEST_BYTES: usize = 4 * 1024 * 1024;
-
-/// Bytes a request may have beside those that are counted: the name of an append, and what
-/// tells the fields of the request apart.
-const UNCOUNTED_BYTES: usize = 1024 * 1024;
 
 /// Builds the services of this protocol over `events`.
 ///
@@ -68,39 +62,23 @@ pub fn router(
     access: Authentication,
     limits: Limits,
 ) -> axum::Router {
-    let largest = limits.append_bytes.saturating_add(REQUEST_BYTES + UNCOUNTED_BYTES);
     let service = EventsServer::new(Service {
         store: Arc::clone(events),
         leader,
-        limits,
     })
-    .max_decoding_message_size(largest);
+    // What a request may have depends on its method, and is decided before it gets here.
+    .max_decoding_message_size(usize::MAX);
     Routes::new(service)
         .prepare()
         .into_axum_router()
-        .layer(axum::middleware::from_fn(too_large))
+        .layer(axum::middleware::from_fn_with_state(limits, request::check))
         .layer(axum::middleware::from_fn_with_state(access, access::check))
-}
-
-/// Answers an append that was refused before it was received whole, for its size, with the
-/// status of every other refusal of that kind. The transport says that something is out of
-/// range, which no answer to an append says otherwise.
-async fn too_large(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    let append = request.uri().path().ends_with("/Append");
-    let response = next.run(request).await;
-    match Status::from_header_map(response.headers()) {
-        Some(refusal) if append && refusal.code() == Code::OutOfRange => {
-            Status::resource_exhausted(refusal.message()).into_http()
-        }
-        _ => response,
-    }
 }
 
 /// The service for events.
 struct Service {
     store: Arc<EventStore>,
     leader: Arc<dyn ToLeader>,
-    limits: Limits,
 }
 
 #[tonic::async_trait]
@@ -108,14 +86,16 @@ impl Events for Service {
     type ReadStream = read::Replies;
 
     async fn append(&self, request: Request<AppendRequest>) -> Result<Response<AppendReply>, Status> {
+        request::decoded(&request);
         let context = access::context_of(&request)?;
-        let append = Append::new(&self.store, context, request, self.limits)?;
+        let append = Append::new(&self.store, context, request)?;
         self.leader.append(&append).await.map(Response::new)
     }
 
     async fn read(&self, request: Request<ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {
+        request::decoded(&request);
         let context = access::context_of(&request)?;
-        read::read(&self.store, context, request.into_inner(), self.limits)
+        read::read(&self.store, context, request.into_inner())
             .await
             .map(Response::new)
     }

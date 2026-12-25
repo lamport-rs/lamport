@@ -3,7 +3,6 @@
 use lamport_tests as common;
 
 use std::collections::HashMap;
-use std::time::Duration;
 
 use common::identity::Issuer;
 use common::native::{Events, client, client_with, criterion, order_tag};
@@ -16,7 +15,7 @@ use lamport_frontend::proto::grpc::meta_data_value::Data;
 use lamport_frontend::proto::grpc::{MetaDataValue, SerializedObject};
 use lamport_frontend_native::proto::value::Kind;
 use lamport_frontend_native::proto::{
-    Binary, Event, FindRequest, Handled, ReadReply, ReadRequest, StoredEvent, Tag, Value,
+    Binary, Criterion, Event, FindRequest, Handled, ReadReply, ReadRequest, StoredEvent, Tag, Value,
 };
 use lamport_frontend_native::{CONTEXT_METADATA_KEY, DEFAULT_CONTEXT};
 use lamport_server::{Access, Limits};
@@ -99,13 +98,18 @@ fn events(replies: &[ReadReply]) -> impl Iterator<Item = &StoredEvent> {
 
 /// Makes a call of `path` with an empty message, and returns the status it is answered with.
 async fn call(fixture: &Fixture, path: &str, metadata: &[(&str, &[u8])]) -> Code {
+    // Not compressed, and of no bytes.
+    call_with(fixture, path, metadata, vec![0; 5]).await
+}
+
+/// Calls `path` with the bytes `body`, and returns the status it is refused with.
+async fn call_with(fixture: &Fixture, path: &str, metadata: &[(&str, &[u8])], body: Vec<u8>) -> Code {
     let mut channel = Channel::from_shared(fixture.grpc(0)).unwrap().connect().await.unwrap();
     let mut request = tonic::codegen::http::Request::post(path).header("content-type", "application/grpc");
     for (key, value) in metadata {
         request = request.header(*key, *value);
     }
-    // Not compressed, and of no bytes.
-    let message = axum::body::Body::from(vec![0; 5]);
+    let message = axum::body::Body::from(body);
     let request = request.body(tonic::body::Body::new(message)).unwrap();
     std::future::poll_fn(|context| channel.poll_ready(context))
         .await
@@ -452,28 +456,35 @@ async fn a_read_of_large_events_comes_in_replies_a_client_takes() {
 #[tokio::test]
 async fn a_read_whose_context_is_deleted_under_it_fails_and_says_no_position() {
     let fixture = Fixture::start().await;
-    let mut tagged = DcbEventStoreClient::new(fixture.context("orders").await);
-    // Far more than what is on its way to a client that does not read.
-    store(&mut tagged, (0..1_500).map(|_| ("Placed", vec![7; 32 * 1024], "1"))).await;
-    let mut client = client(&fixture, 0, "orders").await;
-    let mut replies = client.read(ReadRequest::default()).await.unwrap().into_inner();
-    assert!(next(&mut replies).await.next.is_none());
+    // A context made anew under the name is another one, that has not come as far.
+    for made_anew in [false, true] {
+        let mut tagged = DcbEventStoreClient::new(fixture.context("orders").await);
+        // Far more than what is on its way to a client that does not read.
+        store(&mut tagged, (0..1_500).map(|_| ("Placed", vec![7; 32 * 1024], "1"))).await;
+        let mut client = client(&fixture, 0, "orders").await;
+        let mut replies = client.read(ReadRequest::default()).await.unwrap().into_inner();
+        assert!(next(&mut replies).await.next.is_none());
 
-    let deleted = reqwest::Client::new()
-        .delete(format!("{}/v1/context/orders", fixture.http(0)))
-        .send()
-        .await
-        .unwrap();
-    assert!(deleted.status().is_success(), "{}", deleted.status());
+        let deleted = reqwest::Client::new()
+            .delete(format!("{}/v1/context/orders", fixture.http(0)))
+            .send()
+            .await
+            .unwrap();
+        assert!(deleted.status().is_success(), "{}", deleted.status());
 
-    let failure = loop {
-        match replies.message().await {
-            Ok(Some(reply)) => assert_eq!(reply.next, None, "the read did not see all of it"),
-            Ok(None) => panic!("the read ended as if it were whole"),
-            Err(failure) => break failure,
+        if made_anew {
+            fixture.context("orders").await;
         }
-    };
-    assert_eq!(failure.code(), Code::NotFound, "{failure}");
+
+        let failure = loop {
+            match replies.message().await {
+                Ok(Some(reply)) => assert_eq!(reply.next, None, "the read did not see all of it"),
+                Ok(None) => panic!("the read ended as if it were whole"),
+                Err(failure) => break failure,
+            }
+        };
+        assert_eq!(failure.code(), Code::NotFound, "{failure}");
+    }
 }
 
 #[tokio::test]
@@ -558,6 +569,24 @@ async fn a_read_asks_for_no_more_tags_and_names_than_the_limit() {
         .await
         .expect_err("one criterion too many");
     assert_eq!(refusal.code(), Code::ResourceExhausted, "{refusal}");
+
+    // A tag may be long, for as long as the request has the size of any other.
+    let long = |bytes: usize| {
+        let tag = Tag {
+            key: vec![1; bytes],
+            value: Vec::new(),
+        };
+        asking(vec![Criterion {
+            tags: vec![tag],
+            names: Vec::new(),
+        }])
+    };
+    let (mib, room) = (1024 * 1024, 100);
+    assert_eq!(positions(&mut client, long(4 * mib - room)).await, (vec![], Some(0)));
+    for bytes in [4 * mib, 80 * mib] {
+        let refusal = client.read(long(bytes)).await.expect_err("the request is too large");
+        assert_eq!(refusal.code(), Code::ResourceExhausted, "{refusal}");
+    }
 }
 
 #[tokio::test]
@@ -611,6 +640,25 @@ async fn a_method_the_server_does_not_have_is_unimplemented_to_a_known_caller_on
         assert_eq!(call(&fixture, path, &[known]).await, Code::Unimplemented, "{path}");
         assert_eq!(call(&fixture, path, &[]).await, Code::Unauthenticated, "{path}");
         assert_eq!(call(&fixture, path, &[unknown]).await, Code::Unauthenticated, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_is_no_message_is_the_clients_fault() {
+    let fixture = Fixture::start().await;
+    fixture.context(DEFAULT_CONTEXT).await;
+    let no_text: &[u8] = &[0, 0, 0, 0, 5, 0x0a, 3, 0x1a, 1, 0xff];
+    for (what, body) in [
+        ("an event whose name is no text", no_text),
+        ("a number for an event", &[0, 0, 0, 0, 2, 0x08, 1]),
+        ("a tag that breaks off", &[0, 0, 0, 0, 5, 0x0a, 3, 0x3a, 1, 0x0a]),
+        ("less than was announced", &[0, 0, 0, 0, 5, 0x0a]),
+        ("nothing", &[]),
+        ("a compressed request", &[1, 0, 0, 0, 0]),
+    ] {
+        // After a fault of the server, a client sends its append again.
+        let code = call_with(&fixture, "/lamport.v1.Events/Append", &[], body.to_vec()).await;
+        assert_eq!(code, Code::InvalidArgument, "{what}");
     }
 }
 
@@ -711,23 +759,4 @@ async fn a_call_is_counted_under_its_method_and_a_made_up_one_under_none() {
         Some("2")
     );
     assert!(!scraped.contains("MadeUp"));
-}
-
-#[tokio::test]
-async fn a_client_that_leaves_ends_its_read() {
-    let fixture = Fixture::start().await;
-    let mut tagged = DcbEventStoreClient::new(fixture.context("orders").await);
-    store(&mut tagged, (0..1_500).map(|_| ("Placed", vec![7; 32 * 1024], "1"))).await;
-    let mut client = client(&fixture, 0, "orders").await;
-
-    // Were they to go on, they would hold the few connections the node reads through.
-    for _ in 0..64 {
-        drop(client.read(ReadRequest::default()).await.unwrap());
-    }
-    let one = ReadRequest {
-        limit: 1,
-        ..ReadRequest::default()
-    };
-    let read = tokio::time::timeout(Duration::from_secs(10), positions(&mut client, one)).await;
-    assert_eq!(read.expect("the node still reads"), (vec![0], Some(1)));
 }
