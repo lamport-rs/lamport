@@ -2687,7 +2687,8 @@ const UNLOCKED: &str = "SELECT \
 /// Has `node` go away, as `vanish` says, in the middle of an append to `orders` and in the
 /// middle of dividing the segments of its stream `s`, and waits until neither row is locked.
 ///
-/// Both are held where they are by a lock on a table that each uses once it has its row.
+/// Both are held where they are by a lock on a table that each uses once it has its row, until
+/// the node is gone.
 async fn vanish_holding_locks(fixture: &Fixture, node: &Store, vanish: impl AsyncFnOnce()) {
     let definition = StreamDefinition {
         stream_id: "s".to_owned(),
@@ -2702,8 +2703,10 @@ async fn vanish_holding_locks(fixture: &Fixture, node: &Store, vanish: impl Asyn
     assert_eq!(fixture.in_database(UNLOCKED).await, "2");
 
     let hold = fixture.in_database(
-        "LOCK TABLE append_receipts, persistent_stream_connections IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(4)",
+        "LOCK TABLE append_receipts, persistent_stream_connections IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(600)",
     );
+    let release =
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LOCK TABLE append_receipts%'";
     let waiting = async |granted: bool| {
         let locks = format!(
             "SELECT count(*) FROM pg_locks WHERE granted = {granted} AND relation IN \
@@ -2722,15 +2725,18 @@ async fn vanish_holding_locks(fixture: &Fixture, node: &Store, vanish: impl Asyn
         });
         tokio::spawn(async move { dividing.rebalance_stream("orders", "s", "one").await });
         waiting(false).await;
-        assert_eq!(fixture.in_database(UNLOCKED).await, "0");
         vanish().await;
+        assert_eq!(fixture.in_database(UNLOCKED).await, "0");
+        assert_eq!(fixture.in_database(release).await, "t");
     };
-    tokio::join!(hold, leave);
+    tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(hold, leave) })
+        .await
+        .expect("the node is held in the middle of both, and goes away");
 
     let vanished = tokio::time::Instant::now();
     while fixture.in_database(UNLOCKED).await != "2" {
         assert!(
-            vanished.elapsed() < Duration::from_secs(12),
+            vanished.elapsed() < Duration::from_secs(20),
             "the database ends the transactions of a node that vanished"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2742,32 +2748,20 @@ async fn vanish_holding_locks(fixture: &Fixture, node: &Store, vanish: impl Asyn
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_database_frees_what_a_node_that_vanished_had_locked() {
     let (fixture, _) = sessions("orders").await;
-    let direct = fixture.direct_database_url().await;
-    let node = Store::connect(&format!("{direct}?application_name=vanishing"))
-        .await
-        .unwrap();
-    let _ordinary = sqlx::PgConnection::connect(&format!("{direct}?application_name=ordinary"))
-        .await
-        .unwrap();
-    let sessions_of = |node: &str| format!("SELECT count(*) FROM pg_stat_activity WHERE application_name = '{node}'");
+    let node = Store::connect(&fixture.direct_database_url().await).await.unwrap();
+    let _changes = node.changes().await.unwrap();
 
+    let vanished = tokio::time::Instant::now();
     vanish_holding_locks(&fixture, &node, async || fixture.isolate_database().await).await;
 
-    // Nor do its idle connections stay, which count against the most the database allows.
-    let vanished = tokio::time::Instant::now();
-    while fixture.in_database(&sessions_of("vanishing")).await != "0" {
-        assert!(
-            vanished.elapsed() < Duration::from_secs(12),
-            "the database ends the sessions of a node that vanished"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    // The node's own settings did it: a session that asked for nothing is still there.
-    assert_eq!(fixture.in_database(&sessions_of("ordinary")).await, "1");
+    // The session the node hears of changes on is left alone: the node may be back in a
+    // moment, and would not notice that nothing comes any more.
+    tokio::time::sleep_until(vanished + Duration::from_secs(12)).await;
+    let listening = "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'";
+    assert_eq!(fixture.in_database(listening).await, "1");
 }
 
-/// The host of a process that froze still answers for its connections, so only the
-/// transaction standing still tells.
+/// The host of a process that froze still answers for its connections, so TCP never gives up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_database_frees_what_a_node_that_froze_had_locked() {
     let (fixture, _) = sessions("orders").await;

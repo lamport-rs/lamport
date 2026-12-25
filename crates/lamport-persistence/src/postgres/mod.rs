@@ -63,29 +63,22 @@ fn pool_options(connections: u32) -> PgPoolOptions {
         })
 }
 
-/// How long a connection of the pools may go unanswered, and a transaction on it stand still,
-/// before the database ends its session.
-const SESSION_PATIENCE: Duration = Duration::from_secs(5);
+/// How long a transaction may stand still, in milliseconds, before the database ends its
+/// session.
+const TRANSACTION_PATIENCE: &str = "5000";
 
-/// Has the database end a session made with `options` once its node has not answered for
-/// `patience`, in whole seconds and at least one.
+/// Has the database end a session made with `options` whose transaction stands still.
 ///
-/// Without this the database keeps the session of a host that vanished until TCP gives up,
-/// which takes hours if nothing is under way, and with it what a transaction had locked. The
-/// database probes a session that is idle for a third of the time, twice, a third apart. A
-/// process that froze is not found out so, as its host answers for it, but its transaction
-/// stands still. Any user may set these for a session, on Amazon RDS too.
-fn given_up_after(options: PgConnectOptions, patience: Duration) -> PgConnectOptions {
-    let seconds = patience.as_secs().max(1) + u64::from(patience.subsec_nanos() > 0);
-    let third = seconds.div_ceil(3).to_string();
-    let milliseconds = (seconds * 1000).to_string();
-    options.options([
-        ("tcp_keepalives_idle", third.as_str()),
-        ("tcp_keepalives_interval", third.as_str()),
-        ("tcp_keepalives_count", "2"),
-        ("tcp_user_timeout", milliseconds.as_str()),
-        ("idle_in_transaction_session_timeout", milliseconds.as_str()),
-    ])
+/// Otherwise a node that vanished or froze in the middle of one keeps the rows it locked:
+/// until TCP gives up, up to hours later, or for as long as it is frozen. Any user may set
+/// this for a session, on Amazon RDS too.
+///
+/// The database is not asked to give up on a connection that does not answer. It would close
+/// one that was cut off for a moment, and the node, which reads on it without a time limit,
+/// would never learn of it: not where it listens for changes, nor where it waits for the
+/// answer to a statement. The leader session asks for that, because each use of it is bounded.
+fn without_idle_transactions(options: PgConnectOptions) -> PgConnectOptions {
+    options.options([("idle_in_transaction_session_timeout", TRANSACTION_PATIENCE)])
 }
 
 /// Most connections the appends of a node use at once: one per context being appended to,
@@ -159,7 +152,7 @@ impl Postgres {
     ) -> Result<Self> {
         // Read before anything connects, so that a URL that is not one fails at the start.
         let session = session_url.map(|url| url.parse().map(SessionOptions)).transpose()?;
-        let options = given_up_after(url.parse()?, SESSION_PATIENCE);
+        let options = without_idle_transactions(url.parse()?);
         let pool = pool_options(connections).connect_with(options.clone()).await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         let append_pool = pool_options(APPEND_CONNECTIONS).connect_lazy_with(append_options(&options));
