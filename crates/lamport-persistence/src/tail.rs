@@ -414,8 +414,9 @@ impl Tail {
             let state = self.lock();
             let (ring, at_head) = state.readable(context)?.ring_from(from)?;
             let (found, full) = matching(ring, from, before, criteria, limit)?;
-            // Past the end, only a ring at the head knows there is nothing more.
-            if before > ring.end() && !full && !at_head {
+            // Past the end, only a ring at the head knows there is nothing more. A read that
+            // stops at a position past the end may know of a later head than was heard of here.
+            if before > ring.end() && !full && (before != i64::MAX || !at_head) {
                 return None;
             }
             found
@@ -439,8 +440,9 @@ impl Tail {
             let state = self.lock();
             let context = state.readable(context)?;
             let ring = context.ring.as_ref()?;
-            // Past the end, only a ring at the head knows there is nothing more.
-            if before < ring.start || (before > ring.end() && ring.end() < context.heard) {
+            // Past the end as in `read`.
+            let past_end = before > ring.end() && (before != i64::MAX || ring.end() < context.heard);
+            if before < ring.start || past_end {
                 return None;
             }
             let everything = selects_everything(criteria);
@@ -900,6 +902,20 @@ mod tests {
         assert_eq!(backward(i64::MAX, &by_tag, 1), None);
         assert_eq!(backward(9, &by_tag, 1), Some(vec![7]));
         drop(writing);
+    }
+
+    #[test]
+    fn a_read_up_to_a_position_beyond_the_ring_is_not_answered_from_what_the_ring_has() {
+        let tail = tail();
+        commit(&tail, 0, &[event("a", Vec::new()), event("b", Vec::new())]);
+
+        // Whoever stops at 5 may have been told by the database that the context is there
+        // already. The announcement of what lies between is still on its way.
+        assert_eq!(positions(tail.read("c", 0, 5, &[], 9, false)), None);
+        assert_eq!(positions(tail.read_backward("c", 5, &[], 1, false)), None);
+        assert_eq!(positions(tail.read("c", 0, 5, &[], 2, false)), Some(vec![0, 1]));
+        assert_eq!(positions(tail.read("c", 0, i64::MAX, &[], 9, false)), Some(vec![0, 1]));
+        assert_eq!(positions(tail.read("c", 0, 2, &[], 9, false)), Some(vec![0, 1]));
     }
 
     #[test]
