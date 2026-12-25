@@ -112,7 +112,8 @@ CREATE TABLE persistent_stream_connections (
     context   TEXT NOT NULL,
     stream_id TEXT NOT NULL,
     client_id TEXT NOT NULL,
-    seen_at   REAL NOT NULL
+    seen_at   REAL NOT NULL,
+    steady_since REAL NOT NULL
 );
 CREATE INDEX persistent_stream_connections_stream ON persistent_stream_connections (context, stream_id);
 
@@ -192,5 +193,6 @@ CREATE TABLE processor_balancing (
     strategy       TEXT NOT NULL,
     balance_due_at REAL,
     run_until      REAL,
+    run            INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (context, processor, token_store)
 );

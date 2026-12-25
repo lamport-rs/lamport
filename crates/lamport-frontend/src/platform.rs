@@ -495,6 +495,9 @@ impl Connection {
             for reported in self.reports.by_processor.values_mut() {
                 reported.changed = true;
             }
+            // A run that was made while the database knew nothing of the client was made
+            // without it, or found nobody at all.
+            self.rebalance.extend(self.reports.by_processor.keys().cloned());
         }
         let due = |reported: &Reported| {
             reported.changed

@@ -1185,6 +1185,24 @@ async fn a_rebalancing_run_that_an_instance_did_not_answer_is_made_again() {
     assert_eq!(released(&mut loaded).await.0, 2);
 }
 
+/// A failover loses what clients reported and keeps the runs that are due, so one may find
+/// nobody there and come to its end.
+#[tokio::test]
+async fn processors_are_rebalanced_after_the_database_lost_what_was_reported() {
+    let fixture = Fixture::start().await;
+    let mut admin = Admin::new(fixture.context("orders").await);
+    let mut client = Client::connect(fixture.channel("orders").await, "billing-1", "billing").await;
+    let held = processor("invoices", &[(0, 2), (1, 2)]);
+    client.report(held.clone()).await;
+    listed_until(&mut admin, |processors| !processors.is_empty()).await;
+    set_strategy(&mut admin, "threadNumber").await.unwrap();
+    client.assert_no_instruction().await;
+
+    let lost = fixture.in_database("TRUNCATE platform_clients CASCADE").await;
+    assert_eq!(lost, "TRUNCATE TABLE");
+    report_when_asked(&mut client, held).await;
+}
+
 #[tokio::test]
 async fn a_change_the_database_did_not_take_is_rebalanced_later() {
     let fixture = Fixture::start().await;

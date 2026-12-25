@@ -9,8 +9,8 @@ use std::net::Ipv6Addr;
 use std::time::Duration;
 
 use lamport_persistence::{
-    Accepted, AcceptedCommand, AcceptedCount, AcceptedState, Change, Changes, CommandLookup, CommandRecord, Criterion,
-    Database, Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, HeldCommand,
+    Accepted, AcceptedCommand, AcceptedCount, AcceptedState, Assignment, Change, Changes, CommandLookup, CommandRecord,
+    Criterion, Database, Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, HeldCommand,
     NewDcbEvent, NewInstruction, NodeLoad, OpenCommand, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store,
     StreamDefinition, Tag,
 };
@@ -1297,16 +1297,25 @@ async fn changes_are_announced_when_they_are_committed(subject: Subject) {
     assert_eq!(next_change(&mut changes).await, Change::Deleted("c".to_owned()));
 }
 
-async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject) {
-    let store = subject.store().await;
-    let definition = StreamDefinition {
+fn stream_of(segments: i32) -> StreamDefinition {
+    StreamDefinition {
         stream_id: "s".to_owned(),
         name: "stream".to_owned(),
-        segments: 3,
+        segments,
         policy: "p".to_owned(),
         policy_parameters: vec!["x".to_owned()],
         filter: String::new(),
-    };
+    }
+}
+
+/// Returns the numbers of the segments a connection holds.
+fn numbers(assignment: &Assignment) -> Vec<i32> {
+    assignment.held.iter().map(|claimed| claimed.segment).collect()
+}
+
+async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject) {
+    let store = subject.store().await;
+    let definition = stream_of(3);
     assert!(store.create_stream("c", &definition, -1).await.unwrap());
     assert!(!store.create_stream("c", &definition, -1).await.unwrap());
     let other_policy = StreamDefinition {
@@ -1318,21 +1327,30 @@ async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject
         Err(Error::StreamConflict { .. })
     ));
     assert_eq!(store.stream("c", "s").await.unwrap(), Some(definition));
+    // What the clients of the stream are sent and confirm.
+    let events = vec![event("e", &[]); 42];
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
 
     store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
-    let alone = store.rebalance_stream("c", "s", "one", &[]).await.unwrap().unwrap();
+    let alone = store
+        .rebalance_stream("c", "s", "one", &[], &[])
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(alone.held.len(), 3);
     store.connect_to_stream("c", "s", "two", "client-2").await.unwrap();
-    let given_up = store.rebalance_stream("c", "s", "one", &[]).await.unwrap().unwrap();
-    assert_eq!(
-        given_up.held.iter().map(|claimed| claimed.segment).collect::<Vec<_>>(),
-        [0, 1]
-    );
-    let taken = store.rebalance_stream("c", "s", "two", &[]).await.unwrap().unwrap();
-    assert_eq!(
-        taken.held.iter().map(|claimed| claimed.segment).collect::<Vec<_>>(),
-        [2]
-    );
+    let given_up = store
+        .rebalance_stream("c", "s", "one", &[], &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(numbers(&given_up), [0, 1]);
+    let taken = store
+        .rebalance_stream("c", "s", "two", &[], &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(numbers(&taken), [2]);
 
     store.confirm_stream_position("c", "s", "two", 2, 0, 41).await.unwrap();
     store
@@ -1348,8 +1366,12 @@ async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject
 
     // A reset begins every segment anew, with the connection that has it.
     store.reset_stream("c", "s", 7).await.unwrap();
-    store.rebalance_stream("c", "s", "one", &[]).await.unwrap();
-    let reset = store.rebalance_stream("c", "s", "two", &[]).await.unwrap().unwrap();
+    store.rebalance_stream("c", "s", "one", &[], &[]).await.unwrap();
+    let reset = store
+        .rebalance_stream("c", "s", "two", &[], &[])
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(reset.held[0].segment, 2);
     assert_eq!(reset.held[0].position, 7);
     assert_eq!(reset.held[0].replay_until, 41);
@@ -1369,16 +1391,32 @@ async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject
         ("renamed", 2, 2)
     );
     // Its segments hold other events than those of the same number before.
-    let divided = store.rebalance_stream("c", "s", "one", &[]).await.unwrap().unwrap();
+    let divided = store
+        .rebalance_stream("c", "s", "one", &[], &[])
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(divided.segments, 2);
     assert_eq!(divided.held[0].epoch, 2);
 
     assert!(store.renew_stream_connection("two").await.unwrap());
     store.disconnect_from_stream("c", "s", "two").await.unwrap();
     assert!(!store.renew_stream_connection("two").await.unwrap());
-    assert!(store.rebalance_stream("c", "s", "two", &[]).await.unwrap().is_none());
+    assert!(
+        store
+            .rebalance_stream("c", "s", "two", &[], &[])
+            .await
+            .unwrap()
+            .is_none()
+    );
     store.delete_stream("c", "s").await.unwrap();
-    assert!(store.rebalance_stream("c", "s", "one", &[]).await.unwrap().is_none());
+    assert!(
+        store
+            .rebalance_stream("c", "s", "one", &[], &[])
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
         store.update_stream("c", "s", None, None).await,
         Err(Error::UnknownStream(_))
@@ -1389,19 +1427,14 @@ async fn the_segments_of_a_stream_are_shared_by_its_connections(subject: Subject
 /// done, so that two clients are not at the same events.
 async fn a_segment_is_handed_on_once_its_client_is_done(subject: Subject) {
     let store = subject.store().await;
-    let definition = StreamDefinition {
-        stream_id: "s".to_owned(),
-        name: "stream".to_owned(),
-        segments: 4,
-        policy: "p".to_owned(),
-        policy_parameters: Vec::new(),
-        filter: String::new(),
-    };
+    let definition = stream_of(4);
     store.create_stream("c", &definition, -1).await.unwrap();
+    let events = vec![event("e", &[]); 6];
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
     let held = async |connection: &str, unconfirmed: &[i32]| {
-        let assignment = store.rebalance_stream("c", "s", connection, unconfirmed).await.unwrap();
-        let segments = assignment.unwrap().held.into_iter().map(|claimed| claimed.segment);
-        segments.collect::<Vec<_>>()
+        let assignment = store.rebalance_stream("c", "s", connection, unconfirmed, &[]).await;
+        let assignment = assignment.unwrap();
+        numbers(&assignment.unwrap())
     };
     store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
     assert_eq!(held("one", &[]).await, [0, 1, 2, 3]);
@@ -1433,9 +1466,39 @@ async fn a_segment_is_handed_on_once_its_client_is_done(subject: Subject) {
     assert_eq!(held("three", &[]).await, [0, 1, 2, 3]);
 }
 
+/// A database that failed may come back without its last commits. A stream then goes on from
+/// what is confirmed of the events there are, and not from those that were lost.
+async fn a_segment_begins_anew_when_the_events_that_were_read_for_it_are_gone(subject: Subject) {
+    let store = subject.store().await;
+    let definition = stream_of(2);
+    store.create_stream("c", &definition, -1).await.unwrap();
+    let events = vec![event("e", &[]); 5];
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
+    let look = async |read: &[(i32, i64)]| {
+        let assignment = store.rebalance_stream("c", "s", "one", &[], read).await.unwrap();
+        let held = assignment.unwrap().held.into_iter();
+        held.map(|claimed| (claimed.epoch, claimed.position))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(look(&[]).await, [(0, -1), (0, -1)]);
+    store.confirm_stream_position("c", "s", "one", 0, 0, 2).await.unwrap();
+    assert_eq!(look(&[(0, 4), (1, 4)]).await, [(0, 2), (0, -1)]);
+
+    // The client was sent events up to 7, of which there are five.
+    store.confirm_stream_position("c", "s", "one", 0, 0, 7).await.unwrap();
+    assert_eq!(look(&[(0, 7), (1, 4)]).await, [(1, 2), (0, -1)]);
+    // It is told once, and what it goes on with counts again.
+    store.confirm_stream_position("c", "s", "one", 0, 0, 3).await.unwrap();
+    assert_eq!(look(&[]).await, [(1, 2), (0, -1)]);
+    store.confirm_stream_position("c", "s", "one", 0, 1, 3).await.unwrap();
+    assert_eq!(look(&[(0, 4)]).await, [(1, 3), (0, -1)]);
+}
+
 async fn a_rebalancing_run_that_is_not_finished_is_due_again(subject: Subject) {
     let store = subject.store().await;
     let processor = [("p".to_owned(), "t".to_owned())];
+    let claim = async |lease_seconds| store.claim_due_balances(lease_seconds).await.unwrap().pop();
     let claimed = async |lease_seconds| store.claim_due_balances(lease_seconds).await.unwrap().len();
     store
         .set_balancing_strategy("c", "p", "t", "threadNumber")
@@ -1444,20 +1507,20 @@ async fn a_rebalancing_run_that_is_not_finished_is_due_again(subject: Subject) {
     assert_eq!(claimed(60.0).await, 0);
 
     store.schedule_balances("c", &processor, 0.0).await.unwrap();
-    assert_eq!(claimed(0.0).await, 1);
-    assert_eq!(
-        claimed(60.0).await,
-        1,
-        "the node that took the run did not finish it in time"
-    );
+    let late = claim(0.0).await.expect("the run is due");
+    let again = claim(60.0)
+        .await
+        .expect("the node that took it did not finish it in time");
     assert_eq!(claimed(60.0).await, 0, "the run is under way");
 
     // What changes during a run is balanced after it.
     store.schedule_balances("c", &processor, 0.0).await.unwrap();
     assert_eq!(claimed(60.0).await, 0);
-    store.finish_balance("c", "p", "t").await.unwrap();
-    assert_eq!(claimed(60.0).await, 1);
-    store.finish_balance("c", "p", "t").await.unwrap();
+    store.finish_balance(&late).await.unwrap();
+    assert_eq!(claimed(60.0).await, 0, "the run is another node's by now");
+    store.finish_balance(&again).await.unwrap();
+    let after = claim(60.0).await.expect("the change is due");
+    store.finish_balance(&after).await.unwrap();
     assert_eq!(claimed(60.0).await, 0);
 
     // A run that is made again leaves a change that is due later where it is.
@@ -1465,8 +1528,8 @@ async fn a_rebalancing_run_that_is_not_finished_is_due_again(subject: Subject) {
     assert_eq!(claimed(0.0).await, 1);
     store.schedule_balances("c", &processor, 60.0).await.unwrap();
     assert_eq!(claimed(0.0).await, 1);
-    assert_eq!(claimed(60.0).await, 1);
-    store.finish_balance("c", "p", "t").await.unwrap();
+    let last = claim(60.0).await.expect("the run is made again");
+    store.finish_balance(&last).await.unwrap();
     assert_eq!(claimed(60.0).await, 0);
 }
 
@@ -2067,6 +2130,7 @@ on_every_engine!(
     changes_are_announced_when_they_are_committed,
     the_segments_of_a_stream_are_shared_by_its_connections,
     a_segment_is_handed_on_once_its_client_is_done,
+    a_segment_begins_anew_when_the_events_that_were_read_for_it_are_gone,
     instructions_reach_their_connection_and_answers_come_back,
     a_rebalancing_run_that_is_not_finished_is_due_again,
     the_tags_of_events_far_apart_and_close_together_are_read,

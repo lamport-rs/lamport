@@ -5,8 +5,8 @@ use async_trait::async_trait;
 
 use crate::engine::Streams;
 use crate::streams::{
-    Assignment, CLOSE_TIMEOUT_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus, StreamDefinition, give_up,
-    share, stream_key,
+    Assignment, CLOSE_TIMEOUT, CONNECTION_GAP_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus,
+    StreamDefinition, give_up, read_past, share, stream_key,
 };
 use crate::turso::sql::Sql;
 use crate::turso::{Turso, Tx, now};
@@ -42,6 +42,27 @@ async fn segments_of(tx: &Tx<'_>, context: &str, stream_id: &str) -> Result<Opti
     .first()
     .map(|row| row.int32(0))
     .transpose()
+}
+
+/// Returns the position the next event of a context gets.
+async fn head_of(tx: &Tx<'_>, context: &str) -> Result<i64> {
+    let rows = tx
+        .query(Sql::new("SELECT next_token FROM contexts WHERE name = ").bind(context))
+        .await?;
+    rows.first().map_or(Ok(0), |row| row.int(0))
+}
+
+/// Starts a statement that refreshes `connection` at `at`.
+fn refresh(connection: &str, at: f64) -> Sql {
+    let mut sql = Sql::new("UPDATE persistent_stream_connections SET seen_at = ");
+    sql.bind(at)
+        .push(", steady_since = CASE WHEN seen_at < ")
+        .bind(at - CONNECTION_GAP_SECONDS)
+        .push(" THEN ")
+        .bind(at)
+        .push(" ELSE steady_since END WHERE id = ")
+        .bind(connection);
+    sql
 }
 
 /// Replaces the segments of a stream with `segments` unowned ones like `like`.
@@ -345,8 +366,9 @@ impl Streams for Turso {
             tx.rollback().await?;
             return Err(Error::UnknownStream(stream_key(context, stream_id)));
         }
+        let at = now();
         tx.execute(
-            Sql::new("INSERT INTO persistent_stream_connections (id, context, stream_id, client_id, seen_at) VALUES (")
+            Sql::new("INSERT INTO persistent_stream_connections (id, context, stream_id, client_id, seen_at, steady_since) VALUES (")
                 .bind(connection)
                 .push(", ")
                 .bind(context)
@@ -355,7 +377,9 @@ impl Streams for Turso {
                 .push(", ")
                 .bind(client_id)
                 .push(", ")
-                .bind(now())
+                .bind(at)
+                .push(", ")
+                .bind(at)
                 .push(")"),
         )
         .await?;
@@ -373,9 +397,7 @@ impl Streams for Turso {
     }
 
     async fn renew_stream_connection(&self, connection: &str) -> Result<bool> {
-        let mut sql = Sql::new("UPDATE persistent_stream_connections SET seen_at = ");
-        sql.bind(now()).push(" WHERE id = ").bind(connection);
-        Ok(self.db.execute(&sql).await? > 0)
+        Ok(self.db.execute(&refresh(connection, now())).await? > 0)
     }
 
     async fn rebalance_stream(
@@ -384,6 +406,7 @@ impl Streams for Turso {
         stream_id: &str,
         connection: &str,
         unconfirmed: &[i32],
+        read: &[(i32, i64)],
     ) -> Result<Option<Assignment>> {
         let mut tx = self.db.begin().await?;
         let Some(segments) = segments_of(&tx, context, stream_id).await? else {
@@ -391,25 +414,41 @@ impl Streams for Turso {
             return Ok(None);
         };
         let at = now();
-        let refreshed = tx
-            .execute(
-                Sql::new("UPDATE persistent_stream_connections SET seen_at = ")
-                    .bind(at)
-                    .push(" WHERE id = ")
-                    .bind(connection),
-            )
-            .await?;
-        if refreshed == 0 {
+        if tx.execute(&refresh(connection, at)).await? == 0 {
             tx.rollback().await?;
             return Ok(None);
         }
-        let mut gone = Sql::new("context = ");
-        gone.bind(context)
-            .push(" AND stream_id = ")
-            .bind(stream_id)
-            .push(" AND seen_at < ")
-            .bind(at - CONNECTION_TIMEOUT_SECONDS);
-        remove_connections(&tx, &gone).await?;
+        let steady = tx
+            .query(
+                Sql::new("SELECT 1 FROM persistent_stream_connections WHERE id = ")
+                    .bind(connection)
+                    .push(" AND steady_since < ")
+                    .bind(at - CONNECTION_TIMEOUT_SECONDS),
+            )
+            .await?;
+        if !steady.is_empty() {
+            let mut gone = Sql::new("context = ");
+            gone.bind(context)
+                .push(" AND stream_id = ")
+                .bind(stream_id)
+                .push(" AND seen_at < ")
+                .bind(at - CONNECTION_TIMEOUT_SECONDS);
+            remove_connections(&tx, &gone).await?;
+        }
+        if !read.is_empty() {
+            let head = head_of(&tx, context).await?;
+            for segment in read_past(read, head) {
+                let mut sql = Sql::new(
+                    "UPDATE persistent_stream_segments SET epoch = epoch + 1, replay_until = MIN(replay_until, ",
+                );
+                sql.bind(head - 1)
+                    .push(")")
+                    .push_sql(&owned("", context, stream_id, connection))
+                    .push(" AND segment = ")
+                    .bind(segment);
+                tx.execute(&sql).await?;
+            }
+        }
         let mut overdue = Sql::new(
             "UPDATE persistent_stream_segments SET owner = NULL, closing_since = NULL, epoch = epoch + 1 WHERE context = ",
         );
@@ -418,7 +457,7 @@ impl Streams for Turso {
             .push(" AND stream_id = ")
             .bind(stream_id)
             .push(" AND owner IS NOT NULL AND closing_since < ")
-            .bind(at - CLOSE_TIMEOUT_SECONDS);
+            .bind(at - CLOSE_TIMEOUT.as_secs_f64());
         let mut freed = tx.execute(&overdue).await? > 0;
 
         let connections: Vec<String> = tx
@@ -503,7 +542,12 @@ impl Streams for Turso {
             .push(" AND owner = ")
             .bind(connection)
             .push(" AND epoch = ")
-            .bind(epoch);
+            .bind(epoch)
+            .push(" AND ")
+            .bind(position)
+            .push(" < (SELECT next_token FROM contexts WHERE name = ")
+            .bind(context)
+            .push(")");
         self.db.execute(&sql).await?;
         Ok(())
     }

@@ -9,8 +9,8 @@ use crate::postgres::cluster::STREAM_CHANNEL;
 use crate::postgres::connections::Session;
 use crate::postgres::{Postgres, lock_context, notify};
 use crate::streams::{
-    Assignment, CLOSE_TIMEOUT_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus, StreamDefinition, give_up,
-    share, stream_key,
+    Assignment, CLOSE_TIMEOUT, CONNECTION_GAP_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus,
+    StreamDefinition, give_up, read_past, share, stream_key,
 };
 use crate::{Error, Result};
 
@@ -24,6 +24,12 @@ async fn lock_stream(tx: &mut Session, context: &str, stream_id: &str) -> Result
             .await?,
     )
 }
+
+/// Refreshes the connection `$1`, and returns whether it did so for `$3` seconds without a gap
+/// of more than `$2`.
+const REFRESH: &str = "UPDATE persistent_stream_connections SET seen_at = now(), \
+     steady_since = CASE WHEN seen_at < now() - make_interval(secs => $2) THEN now() ELSE steady_since END \
+     WHERE id = $1 RETURNING steady_since < now() - make_interval(secs => $3)";
 
 /// Replaces the segments of a stream with `segments` unowned ones like `like`.
 async fn recreate_segments(
@@ -285,6 +291,9 @@ impl Streams for Postgres {
 
     async fn disconnect_from_stream(&self, context: &str, stream_id: &str, connection: &str) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        // Taken first by whatever changes segments, which this does by the reference to it: in
+        // another order, two that change several would wait for each other.
+        lock_stream(&mut tx, context, stream_id).await?;
         sqlx::query("DELETE FROM persistent_stream_connections WHERE id = $1")
             .bind(connection)
             .execute(&mut tx)
@@ -295,11 +304,13 @@ impl Streams for Postgres {
     }
 
     async fn renew_stream_connection(&self, connection: &str) -> Result<bool> {
-        let renewed = sqlx::query("UPDATE persistent_stream_connections SET seen_at = now() WHERE id = $1")
+        let renewed = sqlx::query(REFRESH)
             .bind(connection)
-            .execute(&self.pool)
+            .bind(CONNECTION_GAP_SECONDS)
+            .bind(CONNECTION_TIMEOUT_SECONDS)
+            .fetch_optional(&self.pool)
             .await?;
-        Ok(renewed.rows_affected() > 0)
+        Ok(renewed.is_some())
     }
 
     async fn rebalance_stream(
@@ -308,27 +319,51 @@ impl Streams for Postgres {
         stream_id: &str,
         connection: &str,
         unconfirmed: &[i32],
+        read: &[(i32, i64)],
     ) -> Result<Option<Assignment>> {
         let mut tx = self.pool.begin().await?;
         let Some(segments) = lock_stream(&mut tx, context, stream_id).await? else {
             return Ok(None);
         };
-        let refreshed = sqlx::query("UPDATE persistent_stream_connections SET seen_at = now() WHERE id = $1")
+        let steady: Option<bool> = sqlx::query_scalar(REFRESH)
             .bind(connection)
+            .bind(CONNECTION_GAP_SECONDS)
+            .bind(CONNECTION_TIMEOUT_SECONDS)
+            .fetch_optional(&mut tx)
+            .await?;
+        let Some(steady) = steady else { return Ok(None) };
+        if steady {
+            sqlx::query(
+                "DELETE FROM persistent_stream_connections WHERE context = $1 AND stream_id = $2 \
+                 AND seen_at < now() - make_interval(secs => $3)",
+            )
+            .bind(context)
+            .bind(stream_id)
+            .bind(CONNECTION_TIMEOUT_SECONDS)
             .execute(&mut tx)
             .await?;
-        if refreshed.rows_affected() == 0 {
-            return Ok(None);
         }
-        sqlx::query(
-            "DELETE FROM persistent_stream_connections WHERE context = $1 AND stream_id = $2 \
-             AND seen_at < now() - make_interval(secs => $3)",
-        )
-        .bind(context)
-        .bind(stream_id)
-        .bind(CONNECTION_TIMEOUT_SECONDS)
-        .execute(&mut tx)
-        .await?;
+        if !read.is_empty() {
+            let head: i64 = sqlx::query_scalar("SELECT next_token FROM contexts WHERE name = $1")
+                .bind(context)
+                .fetch_one(&mut tx)
+                .await?;
+            let lost = read_past(read, head);
+            if !lost.is_empty() {
+                sqlx::query(
+                    "UPDATE persistent_stream_segments SET epoch = epoch + 1, \
+                     replay_until = LEAST(replay_until, $5 - 1) \
+                     WHERE context = $1 AND stream_id = $2 AND owner = $3 AND segment = ANY($4)",
+                )
+                .bind(context)
+                .bind(stream_id)
+                .bind(connection)
+                .bind(lost)
+                .bind(head)
+                .execute(&mut tx)
+                .await?;
+            }
+        }
         // The client that never said it was done may still do so, which must not count for the
         // segment as it is from here on.
         let overdue = sqlx::query(
@@ -338,7 +373,7 @@ impl Streams for Postgres {
         )
         .bind(context)
         .bind(stream_id)
-        .bind(CLOSE_TIMEOUT_SECONDS)
+        .bind(CLOSE_TIMEOUT.as_secs_f64())
         .execute(&mut tx)
         .await?;
         let mut freed = overdue.rows_affected() > 0;
@@ -420,7 +455,8 @@ impl Streams for Postgres {
     ) -> Result<()> {
         sqlx::query(
             "UPDATE persistent_stream_segments SET position = $6, error = '' \
-             WHERE context = $1 AND stream_id = $2 AND segment = $3 AND owner = $4 AND epoch = $5",
+             WHERE context = $1 AND stream_id = $2 AND segment = $3 AND owner = $4 AND epoch = $5 \
+             AND $6 < (SELECT next_token FROM contexts WHERE name = $1)",
         )
         .bind(context)
         .bind(stream_id)

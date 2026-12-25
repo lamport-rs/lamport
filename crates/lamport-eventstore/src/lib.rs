@@ -84,6 +84,10 @@ pub struct EventStore {
     behind: Mutex<HashSet<String>>,
     /// Told when `behind` gains a context.
     lagging: Notify,
+    /// Whether what the replica is still to show may be gone from the database.
+    start_over: AtomicBool,
+    /// Told when there is a subscription to other nodes' changes again.
+    subscribed: Notify,
     /// One change counter per persistent stream, keyed by `context/stream`.
     stream_changes: Watches,
     /// Identifiers of the platform connections an instruction waits for, as they are announced.
@@ -116,6 +120,8 @@ impl EventStore {
             read_changes: Watches::new(),
             behind: Mutex::new(HashSet::new()),
             lagging: Notify::new(),
+            start_over: AtomicBool::new(false),
+            subscribed: Notify::new(),
             stream_changes: Watches::new(),
             instructions: broadcast::channel(ANNOUNCEMENT_BUFFER).0,
             instruction_results: broadcast::channel(ANNOUNCEMENT_BUFFER).0,
@@ -250,6 +256,8 @@ impl EventStore {
     fn changed_everywhere(&self) {
         self.changes.changed_everywhere();
         self.stream_changes.changed_everywhere();
+        // A database that failed ends the subscription, and may have lost its last commits.
+        self.start_over.store(true, Ordering::Relaxed);
         self.await_replica(self.read_changes.names());
         // Nobody listening is not a failure.
         let _ignored = self.instructions.send(Arc::from(""));
@@ -294,10 +302,13 @@ impl EventStore {
             if awaited.is_empty() {
                 self.lagging.notified().await;
             }
-            let heard = {
+            let mut heard: HashSet<String> = {
                 let mut behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
                 behind.drain().collect()
             };
+            if self.start_over.swap(false, Ordering::Relaxed) {
+                heard.extend(awaited.start_over());
+            }
             let fresh = awaited.appended(heard);
             if !fresh.is_empty() {
                 match self.store.heads(&fresh).await {
@@ -354,16 +365,42 @@ impl EventStore {
     /// read from the replica as it catches up, and refreshes the registration of `node`. The
     /// registration is removed on the way out.
     ///
-    /// The three run side by side, so that none of them waits while another waits for the
-    /// database.
+    /// All of it runs side by side, so that none waits while another waits for the database.
     pub async fn run(&self, node: &Node, shutdown: impl Future<Output = ()>) {
         tokio::select! {
             () = self.listen() => {}
             () = self.follow_replica() => {}
+            () = self.end_deleted() => {}
             () = self.keep_registered(node, shutdown) => {}
         }
         if let Err(error) = self.store.remove_node(&node.name).await {
             tracing::warn!(name: "eventstore.deregister.failed", error = %error, "cannot remove the node registration");
+        }
+    }
+
+    /// Ends the streams of the contexts that were deleted while this node had no subscription
+    /// to hear of it, each time there is one again. Never returns.
+    ///
+    /// Reading finds nothing in a context that is gone, so its streams would wait for ever.
+    async fn end_deleted(&self) {
+        loop {
+            self.subscribed.notified().await;
+            let watched = self.changes.names();
+            if watched.is_empty() {
+                continue;
+            }
+            match self.store.heads(&watched).await {
+                Ok(heads) => {
+                    for deleted in without(watched, &heads) {
+                        self.removed(&deleted);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(name: "eventstore.deleted.failed", error = %error, "cannot look for deleted contexts");
+                    tokio::time::sleep(RESUBSCRIBE_DELAY).await;
+                    self.subscribed.notify_one();
+                }
+            }
         }
     }
 
@@ -387,6 +424,7 @@ impl EventStore {
             };
             self.listening.store(true, Ordering::Relaxed);
             self.changed_everywhere();
+            self.subscribed.notify_one();
             loop {
                 match changes.next().await {
                     Change::Interrupted => break,

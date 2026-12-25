@@ -29,7 +29,7 @@ impl Awaited {
 
     /// Takes note of appends to `contexts`. Returns those that are to be awaited from now on,
     /// at the head the database has.
-    pub(crate) fn appended(&mut self, contexts: Vec<String>) -> Vec<String> {
+    pub(crate) fn appended(&mut self, contexts: impl IntoIterator<Item = String>) -> Vec<String> {
         let (known, fresh) = contexts
             .into_iter()
             .partition(|context| self.heads.contains_key(context));
@@ -41,6 +41,15 @@ impl Awaited {
     pub(crate) fn follow(&mut self, heads: Vec<ContextHead>) {
         self.heads
             .extend(heads.into_iter().map(|head| (head.name.clone(), head)));
+    }
+
+    /// Awaits nothing any longer. Returns what was awaited, to be followed anew.
+    ///
+    /// A database that failed may come back without its last commits, and what was awaited of
+    /// it then never comes.
+    pub(crate) fn start_over(&mut self) -> Vec<String> {
+        self.again.clear();
+        self.heads.drain().map(|(context, _)| context).collect()
     }
 
     /// Awaits `context` no longer.
@@ -124,6 +133,19 @@ mod tests {
         let woken = awaited.shown(&[head(1, 5)]);
         assert_eq!(awaited.again(&woken), ["orders"]);
         assert_eq!(awaited.again(&woken), NOTHING, "once");
+    }
+
+    #[test]
+    fn what_the_database_lost_is_awaited_no_longer() {
+        let mut awaited = awaiting(head(1, 105));
+        assert_eq!(awaited.appended(vec!["orders".to_owned()]), NOTHING);
+        assert_eq!(awaited.start_over(), ["orders"]);
+        assert!(awaited.is_empty());
+        assert_eq!(awaited.appended(vec!["orders".to_owned()]), ["orders"]);
+        awaited.follow(vec![head(1, 101)]);
+        let woken = awaited.shown(&[head(1, 101)]);
+        assert_eq!(woken, ["orders"]);
+        assert_eq!(awaited.again(&woken), NOTHING, "that was before it started over");
     }
 
     #[test]

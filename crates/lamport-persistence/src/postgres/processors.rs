@@ -9,8 +9,8 @@ use crate::engine::Platform;
 use crate::postgres::cluster::{INSTRUCTION_CHANNEL, INSTRUCTION_RESULT_CHANNEL};
 use crate::postgres::{Postgres, notify};
 use crate::processors::{
-    ApplicationLoad, BalancingStrategy, CLIENT_TIMEOUT_SECONDS, Instruction, NewInstruction, NodeLoad, Outcome,
-    PlatformClient, ProcessorInstance, ProcessorReport, Refreshed, STATUS_STALE_SECONDS,
+    ApplicationLoad, BalancingStrategy, CLIENT_TIMEOUT_SECONDS, DueBalance, Instruction, NewInstruction, NodeLoad,
+    Outcome, PlatformClient, ProcessorInstance, ProcessorReport, Refreshed, STATUS_STALE_SECONDS,
 };
 use crate::{Error, Result};
 
@@ -358,31 +358,39 @@ impl Platform for Postgres {
         Ok(())
     }
 
-    async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<BalancingStrategy>> {
+    async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<DueBalance>> {
         let rows = sqlx::query(
             "UPDATE processor_balancing \
-             SET run_until = now() + make_interval(secs => $1), \
+             SET run_until = now() + make_interval(secs => $1), run = run + 1, \
                  balance_due_at = CASE WHEN balance_due_at > now() THEN balance_due_at END \
              WHERE (context, processor, token_store) IN ( \
                SELECT context, processor, token_store FROM processor_balancing \
                WHERE (balance_due_at <= now() AND run_until IS NULL) OR run_until <= now() \
                ORDER BY COALESCE(run_until, balance_due_at) FOR UPDATE SKIP LOCKED LIMIT 16) \
-             RETURNING context, processor, token_store, strategy",
+             RETURNING context, processor, token_store, strategy, run",
         )
         .bind(lease_seconds)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(balancing_strategy).collect()
+        rows.iter()
+            .map(|row| {
+                Ok(DueBalance {
+                    strategy: balancing_strategy(row)?,
+                    run: row.try_get(4)?,
+                })
+            })
+            .collect()
     }
 
-    async fn finish_balance(&self, context: &str, processor: &str, token_store: &str) -> Result<()> {
+    async fn finish_balance(&self, run: &DueBalance) -> Result<()> {
         sqlx::query(
             "UPDATE processor_balancing SET run_until = NULL \
-             WHERE context = $1 AND processor = $2 AND token_store = $3",
+             WHERE context = $1 AND processor = $2 AND token_store = $3 AND run = $4",
         )
-        .bind(context)
-        .bind(processor)
-        .bind(token_store)
+        .bind(&run.strategy.context)
+        .bind(&run.strategy.processor)
+        .bind(&run.strategy.token_store)
+        .bind(run.run)
         .execute(&self.pool)
         .await?;
         Ok(())

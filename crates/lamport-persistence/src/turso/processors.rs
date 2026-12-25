@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use crate::cluster::NODE_SERVING_SECONDS;
 use crate::engine::Platform;
 use crate::processors::{
-    ApplicationLoad, BalancingStrategy, CLIENT_TIMEOUT_SECONDS, Instruction, NewInstruction, NodeLoad, Outcome,
-    PlatformClient, ProcessorInstance, ProcessorReport, Refreshed, STATUS_STALE_SECONDS,
+    ApplicationLoad, BalancingStrategy, CLIENT_TIMEOUT_SECONDS, DueBalance, Instruction, NewInstruction, NodeLoad,
+    Outcome, PlatformClient, ProcessorInstance, ProcessorReport, Refreshed, STATUS_STALE_SECONDS,
 };
 use crate::turso::sql::{Row, Sql};
 use crate::turso::{Turso, Tx, now};
@@ -462,13 +462,13 @@ impl Platform for Turso {
         tx.commit().await
     }
 
-    async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<BalancingStrategy>> {
+    async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<DueBalance>> {
         let tx = self.db.begin().await?;
         let now = now();
         let due = tx
             .query(
                 Sql::new(
-                    "SELECT context, processor, token_store, strategy FROM processor_balancing \
+                    "SELECT context, processor, token_store, strategy, run + 1 FROM processor_balancing \
                      WHERE (balance_due_at <= ",
                 )
                 .bind(now)
@@ -477,10 +477,18 @@ impl Platform for Turso {
                 .push(" ORDER BY COALESCE(run_until, balance_due_at) LIMIT 16"),
             )
             .await?;
-        let claimed: Vec<BalancingStrategy> = due.iter().map(balancing_strategy).collect::<Result<_>>()?;
-        for strategy in &claimed {
+        let claimed: Vec<DueBalance> = due
+            .iter()
+            .map(|row| {
+                Ok(DueBalance {
+                    strategy: balancing_strategy(row)?,
+                    run: row.int(4)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        for DueBalance { strategy, .. } in &claimed {
             tx.execute(
-                Sql::new("UPDATE processor_balancing SET run_until = ")
+                Sql::new("UPDATE processor_balancing SET run = run + 1, run_until = ")
                     .bind(now + lease_seconds)
                     .push(", balance_due_at = CASE WHEN balance_due_at > ")
                     .bind(now)
@@ -497,15 +505,17 @@ impl Platform for Turso {
         Ok(claimed)
     }
 
-    async fn finish_balance(&self, context: &str, processor: &str, token_store: &str) -> Result<()> {
+    async fn finish_balance(&self, run: &DueBalance) -> Result<()> {
         self.db
             .execute(
                 Sql::new("UPDATE processor_balancing SET run_until = NULL WHERE context = ")
-                    .bind(context)
+                    .bind(run.strategy.context.as_str())
                     .push(" AND processor = ")
-                    .bind(processor)
+                    .bind(run.strategy.processor.as_str())
                     .push(" AND token_store = ")
-                    .bind(token_store),
+                    .bind(run.strategy.token_store.as_str())
+                    .push(" AND run = ")
+                    .bind(run.run),
             )
             .await?;
         Ok(())

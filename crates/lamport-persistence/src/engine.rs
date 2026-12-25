@@ -21,7 +21,7 @@ use crate::cluster::ChangeFeed;
 use crate::dcb::{Criterion, Tag};
 use crate::leadership::{ContextLeader, LeaderLocks};
 use crate::processors::{
-    ApplicationLoad, BalancingStrategy, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
+    ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
 use crate::streams::{Assignment, SegmentStatus, StreamDefinition};
@@ -182,6 +182,7 @@ pub(crate) trait Streams {
         stream_id: &str,
         connection: &str,
         unconfirmed: &[i32],
+        read: &[(i32, i64)],
     ) -> Result<Option<Assignment>>;
     async fn release_stream_segment(
         &self,
@@ -241,8 +242,8 @@ pub(crate) trait Platform {
     async fn balancing_strategies(&self, context: Option<&str>) -> Result<Vec<BalancingStrategy>>;
     async fn schedule_balances(&self, context: &str, processors: &[(String, String)], delay_seconds: f64)
     -> Result<()>;
-    async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<BalancingStrategy>>;
-    async fn finish_balance(&self, context: &str, processor: &str, token_store: &str) -> Result<()>;
+    async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<DueBalance>>;
+    async fn finish_balance(&self, run: &DueBalance) -> Result<()>;
 }
 
 /// What nodes sharing the database need from it: changes and the node registry.

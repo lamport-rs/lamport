@@ -41,10 +41,10 @@ pub use crate::cluster::{Change, Changes, HandlerElsewhere, HandlerKind, Handler
 pub use crate::dcb::{Criterion, DcbAppend, NewDcbEvent, Tag};
 pub use crate::leadership::{ContextLeader, LeaderSession};
 pub use crate::processors::{
-    ApplicationLoad, BalancingStrategy, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
+    ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
-pub use crate::streams::{Assignment, CLOSE_TIMEOUT_SECONDS, Claimed, SegmentStatus, StreamDefinition};
+pub use crate::streams::{Assignment, CLOSE_TIMEOUT, Claimed, SegmentStatus, StreamDefinition};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -1077,7 +1077,8 @@ impl Store {
 
     /// Refreshes a connection and recomputes which segments it holds.
     ///
-    /// Connections that stopped refreshing are removed first. The live connections, ordered
+    /// Connections that stopped refreshing are removed first, by one that did not stop itself:
+    /// what kept it from the database may have kept them. The live connections, ordered
     /// by identifier, each get an equal share of the segments, the first ones taking the
     /// remainder. A connection above its share gives up its highest segments; one below it
     /// takes free segments.
@@ -1085,7 +1086,12 @@ impl Store {
     /// `unconfirmed` are the segments of which the connection's client was sent events that it
     /// did not confirm. One of those that is given up stays the connection's, though no longer
     /// among what it holds, until [`release_stream_segment`](Self::release_stream_segment) or
-    /// [`CLOSE_TIMEOUT_SECONDS`] later, so that two clients are not at the same events.
+    /// [`CLOSE_TIMEOUT`] later, so that two clients are not at the same events.
+    ///
+    /// `read` says, for each segment the connection went on with since it claimed it, up to
+    /// which token it read. The database went back if it has no such event any more: it lost
+    /// its last commits in a failure, and other events come to their positions. The segment
+    /// then begins anew after what is confirmed of it, under another epoch.
     ///
     /// Returns `None` if the stream or the connection no longer exists.
     ///
@@ -1104,9 +1110,10 @@ impl Store {
         stream_id: &str,
         connection: &str,
         unconfirmed: &[i32],
+        read: &[(i32, i64)],
     ) -> Result<Option<Assignment>> {
         self.engine
-            .rebalance_stream(context, stream_id, connection, unconfirmed)
+            .rebalance_stream(context, stream_id, connection, unconfirmed, read)
             .await
     }
 
@@ -1131,8 +1138,9 @@ impl Store {
 
     /// Stores the position a connection confirmed for a segment it holds or is giving up.
     ///
-    /// A confirmation is ignored if the segment is no longer the connection's, or if it is of
-    /// an earlier delivery than the one of `epoch` ([`Claimed::epoch`]).
+    /// A confirmation is ignored if the segment is no longer the connection's, if it is of an
+    /// earlier delivery than the one of `epoch` ([`Claimed::epoch`]), or if there is no event
+    /// at `position`, as when the database lost it in a failure.
     ///
     /// # Errors
     ///
@@ -1383,18 +1391,20 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<BalancingStrategy>> {
+    pub async fn claim_due_balances(&self, lease_seconds: f64) -> Result<Vec<DueBalance>> {
         self.engine.claim_due_balances(lease_seconds).await
     }
 
-    /// Records that the rebalancing run of a processor is over. A change of its instances
-    /// that came meanwhile is due then.
+    /// Records that a rebalancing run is over. A change of the processor's instances that
+    /// came meanwhile is due then.
+    ///
+    /// Does nothing if the run was taken again since, because it was not finished in time.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn finish_balance(&self, context: &str, processor: &str, token_store: &str) -> Result<()> {
-        self.engine.finish_balance(context, processor, token_store).await
+    pub async fn finish_balance(&self, run: &DueBalance) -> Result<()> {
+        self.engine.finish_balance(run).await
     }
 }
 

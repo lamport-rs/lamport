@@ -11,7 +11,7 @@ use crate::proto::compat::processor::{
 use crate::proto::grpc::admin;
 use crate::proto::grpc::control::PlatformOutboundInstruction;
 use lamport_eventstore::EventStore;
-use lamport_persistence::{BalancingStrategy, NewInstruction, Outcome};
+use lamport_persistence::{DueBalance, NewInstruction, Outcome};
 use prost::Message as _;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinSet;
@@ -44,6 +44,10 @@ const STATUS_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a node has for a rebalancing run it took before the run is due again: the wait
 /// for the statuses, and as long again for the database.
 const RUN_LEASE: Duration = Duration::from_secs(20);
+
+/// How long a rebalancing run may take before it is given up. Shorter than [`RUN_LEASE`], so
+/// that two nodes are never at the runs of one processor.
+const RUN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often a rebalancing run looks whether the fresh statuses have arrived.
 const STATUS_REFRESH_POLL: Duration = Duration::from_millis(200);
@@ -153,14 +157,15 @@ impl Control {
     /// A run that comes to nothing is not finished, so it is made again, by this node or
     /// another. That ends with the instance that does not answer: its last status is soon too
     /// old for it to be asked.
-    async fn rebalance(&self, run: BalancingStrategy) {
+    async fn rebalance(&self, run: DueBalance) {
+        let strategy = &run.strategy;
         let id = ProcessorId {
-            context: run.context,
-            name: run.processor,
-            token_store: run.token_store,
+            context: strategy.context.clone(),
+            name: strategy.processor.clone(),
+            token_store: strategy.token_store.clone(),
         };
         let balanced = async {
-            if moves_segments(&run.strategy) {
+            if moves_segments(&strategy.strategy) {
                 if !self.refresh(&id).await? {
                     tracing::warn!(
                         name: "control.rebalance.abandoned",
@@ -170,15 +175,14 @@ impl Control {
                     );
                     return Ok(());
                 }
-                self.balance(&id, &run.strategy).await?;
+                self.balance(&id, &strategy.strategy).await?;
             }
-            self.events
-                .store()
-                .finish_balance(&id.context, &id.name, &id.token_store)
-                .await
-                .map_err(status)
+            self.events.store().finish_balance(&run).await.map_err(status)
         };
-        if let Err(error) = balanced.await {
+        let balanced = tokio::time::timeout(RUN_TIMEOUT, balanced)
+            .await
+            .unwrap_or_else(|_| Err(Status::deadline_exceeded("the run took too long")));
+        if let Err(error) = balanced {
             tracing::warn!(name: "control.rebalance.failed", error = %error, "cannot rebalance a processor");
         }
     }

@@ -111,6 +111,15 @@ pub struct BalancingStrategy {
     pub strategy: String,
 }
 
+/// A rebalancing run that a node took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueBalance {
+    /// The processor to rebalance, and how.
+    pub strategy: BalancingStrategy,
+    /// Tells this run from those of the same processor before and after it.
+    pub run: i64,
+}
+
 /// What a refresh of a platform connection found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refreshed {

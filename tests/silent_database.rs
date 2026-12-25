@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use lamport_tests as common;
 
-use common::{EVENTUALLY, Fixture, Proxy, native};
+use common::{EVENTUALLY, Fixture, Proxy, QUIET, native};
 use lamport_eventstore::{EventStore, Node};
 use lamport_frontend_native::proto::AppendRequest;
 use lamport_persistence::{Change, Database, NewDcbEvent, Store};
 use lamport_server::Access;
 use sqlx::Connection as _;
+use tokio::sync::watch;
 
 /// Longer than a node lets pass between two refreshes of its registration, three times over.
 const THREE_HEARTBEATS: Duration = Duration::from_secs(6);
@@ -487,9 +488,9 @@ async fn a_client_is_answered_when_the_database_of_its_node_vanishes() {
     );
 }
 
-/// A context can be deleted while a node has no subscription to hear it on.
-#[tokio::test]
-async fn a_stream_from_the_replica_ends_when_its_context_is_found_gone() {
+/// A node with the context `orders` that reads events from a replica, which is the database
+/// itself by way of a relay, and what wakes a stream of them, once it was woken first.
+async fn with_replica_behind_a_relay() -> (Behind, watch::Receiver<u64>) {
     let fixture = Fixture::without_servers("node", Access::open()).await;
     // The database itself, by another way.
     let (relay, relayed) = relay_to(&fixture).await;
@@ -509,17 +510,95 @@ async fn a_stream_from_the_replica_ends_when_its_context_is_found_gone() {
         .await
         .expect("the replica is found to show the context")
         .unwrap();
+    (node, reads)
+}
 
-    // Nobody is told.
+/// Ends the subscription of `node`, which makes another.
+async fn end_subscription(node: &Behind) {
+    node.fixture
+        .in_database("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'")
+        .await;
+}
+
+/// Deletes the context a stream watches with `appended` while nobody hears of it, and waits
+/// until the stream is told.
+async fn ends_with_its_context(node: &Behind, mut appended: watch::Receiver<u64>) {
     node.fixture
         .in_database(
             "UPDATE contexts SET former_name = name, name = NULL, replication_group = NULL, deleted_at = now()",
         )
         .await;
-    node.fixture
-        .in_database("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'")
-        .await;
-    tokio::time::timeout(EVENTUALLY, async { while reads.changed().await.is_ok() {} })
+    end_subscription(node).await;
+    tokio::time::timeout(EVENTUALLY, async { while appended.changed().await.is_ok() {} })
         .await
         .expect("the stream ends");
+}
+
+/// A context can be deleted while a node has no subscription to hear it on.
+#[tokio::test]
+async fn a_stream_from_the_replica_ends_when_its_context_is_found_gone() {
+    let (node, reads) = with_replica_behind_a_relay().await;
+    ends_with_its_context(&node, reads).await;
+}
+
+#[tokio::test]
+async fn a_stream_from_the_database_ends_when_its_context_is_found_gone() {
+    let node = Behind::start().await;
+    node.store.create_context("orders").await.unwrap();
+    let appended = node.events.watch("orders");
+    ends_with_its_context(&node, appended).await;
+}
+
+/// The database lost what the replica was still to show, and other events come to its place.
+#[tokio::test]
+async fn a_stream_from_the_replica_does_not_wait_for_what_the_database_lost() {
+    let (node, mut reads) = with_replica_behind_a_relay().await;
+    // The replica cannot be read, so what is appended stays awaited.
+    node.relay.disable();
+    append(&node.store, "lost").await.unwrap();
+    tokio::time::sleep(QUIET).await;
+    node.fixture
+        .in_database("DELETE FROM dcb_events; UPDATE contexts SET next_token = 0")
+        .await;
+    end_subscription(&node).await;
+    reads.borrow_and_update();
+    node.relay.enable();
+    tokio::time::timeout(EVENTUALLY, reads.changed())
+        .await
+        .expect("the replica shows all there is")
+        .unwrap();
+}
+
+/// A PostgreSQL that is stopped ends its connections, and is not there until it was started
+/// again. Nothing of that may stay with a connection that statements are given later.
+#[tokio::test]
+async fn every_read_is_answered_after_the_database_was_away() {
+    let node = Behind::start().await;
+    node.store.create_context("orders").await.unwrap();
+    append(&node.store, "before").await.unwrap();
+    node.relay.disable();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    node.relay.enable();
+    // As soon as statements get through, whether the node hears of changes by then or not.
+    tokio::time::timeout(EVENTUALLY, async {
+        while node.store.next_position("orders").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the database is back");
+    let mut reads = tokio::task::JoinSet::new();
+    for number in 0..100 {
+        // Has every connection that would hear of it hear of it.
+        if number % 10 == 0 {
+            append(&node.store, &format!("after {number}")).await.unwrap();
+        }
+        let store = node.store.clone();
+        reads.spawn(async move { store.next_position("orders").await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    while let Some(read) = reads.join_next().await {
+        assert!(read.unwrap().unwrap() >= 1);
+    }
+    node.listens().await;
 }

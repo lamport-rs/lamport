@@ -1,18 +1,28 @@
 //! Persistent streams: subscriptions whose per-segment progress is stored, and whose
 //! segments are divided among the connections that consume them.
 
+use std::time::Duration;
+
 /// Seconds without a refresh after which a connection is considered gone.
 ///
 /// Connections refresh every couple of seconds, so this tolerates a few missed refreshes
 /// without leaving the segments of a crashed node unconsumed for long.
 pub(crate) const CONNECTION_TIMEOUT_SECONDS: f64 = 10.0;
 
-/// Seconds a connection keeps a segment it was told to give up, while its client still has
+/// Seconds without a refresh after which a connection that is there again counts as having
+/// been away, more than two refreshes.
+///
+/// What kept it from refreshing may have kept the others as well, as a database that was away
+/// does. So it takes nobody for gone until it refreshed for [`CONNECTION_TIMEOUT_SECONDS`]
+/// without such a gap, in which the others are back too.
+pub(crate) const CONNECTION_GAP_SECONDS: f64 = 5.0;
+
+/// How long a connection keeps a segment it was told to give up, while its client still has
 /// events of it that it did not confirm.
 ///
 /// Nobody is sent the segment's events in that time, so it is a limit for clients that never
 /// say they are done, and long enough for a handler at work.
-pub const CLOSE_TIMEOUT_SECONDS: f64 = 30.0;
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The definition of a persistent stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,9 +120,25 @@ pub(crate) fn give_up(held: &[i32], share: i64, unconfirmed: &[i32]) -> GivenUp 
     GivenUp { free, closing }
 }
 
+/// Returns the segments for which events were read, given as `(segment, token)` up to which,
+/// that a context does not have whose next event gets the position `head`.
+pub(crate) fn read_past(read: &[(i32, i64)], head: i64) -> Vec<i32> {
+    read.iter()
+        .filter(|(_, token)| *token >= head)
+        .map(|(segment, _)| *segment)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{GivenUp, give_up, share};
+    use super::{GivenUp, give_up, read_past, share};
+
+    #[test]
+    fn a_segment_is_read_past_the_events_there_are_if_its_last_one_is_not_there() {
+        assert_eq!(read_past(&[(0, 4), (1, 5), (2, 9)], 5), [1, 2]);
+        assert_eq!(read_past(&[(0, 0)], 0), [0]);
+        assert_eq!(read_past(&[], 0), [0; 0]);
+    }
 
     #[test]
     fn the_highest_segments_are_given_up_and_wait_for_a_client_at_work() {

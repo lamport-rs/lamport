@@ -754,6 +754,128 @@ async fn a_client_that_reads_slowly_keeps_its_segments() {
     assert!(tokens.len() > 80, "{} events of about 128", tokens.len());
 }
 
+/// Its connection lives, since the transport answers for it, but its application takes nothing.
+#[tokio::test]
+async fn a_client_that_takes_nothing_gives_up_its_segments() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel.clone());
+    let mut client = PersistentStreamServiceClient::new(channel);
+    let mut stuck_client = PersistentStreamServiceClient::new(fixture.narrow_channel("orders").await);
+    let concurrent = properties(2, "FullConcurrencyPolicy", 0);
+    let mut stuck = Connection::open(&mut stuck_client, "shared", "stuck", Some(concurrent)).await;
+    stuck.opened(2, 1_000).await;
+    let body = "x".repeat(64 * 1_024);
+    for _ in 0..4 {
+        let events = (0..32).map(|number| event(&format!("{number} {body}"), 0));
+        store
+            .append_event(tokio_stream::iter(events.collect::<Vec<_>>()))
+            .await
+            .unwrap();
+    }
+    let _other = Connection::open(&mut client, "shared", "other", None).await;
+    let taken_over = async {
+        while status(&mut client, "shared")
+            .await
+            .segments
+            .iter()
+            .any(|segment| segment.client_id != "other")
+        {
+            tokio::time::sleep(QUIET).await;
+        }
+    };
+    // 30 seconds for the client, and the time to look.
+    tokio::time::timeout(Duration::from_secs(40), taken_over)
+        .await
+        .expect("the other client has the segments");
+}
+
+/// While the database is away, no connection can say that it is there.
+#[tokio::test]
+async fn connections_outlast_a_database_that_was_away() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let mut first = Connection::open(&mut client, "shared", "first", Some(properties(2, PER_AGGREGATE, 0))).await;
+    first.opened(2, 0).await;
+    let mut second = Connection::open(&mut client, "shared", "second", None).await;
+    first.closed(1).await;
+    second.opened(1, 0).await;
+
+    let away = "UPDATE persistent_stream_connections SET seen_at = seen_at - interval '15 s'";
+    assert_eq!(fixture.in_database(away).await, "UPDATE 2");
+    // Long enough for each to look twice.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let there = "SELECT count(*) FROM persistent_stream_connections";
+    assert_eq!(fixture.in_database(there).await, "2");
+    assert_quiet(&mut first.signals).await;
+    assert_quiet(&mut second.signals).await;
+}
+
+/// Whatever changes the segments of a stream holds the stream's row, or two would wait for each
+/// other.
+#[tokio::test]
+async fn a_connection_leaves_in_turn_with_what_changes_the_segments() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(properties(2, PER_AGGREGATE, 0))).await;
+    connection.opened(2, 0).await;
+    let mut changing = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+    sqlx::raw_sql("BEGIN; SELECT FROM persistent_streams FOR UPDATE")
+        .execute(&mut changing)
+        .await
+        .unwrap();
+    connection.hang_up();
+    tokio::time::sleep(QUIET * 2).await;
+    let there = "SELECT count(*) FROM persistent_stream_connections";
+    assert_eq!(fixture.in_database(there).await, "1");
+    sqlx::raw_sql("COMMIT").execute(&mut changing).await.unwrap();
+    tokio::time::timeout(EVENTUALLY, async {
+        while fixture.in_database(there).await != "0" {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the connection leaves");
+}
+
+/// A database that failed may come back without its last commits, and other events come to the
+/// positions of those it lost.
+#[tokio::test]
+async fn a_stream_goes_on_with_the_events_there_are_after_the_database_lost_some() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel.clone());
+    let mut client = PersistentStreamServiceClient::new(channel);
+    let first = ["kept", "kept too", "kept as well", "lost", "lost too"].map(|payload| event(payload, 0));
+    store.append_event(tokio_stream::iter(first)).await.unwrap();
+    let ordered = properties(1, "SequentialPolicy", 0);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(ordered)).await;
+    connection.opened(1, 100).await;
+    connection.events(5).await;
+    connection.confirm(0, 1).await;
+    tokio::time::timeout(EVENTUALLY, async {
+        while status(&mut client, "s").await.segments[0].position != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the confirmation is stored");
+
+    fixture
+        .in_database(
+            "DELETE FROM dcb_events WHERE sequence >= 3; UPDATE contexts SET next_token = 3 WHERE name = 'orders'; \
+             SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'",
+        )
+        .await;
+    connection.confirm(0, 4).await;
+    assert_eq!(connection.closed(1).await, [0]);
+    assert_eq!(connection.opened(1, 100).await, [0]);
+    store.append_event(tokio_stream::iter([event("new", 0)])).await.unwrap();
+    let events = connection.events(2).await;
+    assert_eq!(events[0], (0, 2, "kept as well".to_owned(), false));
+    assert_eq!(events[1], (0, 3, "new".to_owned(), false));
+}
+
 #[tokio::test]
 async fn a_filter_limits_what_a_stream_delivers() {
     let fixture = Fixture::start().await;
@@ -870,6 +992,27 @@ async fn a_stream_hears_of_a_reset_while_it_scans_for_what_its_filter_matches() 
     // A scan that is looked away from still gets there.
     assert_eq!(scanning.opened(1, 100).await, [1]);
     assert_eq!(scanning.events(1).await[0].1, PASSED_OVER);
+}
+
+/// Large events, or a database that is busy, make every read take longer than a turn.
+#[tokio::test]
+async fn a_stream_gets_on_however_long_its_reads_take() {
+    let (fixture, server) = one_event_far_from_the_start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let everything = properties(1, "SequentialPolicy", 0);
+    let mut connection = Connection::open(&mut client, "slow", "worker", Some(everything)).await;
+    let mut locked = Locked::events(&fixture).await;
+    connection.opened(1, 1_000).await;
+    for _ in 0..2 {
+        locked.until_waited_for().await;
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(2_300)).await;
+            locked.release().await;
+        };
+        // In line behind the read that waits, and so before the next.
+        (locked, ()) = tokio::join!(Locked::events(&fixture), release);
+    }
+    assert_eq!(connection.events(1).await[0].1, 0);
 }
 
 /// One segment that is far behind does not keep the events of the others back.
