@@ -44,7 +44,7 @@ pub use crate::processors::{
     ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
-pub use crate::streams::{Assignment, CLOSE_TIMEOUT, Claimed, SegmentStatus, StreamDefinition};
+pub use crate::streams::{Assignment, CLOSE_TIMEOUT, Claimed, SegmentStatus, SelectionChange, StreamDefinition};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -1026,6 +1026,24 @@ impl Store {
         self.engine.update_stream(context, stream_id, segments, name).await
     }
 
+    /// Changes the selection of a stream, and its number of segments, if the stream still has
+    /// the selection the change was decided on.
+    ///
+    /// The new selection counts from what is confirmed of each segment. Confirmations that are
+    /// under way are ignored from here on, as they are of events of the old one: taken, they
+    /// could pass over an event that only the new one selects. The segments stay with their
+    /// owners. Another number of segments has them start again as in
+    /// [`update_stream`](Self::update_stream).
+    ///
+    /// Returns `false`, and changes nothing, if the stream has another selection, or none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownStream`] if the stream does not exist.
+    pub async fn change_selection(&self, context: &str, stream_id: &str, change: SelectionChange<'_>) -> Result<bool> {
+        self.engine.change_selection(context, stream_id, change).await
+    }
+
     /// Moves every segment of a stream to `position` and takes the segments from their owners.
     ///
     /// Events up to the highest position confirmed so far are marked as replays when they are
@@ -1140,7 +1158,7 @@ impl Store {
     ///
     /// A confirmation is ignored if the segment is no longer the connection's, if it is of an
     /// earlier delivery than the one of `epoch` ([`Claimed::epoch`]), or if there is no event
-    /// at `position`, as when the database lost it in a failure.
+    /// at `position`, as when the database lost it in a failure. Returns whether it was stored.
     ///
     /// # Errors
     ///
@@ -1153,7 +1171,7 @@ impl Store {
         segment: i32,
         epoch: i64,
         position: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.engine
             .confirm_stream_position(context, stream_id, connection, segment, epoch, position)
             .await

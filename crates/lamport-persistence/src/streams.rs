@@ -39,6 +39,23 @@ pub struct StreamDefinition {
     pub policy_parameters: Vec<String>,
     /// Expression selecting the events the stream delivers. Empty selects all.
     pub filter: String,
+    /// What a subscription of Lamport's own protocol selects and keeps in order, in the form
+    /// its frontend gave it: the same bytes are the same selection. Its filter is a text for
+    /// people then, and says nothing about the events.
+    pub selection: Option<Vec<u8>>,
+}
+
+/// Another selection for a subscription of Lamport's own protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionChange<'a> {
+    /// The selection the change was decided on.
+    pub expected: &'a [u8],
+    /// The selection from now on.
+    pub selection: &'a [u8],
+    /// The text for people that goes with it.
+    pub filter: &'a str,
+    /// Number of segments from now on, if it is to change.
+    pub segments: Option<i32>,
 }
 
 /// Progress of one segment of a persistent stream.
@@ -64,7 +81,7 @@ pub struct Claimed {
     /// Events up to this token are replays of an earlier delivery.
     pub replay_until: i64,
     /// Number of the segment's delivery: another one begins with a reset, with a new division
-    /// of the stream, and when an owner that never said it was done lost the segment.
+    /// or selection of the stream, and when an owner that never said it was done lost the segment.
     pub epoch: i64,
 }
 
@@ -85,8 +102,21 @@ impl Claimed {
 pub struct Assignment {
     /// Number of segments the events of the stream are divided over.
     pub segments: i32,
+    /// The selection of the stream ([`StreamDefinition::selection`]) that the segments are held
+    /// under.
+    pub selection: Option<Vec<u8>>,
+    /// What tells the stream from every other there was, one deleted under its name included.
+    pub incarnation: i64,
+    /// How often the stream was reset.
+    pub resets: i64,
     /// Every segment the connection now holds, without those it is to give up.
     pub held: Vec<Claimed>,
+}
+
+/// Returns what tells a new stream from every other there was: random, as a count kept in the
+/// database would go back with it.
+pub(crate) fn new_incarnation() -> i64 {
+    uuid::Uuid::new_v4().as_u64_pair().0.cast_signed()
 }
 
 /// Returns the name of a stream in its context, as notifications and errors give it.

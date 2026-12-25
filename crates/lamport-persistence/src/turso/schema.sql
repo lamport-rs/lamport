@@ -104,6 +104,9 @@ CREATE TABLE persistent_streams (
     -- A JSON array of strings.
     policy_parameters TEXT    NOT NULL,
     filter            TEXT    NOT NULL,
+    selection         BLOB,
+    incarnation       INTEGER NOT NULL,
+    resets            INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (context, stream_id)
 );
 

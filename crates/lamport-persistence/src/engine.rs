@@ -24,7 +24,7 @@ use crate::processors::{
     ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
-use crate::streams::{Assignment, SegmentStatus, StreamDefinition};
+use crate::streams::{Assignment, SegmentStatus, SelectionChange, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
     AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, ContextHead, ContextSummary, EventCacheUsage,
@@ -172,6 +172,7 @@ pub(crate) trait Streams {
         segments: Option<i32>,
         name: Option<&str>,
     ) -> Result<()>;
+    async fn change_selection(&self, context: &str, stream_id: &str, change: SelectionChange<'_>) -> Result<bool>;
     async fn reset_stream(&self, context: &str, stream_id: &str, position: i64) -> Result<()>;
     async fn connect_to_stream(&self, context: &str, stream_id: &str, connection: &str, client_id: &str) -> Result<()>;
     async fn disconnect_from_stream(&self, context: &str, stream_id: &str, connection: &str) -> Result<()>;
@@ -199,7 +200,7 @@ pub(crate) trait Streams {
         segment: i32,
         epoch: i64,
         position: i64,
-    ) -> Result<()>;
+    ) -> Result<bool>;
     async fn report_stream_error(
         &self,
         context: &str,

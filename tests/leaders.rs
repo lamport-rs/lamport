@@ -3170,6 +3170,7 @@ async fn vanish_holding_locks(fixture: &Fixture, node: &Store, vanish: impl Asyn
         stream_id: "s".to_owned(),
         name: "s".to_owned(),
         filter: String::new(),
+        selection: None,
         policy: String::new(),
         policy_parameters: Vec::new(),
         segments: 1,

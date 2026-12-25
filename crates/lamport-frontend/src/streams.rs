@@ -103,6 +103,7 @@ fn described(stream_id: &str, properties: InitializationProperties) -> Result<(S
         policy: policy.policy_name,
         policy_parameters: policy.parameter,
         filter: properties.filter,
+        selection: None,
     };
     Ok((definition, properties.initial_position))
 }
