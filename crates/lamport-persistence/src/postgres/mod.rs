@@ -91,24 +91,32 @@ const TRANSACTION_PATIENCE: Duration = Duration::from_secs(5);
 /// How many bytes a second reach the database at least.
 const SLOWEST_TRANSFER: usize = 1 << 20;
 
-/// Has the database end a session made with `options` whose transaction stands still.
+/// How long the database waits for a sign of life of a node before it ends the session: up to
+/// 40 seconds.
 ///
-/// Otherwise a node that vanished or froze in the middle of one keeps the rows it locked:
-/// until TCP gives up, up to hours later, or for as long as it is frozen. Any user may set
+/// Longer than a node waits for one of the database ([`connections::QUIET`] and
+/// [`connections::ANSWER`]), so that no session is ended under a node that counts on it still.
+const NODE_PATIENCE: [(&str, &str); 4] = [
+    ("tcp_keepalives_idle", "10"),
+    ("tcp_keepalives_interval", "10"),
+    ("tcp_keepalives_count", "3"),
+    ("tcp_user_timeout", "30000"),
+];
+
+/// Has the database end a session made with `options` when its node is gone.
+///
+/// Otherwise a node that vanished or froze in the middle of a transaction keeps the rows it
+/// locked: until TCP gives up, up to hours later, or for as long as it is frozen. And the idle
+/// sessions of nodes that vanished use up the connections the database has. Any user may set
 /// this for a session, on Amazon RDS too.
 ///
 /// A transaction also stands still while its next statement is on its way: before one that
 /// carries much, call [`allow_transfer`].
-///
-/// The database is not asked to give up on a connection that does not answer. It would close
-/// one that was cut off for a moment, and the node, which waits on it for the answer to a
-/// statement without a time limit, would never learn of it. Only the leader session is ended when it goes unused, as each use of
-/// it is bounded. This limit leaves one such case: if the answer to a statement of a transaction
-/// is lost in a cut of minutes, the session is gone when the network is back, and the node waits
-/// on.
-fn without_idle_transactions(options: PgConnectOptions) -> PgConnectOptions {
+fn session_options(options: PgConnectOptions) -> PgConnectOptions {
     let patience = TRANSACTION_PATIENCE.as_millis().to_string();
-    options.options([("idle_in_transaction_session_timeout", patience)])
+    options
+        .options(NODE_PATIENCE)
+        .options([("idle_in_transaction_session_timeout", patience)])
 }
 
 /// Gives the rest of the transaction on `connection` the time to send a statement of `bytes`
@@ -199,7 +207,7 @@ impl Postgres {
     ) -> Result<Self> {
         // Read before anything connects, so that a URL that is not one fails at the start.
         let session = session_url.map(|url| url.parse().map(SessionOptions)).transpose()?;
-        let options = without_idle_transactions(url.parse()?);
+        let options = session_options(url.parse()?);
         let pool = pool_options(connections).connect_with(options.clone()).await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         let pool = Connections::new(pool);
@@ -207,7 +215,8 @@ impl Postgres {
             Connections::new(pool_options(APPEND_CONNECTIONS).connect_lazy_with(append_options(&options)));
         let replica = match replica_url {
             Some(replica_url) => {
-                let replica = Connections::new(pool_options(connections).connect(replica_url).await?);
+                let options = session_options(replica_url.parse()?);
+                let replica = Connections::new(pool_options(connections).connect_with(options).await?);
                 tokio::spawn(give_up_when_silent(replica.downgrade()));
                 Some(replica)
             }

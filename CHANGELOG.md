@@ -58,6 +58,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Streams that read from a replica: ended when their context is deleted while the node cannot hear of it, and
   woken in time when a context of that name is made anew
 - Readiness: a node whose replica has not received the schema yet does not serve
+- The database sessions of a node that vanished ended after 40 seconds at most, instead of two hours
 - Events a node holds in memory given up once the database went back, after a failover that lost its last
   commits or a restore, and other events were stored in their place
 - Commands and queries across nodes: handlers reached whichever node they are connected to

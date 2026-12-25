@@ -19,7 +19,7 @@ use crate::Result;
 use crate::engine::Leadership;
 use crate::leadership::{ContextLeader, LeaderLocks, Term};
 use crate::postgres::cluster::LEADER_CHANNEL;
-use crate::postgres::{Postgres, without_idle_transactions};
+use crate::postgres::{Postgres, session_options};
 
 /// Prefix of the text an advisory lock key is derived from, followed by the group name.
 const LOCK_PREFIX: &str = "lamport/group-leader/";
@@ -125,7 +125,7 @@ impl Leadership for Postgres {
             Some(options) => options.0.clone(),
             None => self.pool.options(),
         };
-        let mut connection = without_idle_transactions(options)
+        let mut connection = session_options(options)
             .application_name(&format!("{LEADER_SESSION_PREFIX}{node}"))
             .options([
                 // The server ends a session that nobody used for `timeout`, and with it the

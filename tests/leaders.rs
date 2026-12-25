@@ -3096,11 +3096,17 @@ async fn the_database_frees_what_a_node_that_vanished_had_locked() {
     let vanished = tokio::time::Instant::now();
     vanish_holding_locks(&fixture, &node, async || fixture.isolate_database().await).await;
 
-    // The session the node hears of changes on is left alone: the node may be back in a
-    // moment, and would not notice that nothing comes any more.
-    tokio::time::sleep_until(vanished + Duration::from_secs(12)).await;
-    let listening = "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'";
-    assert_eq!(fixture.in_database(listening).await, "1");
+    // The sessions that stood idle go as well, or a few nodes that vanished would leave the
+    // others no connection. They go later than a node notices that it lost its database.
+    let sessions = "SELECT count(*) FROM pg_stat_activity WHERE client_addr IS NOT NULL";
+    assert_ne!(fixture.in_database(sessions).await, "0");
+    while fixture.in_database(sessions).await != "0" {
+        assert!(
+            vanished.elapsed() < Duration::from_secs(60),
+            "the database ends the sessions of a node that vanished"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// The host of a process that froze still answers for its connections, so TCP never gives up.
