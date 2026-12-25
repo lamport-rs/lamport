@@ -1142,7 +1142,14 @@ async fn a_leader_writes_in_its_term_and_is_fenced_out_of_the_next(subject: Subj
     let next = other.try_lead("c", "http://other").await.unwrap().unwrap();
     assert!(next > vacant.epoch);
     drop(other);
-    assert_eq!(session.free(&groups).await.unwrap(), ["c", "gone"]);
+    // PostgreSQL releases the lock once it notices that the connection has ended.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.free(&groups).await.unwrap() != ["c", "gone"] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the lock of a session that ended is released");
     session.close().await.unwrap();
 }
 
