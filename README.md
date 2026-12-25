@@ -103,13 +103,16 @@ A command or a query reaches its handlers whichever nodes they and the sender ar
 Every node picks the same handler for a routing key.
 
 - **New handler**: known to the other nodes a moment after it subscribed
+- **Handler leaves**: a command it was sent is answered with `AXONIQ-4001`, because it may have run.
+  A command that still waited for its permit goes to another handler, on any node, or is answered
+  with `AXONIQ-4000` if there is none
 - **Handler's node dies**: the commands and queries it had are answered with `AXONIQ-4001` within
-  about 10 seconds. So are new ones for its handlers, until the other nodes forget them, about 15
-  seconds after the node died. Send such a command again: if its events were stored, nothing runs
-  twice
-- **Handler goes silent**, its connection still open: the same, 10 to 15 seconds after it went silent.
-  Any client that does not answer the node's HTTP/2 pings within 10 seconds is disconnected, so a
-  pause that long, for garbage collection or in a debugger, ends its commands too
+  about 10 seconds, those that waited included. So are new ones for its handlers, until the other
+  nodes forget them, about 15 seconds after the node died. Send such a command again: if its events
+  were stored, nothing runs twice
+- **Handler goes silent**, its connection still open: taken for one that left, 10 to 15 seconds after it
+  went silent. Any client that does not answer the node's HTTP/2 pings within 10 seconds is
+  disconnected, so a pause that long, for garbage collection or in a debugger, ends its commands too
 - **Subscription query**: goes on with the handlers that are left. Its sender is not told that a
   handler or its node is gone
 - **Ports**: nodes reach each other at `LAMPORT_INTERNAL_HOST_NAME` and `LAMPORT_INTERNAL_GRPC_PORT`
@@ -162,7 +165,9 @@ curl -X PUT http://localhost:9024/api/v1/contexts/default/commands \
 | --- | --- | --- |
 | No handler | `AXONIQ-4000` at once | Waits for a handler |
 | Handler gives no permit | Waits for one | Waits until the deadline, then `AXONIQ-4003`, command over |
-| Handler or its node dies | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
+| Handler dies with the command | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
+| Handler dies before it was sent the command | Another handler gets it at once. `AXONIQ-4000` if there is none | Another handler gets it at once, or the next to subscribe |
+| Handler's node dies | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
 | Sender's node dies | Command sent again by the sender | Another node with a handler finishes it, about 15 seconds later |
 | Sender's node stops | Command sent again by the sender | Another node with a handler finishes it, within 5 seconds. `AXONIQ-4003` to the sender of a command that waits |
 | Sender leaves | Runs if a handler has it | Runs |
@@ -190,8 +195,8 @@ curl -X PUT http://localhost:9024/api/v1/contexts/default/commands \
 Lamport passes a query on to the applications that subscribed to its name, and their responses
 back to the sender, as Axon Server's clients know it:
 
-- **Who is asked**: one handler of each application, taking turns. A query for one result
-  (`NR_OF_RESULTS` of 1) is asked of one handler in all
+- **Who is asked**: one handler of each application. Its instances take turns for each query name.
+  A query for one result (`NR_OF_RESULTS` of 1) is asked of one handler in all
 - **Permits**: a query waits until its handler has a permit, and is not sent once its sender gave up
 - **End of a query**: when every handler asked has completed it. A sender that leaves earlier has
   the query cancelled at its handlers

@@ -40,7 +40,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::metadata::{Ascii, MetadataValue};
+use tonic::metadata::{Ascii, MetadataMap, MetadataValue};
 use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
@@ -374,12 +374,6 @@ async fn a_command_is_sent_to_a_handler_on_another_node_with_the_token_of_its_se
             .expect("the server accepts")
     };
     // The token comes in either header, and goes on in the one it came in.
-    let presenting = |header: &'static str, value: String| {
-        let mut metadata = tonic::metadata::MetadataMap::new();
-        metadata.insert(CONTEXT_METADATA_KEY, MetadataValue::from_static("orders"));
-        metadata.insert(header, MetadataValue::try_from(value).unwrap());
-        metadata
-    };
     let (requests, outbound) = tokio::sync::mpsc::channel(8);
     for request in [
         FromHandler::Subscribe(CommandSubscription {
@@ -442,6 +436,134 @@ async fn a_command_is_sent_to_a_handler_on_another_node_with_the_token_of_its_se
         .expect("the node hears of the handler");
         assert_eq!(answered.error_code, "", "{id}: {answered:?}");
     }
+}
+
+/// The metadata of a call in the context `orders` that carries `value` under `key`.
+fn presenting(key: &'static str, value: String) -> MetadataMap {
+    let mut metadata = MetadataMap::new();
+    metadata.insert(CONTEXT_METADATA_KEY, MetadataValue::from_static("orders"));
+    metadata.insert(key, MetadataValue::try_from(value).unwrap());
+    metadata
+}
+
+/// Connects the command handler `client` through `connection`, subscribed to `names` with the
+/// load factor `load`, with `permits`. It answers each command with its own name. Returns what
+/// keeps it connected.
+async fn answering(
+    mut connection: CommandServiceClient<Channel>,
+    token: &str,
+    client: &'static str,
+    names: &[&str],
+    load: i32,
+    permits: i64,
+) -> tokio::sync::mpsc::Sender<CommandProviderOutbound> {
+    let (requests, outbound) = tokio::sync::mpsc::channel(8);
+    for name in names {
+        let subscription = CommandSubscription {
+            command: (*name).to_owned(),
+            client_id: client.to_owned(),
+            load_factor: load,
+            ..CommandSubscription::default()
+        };
+        let subscribe = from_handler(FromHandler::Subscribe(subscription));
+        requests.send(subscribe).await.unwrap();
+    }
+    let permits = FlowControl {
+        client_id: client.to_owned(),
+        permits,
+    };
+    requests
+        .send(from_handler(FromHandler::FlowControl(permits)))
+        .await
+        .unwrap();
+    let stream = Request::from_parts(
+        presenting(ACCESS_TOKEN_METADATA_KEY, token.to_owned()),
+        tonic::Extensions::default(),
+        tokio_stream::wrappers::ReceiverStream::new(outbound),
+    );
+    let mut commands = connection.open_stream(stream).await.unwrap().into_inner();
+    let answers = requests.downgrade();
+    tokio::spawn(async move {
+        while let Ok(Some(message)) = commands.message().await {
+            if let Some(ToHandler::Command(command)) = message.request
+                && let Some(answers) = answers.upgrade()
+            {
+                let answer = CommandResponse {
+                    message_identifier: client.to_owned(),
+                    request_identifier: command.message_identifier,
+                    ..CommandResponse::default()
+                };
+                let answer = from_handler(FromHandler::CommandResponse(answer));
+                answers.send(answer).await.unwrap();
+            }
+        }
+    });
+    requests
+}
+
+#[tokio::test]
+async fn a_command_that_waited_past_its_senders_token_is_not_told_that_its_handler_was_lost() {
+    if common::embedded() {
+        return;
+    }
+    let issuer = Issuer::new();
+    let mut fixture = Fixture::start_as("access-waited", issuer.access().await).await;
+    let second = fixture.add_server().await;
+    let connect = async |server| {
+        CommandServiceClient::connect(fixture.grpc(server))
+            .await
+            .expect("the server accepts")
+    };
+    let token = issuer.token("orders-service", &["orders:write"]);
+    let both = ["place", "ship"];
+    let leaving = answering(connect(0).await, &token, "leaving", &both, 100, 0).await;
+    let known = "SELECT count(*) FROM request_handlers";
+    tokio::time::timeout(common::EVENTUALLY, async {
+        while fixture.in_database(known).await.trim() != "2" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first node says which handlers it has");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Both wait for a permit on the first node until the token they were sent with expired.
+    let lifetime = 6;
+    let brief = issuer.sign(&json!({
+        "sub": "orders-service", "exp": common::identity::now() + lifetime, "permissions": ["orders:write"],
+    }));
+    let mut waiting = Vec::new();
+    for name in both {
+        let command = Command {
+            message_identifier: format!("c-{name}"),
+            name: name.to_owned(),
+            ..Command::default()
+        };
+        let metadata = presenting(ACCESS_TOKEN_METADATA_KEY, brief.clone());
+        let sent = Request::from_parts(metadata, tonic::Extensions::default(), command);
+        let mut sender = connect(second).await;
+        waiting.push(tokio::spawn(async move { sender.dispatch(sent).await }));
+    }
+    tokio::time::sleep(Duration::from_secs(lifetime + 1)).await;
+    // The one that draws nearly every command is on the node that takes the token no longer.
+    let _far = answering(connect(0).await, &token, "far", &both, 1_000_000, 10).await;
+    let _near = answering(connect(second).await, &token, "near", &["ship"], 1, 10).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    drop(leaving);
+
+    let mut answers = Vec::new();
+    for waiting in waiting {
+        let answer = tokio::time::timeout(common::EVENTUALLY, waiting)
+            .await
+            .expect("the command is answered")
+            .expect("the dispatch goes well")
+            .expect("a dispatched command is answered, never refused")
+            .into_inner();
+        answers.push(answer);
+    }
+    assert_eq!(answers[0].error_code, "AXONIQ-4003", "sent to nobody: {:?}", answers[0]);
+    assert_eq!(answers[1].message_identifier, "near", "{:?}", answers[1]);
 }
 
 fn from_handler(request: FromHandler) -> CommandProviderOutbound {

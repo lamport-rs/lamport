@@ -27,7 +27,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Prometheus metrics and OpenTelemetry export. Counters and durations name only methods the node serves,
   contexts there are, and error codes of the protocol
 - Health checks for containers
-- Command bus: subscription, routing by key and load factor, permits, priorities
+- Command bus: subscription, routing by key and load factor, permits, priorities. A command that waits
+  for a handler that leaves goes to another, on any node
 - Commands remembered by their identifier: a command answered with success and sent again gets the
   same answer and is not handled again (`LAMPORT_COMMAND_RETENTION_MS`, 24 hours)
 - A command's events appended once: the append a handler makes records its command in the same
@@ -35,9 +36,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Durable commands, turned on per context (`PUT /api/v1/contexts/{context}/commands`): stored before
   they are handled, kept until a handler connects, given to another handler or node when one dies,
   answered from their record when sent again
-- Query bus: queries to one handler per application, streamed responses with permits, subscription
-  queries
-- Clients that go silent without closing their connection are given up after 15 seconds: their commands
-  and queries are answered with `AXONIQ-4001`, and their segments go to others
+- Query bus: queries to one handler per application, whose instances take turns for each query name,
+  streamed responses with permits, subscription queries
+- Clients that go silent without closing their connection are given up after 15 seconds: the commands and
+  queries they were sent are answered with `AXONIQ-4001`, and their segments go to others
 - Writes that wait for the next leader when a node's host vanishes, up to 8 seconds (`LAMPORT_LEADER_WAIT_MS`)
 - Commands and queries across nodes: handlers reached whichever node they are connected to

@@ -32,7 +32,7 @@ use lamport_eventstore::{EventStore, Leaders};
 use lamport_gateway::proto::command_handlers_client::CommandHandlersClient;
 use lamport_gateway::proto::command_handlers_server::CommandHandlers;
 use lamport_gateway::proto::{self as between, CommandCall, CommandOutcome, command_outcome};
-use lamport_gateway::{Elsewhere, Handler, Outcome};
+use lamport_gateway::{Elsewhere, Given, Handler, Outcome};
 use lamport_persistence::CommandRecord;
 use prost::Message as _;
 use tokio::sync::{OnceCell, Semaphore, mpsc, oneshot, watch};
@@ -189,6 +189,11 @@ impl Memory {
             .contains_key(key)
     }
 
+    /// Returns whether the node stops.
+    fn stops(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
     /// Completes when the node stops.
     async fn stopped(&self) {
         // The sender lives as long as this does.
@@ -318,32 +323,28 @@ impl Handling {
         if self.bus.handles(context, name) { name } else { "" }
     }
 
-    /// Gives `command` to a handler of its name within `reach` and returns what became of it.
-    ///
-    /// `accepted` is given for a command that is stored until it ends: the deadline of its
-    /// hold, by which it is taken back from a handler that has not been sent it.
-    async fn tried(
+    /// Gives `command`, which is stored until it ends, to one handler of its name within
+    /// `reach` and returns what became of it. It is taken back from a handler that has not been
+    /// sent it by `deadline`, and returned if its handler leaves before it was sent it. The
+    /// handlers on other nodes that returned it are kept in `gone`, and not chosen.
+    async fn offered(
         &self,
+        gone: &mut Vec<String>,
         context: &str,
         reach: &Reach,
         command: Command,
-        accepted: Option<Instant>,
-    ) -> Outcome<CommandResponse> {
-        let routed = lamport_gateway::Command {
-            id: command.message_identifier.clone(),
-            name: command.name.clone(),
-            routing_key: routing_key(&command),
-            priority: priority(&command),
-            body: command,
-            sent_by: accepted,
-        };
+        deadline: Instant,
+    ) -> Given<Command, CommandResponse> {
+        let command = routed(command, Some(deadline));
         match reach {
             Reach::Everywhere(call) => {
                 self.bus
-                    .dispatch(context, routed, |handler, command| self.sent_on(handler, call, command))
+                    .offer(gone, context, command, |handler, command| {
+                        self.sent_on(handler, call, command)
+                    })
                     .await
             }
-            Reach::Here => self.bus.dispatch_here(context, routed).await,
+            Reach::Here => self.bus.offer_here(context, command).await,
         }
     }
 
@@ -385,16 +386,39 @@ impl Handling {
     /// Gives `command` to a handler of its name and returns the answer to it.
     async fn handled(&self, context: &str, reach: &Reach, command: Command) -> CommandResponse {
         let (id, name) = (command.message_identifier.clone(), command.name.clone());
-        let outcome = self.tried(context, reach, command, None).await;
+        let command = routed(command, None);
+        let outcome = match reach {
+            Reach::Everywhere(call) => {
+                self.bus
+                    .dispatch(context, command, |handler, command| {
+                        self.sent_on(handler, call, command)
+                    })
+                    .await
+            }
+            Reach::Here => match self.bus.offer_here(context, command).await {
+                Given::Over(outcome) => outcome,
+                Given::Returned(_) => Outcome::NoHandler,
+            },
+        };
+        if matches!(outcome, Outcome::NoHandler) && reach.refused() {
+            return failed(
+                id,
+                COMMAND_DISPATCH_ERROR_CODE,
+                format!("the node of the handler of the command {name} takes the token it was sent with no longer"),
+                &self.node,
+            );
+        }
         self.answer_for(id, &name, outcome)
     }
 
     /// Sends `command` to the node its handler is connected to and returns what became of
-    /// it there.
+    /// it there, or the command if its handler left before it was sent it.
     ///
     /// A call that fails says nothing of how far the command got, so its handler counts as
     /// lost, as one does that left this node. It is not sent again: it may have been
-    /// executed. A call the other node refused for its token is marked as refused in `call`.
+    /// executed. A call the other node refused for its token gave the handler nothing: the
+    /// command is returned, and `call` marked as refused. No other node is asked with that
+    /// token then.
     ///
     /// A command that names a time to be sent by is an accepted one. The other node is told
     /// so, and how long the handler has to take it.
@@ -403,10 +427,15 @@ impl Handling {
         handler: Elsewhere,
         call: &Call,
         command: lamport_gateway::Command<Command>,
-    ) -> Outcome<CommandResponse> {
+    ) -> Given<Command, CommandResponse> {
+        if call.refused.load(Ordering::Acquire) {
+            return Given::Returned(command);
+        }
         let Elsewhere { endpoint, subscription } = handler;
-        let lost = || Outcome::HandlerLost {
-            client: subscription.client.clone(),
+        let lost = || {
+            Given::Over(Outcome::HandlerLost {
+                client: subscription.client.clone(),
+            })
         };
         let failure = |error: &(dyn std::error::Error + 'static)| {
             tracing::warn!(
@@ -424,8 +453,8 @@ impl Handling {
         };
         let sent = CommandCall {
             connection: subscription.connection.clone(),
-            id: command.id,
-            name: command.name,
+            id: command.id.clone(),
+            name: command.name.clone(),
             priority: command.priority,
             body: command.body.encode_to_vec(),
             accepted: command.sent_by.is_some(),
@@ -445,11 +474,15 @@ impl Handling {
             })
             .await;
         match answered.map(|outcome| outcome.into_inner().outcome) {
-            Ok(Some(command_outcome::Outcome::Answered(response))) => {
-                CommandResponse::decode(response.as_slice()).map_or_else(|_| lost(), Outcome::Answered)
+            Ok(Some(command_outcome::Outcome::Answered(response))) => CommandResponse::decode(response.as_slice())
+                .map_or_else(|_| lost(), |response| Given::Over(Outcome::Answered(response))),
+            Ok(Some(command_outcome::Outcome::Overloaded(handler))) => {
+                Given::Over(Outcome::Overloaded { client: handler.client })
             }
-            Ok(Some(command_outcome::Outcome::Overloaded(handler))) => Outcome::Overloaded { client: handler.client },
-            Ok(Some(command_outcome::Outcome::Unsent(handler))) => Outcome::Unsent { client: handler.client },
+            Ok(Some(command_outcome::Outcome::Unsent(handler))) => {
+                Given::Over(Outcome::Unsent { client: handler.client })
+            }
+            Ok(Some(command_outcome::Outcome::Returned(_))) => Given::Returned(command),
             Ok(Some(command_outcome::Outcome::Lost(_)) | None) => lost(),
             // The node answered, so the connection is good: it is the sender's token it takes
             // no longer.
@@ -460,7 +493,7 @@ impl Handling {
                     .is_some_and(|code| code.as_bytes() == INVALID_TOKEN_CODE.as_bytes()) =>
             {
                 call.refused.store(true, Ordering::Release);
-                lost()
+                Given::Returned(command)
             }
             Err(error) => failure(&error),
         }
@@ -617,6 +650,18 @@ fn routing_key(command: &Command) -> Option<String> {
     }
 }
 
+/// Returns `command` as the bus takes it, to be sent to its handler by `sent_by` if given.
+fn routed(command: Command, sent_by: Option<Instant>) -> lamport_gateway::Command<Command> {
+    lamport_gateway::Command {
+        id: command.message_identifier.clone(),
+        name: command.name.clone(),
+        routing_key: routing_key(&command),
+        priority: priority(&command),
+        body: command,
+        sent_by,
+    }
+}
+
 /// Returns the priority of `command`: the number it gives, or zero.
 fn priority(command: &Command) -> i64 {
     match instruction(command, ProcessingKey::Priority) {
@@ -657,8 +702,8 @@ impl CommandService for Commands {
     /// Connects a command handler: takes its subscriptions, permits, and answers, and sends
     /// it the commands the bus gives it.
     ///
-    /// The handler is connected until its stream ends. What it had not answered by then is
-    /// answered as lost.
+    /// The handler is connected until its stream ends. A command it was sent and had not
+    /// answered by then counts as lost. One that still waited for it goes to another handler.
     async fn open_stream(
         &self,
         request: Request<Streaming<CommandProviderOutbound>>,
@@ -686,8 +731,8 @@ impl CommandService for Commands {
     /// Gives a command to a handler of its name and returns the handler's answer, or the
     /// answer recorded for the command if it was answered with success before.
     ///
-    /// A command nobody handles, one whose handler left, and one whose handler has too many
-    /// waiting are answered with an error code. So is one of which the database does not
+    /// A command nobody handles, one whose handler left after it was sent it, and one whose
+    /// handler has too many waiting are answered with an error code. So is one of which the database does not
     /// say whether it was answered before.
     async fn dispatch(&self, request: Request<Command>) -> Result<Response<CommandResponse>, Status> {
         let context = context_of(&request);
@@ -798,8 +843,16 @@ impl Drop for Visit {
     }
 }
 
-fn outcome_between_nodes(outcome: Outcome<CommandResponse>) -> CommandOutcome {
+fn outcome_between_nodes(given: Given<Command, CommandResponse>) -> CommandOutcome {
     let handler = |client| between::Handler { client };
+    let outcome = match given {
+        Given::Over(outcome) => outcome,
+        Given::Returned(_) => {
+            return CommandOutcome {
+                outcome: Some(command_outcome::Outcome::Returned(between::Returned {})),
+            };
+        }
+    };
     CommandOutcome {
         outcome: Some(match outcome {
             Outcome::Answered(response) => command_outcome::Outcome::Answered(response.encode_to_vec()),
@@ -834,19 +887,21 @@ impl CommandHandlers for Commands {
             sent_by: (call.sent_within_ms > 0).then(|| Instant::now() + Duration::from_millis(call.sent_within_ms)),
         };
         if !self.remembers() || id.is_empty() {
-            let outcome = self.handling.bus.deliver(&context, &call.connection, command).await;
-            return Ok(Response::new(outcome_between_nodes(outcome)));
+            let given = self.handling.bus.deliver(&context, &call.connection, command).await;
+            return Ok(Response::new(outcome_between_nodes(given)));
         }
         let visit = Visit::new(&self.memory, (context, id));
         let bus = Arc::clone(&self.handling.bus);
-        let (reply, outcome) = oneshot::channel();
+        let (reply, given) = oneshot::channel();
         // The task ends when the handler answers or its stream ends, as it does when the
         // node stops.
         tokio::spawn(
             async move {
-                let outcome = bus.deliver(&visit.key.0, &call.connection, command).await;
-                let success = match &outcome {
-                    Outcome::Answered(response) if response.error_code.is_empty() => Some(response.encode_to_vec()),
+                let given = bus.deliver(&visit.key.0, &call.connection, command).await;
+                let success = match &given {
+                    Given::Over(Outcome::Answered(response)) if response.error_code.is_empty() => {
+                        Some(response.encode_to_vec())
+                    }
                     _ => None,
                 };
                 let memory = &visit.memory;
@@ -856,8 +911,8 @@ impl CommandHandlers for Commands {
                     if let Some(answer) = &success {
                         memory.finished(&visit.key, &name, answer).await;
                     }
-                    let _gone = reply.send(outcome);
-                } else if reply.send(outcome).is_err()
+                    let _gone = reply.send(given);
+                } else if reply.send(given).is_err()
                     && let Some(answer) = &success
                 {
                     // The other node is gone, and with it whoever would record the answer.
@@ -866,8 +921,10 @@ impl CommandHandlers for Commands {
             }
             .in_current_span(),
         );
-        let outcome = outcome.await.unwrap_or(Outcome::HandlerLost { client: String::new() });
-        Ok(Response::new(outcome_between_nodes(outcome)))
+        let given = given
+            .await
+            .unwrap_or(Given::Over(Outcome::HandlerLost { client: String::new() }));
+        Ok(Response::new(outcome_between_nodes(given)))
     }
 }
 

@@ -22,7 +22,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use lamport_gateway::Outcome;
+use lamport_gateway::{Given, Outcome};
 use lamport_persistence::{Accepted, AcceptedCommand, AcceptedState, Error, HeldCommand};
 use prost::Message as _;
 use tokio::sync::{OwnedSemaphorePermit, watch};
@@ -254,22 +254,19 @@ impl Remembered {
         let name = command.name.as_str();
         let mut handlers = self.handling.bus.handler_changes();
         let mut pause = FIRST_PAUSE;
-        let mut failure = Outcome::NoHandler;
         // Whether a handler was given the command and did not answer: it may still be at it.
-        let mut lost = false;
-        // A handler connected here may still be at it, for the node that had it before. It is
-        // waited for, however long it takes: what it answers with success is recorded.
-        while self.memory.visited(&self.key) {
-            lost = true;
-            failure = Outcome::HandlerLost { client: String::new() };
-            tokio::select! {
-                () = self.memory.stopped() => return None,
-                () = tokio::time::sleep(FIRST_LOOK) => {}
-            }
-        }
+        let mut lost = self.visits_over().await?;
+        let mut failure = if lost {
+            Outcome::HandlerLost { client: String::new() }
+        } else {
+            Outcome::NoHandler
+        };
+        // The handlers on other nodes that returned the command. No connection comes back.
+        let mut gone = Vec::new();
         // Whether the command's state is to be read although no handler is in reach. At first
         // it is: whoever had the command before may have recorded it. Later it is when the
-        // state was not known, or a lost handler may have recorded it since.
+        // state was not known, when the command waited for a handler that left, or when a lost
+        // handler may have recorded it since.
         let mut look = true;
         // When a command that waits for a look is looked at. It stays when handlers change
         // meanwhile, which those of other commands may do all the time.
@@ -310,26 +307,34 @@ impl Remembered {
                 self.end(hold).await;
                 return Some(self.handling.answer_for(id.clone(), name, failure));
             } else {
-                let tried = self
+                look_at = None;
+                let offered = self
                     .handling
-                    .tried(context, &self.reach, command.clone(), Some(hold.deadline));
-                match tried.await {
-                    Outcome::Answered(response) => return self.answered(name, response, hold).await,
+                    .offered(&mut gone, context, &self.reach, command.clone(), hold.deadline);
+                match offered.await {
+                    Given::Over(Outcome::Answered(response)) => return self.answered(name, response, hold).await,
                     // The node of its handler takes the token of its sender no longer, so this
                     // node cannot bring it there. That node claims it, and needs no token.
                     _ if self.reach.refused() => {
                         self.give_back(hold).await;
                         return None;
                     }
+                    // Its handler left before it was sent the command. Its state is read again at
+                    // once, and then the next is given it.
+                    Given::Returned(_) if !self.memory.stops() => {
+                        look = true;
+                        continue;
+                    }
+                    Given::Returned(_) => return None,
                     // A handler that was lost before may have done part of its work. That is
                     // what the sender is told then, not that this one never got the command.
-                    Outcome::NoHandler => {
+                    Given::Over(Outcome::NoHandler) => {
                         if !lost {
                             failure = Outcome::NoHandler;
                         }
-                        Wait::Handler
+                        Wait::Look
                     }
-                    outcome => {
+                    Given::Over(outcome) => {
                         if matches!(outcome, Outcome::HandlerLost { .. }) {
                             lost = true;
                             failure = outcome;
@@ -362,6 +367,21 @@ impl Remembered {
                 }
             }
         }
+    }
+
+    /// Waits until no handler connected here is at the command for the node that had it
+    /// before, however long that takes: what it answers with success is recorded. Returns
+    /// whether one was, or nothing if this node stops.
+    async fn visits_over(&self) -> Option<bool> {
+        let mut visited = false;
+        while self.memory.visited(&self.key) {
+            visited = true;
+            tokio::select! {
+                () = self.memory.stopped() => return None,
+                () = tokio::time::sleep(FIRST_LOOK) => {}
+            }
+        }
+        Some(visited)
     }
 
     /// Ends the command, which this node has under `hold` and whose deadline has passed, and

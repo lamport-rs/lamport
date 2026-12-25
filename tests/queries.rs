@@ -791,6 +791,45 @@ async fn a_query_reaches_one_handler_of_each_application_whatever_its_node() {
 }
 
 #[tokio::test]
+async fn queries_of_two_names_asked_in_turn_are_each_shared_by_the_instances_of_an_application() {
+    let Some((_fixture, channels)) = nodes("turns", 2).await else {
+        return;
+    };
+    let names = ["queries.turns.list", "queries.turns.find"];
+    let mut first = Handler::of(&channels[0], "handler-a1", "app-a", names[0]).await;
+    let mut second = Handler::of(&channels[1], "handler-a2", "app-a", names[0]).await;
+    for handler in [&mut first, &mut second] {
+        handler.permit(100).await;
+        handler.subscribe(names[1]).await;
+    }
+    for name in names {
+        introduce(&channels[0], name, &mut [&mut first, &mut second]).await;
+    }
+
+    // As a page that loads with two queries asks them.
+    let mut asked = std::collections::BTreeMap::new();
+    for attempt in 0..10 {
+        for name in names {
+            let mut responses = ask(&channels[0], asking_for(&format!("{name}-{attempt}"), name, 1));
+            let instance = tokio::select! {
+                query = first.query() => {
+                    first.answer(&query).await;
+                    0
+                }
+                query = second.query() => {
+                    second.answer(&query).await;
+                    1
+                }
+            };
+            assert_eq!(responses_of(&mut responses).await.len(), 1);
+            *asked.entry((name, instance)).or_insert(0) += 1;
+        }
+    }
+    let shares: Vec<_> = asked.into_values().collect();
+    assert_eq!(shares, [5, 5, 5, 5]);
+}
+
+#[tokio::test]
 async fn a_handler_on_another_node_is_allowed_more_responses_only_as_the_sender_takes_them() {
     let Some((_fixture, channels)) = nodes("streamed", 2).await else {
         return;

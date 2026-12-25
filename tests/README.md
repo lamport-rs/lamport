@@ -92,7 +92,9 @@ node on its own database.
 
 ## Commands
 
-`commands.rs` holds the command bus to what Axon Server answers, case by case, as recorded from it. The tests pass against Axon Server too:
+`commands.rs` holds the command bus to what Axon Server answers, case by case, as recorded from it.
+The tests pass against Axon Server 2026.2.0 too. Earlier versions lose the commands that wait for a
+handler that leaves:
 
 ```bash
 LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 cargo test -p lamport-tests --test commands
