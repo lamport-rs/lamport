@@ -17,7 +17,7 @@ use sqlx::{ConnectOptions as _, Connection as _, Either, PgConnection, Row};
 
 use crate::Result;
 use crate::engine::Leadership;
-use crate::leadership::{ContextLeader, LeaderLocks};
+use crate::leadership::{ContextLeader, LeaderLocks, Term};
 use crate::postgres::cluster::LEADER_CHANNEL;
 use crate::postgres::{Postgres, without_idle_transactions};
 
@@ -39,6 +39,11 @@ fn lock_of(group: &str) -> PgAdvisoryLock {
 /// Returns the advisory lock that shows that the node `node` has a leader session.
 fn lock_of_node(node: &str) -> PgAdvisoryLock {
     PgAdvisoryLock::new(format!("{NODE_LOCK_PREFIX}{node}"))
+}
+
+/// Whether `error` says that a lock was not to be had within the session's `lock_timeout`.
+fn waited_in_vain(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(refused) if refused.code().as_deref() == Some("55P03"))
 }
 
 fn context_leader(row: &sqlx::postgres::PgRow) -> Result<ContextLeader> {
@@ -63,7 +68,7 @@ const SELECT_LEADERS: &str = "SELECT c.name, g.name, g.epoch, g.node_id, g.endpo
 /// that: appends hold a lock that keeps other appends out, the other writes one that keeps
 /// nobody out but this. The caller holds the lock of the group's row, which keeps a context
 /// from joining the group with the epoch of the term before.
-async fn mark_term(connection: &mut PgConnection, group: &str, epoch: i64) -> Result<()> {
+async fn mark_term(connection: &mut PgConnection, group: &str, epoch: i64) -> sqlx::Result<()> {
     sqlx::query(
         "WITH locked AS ( \
              SELECT name FROM contexts WHERE replication_group = $1 ORDER BY name FOR UPDATE \
@@ -133,6 +138,11 @@ impl Leadership for Postgres {
                 ("tcp_keepalives_interval", third.as_str()),
                 ("tcp_keepalives_count", "2"),
                 ("tcp_user_timeout", (seconds * 1000).to_string().as_str()),
+                // A change of term waits for the group's row and then for the rows of its
+                // contexts, which a write in flight may hold for longer than the session may
+                // go unanswered. Given up then, the session would hold the locks of all its
+                // groups until its wait is over. Zero would be no limit.
+                ("lock_timeout", (timeout.as_millis() / 3).max(1).to_string().as_str()),
             ])
             .connect()
             .await?;
@@ -164,6 +174,49 @@ impl Session {
         .fetch_all(&mut self.connection)
         .await?;
         Ok(held.into_iter().collect())
+    }
+
+    /// Starts a term in one transaction, and returns its epoch; `None` if there is no such
+    /// group.
+    async fn start_term(&mut self, group: &str, node: &str, endpoint: &str) -> sqlx::Result<Option<i64>> {
+        // Two statements: the second must see a context that joined the group while the
+        // first waited for the group's row.
+        let mut term = self.connection.begin().await?;
+        let epoch: Option<i64> = sqlx::query_scalar(
+            "UPDATE replication_groups SET epoch = nextval('replication_group_epochs'), \
+                 node_id = $2, endpoint = $3, elected_at = now() \
+             WHERE name = $1 RETURNING epoch",
+        )
+        .bind(group)
+        .bind(node)
+        .bind(endpoint)
+        .fetch_optional(&mut *term)
+        .await?;
+        let Some(epoch) = epoch else {
+            term.rollback().await?;
+            return Ok(None);
+        };
+        mark_term(&mut term, group, epoch).await?;
+        term.commit().await?;
+        Ok(Some(epoch))
+    }
+
+    /// Ends the term with `epoch` in one transaction, unless another has begun since.
+    async fn finish_term(&mut self, group: &str, epoch: i64) -> sqlx::Result<()> {
+        let mut term = self.connection.begin().await?;
+        let vacated: Option<i64> = sqlx::query_scalar(
+            "UPDATE replication_groups SET epoch = nextval('replication_group_epochs'), \
+                 node_id = NULL, endpoint = NULL \
+             WHERE name = $1 AND epoch = $2 RETURNING epoch",
+        )
+        .bind(group)
+        .bind(epoch)
+        .fetch_optional(&mut *term)
+        .await?;
+        if let Some(vacated) = vacated {
+            mark_term(&mut term, group, vacated).await?;
+        }
+        term.commit().await
     }
 }
 
@@ -210,45 +263,23 @@ impl LeaderLocks for Session {
         Ok(())
     }
 
-    async fn begin_term(&mut self, group: &str, node: &str, endpoint: &str) -> Result<Option<i64>> {
-        // Two statements: the second must see a context that joined the group while the
-        // first waited for the group's row.
-        let mut term = self.connection.begin().await?;
-        let epoch: Option<i64> = sqlx::query_scalar(
-            "UPDATE replication_groups SET epoch = nextval('replication_group_epochs'), \
-                 node_id = $2, endpoint = $3, elected_at = now() \
-             WHERE name = $1 RETURNING epoch",
-        )
-        .bind(group)
-        .bind(node)
-        .bind(endpoint)
-        .fetch_optional(&mut *term)
-        .await?;
-        let Some(epoch) = epoch else {
-            term.rollback().await?;
-            return Ok(None);
-        };
-        mark_term(&mut term, group, epoch).await?;
-        term.commit().await?;
-        Ok(Some(epoch))
+    async fn begin_term(&mut self, group: &str, node: &str, endpoint: &str) -> Result<Term> {
+        // The commit waits for a lock as well, for the notification in the transaction. A
+        // transaction that did not get one is rolled back whole.
+        match self.start_term(group, node, endpoint).await {
+            Ok(Some(epoch)) => Ok(Term::Begun(epoch)),
+            Ok(None) => Ok(Term::NoGroup),
+            Err(error) if waited_in_vain(&error) => Ok(Term::Busy),
+            Err(error) => Err(error.into()),
+        }
     }
 
-    async fn end_term(&mut self, group: &str, epoch: i64) -> Result<()> {
-        let mut term = self.connection.begin().await?;
-        let vacated: Option<i64> = sqlx::query_scalar(
-            "UPDATE replication_groups SET epoch = nextval('replication_group_epochs'), \
-                 node_id = NULL, endpoint = NULL \
-             WHERE name = $1 AND epoch = $2 RETURNING epoch",
-        )
-        .bind(group)
-        .bind(epoch)
-        .fetch_optional(&mut *term)
-        .await?;
-        if let Some(vacated) = vacated {
-            mark_term(&mut term, group, vacated).await?;
+    async fn end_term(&mut self, group: &str, epoch: i64) -> Result<bool> {
+        match self.finish_term(group, epoch).await {
+            Ok(()) => Ok(true),
+            Err(error) if waited_in_vain(&error) => Ok(false),
+            Err(error) => Err(error.into()),
         }
-        term.commit().await?;
-        Ok(())
     }
 
     async fn close(self: Box<Self>) -> Result<()> {

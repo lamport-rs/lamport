@@ -9,7 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::engine::Leadership;
-use crate::leadership::{ContextLeader, LeaderLocks};
+use crate::leadership::{ContextLeader, LeaderLocks, Term};
 use crate::turso::sql::{Row, Sql};
 use crate::turso::{Db, Turso, Tx, now};
 use crate::{Change, Result};
@@ -155,7 +155,7 @@ impl LeaderLocks for Session {
         Ok(())
     }
 
-    async fn begin_term(&mut self, group: &str, node: &str, endpoint: &str) -> Result<Option<i64>> {
+    async fn begin_term(&mut self, group: &str, node: &str, endpoint: &str) -> Result<Term> {
         let mut update = Sql::new(", node_id = ");
         update
             .bind(node)
@@ -163,14 +163,15 @@ impl LeaderLocks for Session {
             .bind(endpoint)
             .push(" WHERE name = ")
             .bind(group);
-        self.change_term(group, &update).await
+        let epoch = self.change_term(group, &update).await?;
+        Ok(epoch.map_or(Term::NoGroup, Term::Begun))
     }
 
-    async fn end_term(&mut self, group: &str, epoch: i64) -> Result<()> {
+    async fn end_term(&mut self, group: &str, epoch: i64) -> Result<bool> {
         let mut update = Sql::new(", node_id = NULL, endpoint = NULL WHERE name = ");
         update.bind(group).push(" AND epoch = ").bind(epoch);
         self.change_term(group, &update).await?;
-        Ok(())
+        Ok(true)
     }
 
     async fn close(self: Box<Self>) -> Result<()> {

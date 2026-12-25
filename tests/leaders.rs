@@ -1790,6 +1790,32 @@ async fn a_node_that_cannot_reach_its_session_stops_leading() {
     assert_eq!(stored(&store, "orders").await, ["before", "after"]);
 }
 
+/// One group that cannot be given up now must not cost the node the others.
+#[tokio::test]
+async fn a_context_that_stays_locked_costs_its_node_no_other_group() {
+    let fixture = cluster("locked", 1).await;
+    let store = store(&fixture).await;
+    let mut led = Vec::new();
+    for context in ["a", "b"] {
+        fixture.context(context).await;
+        led.push(any_leader(&store, context).await);
+    }
+    let mut holder = hold(&fixture, "b").await;
+    step_down(&fixture, 0, "b").await;
+
+    append(fixture.channel("a").await, "meanwhile").await.unwrap();
+    assert_eq!(store.context_leaders().await.unwrap(), led);
+    let scrape = scrape(&fixture, 0).await;
+    let node = [(NODE_LABEL, "locked-0")];
+    assert_eq!(sample(&scrape, "lamport_contexts_led", &node), 2.0);
+    assert_eq!(sample(&scrape, "lamport_leader_losses_total", &node), 0.0);
+
+    sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+    append(fixture.channel("b").await, "after").await.unwrap();
+    step_down(&fixture, 0, "b").await;
+    leader(&store, "b", |leader| leader.epoch > led[1].epoch).await;
+}
+
 // ---- Leaders spread over the nodes -------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2398,7 +2424,7 @@ async fn an_append_of_a_term_that_has_ended_is_refused_and_stores_nothing() {
     assert!(names.iter().all(|name| !name.starts_with(b"stale")));
 
     // Nor can the stale leader end its successor's term: its session is gone.
-    assert!(stale.resign("orders").await.is_err());
+    stale.resign("orders").await.unwrap_err();
     let registered = store.context_leader("orders").await.unwrap().unwrap();
     assert_eq!((registered.node.as_deref(), registered.epoch), (Some("successor"), new));
 }
@@ -2788,6 +2814,57 @@ async fn a_session_sees_which_contexts_nobody_leads() {
         .await
         .unwrap();
     assert_eq!(second.free(&contexts).await.unwrap(), ["a", "b"]);
+}
+
+/// Holds the row of `context` as a transaction does that is not done with it.
+async fn hold(fixture: &Fixture, context: &str) -> sqlx::PgConnection {
+    let mut holder = connection(fixture).await;
+    sqlx::raw_sql(&format!(
+        "BEGIN; SELECT 1 FROM contexts WHERE name = '{context}' FOR UPDATE"
+    ))
+    .execute(&mut holder)
+    .await
+    .unwrap();
+    holder
+}
+
+/// A change of leader waits for the writes in flight, and one of them may take its time. The
+/// session is not to be given up for that: it holds the locks of every other group.
+#[tokio::test]
+async fn a_session_gives_up_on_a_locked_context_and_keeps_what_it_leads() {
+    let (fixture, store) = sessions("orders").await;
+    store.create_context("a").await.unwrap();
+    let timeout = Duration::from_secs(5);
+    let mut first = store.leader_session("first", timeout).await.unwrap();
+    let mut second = store.leader_session("second", timeout).await.unwrap();
+    let epoch = first.try_lead("a", "http://first").await.unwrap().unwrap();
+
+    let mut holder = hold(&fixture, "orders").await;
+    let elected = tokio::time::timeout(Duration::from_secs(4), first.try_lead("orders", "http://first")).await;
+    assert_eq!(elected.expect("the session gives up in time").unwrap(), None);
+    // Another may lead the group, and none the one that this session leads.
+    let groups = ["a".to_owned(), "orders".to_owned()];
+    assert_eq!(second.free(&groups).await.unwrap(), ["orders"]);
+    store
+        .append_dcb_events("a", Some(epoch), None, None, vec![new_event("led")])
+        .await
+        .unwrap();
+    sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+    let orders = first.try_lead("orders", "http://first").await.unwrap().unwrap();
+
+    // Nor can it give up what it leads while a write is in flight, and goes on leading.
+    let mut holder = hold(&fixture, "orders").await;
+    let resigned = tokio::time::timeout(Duration::from_secs(4), first.resign("orders")).await;
+    assert!(!resigned.expect("the session gives up in time").unwrap());
+    assert!(first.leads("orders"));
+    assert_eq!(second.free(&groups).await.unwrap(), Vec::<&str>::new());
+    sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+    store
+        .append_dcb_events("orders", Some(orders), None, None, vec![new_event("led")])
+        .await
+        .unwrap();
+    assert!(first.resign("orders").await.unwrap());
+    assert_eq!(second.free(&groups).await.unwrap(), ["orders"]);
 }
 
 #[tokio::test]

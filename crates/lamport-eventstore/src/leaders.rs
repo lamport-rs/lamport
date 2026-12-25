@@ -148,7 +148,7 @@ struct State {
 
 #[derive(Debug)]
 enum Request {
-    /// Give up the leadership of a group. Answered with whether this node had it.
+    /// Give up the leadership of a group. Answered with whether this node did.
     StepDown(String, oneshot::Sender<bool>),
     /// Look at everything now: something was found to be out of date.
     Reconcile,
@@ -457,7 +457,9 @@ impl Leaders {
     }
 
     /// Gives up the leadership of the replication group `group`, and with it that of every
-    /// context in it, so that another node takes it, and returns whether this node had it.
+    /// context in it, so that another node takes it, and returns whether it did: not if this
+    /// node did not lead the group, or if a write in flight to one of its contexts took too
+    /// long to wait for.
     ///
     /// This node does not stand for the group again for two election intervals. If no
     /// other node takes it by then, this node does.
@@ -890,23 +892,36 @@ impl Elector<'_> {
         }
     }
 
-    /// Gives up the leadership of `group` and stays out of its next election.
+    /// Gives up the leadership of `group` and stays out of its next election. Returns
+    /// whether it did: a write in flight can keep it from that, and then it leads on.
     async fn step_down(&mut self, group: &str) -> bool {
         let leaders = self.leaders;
-        if leaders.state().held.remove(group).is_none() {
+        let Some(epoch) = leaders.state().held.remove(group) else {
             return false;
-        }
+        };
         leaders.announce();
+        let limit = self.limit();
+        if let Some(session) = self.session.as_mut() {
+            match bounded(limit, session.resign(group)).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let mut state = leaders.state();
+                    // Unless the group was deleted meanwhile, or another term is known to have
+                    // begun: then the next look releases the lock.
+                    if state.known.get(group).is_some_and(|known| known.epoch == epoch) {
+                        state.held.insert(group.to_owned(), epoch);
+                    }
+                    drop(state);
+                    leaders.announce();
+                    return false;
+                }
+                Err(error) => self.lost(&error),
+            }
+        }
         self.paused.insert(
             group.to_owned(),
             Instant::now() + leaders.settings.election_interval * 2,
         );
-        let limit = self.limit();
-        if let Some(session) = self.session.as_mut()
-            && let Err(error) = bounded(limit, session.resign(group)).await
-        {
-            self.lost(&error);
-        }
         tracing::info!(name: "leaders.stepped_down", group, node = leaders.node, "stepped down as leader of {{group}}");
         true
     }

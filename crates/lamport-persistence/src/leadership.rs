@@ -38,6 +38,18 @@ pub struct ContextLeader {
     pub endpoint: Option<String>,
 }
 
+/// What came of starting a term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Term {
+    /// It began, with this epoch.
+    Begun(i64),
+    /// There is no such group.
+    NoGroup,
+    /// A write in flight to one of the group's contexts kept it waiting for too long.
+    /// Nothing has changed.
+    Busy,
+}
+
 /// What an engine does for a leader session: hold the locks of groups, and start and end
 /// terms. A session is used by one task at a time.
 #[async_trait]
@@ -57,14 +69,15 @@ pub(crate) trait LeaderLocks: std::fmt::Debug + Send + Sync {
     /// Releases the lock of `group`, which this session holds.
     async fn unlock(&mut self, group: &str) -> Result<()>;
 
-    /// Starts a term of `node` for `group`, reachable at `endpoint`, and returns its epoch;
-    /// `None` if the group does not exist. The epoch is written to every context of the
-    /// group, after the writes in flight to them.
-    async fn begin_term(&mut self, group: &str, node: &str, endpoint: &str) -> Result<Option<i64>>;
+    /// Starts a term of `node` for `group`, reachable at `endpoint`. Its epoch is written to
+    /// every context of the group, after the writes in flight to them, which it does not wait
+    /// for as long as the session may go unanswered.
+    async fn begin_term(&mut self, group: &str, node: &str, endpoint: &str) -> Result<Term>;
 
     /// Ends the term with `epoch` of `group`, leaving the group without a leader, unless
-    /// another term has begun since.
-    async fn end_term(&mut self, group: &str, epoch: i64) -> Result<()>;
+    /// another term has begun since. Returns `false`, with nothing changed, if the writes in
+    /// flight kept it waiting for too long.
+    async fn end_term(&mut self, group: &str, epoch: i64) -> Result<bool>;
 
     /// Ends the session, which releases every lock it holds.
     async fn close(self: Box<Self>) -> Result<()>;
@@ -151,7 +164,9 @@ impl LeaderSession {
     ///
     /// Returns `None` if another session leads the group, or if the group does not exist,
     /// which is to say no context belongs to it. A session that already leads the group is
-    /// told so with `None` as well: its term has an epoch already.
+    /// told so with `None` as well: its term has an epoch already. So is one that a write in
+    /// flight kept waiting for a third of the time the session may go unanswered: the group
+    /// is then left as it was, for this session or another to stand for again.
     ///
     /// Starting the term gives the group its new epoch and writes it to every context of
     /// the group, waiting for the writes in flight to them, so every write still carrying
@@ -166,33 +181,60 @@ impl LeaderSession {
         if self.leads(group) || !self.locks.lock(group).await? {
             return Ok(None);
         }
-        let Some(epoch) = self.locks.begin_term(group, &self.node, endpoint).await? else {
-            // The group is gone; so is the reason to hold its lock.
-            self.locks.unlock(group).await?;
-            return Ok(None);
+        let epoch = match self.locks.begin_term(group, &self.node, endpoint).await? {
+            Term::Begun(epoch) => epoch,
+            Term::NoGroup => {
+                // The group is gone; so is the reason to hold its lock.
+                self.locks.unlock(group).await?;
+                return Ok(None);
+            }
+            Term::Busy => {
+                tracing::warn!(
+                    name: "store.lead_group.busy",
+                    group,
+                    node = self.node,
+                    "a write in flight keeps {{node}} from leading {{group}}; it will stand again",
+                );
+                self.locks.unlock(group).await?;
+                return Ok(None);
+            }
         };
         self.held.insert(group.to_owned(), epoch);
         Ok(Some(epoch))
     }
 
-    /// Gives up the leadership of `group`, leaving it without a leader.
+    /// Gives up the leadership of `group`, leaving it without a leader, and returns whether
+    /// this session leads it no longer.
     ///
     /// The group and its contexts get a new epoch, so what this session's node still has
     /// queued for them is refused, and the lock is released for another session to take.
     /// Does nothing if this session does not lead the group.
     ///
+    /// It is `false` if a write in flight kept it waiting for a third of the time the session
+    /// may go unanswered. The term then goes on, and nothing has changed.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database fails; the session should then be given up.
     #[tracing::instrument(name = "store.resign_group", skip_all, fields(group, node = self.node))]
-    pub async fn resign(&mut self, group: &str) -> Result<()> {
-        let Some(epoch) = self.held.remove(group) else {
-            return Ok(());
+    pub async fn resign(&mut self, group: &str) -> Result<bool> {
+        let Some(epoch) = self.held.get(group).copied() else {
+            return Ok(true);
         };
         // Only this session's own term is ended: a node that took over after this session
         // lost the lock without noticing keeps its term.
-        self.locks.end_term(group, epoch).await?;
-        self.locks.unlock(group).await
+        if !self.locks.end_term(group, epoch).await? {
+            tracing::warn!(
+                name: "store.resign_group.busy",
+                group,
+                node = self.node,
+                "a write in flight keeps {{node}} from giving {{group}} up; it leads on",
+            );
+            return Ok(false);
+        }
+        self.held.remove(group);
+        self.locks.unlock(group).await?;
+        Ok(true)
     }
 
     /// Releases the lock of a group without touching the registry, for a group that is gone
@@ -217,6 +259,7 @@ impl LeaderSession {
         let groups: Vec<String> = self.held.keys().cloned().collect();
         let mut outcome = Ok(());
         for group in groups {
+            // A group that is busy is left with its term, and its lock ends with the session.
             if let Err(error) = self.resign(&group).await {
                 outcome = Err(error);
                 break;
