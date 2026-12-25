@@ -785,7 +785,14 @@ impl Elector<'_> {
     /// replication group whose leader changed.
     async fn observe(&mut self, name: &str) {
         let leaders = self.leaders;
-        let registry = match self.registry(Some(name)).await {
+        let connected = self.session.is_some();
+        let registry = self.registry(Some(name)).await;
+        if connected && self.session.is_none() {
+            // The terms of this node ended with its session, whatever was announced.
+            self.reconcile().await;
+            return;
+        }
+        let registry = match registry {
             Ok(registry) => registry,
             Err(error) => {
                 tracing::warn!(name: "leaders.registry.unreadable", name, error = %error, "cannot read the leader registry");

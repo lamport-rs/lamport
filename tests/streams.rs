@@ -876,6 +876,46 @@ async fn a_stream_goes_on_with_the_events_there_are_after_the_database_lost_some
     assert_eq!(events[1], (0, 3, "new".to_owned(), false));
 }
 
+/// What a client is still at when its segment closes may be gone as well. That it is done with
+/// those events says nothing of the ones that came to their positions.
+#[tokio::test]
+async fn a_client_that_is_done_with_lost_events_does_not_confirm_the_ones_in_their_place() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel.clone());
+    let mut client = PersistentStreamServiceClient::new(channel);
+    let first = ["kept", "lost", "lost too"].map(|payload| event(payload, 0));
+    store.append_event(tokio_stream::iter(first)).await.unwrap();
+    let ordered = properties(1, "SequentialPolicy", 0);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(ordered)).await;
+    connection.opened(1, 100).await;
+    connection.events(3).await;
+    let reset = ResetStreamRequest {
+        stream_id: "s".to_owned(),
+        options: None,
+    };
+    client.reset_stream(reset).await.unwrap();
+    assert_eq!(connection.closed(1).await, [0]);
+
+    // The reset is lost with the events.
+    fixture
+        .in_database(
+            "DELETE FROM dcb_events WHERE sequence >= 1; UPDATE contexts SET next_token = 1 WHERE name = 'orders'; \
+             UPDATE persistent_stream_segments SET epoch = 0, closing_since = NULL; \
+             SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'",
+        )
+        .await;
+    // The connection looks at its segments, twice at least.
+    tokio::time::sleep(Duration::from_millis(4_500)).await;
+    let new = ["new", "new too", "newest"].map(|payload| event(payload, 0));
+    store.append_event(tokio_stream::iter(new)).await.unwrap();
+    connection.confirm(0, 2).await;
+    connection.opened(1, 100).await;
+    let events = connection.events(4).await;
+    let payloads: Vec<&str> = events.iter().map(|(_, _, payload, _)| payload.as_str()).collect();
+    assert_eq!(payloads, ["kept", "new", "new too", "newest"]);
+}
+
 #[tokio::test]
 async fn a_filter_limits_what_a_stream_delivers() {
     let fixture = Fixture::start().await;
@@ -1013,6 +1053,59 @@ async fn a_stream_gets_on_however_long_its_reads_take() {
         (locked, ()) = tokio::join!(Locked::events(&fixture), release);
     }
     assert_eq!(connection.events(1).await[0].1, 0);
+}
+
+/// A read that takes long does not make a node look gone.
+#[tokio::test]
+async fn a_connection_keeps_its_claim_while_it_reads() {
+    let (fixture, server) = one_event_far_from_the_start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let everything = properties(1, "SequentialPolicy", 0);
+    let mut connection = Connection::open(&mut client, "slow", "worker", Some(everything)).await;
+    let mut locked = Locked::events(&fixture).await;
+    connection.opened(1, 1_000).await;
+    locked.until_waited_for().await;
+
+    let mut renewed = Vec::new();
+    tokio::time::timeout(EVENTUALLY, async {
+        while renewed.len() < 3 {
+            let seen: f64 =
+                sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM seen_at)::float8 FROM persistent_stream_connections")
+                    .fetch_one(&mut locked.0)
+                    .await
+                    .unwrap();
+            if renewed.last() != Some(&seen) {
+                renewed.push(seen);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the claim is renewed while the read waits");
+    locked.release().await;
+    assert_eq!(connection.events(1).await[0].1, 0);
+}
+
+/// The others are at the events by then.
+#[tokio::test]
+async fn a_connection_that_was_taken_for_gone_while_it_read_sends_nothing() {
+    let (fixture, server) = one_event_far_from_the_start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let everything = properties(1, "SequentialPolicy", 0);
+    let mut first = Connection::open(&mut client, "shared", "first", Some(everything)).await;
+    let mut locked = Locked::events(&fixture).await;
+    first.opened(1, 1_000).await;
+    locked.until_waited_for().await;
+    let mut second = Connection::open(&mut client, "shared", "second", None).await;
+    fixture
+        .in_database("DELETE FROM persistent_stream_connections WHERE client_id = 'first'")
+        .await;
+    second.opened(1, 0).await;
+    locked.release().await;
+
+    assert_eq!(first.closed(1).await, [0]);
+    let end = tokio::time::timeout(EVENTUALLY, first.signals.message()).await.unwrap();
+    assert_eq!(end.unwrap(), None);
 }
 
 /// One segment that is far behind does not keep the events of the others back.

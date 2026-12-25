@@ -44,7 +44,7 @@ pub use crate::processors::{
     ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
-pub use crate::streams::{Assignment, CLOSE_TIMEOUT, Claimed, SegmentStatus, StreamDefinition};
+pub use crate::streams::{Assignment, CLOSE_TIMEOUT, Claimed, ReadTo, SegmentStatus, StreamDefinition};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -1088,10 +1088,11 @@ impl Store {
     /// among what it holds, until [`release_stream_segment`](Self::release_stream_segment) or
     /// [`CLOSE_TIMEOUT`] later, so that two clients are not at the same events.
     ///
-    /// `read` says, for each segment the connection went on with since it claimed it, up to
-    /// which token it read. The database went back if it has no such event any more: it lost
-    /// its last commits in a failure, and other events come to their positions. The segment
-    /// then begins anew after what is confirmed of it, under another epoch.
+    /// `read` says how far the connection read the segments whose client may still confirm what
+    /// it was sent. The database went back if it has no such event any more: it lost its last
+    /// commits in a failure, and other events come to their positions. The segment then begins
+    /// anew after what is confirmed of it, under a later epoch than the one it was read for:
+    /// the database may have lost the claim, or a reset, as well.
     ///
     /// Returns `None` if the stream or the connection no longer exists.
     ///
@@ -1110,7 +1111,7 @@ impl Store {
         stream_id: &str,
         connection: &str,
         unconfirmed: &[i32],
-        read: &[(i32, i64)],
+        read: &[ReadTo],
     ) -> Result<Option<Assignment>> {
         self.engine
             .rebalance_stream(context, stream_id, connection, unconfirmed, read)

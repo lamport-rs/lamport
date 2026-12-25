@@ -11,8 +11,8 @@ use std::time::Duration;
 use lamport_persistence::{
     Accepted, AcceptedCommand, AcceptedCount, AcceptedState, Assignment, Change, Changes, CommandLookup, CommandRecord,
     Criterion, Database, Durability, Error, EventCacheUsage, HandlerElsewhere, HandlerKind, HandlerRecord, HeldCommand,
-    NewDcbEvent, NewInstruction, NodeLoad, OpenCommand, Outcome, PlatformClient, ProcessorReport, Reclaimed, Store,
-    StreamDefinition, Tag,
+    NewDcbEvent, NewInstruction, NodeLoad, OpenCommand, Outcome, PlatformClient, ProcessorReport, ReadTo, Reclaimed,
+    Store, StreamDefinition, Tag,
 };
 use sqlx::{Connection as _, Executor as _};
 use testcontainers_modules::postgres::Postgres;
@@ -1475,24 +1475,41 @@ async fn a_segment_begins_anew_when_the_events_that_were_read_for_it_are_gone(su
     let events = vec![event("e", &[]); 5];
     store.append_dcb_events("c", None, None, None, events).await.unwrap();
     store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
-    let look = async |read: &[(i32, i64)]| {
-        let assignment = store.rebalance_stream("c", "s", "one", &[], read).await.unwrap();
+    let look = async |read: &[(i32, i64, i64)]| {
+        let read: Vec<ReadTo> = read
+            .iter()
+            .map(|(segment, epoch, token)| ReadTo {
+                segment: *segment,
+                epoch: *epoch,
+                token: *token,
+            })
+            .collect();
+        let assignment = store.rebalance_stream("c", "s", "one", &[], &read).await.unwrap();
         let held = assignment.unwrap().held.into_iter();
         held.map(|claimed| (claimed.epoch, claimed.position))
             .collect::<Vec<_>>()
     };
     assert_eq!(look(&[]).await, [(0, -1), (0, -1)]);
     store.confirm_stream_position("c", "s", "one", 0, 0, 2).await.unwrap();
-    assert_eq!(look(&[(0, 4), (1, 4)]).await, [(0, 2), (0, -1)]);
+    assert_eq!(look(&[(0, 0, 4), (1, 0, 4)]).await, [(0, 2), (0, -1)]);
 
     // The client was sent events up to 7, of which there are five.
     store.confirm_stream_position("c", "s", "one", 0, 0, 7).await.unwrap();
-    assert_eq!(look(&[(0, 7), (1, 4)]).await, [(1, 2), (0, -1)]);
+    assert_eq!(look(&[(0, 0, 7), (1, 0, 4)]).await, [(1, 2), (0, -1)]);
     // It is told once, and what it goes on with counts again.
     store.confirm_stream_position("c", "s", "one", 0, 0, 3).await.unwrap();
     assert_eq!(look(&[]).await, [(1, 2), (0, -1)]);
     store.confirm_stream_position("c", "s", "one", 0, 1, 3).await.unwrap();
-    assert_eq!(look(&[(0, 4)]).await, [(1, 3), (0, -1)]);
+    assert_eq!(look(&[(0, 1, 4)]).await, [(1, 3), (0, -1)]);
+
+    // A reset that the database lost as well had raised the epoch, and so had the claim of one
+    // that is nobody's by what the database has.
+    assert_eq!(look(&[(1, 1, 7)]).await, [(1, 3), (2, -1)]);
+    // What the client is still told is closed was read for a delivery that is over.
+    assert_eq!(look(&[(1, 1, 7)]).await, [(1, 3), (2, -1)]);
+    store.disconnect_from_stream("c", "s", "one").await.unwrap();
+    store.connect_to_stream("c", "s", "one", "client-1").await.unwrap();
+    assert_eq!(look(&[(0, 1, 7)]).await, [(2, 3), (2, -1)]);
 }
 
 async fn a_rebalancing_run_that_is_not_finished_is_due_again(subject: Subject) {

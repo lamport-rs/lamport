@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use crate::engine::Streams;
 use crate::streams::{
-    Assignment, CLOSE_TIMEOUT, CONNECTION_GAP_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, SegmentStatus,
+    Assignment, CLOSE_TIMEOUT, CONNECTION_GAP_SECONDS, CONNECTION_TIMEOUT_SECONDS, Claimed, ReadTo, SegmentStatus,
     StreamDefinition, give_up, read_past, share, stream_key,
 };
 use crate::turso::sql::Sql;
@@ -406,7 +406,7 @@ impl Streams for Turso {
         stream_id: &str,
         connection: &str,
         unconfirmed: &[i32],
-        read: &[(i32, i64)],
+        read: &[ReadTo],
     ) -> Result<Option<Assignment>> {
         let mut tx = self.db.begin().await?;
         let Some(segments) = segments_of(&tx, context, stream_id).await? else {
@@ -437,15 +437,18 @@ impl Streams for Turso {
         }
         if !read.is_empty() {
             let head = head_of(&tx, context).await?;
-            for segment in read_past(read, head) {
-                let mut sql = Sql::new(
-                    "UPDATE persistent_stream_segments SET epoch = epoch + 1, replay_until = MIN(replay_until, ",
-                );
-                sql.bind(head - 1)
+            // Whoever has them now: the connection may have been taken for gone.
+            for ReadTo { segment, epoch, .. } in read_past(read, head) {
+                let mut sql = Sql::new("UPDATE persistent_stream_segments SET epoch = ");
+                sql.bind(epoch + 1)
+                    .push(", replay_until = MIN(replay_until, ")
+                    .bind(head - 1)
                     .push(")")
-                    .push_sql(&owned("", context, stream_id, connection))
+                    .push_sql(&of_stream("", context, stream_id))
                     .push(" AND segment = ")
-                    .bind(segment);
+                    .bind(segment)
+                    .push(" AND epoch <= ")
+                    .bind(epoch);
                 tx.execute(&sql).await?;
             }
         }

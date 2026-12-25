@@ -110,12 +110,22 @@ const SELECT_LEADERS: &str = "SELECT c.name, g.name, g.epoch, g.node_id, g.endpo
 /// that: appends hold a lock that keeps other appends out, the other writes one that keeps
 /// nobody out but this. The caller holds the lock of the group's row, which keeps a context
 /// from joining the group with the epoch of the term before.
+///
+/// The transaction's `statement_timeout` is for the wait, and is over with it: a group may
+/// have more contexts than are marked in that time.
 async fn mark_term(connection: &mut PgConnection, group: &str, epoch: i64) -> sqlx::Result<()> {
     sqlx::query(
         "WITH locked AS ( \
              SELECT name FROM contexts WHERE replication_group = $1 ORDER BY name FOR UPDATE \
-         ), marked AS ( \
-             UPDATE contexts c SET leader_epoch = $2 FROM locked WHERE c.name = locked.name \
+         ) \
+         SELECT set_config('statement_timeout', '0', true), count(*) FROM locked",
+    )
+    .bind(group)
+    .execute(&mut *connection)
+    .await?;
+    sqlx::query(
+        "WITH marked AS ( \
+             UPDATE contexts SET leader_epoch = $2 WHERE replication_group = $1 \
          ) \
          SELECT pg_notify($3, $1)",
     )
@@ -306,7 +316,12 @@ impl LeaderLocks for Session {
     async fn end_term(&mut self, group: &str, epoch: i64) -> Result<bool> {
         match self.finish_term(group, epoch).await {
             Ok(()) => Ok(true),
-            Err(error) if waited_in_vain(&error) => Ok(false),
+            Err(error) if waited_in_vain(&error) => {
+                // Has the transaction rolled back now, and not with the next statement: the
+                // database ends a session whose transaction stands still.
+                self.connection.ping().await?;
+                Ok(false)
+            }
             Err(error) => Err(error.into()),
         }
     }

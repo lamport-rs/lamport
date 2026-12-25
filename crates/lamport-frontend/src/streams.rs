@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,8 +24,9 @@ use crate::proto::grpc::streams::{
     StreamRequest, StreamSignal, StreamStatus, UpdateStreamRequest,
 };
 use lamport_eventstore::EventStore;
-use lamport_persistence::{CLOSE_TIMEOUT, Claimed, Error, StreamDefinition};
+use lamport_persistence::{CLOSE_TIMEOUT, Claimed, Error, ReadTo, StreamDefinition};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::Instant;
 use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
@@ -284,6 +286,15 @@ impl Closing {
         }
     }
 
+    /// Returns how far it was read as the segment `segment`.
+    fn read(&self, segment: i32) -> ReadTo {
+        ReadTo {
+            segment,
+            epoch: self.epoch,
+            token: self.sent,
+        }
+    }
+
     /// Takes note that the segment is to go to another connection. From the first time on the
     /// database waits as long as for one that was open, so this connection does as well: until
     /// it says that its client is done, the segment is nobody's.
@@ -311,15 +322,27 @@ impl Held {
         self.sent > self.confirmed
     }
 
-    /// Returns the token of the last event that was read for it, if any was since it was claimed.
-    fn read(&self) -> Option<i64> {
-        (self.next > self.claimed + 1).then_some(self.next - 1)
+    /// Returns how far it was read as the segment `segment`, if it was since it was claimed.
+    fn read(&self, segment: i32) -> Option<ReadTo> {
+        (self.next > self.claimed + 1).then_some(ReadTo {
+            segment,
+            epoch: self.epoch,
+            token: self.next - 1,
+        })
     }
 
     /// Whether there may be events to send it.
     fn wants(&self) -> bool {
         self.permits > 0 && !self.caught_up
     }
+}
+
+/// Why a connection does not wait any longer for what it waits for.
+enum Unfinished {
+    /// The segments are not this connection's any more, or its client has gone away.
+    Over,
+    /// It took [`CLOSE_TIMEOUT`].
+    Late,
 }
 
 /// One client connection to a persistent stream.
@@ -340,8 +363,40 @@ struct Connection {
 }
 
 impl Connection {
-    /// Sends the client a signal, and renews the claim on the segments while the client leaves
-    /// no room for it: a client that is slow is not gone.
+    /// Waits for `work`, and renews the claim on the segments meanwhile: a connection that
+    /// waits is not gone, unless it does for [`CLOSE_TIMEOUT`].
+    ///
+    /// The two run side by side, because both may need a connection to the database, and
+    /// `work` may have the last.
+    async fn holding<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Unfinished> {
+        let mut renewed = self.renewed;
+        let renewing = async {
+            let mut due = renewed + REFRESH_INTERVAL;
+            loop {
+                tokio::time::sleep_until(due).await;
+                let asked = Instant::now();
+                match self.store.store().renew_stream_connection(&self.id).await {
+                    Ok(true) => renewed = asked,
+                    Ok(false) => return,
+                    // What keeps the database from answering shows at the next look.
+                    Err(_) => {}
+                }
+                due = asked + REFRESH_INTERVAL;
+            }
+        };
+        let outcome = tokio::select! {
+            biased;
+            done = work => Ok(done),
+            () = renewing => Err(Unfinished::Over),
+            () = self.replies.closed() => Err(Unfinished::Over),
+            () = tokio::time::sleep(CLOSE_TIMEOUT) => Err(Unfinished::Late),
+        };
+        self.renewed = renewed;
+        outcome
+    }
+
+    /// Sends the client a signal, and holds the segments while the client leaves no room for
+    /// it: a client that is slow is not gone.
     ///
     /// Returns `false` when the client has gone away or took nothing for [`CLOSE_TIMEOUT`], or
     /// the others took this connection for gone. The segments of a client that is stuck are of
@@ -351,27 +406,34 @@ impl Connection {
             segment,
             r#type: Some(signal),
         };
-        let mut sent = std::pin::pin!(self.replies.send(Ok(signal)));
-        let given_up = Instant::now() + CLOSE_TIMEOUT;
-        loop {
-            match tokio::time::timeout_at(self.renewed + REFRESH_INTERVAL, &mut sent).await {
-                Ok(sent) => return sent.is_ok(),
-                Err(_) if Instant::now() >= given_up => {
-                    tracing::warn!(
-                        name: "streams.client.stuck",
-                        stream = %self.definition.stream_id,
-                        context = %self.context,
-                        "a client of {{stream}} in {{context}} takes nothing any more; giving up its segments",
-                    );
-                    return false;
-                }
-                Err(_) => match self.store.store().renew_stream_connection(&self.id).await {
-                    Ok(false) => return false,
-                    // What keeps the database from answering shows at the next look.
-                    Ok(true) | Err(_) => self.renewed = Instant::now(),
-                },
+        let signal = match self.replies.try_send(Ok(signal)) {
+            Ok(()) => return true,
+            Err(TrySendError::Closed(_)) => return false,
+            Err(TrySendError::Full(signal)) => signal,
+        };
+        let replies = self.replies.clone();
+        match self.holding(replies.send(signal)).await {
+            Ok(sent) => sent.is_ok(),
+            Err(Unfinished::Over) => false,
+            Err(Unfinished::Late) => {
+                tracing::warn!(
+                    name: "streams.client.stuck",
+                    stream = %self.definition.stream_id,
+                    context = %self.context,
+                    "a client of {{stream}} in {{context}} takes nothing any more; giving up its segments",
+                );
+                false
             }
         }
+    }
+
+    /// Renews the claim on the segments. Returns `false` when the others took this connection
+    /// for gone.
+    async fn renew(&mut self) -> Result<bool, Status> {
+        let asked = Instant::now();
+        let renewed = self.store.store().renew_stream_connection(&self.id).await;
+        self.renewed = asked;
+        renewed.map_err(status)
     }
 
     /// Recomputes this connection's segments and tells the client what changed.
@@ -388,10 +450,14 @@ impl Connection {
             .map(|(segment, _)| *segment)
             .chain(self.closing.keys().copied())
             .collect();
-        let read: Vec<(i32, i64)> = self
+        // What a client is still at counts as well: what it confirms of events that were lost
+        // must not count for the ones in their place.
+        let closing = self.closing.iter().map(|(segment, closing)| closing.read(*segment));
+        let read: Vec<ReadTo> = self
             .held
             .iter()
-            .filter_map(|(segment, held)| Some((*segment, held.read()?)))
+            .filter_map(|(segment, held)| held.read(*segment))
+            .chain(closing)
             .collect();
         let assignment = self
             .store
@@ -497,24 +563,37 @@ impl Connection {
     /// Reads a batch of events for the segment `number` and sends it those that are its own,
     /// as far as the client takes them in the time between two looks.
     ///
-    /// That time begins once they are read. However long that took, some are sent: what is
-    /// left is read again.
+    /// That time begins once they are read. However long that took, some are sent if the
+    /// segment is still this connection's: what is left is read again.
     ///
-    /// Returns how many were read, or `None` when the client has gone away.
+    /// Returns how many were read, or `None` when the client has gone away, or the others
+    /// took this connection for gone.
     async fn deliver_batch(&mut self, number: i32) -> Result<Option<i64>, Status> {
         let segments = u64::try_from(self.definition.segments.max(1)).unwrap_or(1);
         let Some(next) = self.held.get(&number).map(|held| held.next) else {
             return Ok(Some(0));
         };
-        let batch = self
-            .store
-            .reads(false)
-            .read_dcb_events_tagged(&self.context, next, i64::MAX, &[], READ_BATCH)
-            .await
-            .map_err(status)?;
-        let read = i64::try_from(batch.len()).unwrap_or(i64::MAX);
+        let (store, context) = (Arc::clone(&self.store), self.context.clone());
+        let mut reading = pin!(async {
+            let batch = store
+                .reads(false)
+                .read_dcb_events_tagged(&context, next, i64::MAX, &[], READ_BATCH)
+                .await
+                .map_err(status)?;
+            let read = i64::try_from(batch.len()).unwrap_or(i64::MAX);
+            let events = load(store.reads(false), &context, batch).await?;
+            Ok::<_, Status>((read, events))
+        });
+        let (read, events) = match self.holding(reading.as_mut()).await {
+            Ok(outcome) => outcome?,
+            Err(Unfinished::Over) => return Ok(None),
+            // The others may have the segments now, if they are quicker.
+            Err(Unfinished::Late) => reading.await?,
+        };
+        if self.renewed.elapsed() >= REFRESH_INTERVAL && !self.renew().await? {
+            return Ok(None);
+        }
         let mut cut_short = false;
-        let events = load(self.store.reads(false), &self.context, batch).await?;
         let until = Instant::now() + REFRESH_INTERVAL;
         for loaded in events {
             let position = loaded.sequence;
