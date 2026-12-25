@@ -62,6 +62,7 @@
 //! | `LAMPORT_LIMIT_FILTER_BYTES` | Most bytes in the filter of a persistent stream, when it is created, and in an ad-hoc query | 16384 |
 //! | `LAMPORT_LIMIT_FILTER_DEPTH` | Most parentheses and `not`s inside each other in such a filter, 256 at the highest | 64 |
 //! | `LAMPORT_LIMIT_FILTER_TERMS` | Most conditions in such a filter; each value in the list of an `in` counts as one | 1024 |
+//! | `LAMPORT_LIMIT_CRITERIA_TERMS` | Most tags and event names in the criteria of one read, one stream of tagged events, or the condition of one append, 4096 at the highest | 1024 |
 //! | `LAMPORT_LIMIT_APPEND_EVENTS` | Most events in one append | 10000 |
 //! | `LAMPORT_LIMIT_APPEND_BYTES` | Most bytes in the events of one append | 67108864 |
 //! | `LAMPORT_LIMIT_SUBSCRIPTIONS` | Most names of commands, or of queries, that one connection of a handler is subscribed to | 10000 |
@@ -194,6 +195,11 @@ fn limits() -> Result<Limits, Box<dyn Error>> {
             Limits::HIGHEST_FILTER_DEPTH,
         )?,
         filter_terms: read("LAMPORT_LIMIT_FILTER_TERMS", defaults.filter_terms, highest)?,
+        criteria_terms: read(
+            "LAMPORT_LIMIT_CRITERIA_TERMS",
+            defaults.criteria_terms,
+            Limits::HIGHEST_CRITERIA_TERMS,
+        )?,
         append_events: read("LAMPORT_LIMIT_APPEND_EVENTS", defaults.append_events, highest)?,
         append_bytes: read("LAMPORT_LIMIT_APPEND_BYTES", defaults.append_bytes, highest)?,
         subscriptions: read("LAMPORT_LIMIT_SUBSCRIPTIONS", defaults.subscriptions, highest)?,
