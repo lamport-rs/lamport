@@ -50,6 +50,7 @@ use lamport_security::authentication::Identified;
 use lamport_security::{Access as Level, Claims, Role, Scope};
 use tonic::Status;
 
+use crate::http::LONGEST_NAME;
 use crate::{DEFAULT_CONTEXT, coded};
 
 /// Who made a call, as access control found it. Every call that access control let through
@@ -326,6 +327,11 @@ pub(crate) async fn check_grpc(State(access): State<Access>, mut request: Reques
     let need = grpc_need(service, name);
     let context = match request.headers().get(CONTEXT_METADATA_KEY).map(HeaderValue::to_str) {
         None => DEFAULT_CONTEXT.to_owned(),
+        // There is no such context, and what is kept by the name a call gives would grow with it.
+        Some(Ok(context)) if context.len() > LONGEST_NAME => {
+            let refusal = Status::invalid_argument(format!("the name of a context has at most {LONGEST_NAME} bytes"));
+            return coded(refusal, OTHER_ERROR_CODE).into_http();
+        }
         Some(Ok(context)) => context.to_owned(),
         // Not taken for the default context: the call would read or write another than it named.
         Some(Err(_)) => {

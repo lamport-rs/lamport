@@ -15,9 +15,13 @@ use lamport_gateway::{Elsewhere, QuerySubscription, Subscription};
 use lamport_persistence::{HandlerElsewhere, HandlerKind, HandlerRecord};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
+use tonic::Status;
 use tonic::transport::ClientTlsConfig;
 
 use crate::commands::{CommandSettings, Commands};
+use crate::limits::Limits;
+use crate::proto::compat::{OTHER_ERROR_CODE, UNSUPPORTED_INSTRUCTION_CODE};
+use crate::proto::grpc::{ErrorMessage, InstructionAck};
 use crate::queries::Queries;
 
 /// How often the handlers are written and read when nothing is known to have changed.
@@ -43,7 +47,7 @@ impl Gateway {
     ///
     /// `leaders` is this node's part in the leadership of contexts, which knows the contexts
     /// there are. The other nodes reach this one at `endpoint`, and this one speaks TLS to them with
-    /// `internode`, if given.
+    /// `internode`, if given. A handler that names more than `limits` allow is refused.
     #[must_use]
     pub fn new(
         events: Arc<EventStore>,
@@ -51,6 +55,7 @@ impl Gateway {
         endpoint: String,
         internode: Option<ClientTlsConfig>,
         settings: CommandSettings,
+        limits: Limits,
     ) -> Self {
         let node = leaders.node();
         Self {
@@ -59,8 +64,9 @@ impl Gateway {
                 Arc::clone(leaders),
                 internode.clone(),
                 settings,
+                limits,
             )),
-            queries: Arc::new(Queries::new(Arc::clone(leaders), internode)),
+            queries: Arc::new(Queries::new(Arc::clone(leaders), internode, limits)),
             events,
             node: node.to_owned(),
             endpoint,
@@ -139,6 +145,48 @@ impl Gateway {
             tracing::warn!(name: "handlers.publish.failed", error = %error, "cannot tell the other nodes which handlers are connected here");
         }
     }
+}
+
+/// Returns the acknowledgement of the instruction `id` of a handler, which was `done` or
+/// refused, or `None` if the handler asked for none by giving the instruction no identifier.
+///
+/// # Errors
+///
+/// Returns the refusal of an instruction whose handler asked for no acknowledgement.
+pub(crate) fn acknowledgement(
+    id: String,
+    done: Result<(), Status>,
+    node: &str,
+) -> Result<Option<InstructionAck>, Status> {
+    if id.is_empty() {
+        return done.map(|()| None);
+    }
+    let error = done.err().map(|refusal| ErrorMessage {
+        message: refusal.message().to_owned(),
+        location: node.to_owned(),
+        details: Vec::new(),
+        error_code: OTHER_ERROR_CODE.to_owned(),
+    });
+    Ok(Some(InstructionAck {
+        instruction_id: id,
+        success: error.is_none(),
+        error,
+    }))
+}
+
+/// Returns the acknowledgement of an instruction `id` this server does not know, if its
+/// handler asked for one.
+pub(crate) fn unknown_instruction(id: String, node: &str) -> Option<InstructionAck> {
+    (!id.is_empty()).then(|| InstructionAck {
+        instruction_id: id,
+        success: false,
+        error: Some(ErrorMessage {
+            message: "the instruction is none this server knows".to_owned(),
+            location: node.to_owned(),
+            details: Vec::new(),
+            error_code: UNSUPPORTED_INSTRUCTION_CODE.to_owned(),
+        }),
+    })
 }
 
 fn command_record(subscription: Subscription) -> HandlerRecord {

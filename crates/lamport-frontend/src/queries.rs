@@ -35,11 +35,12 @@ use tonic::{Extensions, Request, Response, Status, Streaming};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
-use crate::gateway::MAX_BETWEEN_NODES;
+use crate::gateway::{MAX_BETWEEN_NODES, acknowledgement, unknown_instruction};
+use crate::limits::{Limits, Names};
 use crate::metrics::{Open, Operation, QUERY};
 use crate::proto::compat::{
-    CLIENT_ID_METADATA_KEY, DEFAULT_QUERY_TIMEOUT_MS, NO_HANDLER_FOR_QUERY_CODE, OTHER_ERROR_CODE,
-    QUERY_DISPATCH_ERROR_CODE, QUERY_HANDLER_LOST_CODE, UNSUPPORTED_INSTRUCTION_CODE,
+    DEFAULT_QUERY_TIMEOUT_MS, NO_HANDLER_FOR_QUERY_CODE, OTHER_ERROR_CODE, QUERY_DISPATCH_ERROR_CODE,
+    QUERY_HANDLER_LOST_CODE,
 };
 use crate::proto::grpc::meta_data_value::Data;
 use crate::proto::grpc::query::query_provider_inbound::Request as ToHandler;
@@ -48,7 +49,7 @@ use crate::proto::grpc::query::query_service_server::QueryService;
 use crate::proto::grpc::query::subscription_query_request::Request as FromSubscriber;
 use crate::proto::grpc::query::{
     QueryFlowControl, QueryProviderInbound, QueryProviderOutbound, QueryReference, QueryRequest, QueryResponse,
-    SubscriptionQuery, SubscriptionQueryRequest, SubscriptionQueryResponse,
+    QuerySubscription, SubscriptionQuery, SubscriptionQueryRequest, SubscriptionQueryResponse,
 };
 use crate::proto::grpc::{ErrorMessage, InstructionAck, MetaDataValue, ProcessingInstruction, ProcessingKey};
 use crate::route::{Nodes, passed_on};
@@ -82,17 +83,19 @@ pub(crate) struct Queries {
     /// Connections to the other nodes. A query takes as long as its handlers do, so calls
     /// on them are not limited; a connection that broke ends them.
     nodes: Arc<Nodes>,
+    limits: Limits,
 }
 
 impl Queries {
     /// Creates the query service of the node of `leaders`, with nobody connected. It speaks
     /// TLS to the other nodes with `internode`, if given.
-    pub(crate) fn new(leaders: Arc<Leaders>, internode: Option<ClientTlsConfig>) -> Self {
+    pub(crate) fn new(leaders: Arc<Leaders>, internode: Option<ClientTlsConfig>, limits: Limits) -> Self {
         Self {
             bus: Arc::new(Bus::new()),
             node: Arc::from(leaders.node()),
             leaders,
             nodes: Arc::new(Nodes::new(internode, None)),
+            limits,
         }
     }
 
@@ -234,17 +237,16 @@ impl QueryService for Queries {
         request: Request<Streaming<QueryProviderOutbound>>,
     ) -> Result<Response<Self::OpenStreamStream>, Status> {
         let context = context_of(&request);
+        let names = Names::new(self.limits);
+        let client = names.of_client(request.metadata())?;
         let (handler, deliveries) = self.bus.connect(&context);
-        if let Some(client) = request
-            .metadata()
-            .get(CLIENT_ID_METADATA_KEY)
-            .and_then(|value| value.to_str().ok())
-        {
-            handler.name(client, "");
+        if let Some(client) = client {
+            handler.name(&client, "");
         }
         let (replies, stream) = reply_channel();
         let connection = Connection {
             handler,
+            names,
             node: Arc::clone(&self.node),
             replies,
         };
@@ -722,23 +724,37 @@ fn told(subscription: &SubscriptionQuery) -> (SubscriptionQueryRequest, Subscrip
     )
 }
 
+fn acknowledged(acknowledgement: InstructionAck) -> QueryProviderInbound {
+    QueryProviderInbound {
+        request: Some(ToHandler::Ack(acknowledgement)),
+        instruction_id: String::new(),
+    }
+}
+
 /// A handler's stream.
 struct Connection {
     handler: QueryHandler,
+    names: Names,
     node: Arc<str>,
     replies: mpsc::Sender<Result<QueryProviderInbound, Status>>,
 }
 
 impl Connection {
     async fn serve(
-        self,
+        mut self,
         mut instructions: Streaming<QueryProviderOutbound>,
         mut deliveries: Deliveries<QueryRequest, SubscriptionQueryRequest>,
     ) {
         loop {
             let replies = tokio::select! {
                 instruction = instructions.message() => match instruction {
-                    Ok(Some(instruction)) => self.take(instruction),
+                    Ok(Some(instruction)) => match self.take(instruction) {
+                        Ok(replies) => replies,
+                        Err(refusal) => {
+                            let _gone = self.replies.send(Err(refusal)).await;
+                            return;
+                        }
+                    },
                     Ok(None) | Err(_) => return,
                 },
                 Some(delivery) = deliveries.recv() => [Some(instructed(delivery)), None],
@@ -754,32 +770,33 @@ impl Connection {
     /// Takes an instruction of the handler, and returns what the handler is told in reply:
     /// an acknowledgement if it asked for one, and that a subscription query it sent
     /// something for is none it holds.
-    fn take(&self, instruction: QueryProviderOutbound) -> [Option<QueryProviderInbound>; 2] {
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of an instruction that asked for no acknowledgement, which ends the
+    /// handler's stream: it would not hear otherwise that it gets no queries.
+    fn take(&mut self, instruction: QueryProviderOutbound) -> Result<[Option<QueryProviderInbound>; 2], Status> {
         let mut ended = None;
-        let known = match instruction.request {
-            Some(FromHandler::Subscribe(subscription)) => {
-                self.handler.name(&subscription.client_id, &subscription.component_name);
-                self.handler.subscribe(&subscription.query);
-                true
-            }
+        let done = match instruction.request {
+            Some(FromHandler::Subscribe(subscription)) => self.subscribe(&subscription),
             Some(FromHandler::Unsubscribe(subscription)) => {
+                self.names.unsubscribe(&subscription.query);
                 self.handler.unsubscribe(&subscription.query);
-                true
+                Ok(())
             }
-            Some(FromHandler::FlowControl(permits)) => {
+            Some(FromHandler::FlowControl(permits)) => self.names.check(&permits.client_id).map(|()| {
                 self.handler.name(&permits.client_id, "");
                 self.handler.permit(u64::try_from(permits.permits).unwrap_or(0));
-                true
-            }
+            }),
             Some(FromHandler::QueryResponse(response)) => {
                 let id = response.request_identifier.clone();
                 let failed = !response.error_code.is_empty();
                 self.handler.respond(&id, response, failed);
-                true
+                Ok(())
             }
             Some(FromHandler::QueryComplete(completion)) => {
                 self.handler.complete(&completion.request_id);
-                true
+                Ok(())
             }
             Some(FromHandler::SubscriptionQueryResponse(update)) => {
                 let id = update.subscription_identifier.clone();
@@ -791,29 +808,25 @@ impl Connection {
                         })),
                     })));
                 }
-                true
+                Ok(())
             }
-            Some(FromHandler::Ack(_)) => true,
-            None => false,
+            Some(FromHandler::Ack(_)) => Ok(()),
+            None => {
+                let unknown = unknown_instruction(instruction.instruction_id, &self.node);
+                return Ok([unknown.map(acknowledged), None]);
+            }
         };
-        if instruction.instruction_id.is_empty() {
-            return [None, ended];
-        }
-        let error = (!known).then(|| ErrorMessage {
-            message: "the instruction is none this server knows".to_owned(),
-            location: self.node.to_string(),
-            details: Vec::new(),
-            error_code: UNSUPPORTED_INSTRUCTION_CODE.to_owned(),
-        });
-        let acknowledgement = QueryProviderInbound {
-            request: Some(ToHandler::Ack(InstructionAck {
-                instruction_id: instruction.instruction_id,
-                success: known,
-                error,
-            })),
-            instruction_id: String::new(),
-        };
-        [Some(acknowledgement), ended]
+        let acknowledgement = acknowledgement(instruction.instruction_id, done, &self.node)?;
+        Ok([acknowledgement.map(acknowledged), ended])
+    }
+
+    fn subscribe(&mut self, subscription: &QuerySubscription) -> Result<(), Status> {
+        self.names.check(&subscription.client_id)?;
+        self.names.check(&subscription.component_name)?;
+        self.names.subscribe(&subscription.query)?;
+        self.handler.name(&subscription.client_id, &subscription.component_name);
+        self.handler.subscribe(&subscription.query);
+        Ok(())
     }
 }
 

@@ -1,6 +1,7 @@
 //! What the tests of commands share: a command handler and a sender as a test drives them.
 
 use lamport_frontend::proto::COMMAND_ID_METADATA_KEY;
+use lamport_frontend::proto::compat::NO_HANDLER_FOR_COMMAND_CODE;
 use lamport_frontend::proto::grpc::command::command_provider_inbound::Request as Inbound;
 use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as Outbound;
 use lamport_frontend::proto::grpc::command::command_service_client::CommandServiceClient;
@@ -13,6 +14,7 @@ use lamport_frontend::proto::grpc::event::dcb::{
 };
 use lamport_frontend::proto::grpc::{FlowControl, InstructionAck, SerializedObject};
 use lamport_server::Access;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
@@ -191,6 +193,25 @@ pub async fn dispatch(channel: &ContextChannel, command: Command) -> CommandResp
 pub fn start(channel: &ContextChannel, command: Command) -> JoinHandle<Result<Response<CommandResponse>, Status>> {
     let mut client = CommandServiceClient::new(channel.clone());
     tokio::spawn(async move { client.dispatch(command).await })
+}
+
+/// Dispatches `command` without waiting for its answer, again for as long as the node that
+/// is asked has not heard of its handler.
+pub fn start_once_known(channel: &ContextChannel, command: Command) -> JoinHandle<CommandResponse> {
+    let channel = channel.clone();
+    tokio::spawn(async move {
+        loop {
+            let response = CommandServiceClient::new(channel.clone())
+                .dispatch(command.clone())
+                .await
+                .expect("a dispatched command is answered, never refused")
+                .into_inner();
+            if response.error_code != NO_HANDLER_FOR_COMMAND_CODE {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
 }
 
 /// Returns the answer of a dispatch that was started earlier.

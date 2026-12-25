@@ -12,12 +12,11 @@ use std::time::Duration;
 
 use common::commands::{
     Handler, answer_of, append, assert_done_without_result, command, dispatch, events_stored, handler_of,
-    node_behind_a_relay, nodes, payload, start, text_of,
+    node_behind_a_relay, nodes, payload, start, start_once_known, text_of,
 };
 use common::{ContextChannel, Fixture, Target};
 use lamport_frontend::proto::grpc::command::command_provider_inbound::Request as Inbound;
 use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as Outbound;
-use lamport_frontend::proto::grpc::command::command_service_client::CommandServiceClient;
 use lamport_frontend::proto::grpc::command::{Command, CommandResponse};
 use lamport_frontend::proto::grpc::meta_data_value::Data;
 use lamport_frontend::proto::grpc::{ErrorMessage, MetaDataValue, ProcessingInstruction, ProcessingKey};
@@ -755,25 +754,6 @@ async fn an_append_sent_on_to_the_leader_still_belongs_to_its_command() {
 //
 // A command reaches a handler whichever node each of the two is connected to. The other
 // nodes hear of a subscription a moment after it was acknowledged.
-
-/// Dispatches `command` without waiting for its answer, again for as long as the node that
-/// is asked has not heard of its handler.
-fn start_once_known(channel: &ContextChannel, command: Command) -> JoinHandle<CommandResponse> {
-    let channel = channel.clone();
-    tokio::spawn(async move {
-        loop {
-            let response = CommandServiceClient::new(channel.clone())
-                .dispatch(command.clone())
-                .await
-                .expect("a dispatched command is answered, never refused")
-                .into_inner();
-            if response.error_code != NO_HANDLER {
-                return response;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-}
 
 async fn finished(dispatch: JoinHandle<CommandResponse>) -> CommandResponse {
     tokio::time::timeout(common::EVENTUALLY, dispatch)

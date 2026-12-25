@@ -2,14 +2,17 @@
 
 use lamport_tests as common;
 
-use common::{ContextChannel, Fixture, drain, event};
+use common::{ContextChannel, Fixture, commands, drain, event, queries};
 use lamport_frontend::proto::compat::{APPEND_TOO_LARGE_CODE, ERROR_CODE_METADATA_KEY, OTHER_ERROR_CODE};
+use lamport_frontend::proto::grpc::FlowControl;
+use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as FromCommandHandler;
 use lamport_frontend::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
 use lamport_frontend::proto::grpc::event::dcb::{
     self, AppendEventsRequest, ConsistencyCondition, GetHeadRequest, TaggedEvent,
 };
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{QueryEventsRequest, QueryEventsResponse};
+use lamport_frontend::proto::grpc::query::query_provider_outbound::Request as FromQueryHandler;
 use lamport_frontend::proto::grpc::streams::persistent_stream_service_client::PersistentStreamServiceClient;
 use lamport_frontend::proto::grpc::streams::stream_request::Request as Action;
 use lamport_frontend::proto::grpc::streams::{
@@ -385,4 +388,161 @@ async fn an_append_too_large_is_refused_by_whichever_node_gets_it() {
         assert_too_large(append(&channel, payloads(3)).await, &format!("server {server}"));
     }
     assert_eq!(head(&fixture.channel("orders").await).await, 4);
+}
+
+/// Asserts that a handler was refused `asked`, with the code of an instruction that failed.
+fn assert_not_taken(ack: &lamport_frontend::proto::grpc::InstructionAck, asked: &str) {
+    let code = ack.error.as_ref().map(|error| error.error_code.as_str());
+    assert_eq!((ack.success, code), (false, Some(OTHER_ERROR_CODE)), "{asked}: {ack:?}");
+}
+
+/// Names no handler may give, to itself or to what it handles, and what is wrong with them.
+fn bad_names() -> [(String, &'static str); 3] {
+    [
+        ("x".repeat(1_025), "a byte too long"),
+        ("x".repeat(100_000), "far too long"),
+        ("or\0der".to_owned(), "a name the database does not take"),
+    ]
+}
+
+#[tokio::test]
+async fn a_handler_that_gives_a_bad_name_is_refused_and_harms_no_other() {
+    let mut fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut command = commands::Handler::connect(channel.clone(), "bad");
+    let mut query = queries::Handler::connect(channel.clone(), "bad", "bad");
+    let longest = "x".repeat(1_024);
+    command.subscribe(&longest).await;
+    query.subscribe(&longest).await;
+
+    for (name, wrong) in bad_names() {
+        let mut asked = vec![command.subscription(&name, 100)];
+        asked.push(command.subscription("fine", 100));
+        asked[1].client_id.clone_from(&name);
+        asked.push(command.subscription("fine", 100));
+        asked[2].component_name.clone_from(&name);
+        for subscription in asked {
+            let ack = command
+                .acknowledged(Some(FromCommandHandler::Subscribe(subscription)))
+                .await;
+            assert_not_taken(&ack, wrong);
+        }
+        let mut asked = vec![query.subscription(&name)];
+        asked.push(query.subscription("fine"));
+        asked[1].client_id.clone_from(&name);
+        asked.push(query.subscription("fine"));
+        asked[2].component_name.clone_from(&name);
+        for subscription in asked {
+            let ack = query
+                .acknowledged(Some(FromQueryHandler::Subscribe(subscription)))
+                .await;
+            assert_not_taken(&ack, wrong);
+        }
+        let permits = FlowControl {
+            client_id: name.clone(),
+            permits: 1,
+        };
+        let ack = command
+            .acknowledged(Some(FromCommandHandler::FlowControl(permits.clone())))
+            .await;
+        assert_not_taken(&ack, wrong);
+        let ack = query.acknowledged(Some(FromQueryHandler::FlowControl(permits))).await;
+        assert_not_taken(&ack, wrong);
+    }
+    // The stream goes on.
+    command.subscribe("still").await;
+    query.subscribe("still").await;
+
+    // The handlers of the node still reach the other nodes, all in one statement.
+    if common::embedded() {
+        return;
+    }
+    let mut good = commands::handler_of(&channel, "book").await;
+    let other = fixture.add_server().await;
+    let channel = fixture.channel_to(other, "orders").await;
+    let sent = commands::start_once_known(&channel, commands::command("c-1", "book"));
+    let received = good.command().await;
+    good.answer(&received).await;
+    let answer = sent.await.expect("the dispatch goes well");
+    assert_eq!(answer.error_code, "", "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_handler_that_asks_for_no_acknowledgement_has_its_stream_ended_when_refused() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let [(name, _), ..] = bad_names();
+
+    let mut command = commands::Handler::connect(channel.clone(), "a");
+    let subscription = command.subscription(&name, 100);
+    command
+        .send(Some(FromCommandHandler::Subscribe(subscription)), "")
+        .await;
+    let refused = command.inbound.failure().await;
+    assert_eq!(
+        refusal(&refused),
+        (Code::Cancelled, Some(OTHER_ERROR_CODE)),
+        "{refused:?}"
+    );
+
+    let mut query = queries::Handler::connect(channel.clone(), "a", "a");
+    let subscription = query.subscription(&name);
+    query.send(Some(FromQueryHandler::Subscribe(subscription)), "").await;
+    let refused = query.inbound.failure().await;
+    assert_eq!(
+        refusal(&refused),
+        (Code::Cancelled, Some(OTHER_ERROR_CODE)),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_handler_subscribes_to_no_more_names_than_the_limit() {
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    fixture.limit_clients(Limits {
+        subscriptions: 2,
+        ..Limits::default()
+    });
+    fixture.add_server().await;
+    let channel = fixture.context("orders").await;
+
+    let mut command = commands::Handler::connect(channel.clone(), "a");
+    // The same name again is not another.
+    for name in ["one", "two", "one"] {
+        command.subscribe(name).await;
+    }
+    let third = command.subscription("three", 100);
+    let ack = command.acknowledged(Some(FromCommandHandler::Subscribe(third))).await;
+    assert_not_taken(&ack, "a third command");
+    command.unsubscribe("one").await;
+    command.subscribe("three").await;
+
+    let mut query = queries::Handler::connect(channel.clone(), "a", "a");
+    for name in ["one", "two", "one"] {
+        query.subscribe(name).await;
+    }
+    let third = query.subscription("three");
+    let ack = query.acknowledged(Some(FromQueryHandler::Subscribe(third))).await;
+    assert_not_taken(&ack, "a third query");
+    query.unsubscribe("one").await;
+    query.subscribe("three").await;
+
+    // Each connection has its own.
+    commands::Handler::connect(channel, "b").subscribe("four").await;
+}
+
+#[tokio::test]
+async fn a_call_names_no_context_longer_than_a_context_may_be() {
+    let fixture = Fixture::start().await;
+    let (longest, longer) = ("x".repeat(255), "x".repeat(256));
+    fixture.context(&longest).await;
+    let channel = fixture.channel(&longest).await;
+    append(&channel, ["a".to_owned()]).await.unwrap();
+    let channel = fixture.channel(&longer).await;
+    let refused = append(&channel, ["a".to_owned()]).await.expect_err("no such name");
+    assert_eq!(
+        refusal(&refused),
+        (Code::InvalidArgument, Some(OTHER_ERROR_CODE)),
+        "{refused:?}"
+    );
 }

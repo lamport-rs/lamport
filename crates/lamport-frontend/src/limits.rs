@@ -3,11 +3,14 @@
 //! What a client sends costs the node memory and the database time, for every client of the
 //! node. Each limit is far above what an application needs, and can be set where one needs more.
 
+use std::collections::HashSet;
+
 use tonic::Status;
+use tonic::metadata::MetadataMap;
 
 use crate::coded;
 use crate::expression::MAX_FILTER_DEPTH;
-use crate::proto::compat::APPEND_TOO_LARGE_CODE;
+use crate::proto::compat::{APPEND_TOO_LARGE_CODE, CLIENT_ID_METADATA_KEY, OTHER_ERROR_CODE};
 
 /// The most a client may send of what the node keeps in memory or has the database do at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,12 +28,21 @@ pub struct Limits {
     pub append_events: usize,
     /// Bytes of the events in one append, as the client sends them.
     pub append_bytes: usize,
+    /// Names of commands, or of queries, that one connection of a handler is subscribed to.
+    pub subscriptions: usize,
+    /// Bytes in such a name, and in the names a handler gives itself and its application, at
+    /// most [`Limits::HIGHEST_SUBSCRIPTION_NAME_BYTES`].
+    pub subscription_name_bytes: usize,
 }
 
 impl Limits {
     /// Highest [`Limits::filter_depth`]: each level is a call within a call when an event is
     /// compared with the filter, and the stack has to hold them all.
     pub const HIGHEST_FILTER_DEPTH: usize = MAX_FILTER_DEPTH;
+
+    /// Highest [`Limits::subscription_name_bytes`]: the name is part of a key in the database,
+    /// which takes no key longer than a third of its page.
+    pub const HIGHEST_SUBSCRIPTION_NAME_BYTES: usize = 2_048;
 }
 
 impl Default for Limits {
@@ -42,6 +54,8 @@ impl Default for Limits {
             filter_terms: 1_024,
             append_events: 10_000,
             append_bytes: 64 * 1_024 * 1_024,
+            subscriptions: 10_000,
+            subscription_name_bytes: 1_024,
         }
     }
 }
@@ -86,4 +100,84 @@ impl AppendSize {
         };
         Err(coded(Status::cancelled(message), APPEND_TOO_LARGE_CODE))
     }
+}
+
+/// What a handler's connection may name: itself, its application, and what it subscribes to.
+///
+/// A node publishes the handlers of all its connections in one statement, so a name the
+/// database does not take would keep the other nodes from hearing of any of them.
+#[derive(Debug)]
+pub(crate) struct Names {
+    limits: Limits,
+    /// What the connection is subscribed to.
+    subscribed: HashSet<String>,
+}
+
+impl Names {
+    pub(crate) fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            subscribed: HashSet::new(),
+        }
+    }
+
+    /// Returns the name the client gives itself in the metadata of its call, if it gives one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the call if the client may not have that name.
+    pub(crate) fn of_client(&self, metadata: &MetadataMap) -> Result<Option<String>, Status> {
+        let named = metadata
+            .get(CLIENT_ID_METADATA_KEY)
+            .and_then(|value| value.to_str().ok());
+        named
+            .map(|client| self.check(client).map(|()| client.to_owned()))
+            .transpose()
+    }
+
+    /// Returns whether a client may use `name`, for itself or for anything else.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the name.
+    pub(crate) fn check(&self, name: &str) -> Result<(), Status> {
+        let longest = self.limits.subscription_name_bytes;
+        if name.len() > longest {
+            return Err(refused(format!(
+                "a name has at most {longest} bytes, and this one has {}",
+                name.len()
+            )));
+        }
+        if name.contains('\0') {
+            return Err(refused("a name does not contain the character U+0000".to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Notes that the connection is subscribed to `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusal of the subscription, which changed nothing then.
+    pub(crate) fn subscribe(&mut self, name: &str) -> Result<(), Status> {
+        self.check(name)?;
+        if self.subscribed.contains(name) {
+            return Ok(());
+        }
+        let most = self.limits.subscriptions;
+        if self.subscribed.len() >= most {
+            return Err(refused(format!("a connection is subscribed to at most {most} names")));
+        }
+        self.subscribed.insert(name.to_owned());
+        Ok(())
+    }
+
+    /// Notes that the connection is not subscribed to `name` any more.
+    pub(crate) fn unsubscribe(&mut self, name: &str) {
+        self.subscribed.remove(name);
+    }
+}
+
+fn refused(message: String) -> Status {
+    coded(Status::cancelled(message), OTHER_ERROR_CODE)
 }

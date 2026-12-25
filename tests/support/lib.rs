@@ -933,6 +933,20 @@ impl<T: Debug> Subscription<T> {
             .expect("the message is not an error")
     }
 
+    /// Reads on until the stream fails, and returns its status. Fails the test if the stream
+    /// ends well or says nothing more in time.
+    pub async fn failure(&mut self) -> Status {
+        loop {
+            let message = tokio::time::timeout(EVENTUALLY, self.messages.recv())
+                .await
+                .expect("the stream fails in time")
+                .expect("the stream does not end well");
+            if let Err(status) = message {
+                return status;
+            }
+        }
+    }
+
     /// Reads the next message if one arrives within `wait`. `None` also covers a stream that
     /// has ended or failed.
     pub async fn next_within(&mut self, wait: Duration) -> Option<T> {

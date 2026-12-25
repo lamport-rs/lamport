@@ -27,7 +27,7 @@ const ADMIN_CONTEXT: &str = "_admin";
 const INITIAL_CONTEXT: &str = "default";
 
 /// Most bytes in the name of a context or a replication group.
-const LONGEST_NAME: usize = 255;
+pub(crate) const LONGEST_NAME: usize = 255;
 
 /// What a refused name is answered with.
 pub(crate) const NAME_RULE: &str = "the name of a context or a replication group consists of 1 to 255 letters, \

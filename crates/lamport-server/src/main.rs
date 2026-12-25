@@ -64,6 +64,8 @@
 //! | `LAMPORT_LIMIT_FILTER_TERMS` | Most conditions in such a filter; each value in the list of an `in` counts as one | 1024 |
 //! | `LAMPORT_LIMIT_APPEND_EVENTS` | Most events in one append | 10000 |
 //! | `LAMPORT_LIMIT_APPEND_BYTES` | Most bytes in the events of one append | 67108864 |
+//! | `LAMPORT_LIMIT_SUBSCRIPTIONS` | Most names of commands, or of queries, that one connection of a handler is subscribed to | 10000 |
+//! | `LAMPORT_LIMIT_SUBSCRIPTION_NAME_BYTES` | Most bytes in such a name, and in the names of the handler's client and application, 2048 at the highest | 1024 |
 //! | `LAMPORT_AUTO_BALANCE_DELAY_MS` | How long after its instances changed a processor with a load balancing strategy is rebalanced | 15000 |
 //!
 //! The other standard `OTEL_*` variables apply as well, such as `OTEL_EXPORTER_OTLP_PROTOCOL`
@@ -192,6 +194,12 @@ fn limits() -> Result<Limits, Box<dyn Error>> {
         filter_terms: read("LAMPORT_LIMIT_FILTER_TERMS", defaults.filter_terms, highest)?,
         append_events: read("LAMPORT_LIMIT_APPEND_EVENTS", defaults.append_events, highest)?,
         append_bytes: read("LAMPORT_LIMIT_APPEND_BYTES", defaults.append_bytes, highest)?,
+        subscriptions: read("LAMPORT_LIMIT_SUBSCRIPTIONS", defaults.subscriptions, highest)?,
+        subscription_name_bytes: read(
+            "LAMPORT_LIMIT_SUBSCRIPTION_NAME_BYTES",
+            defaults.subscription_name_bytes,
+            Limits::HIGHEST_SUBSCRIPTION_NAME_BYTES,
+        )?,
     })
 }
 

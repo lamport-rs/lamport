@@ -317,6 +317,17 @@ fn internal_endpoint(host_name: &str, port: u16, tls: bool) -> String {
     format!("{scheme}://{host_name}:{port}")
 }
 
+/// Logs where the server is reached.
+fn announce(grpc: SocketAddr, http: SocketAddr, metrics: SocketAddr) {
+    tracing::info!(
+        name: "server.started",
+        grpc_address = %grpc,
+        http_address = %http,
+        metrics_address = %metrics,
+        "serving gRPC on {{grpc_address}}, HTTP on {{http_address}}, and metrics on {{metrics_address}}",
+    );
+}
+
 /// Starts a server and returns once it is accepting connections.
 ///
 /// # Errors
@@ -366,6 +377,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         endpoint,
         internode_tls.clone(),
         config.commands,
+        config.limits,
     );
     let health = Arc::new(Health::new(Arc::clone(&events), Arc::clone(&leaders)));
     let (reporter, health_service) = tonic_health::server::health_reporter();
@@ -415,13 +427,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         Ok(())
     });
 
-    tracing::info!(
-        name: "server.started",
-        grpc_address = %grpc_addr,
-        http_address = %http_addr,
-        metrics_address = %metrics_addr,
-        "serving gRPC on {{grpc_address}}, HTTP on {{http_address}}, and metrics on {{metrics_address}}",
-    );
+    announce(grpc_addr, http_addr, metrics_addr);
     Ok(Running {
         grpc_addr,
         http_addr,

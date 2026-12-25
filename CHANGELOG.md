@@ -18,7 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Names of contexts and replication groups: 1 to 255 ASCII letters, digits, `-`, `_`, `.` and `@`, and
   not `lamport-system`. A call whose context name is not ASCII is refused
 - Limits on what a client sends (`LAMPORT_LIMIT_*`), with more refused as `CANCELLED`: the segments of a
-  persistent stream, the length, depth and conditions of a filter, and the events and bytes of an append
+  persistent stream, the length, depth and conditions of a filter, the events and bytes of an append,
+  and the names a handler subscribes to
 - Long replies read and sent in pages: the events of an aggregate, its snapshots, and
   `GET /api/v1/contexts/{context}/aggregates/{id}` (`from`, `limit`, `next`)
 - Prometheus metrics and OpenTelemetry export. Labels name only methods the node serves, contexts there
