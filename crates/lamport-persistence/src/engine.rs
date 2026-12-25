@@ -144,7 +144,8 @@ pub(crate) trait Snapshots {
         body: &[u8],
     ) -> Result<()>;
     async fn delete_dcb_snapshots(&self, context: &str, epoch: Option<i64>, key: &[u8], before: i64) -> Result<()>;
-    async fn dcb_snapshots(&self, context: &str, key: &[u8], from: i64, before: i64) -> Result<Vec<Stored>>;
+    async fn dcb_snapshots(&self, context: &str, key: &[u8], from: i64, before: i64, limit: i64)
+    -> Result<Vec<Stored>>;
     async fn all_dcb_snapshots(
         &self,
         context: &str,

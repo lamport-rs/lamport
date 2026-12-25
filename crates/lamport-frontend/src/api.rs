@@ -22,9 +22,9 @@ use serde_json::{Value, json};
 
 use crate::access::Caller;
 use crate::aggregate;
-use crate::events::load;
+use crate::decode;
+use crate::events::{is_full, load};
 use crate::http::{NAME_RULE, is_name};
-use crate::{READ_BATCH, decode};
 
 /// Rows a page of the event browser holds unless the caller asks for fewer.
 const DEFAULT_PAGE: i64 = 50;
@@ -315,31 +315,41 @@ async fn events(
     Ok(Json(json!({ "dcb": true, "rows": rows, "next": next })))
 }
 
-/// Returns the history of one aggregate: the events tagged with it, in order, and the
-/// snapshots stored under its snapshot key, newest first.
+/// Returns a page of the history of one aggregate: the events tagged with it, in order, and
+/// the snapshots stored under its snapshot key, newest first.
+///
+/// Parameters: `from` (only events from this sequence on) and `limit`, the most events, and the
+/// most snapshots, in the reply. The reply carries `next`, the `from` of the following page, or
+/// `null` at the end; the snapshots are the newest on every page.
 async fn aggregate(
     State(store): Store,
     Path((context, aggregate)): Path<(String, String)>,
+    Parameters(parameters): Parameters<HashMap<String, String>>,
 ) -> Result<Json<Value>, Failure> {
+    let number = |name: &str| parameters.get(name).and_then(|text| text.parse::<i64>().ok());
+    let limit = number("limit").unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let from = number("from").unwrap_or(0).max(0);
     let head = store.store().next_position(&context).await?;
     let criteria = [aggregate::of(&aggregate)];
-    let mut events = Vec::new();
-    let mut from = 0;
-    loop {
-        let batch = store
-            .store()
-            .read_dcb_events_tagged(&context, from, head, &criteria, READ_BATCH)
-            .await?;
-        let Some(last) = batch.last() else { break };
-        from = last.position + 1;
-        for loaded in load(store.store(), &context, batch).await? {
-            events.push(event_json(loaded.sequence, &loaded.event, &loaded.tags));
-        }
-    }
+    // One more than the page holds says whether another follows.
+    let mut stored = store
+        .store()
+        .read_dcb_events_tagged(&context, from, head, &criteria, limit + 1)
+        .await?;
+    let next = if is_full(&stored, limit + 1) {
+        stored.pop().map(|following| following.position)
+    } else {
+        None
+    };
+    let events: Vec<Value> = load(store.store(), &context, stored)
+        .await?
+        .iter()
+        .map(|loaded| event_json(loaded.sequence, &loaded.event, &loaded.tags))
+        .collect();
     let mut snapshots = Vec::new();
     for stored in store
         .store()
-        .dcb_snapshots(&context, &aggregate::snapshot_key(&aggregate), 0, i64::MAX)
+        .dcb_snapshots(&context, &aggregate::snapshot_key(&aggregate), 0, i64::MAX, limit)
         .await?
     {
         let snapshot: record::Snapshot = decode(&stored.body)?;
@@ -352,7 +362,7 @@ async fn aggregate(
         }));
     }
     Ok(Json(
-        json!({ "aggregateIdentifier": aggregate, "events": events, "snapshots": snapshots }),
+        json!({ "aggregateIdentifier": aggregate, "events": events, "next": next, "snapshots": snapshots }),
     ))
 }
 

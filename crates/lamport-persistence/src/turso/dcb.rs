@@ -692,7 +692,14 @@ impl Snapshots for Turso {
         })
     }
 
-    async fn dcb_snapshots(&self, context: &str, key: &[u8], from: i64, before: i64) -> Result<Vec<Stored>> {
+    async fn dcb_snapshots(
+        &self,
+        context: &str,
+        key: &[u8],
+        from: i64,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<Stored>> {
         let rows = self
             .db
             .query(
@@ -704,7 +711,8 @@ impl Snapshots for Turso {
                     .bind(from)
                     .push(" AND sequence < ")
                     .bind(before)
-                    .push(" ORDER BY sequence DESC"),
+                    .push(" ORDER BY sequence DESC LIMIT ")
+                    .bind(limit),
             )
             .await?;
         stored(&rows)

@@ -625,6 +625,87 @@ async fn ad_hoc_queries_see_tagged_events_and_keyed_snapshots() {
     assert_eq!(column(&snapshots, "data"), ["state"]);
 }
 
+/// What is longer than the server reads at once reaches the client whole and in order.
+#[tokio::test]
+async fn long_histories_snapshots_and_queries_are_answered_whole() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel.clone());
+    // Every third event is another aggregate's.
+    let events = (0..1_800)
+        .map(|index| match index % 3 {
+            0 => domain_event(&index.to_string(), "order-2", 0),
+            _ => domain_event(&index.to_string(), "order-1", 0),
+        })
+        .collect();
+    append(&mut store, events).await.unwrap();
+    let of_first: Vec<String> = (0..1_800)
+        .filter(|index| index % 3 != 0)
+        .map(|index| index.to_string())
+        .collect();
+
+    let read = |initial, max| GetAggregateEventsRequest {
+        aggregate_id: "order-1".to_owned(),
+        initial_sequence: initial,
+        max_sequence: max,
+        ..GetAggregateEventsRequest::default()
+    };
+    assert_eq!(payloads(&aggregate_events(&store, read(0, 0)).await), of_first);
+    assert_eq!(
+        payloads(&aggregate_events(&store, read(4, 1_699)).await),
+        of_first[2..1_132],
+        "the end of the range is excluded"
+    );
+
+    for sequence in 0..100 {
+        store
+            .append_snapshot(domain_event(&sequence.to_string(), "order-1", sequence))
+            .await
+            .unwrap();
+    }
+    let newest_first: Vec<String> = (0..100).rev().map(|sequence| sequence.to_string()).collect();
+    for wanted in [1, 15, 16, 17, 32, 99, 100, 101] {
+        let mut store = store.clone();
+        let request = GetAggregateSnapshotsRequest {
+            aggregate_id: "order-1".to_owned(),
+            initial_sequence: 0,
+            max_sequence: i64::MAX,
+            max_results: wanted,
+        };
+        let listed = subscribe(async move { store.list_aggregate_snapshots(request).await })
+            .drain()
+            .await;
+        let expected = &newest_first[..usize::try_from(wanted).unwrap().min(100)];
+        assert_eq!(payloads(&listed), expected, "{wanted} snapshots");
+    }
+    let mut keyed = DcbSnapshotStoreClient::new(channel);
+    let request = dcb::ListSnapshotsRequest {
+        key: b"sn-order-1".to_vec(),
+        from_sequence: 3,
+        to_sequence: 97,
+    };
+    let listed = subscribe(async move { keyed.list(request).await }).drain().await;
+    let sequences: Vec<i64> = listed.iter().map(|listed| listed.sequence).collect();
+    assert_eq!(sequences, (3..97).rev().collect::<Vec<_>>());
+
+    // A limit keeps the oldest matches, shown newest first, however many it lets through.
+    for limit in [255, 256, 257, 700, 1_199, 1_200, 5_000] {
+        let request = QueryEventsRequest {
+            query: format!("tags.AGGREGATE_ID = \"order-1\" | limit({limit})"),
+            number_of_permits: 10_000,
+            ..QueryEventsRequest::default()
+        };
+        let mut store = store.clone();
+        let requests = tokio_stream::iter([request]).chain(tokio_stream::pending());
+        let rows = subscribe(async move { store.query_events(requests).await })
+            .drain()
+            .await;
+        let mut expected = of_first[..of_first.len().min(limit)].to_vec();
+        expected.reverse();
+        assert_eq!(column(&rows, "data"), expected, "limit({limit})");
+    }
+}
+
 /// Appends made at the same time share transactions. Each must still be stored whole, in
 /// order, and be accepted or refused for its own aggregate alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

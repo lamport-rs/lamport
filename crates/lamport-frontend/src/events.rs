@@ -32,7 +32,8 @@ use crate::record::{shown_metadata, stored_event, stored_snapshot, value_text};
 use crate::route::Routing;
 use crate::time::iso_instant;
 use crate::{
-    READ_BATCH, REPLY_BUFFER, ReplyStream, after_first_reply, coded, context_of, reply_all, reply_channel, status,
+    READ_BATCH, REPLY_BUFFER, ReplyStream, SNAPSHOT_BATCH, after_first_reply, coded, context_of, reply_channel,
+    reply_pages, status,
 };
 use lamport_eventstore::record;
 
@@ -380,10 +381,13 @@ async fn query_first(
     rows: &mut Rows,
     limit: u64,
 ) -> Result<(), Status> {
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    // Few matches are kept as they are found. Of more, only where the last one is: they are
+    // read again from there backward, a batch at a time.
+    let kept = limit.min(READ_BATCH.unsigned_abs());
     let mut found: Vec<Loaded> = Vec::new();
+    let (mut matches, mut last_match) = (0, None);
     let mut from = 0;
-    while found.len() < limit {
+    while matches < limit {
         let batch = reads
             .read_dcb_events_tagged(context, from, i64::MAX, &[], READ_BATCH)
             .await
@@ -391,23 +395,50 @@ async fn query_first(
         let Some(last) = batch.last() else { break };
         from = last.position + 1;
         // A batch short of the limit is the last there is.
-        let complete = i64::try_from(batch.len()).unwrap_or(i64::MAX) < READ_BATCH;
+        let complete = !is_full(&batch, READ_BATCH);
         for loaded in load(reads, context, batch).await? {
-            if found.len() < limit && rows.query.filter.matches(&loaded) {
-                found.push(loaded);
+            if matches < limit && rows.query.filter.matches(&loaded) {
+                matches += 1;
+                last_match = Some(loaded.sequence);
+                if matches <= kept {
+                    found.push(loaded);
+                }
             }
         }
         if complete {
             break;
         }
     }
-    for loaded in found.iter().rev() {
-        if !rows.offer(loaded, || loaded.row()).await {
-            return Ok(());
+    if matches <= kept {
+        for loaded in found.iter().rev() {
+            if !rows.offer(loaded, || loaded.row()).await {
+                return Ok(());
+            }
+        }
+    } else {
+        drop(found);
+        let mut before = last_match.map_or(0, |last| last + 1);
+        while !rows.complete() {
+            let batch = reads
+                .read_dcb_newest(context, before, READ_BATCH)
+                .await
+                .map_err(status)?;
+            let Some(oldest) = batch.last() else { break };
+            before = oldest.position;
+            for loaded in load(reads, context, batch).await? {
+                if !rows.offer(&loaded, || loaded.row()).await {
+                    return Ok(());
+                }
+            }
         }
     }
     let _client_gone = !rows.send_count().await;
     Ok(())
+}
+
+/// Returns whether `batch` has as many rows as were asked for, so that there may be more.
+pub(crate) fn is_full(batch: &[Stored], limit: i64) -> bool {
+    i64::try_from(batch.len()).unwrap_or(i64::MAX) >= limit
 }
 
 /// Runs an ad-hoc query that has been parsed: the stored rows newest first, then, for a
@@ -657,43 +688,40 @@ impl EventStore for Events {
         let operation = Operation::start(&crate::metrics::READ_AGGREGATE, self.routing.leaders(), &context);
         let request = request.into_inner();
         let criteria = [aggregate::of(&request.aggregate_id)];
-        let mut from = request.initial_sequence;
-        let mut replies = Vec::new();
+        let store = Arc::clone(&self.store);
         // Up to the head, the first batch comes with the head, in one query.
-        let (to, mut first) = if request.max_sequence > 0 {
-            (request.max_sequence, None)
-        } else {
-            let (head, batch) = self
-                .store
-                .store()
-                .read_dcb_head_and_events(&context, from, &criteria, READ_BATCH, true)
-                .await
+        let up_to = (request.max_sequence > 0).then_some(request.max_sequence);
+        let read = move |(from, to): (i64, Option<i64>)| {
+            let (store, context, criteria) = (Arc::clone(&store), context.clone(), criteria.clone());
+            async move {
+                let store = store.store();
+                let (to, batch) = match to {
+                    Some(to) => store
+                        .read_dcb_events_tagged(&context, from, to, &criteria, READ_BATCH)
+                        .await
+                        .map(|batch| (to, batch)),
+                    None => {
+                        store
+                            .read_dcb_head_and_events(&context, from, &criteria, READ_BATCH, true)
+                            .await
+                    }
+                }
                 .map_err(status)?;
-            (head, Some(batch))
+                // A batch short of the limit holds every event of the aggregate up to `to`.
+                let next = batch
+                    .last()
+                    .filter(|_| is_full(&batch, READ_BATCH))
+                    .map(|last| (last.position + 1, Some(to)));
+                let events = load(store, &context, batch).await?;
+                let events = events
+                    .into_iter()
+                    .map(|loaded| loaded.classic(Numbering::Sequence))
+                    .collect();
+                Ok((events, next))
+            }
         };
-        loop {
-            let batch = match first.take() {
-                Some(batch) => batch,
-                None => self
-                    .store
-                    .store()
-                    .read_dcb_events_tagged(&context, from, to, &criteria, READ_BATCH)
-                    .await
-                    .map_err(status)?,
-            };
-            let Some(last) = batch.last() else { break };
-            from = last.position + 1;
-            // A batch short of the limit holds every event of the aggregate up to `to`.
-            let complete = i64::try_from(batch.len()).unwrap_or(i64::MAX) < READ_BATCH;
-            for loaded in load(self.store.store(), &context, batch).await? {
-                replies.push(loaded.classic(Numbering::Sequence));
-            }
-            if complete {
-                break;
-            }
-        }
-        operation.done(1);
-        Ok(Response::new(reply_all(replies)))
+        let start = (request.initial_sequence, up_to);
+        Ok(Response::new(reply_pages(Some(operation), start, read).await?))
     }
 
     /// Replies with the aggregate's snapshots in the requested range, newest first, as many
@@ -705,31 +733,35 @@ impl EventStore for Events {
         let context = context_of(&request);
         let operation = Operation::start(&crate::metrics::SNAPSHOT_READ, self.routing.leaders(), &context);
         let request = request.into_inner();
-        let snapshots = self
-            .store
-            .store()
-            .dcb_snapshots(
-                &context,
-                &aggregate::snapshot_key(&request.aggregate_id),
-                request.initial_sequence,
-                request.max_sequence,
-            )
-            .await
-            .map_err(status)?;
-        let wanted = usize::try_from(request.max_results).unwrap_or(0);
-        let replies = snapshots
-            .iter()
-            .take(wanted)
-            .map(|stored| {
-                Ok(aggregate::classic_snapshot(
-                    &request.aggregate_id,
-                    stored.position,
-                    stored_snapshot(&stored.body)?,
-                ))
-            })
-            .collect::<Result<_, Status>>()?;
-        operation.done(1);
-        Ok(Response::new(reply_all(replies)))
+        let key = aggregate::snapshot_key(&request.aggregate_id);
+        let store = Arc::clone(&self.store);
+        let read = move |(before, wanted): (i64, i64)| {
+            let (store, context, key) = (Arc::clone(&store), context.clone(), key.clone());
+            let id = request.aggregate_id.clone();
+            async move {
+                let batch = wanted.min(SNAPSHOT_BATCH);
+                let stored = store
+                    .store()
+                    .dcb_snapshots(&context, &key, request.initial_sequence, before, batch)
+                    .await
+                    .map_err(status)?;
+                let next = stored
+                    .last()
+                    .filter(|_| wanted > batch && is_full(&stored, batch))
+                    .map(|last| (last.position, wanted - batch));
+                let snapshots = stored
+                    .iter()
+                    .map(|stored| {
+                        let snapshot = stored_snapshot(&stored.body)?;
+                        Ok(aggregate::classic_snapshot(&id, stored.position, snapshot))
+                    })
+                    .collect::<Result<_, Status>>()?;
+                Ok((snapshots, next))
+            }
+        };
+        // A request that asks for no snapshot, or for fewer, gets none.
+        let start = (request.max_sequence, i64::from(request.max_results).max(0));
+        Ok(Response::new(reply_pages(Some(operation), start, read).await?))
     }
 
     /// Streams events to the client. The call replies with nothing until there is a first

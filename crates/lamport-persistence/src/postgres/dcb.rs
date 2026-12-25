@@ -608,15 +608,23 @@ impl Snapshots for Postgres {
         check_term(term, context, epoch)
     }
 
-    async fn dcb_snapshots(&self, context: &str, key: &[u8], from: i64, before: i64) -> Result<Vec<Stored>> {
+    async fn dcb_snapshots(
+        &self,
+        context: &str,
+        key: &[u8],
+        from: i64,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<Stored>> {
         let rows = sqlx::query(
             "SELECT sequence, body FROM dcb_snapshots \
-             WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND key = $2 AND sequence >= $3 AND sequence < $4 ORDER BY sequence DESC",
+             WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND key = $2 AND sequence >= $3 AND sequence < $4 ORDER BY sequence DESC LIMIT $5",
         )
         .bind(context)
         .bind(key)
         .bind(from)
         .bind(before)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         stored(&rows)

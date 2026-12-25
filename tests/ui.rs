@@ -198,6 +198,29 @@ async fn the_api_lists_events_aggregates_streams_and_nodes() {
         ),
         (4, 1)
     );
+    let sequences = |page: &Value, of: &str| -> Vec<i64> {
+        let rows = page[of].as_array().unwrap().iter();
+        rows.map(|row| row["sequence"].as_i64().unwrap()).collect()
+    };
+    assert_eq!(history["next"], Value::Null);
+    store
+        .append_snapshot(domain_event("state", "order-1", 4))
+        .await
+        .unwrap();
+    let oldest = get(format!("{api}/contexts/orders/aggregates/order-1?limit=3")).await;
+    assert_eq!(
+        (sequences(&oldest, "events"), &oldest["next"]),
+        (vec![1, 2, 3], &json!(4))
+    );
+    assert_eq!(sequences(&oldest, "snapshots"), [4, 2], "newest first");
+    let rest = get(format!("{api}/contexts/orders/aggregates/order-1?limit=1&from=4")).await;
+    assert_eq!(sequences(&rest, "events"), [4]);
+    assert_eq!(
+        sequences(&rest, "snapshots"),
+        [4],
+        "as many as the page's limit, the newest"
+    );
+
     assert_eq!(
         client
             .get(format!("{api}/contexts/missing/events"))

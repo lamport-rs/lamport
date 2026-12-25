@@ -2388,7 +2388,10 @@ async fn a_snapshot_or_a_tag_of_a_term_that_has_ended_is_refused_and_changes_not
     assert_eq!(store.dcb_tags("orders", 0).await.unwrap(), [late]);
     let snapshot = store.last_dcb_snapshot("orders", b"key").await.unwrap().unwrap();
     assert_eq!((snapshot.position, snapshot.body), (9, b"current".to_vec()));
-    assert_eq!(store.dcb_snapshots("orders", b"key", 0, 100).await.unwrap().len(), 1);
+    assert_eq!(
+        store.dcb_snapshots("orders", b"key", 0, 100, 100).await.unwrap().len(),
+        1
+    );
     store
         .delete_dcb_snapshots("orders", Some(new), b"key", 100)
         .await
@@ -2430,7 +2433,7 @@ async fn snapshots_are_stored_while_appends_hold_the_context_and_wait_only_for_a
     assert_eq!(store.next_position("orders").await.unwrap(), 300);
     for writer in 0..6_i64 {
         let snapshots = store
-            .dcb_snapshots("orders", &writer.to_be_bytes(), 0, 100)
+            .dcb_snapshots("orders", &writer.to_be_bytes(), 0, 100, 100)
             .await
             .unwrap();
         assert_eq!(

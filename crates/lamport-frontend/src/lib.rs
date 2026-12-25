@@ -82,6 +82,9 @@ const DEFAULT_CONTEXT: &str = "default";
 /// Large enough to keep catch-up reads cheap, small enough to bound memory per stream.
 const READ_BATCH: i64 = 256;
 
+/// Snapshots read from the database at a time: fewer, as a snapshot holds a whole state.
+const SNAPSHOT_BATCH: i64 = 16;
+
 /// Number of replies buffered per stream before the producer waits for the client.
 const REPLY_BUFFER: usize = 64;
 
@@ -208,6 +211,67 @@ async fn after_first_reply<T: Send + 'static>(
 /// Returns a reply stream that yields `items` and then ends.
 fn reply_all<T: Send + 'static>(items: Vec<T>) -> ReplyStream<T> {
     Box::pin(tokio_stream::iter(items.into_iter().map(Ok)))
+}
+
+/// A part of a reply that is read a page at a time, and where the next page starts, if there is
+/// more.
+type Page<T, C> = (Vec<T>, Option<C>);
+
+/// Returns a reply stream of the pages that `read` returns, from the one at `start` on.
+///
+/// The first page is read before the call is answered, so a failure to read it is the failure
+/// of the call; often it is all there is. Each further page is read once the one before it has
+/// been taken off this node's hands, so a long reply is never held whole. The whole is
+/// measured as `operation`.
+async fn reply_pages<T, C, F>(
+    operation: Option<metrics::Operation>,
+    start: C,
+    mut read: impl FnMut(C) -> F + Send + 'static,
+) -> Result<ReplyStream<T>, Status>
+where
+    T: Send + 'static,
+    C: Send + 'static,
+    F: Future<Output = Result<Page<T, C>, Status>> + Send,
+{
+    let finish = |outcome: &Result<(), Status>| {
+        if let Some(operation) = operation {
+            operation.finish(outcome, 1);
+        }
+    };
+    let (mut replies, mut next) = match read(start).await {
+        Ok(first) => first,
+        Err(failure) => {
+            let failed = Err(failure);
+            finish(&failed);
+            return failed.map(|()| reply_all(Vec::new()));
+        }
+    };
+    if next.is_none() {
+        finish(&Ok(()));
+        return Ok(reply_all(replies));
+    }
+    let (sender, stream) = reply_channel();
+    let rest = async move {
+        let outcome = loop {
+            for reply in replies {
+                if sender.send(Ok(reply)).await.is_err() {
+                    // The client left: neither a success nor a failure.
+                    return;
+                }
+            }
+            let Some(cursor) = next.take() else { break Ok(()) };
+            match read(cursor).await {
+                Ok(page) => (replies, next) = page,
+                Err(failure) => break Err(failure),
+            }
+        };
+        finish(&outcome);
+        if let Err(failure) = outcome {
+            let _ignored = sender.send(Err(failure)).await;
+        }
+    };
+    tokio::spawn(tracing::Instrument::in_current_span(rest));
+    Ok(stream)
 }
 
 /// Returns the context a request applies to.

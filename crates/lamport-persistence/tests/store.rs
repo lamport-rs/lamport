@@ -1069,13 +1069,16 @@ async fn snapshots_are_replaced_pruned_and_listed(subject: Subject) {
     store.add_dcb_snapshot("c", None, b"a", 3, false, b"a3'").await.unwrap();
     assert_eq!(store.last_dcb_snapshot("c", b"a").await.unwrap().unwrap().body, b"a3'");
     let listed: Vec<i64> = store
-        .dcb_snapshots("c", b"a", 2, 4)
+        .dcb_snapshots("c", b"a", 2, 4, 10)
         .await
         .unwrap()
         .iter()
         .map(|snapshot| snapshot.position)
         .collect();
     assert_eq!(listed, [3, 2]);
+    let newest = store.dcb_snapshots("c", b"a", 0, 4, 2).await.unwrap();
+    let newest: Vec<i64> = newest.iter().map(|snapshot| snapshot.position).collect();
+    assert_eq!(newest, [3, 2], "a limit keeps the newest");
 
     let all = store.all_dcb_snapshots("c", None, 10).await.unwrap();
     let keys: Vec<(Vec<u8>, i64)> = all
@@ -1095,7 +1098,7 @@ async fn snapshots_are_replaced_pruned_and_listed(subject: Subject) {
     assert_eq!(after.len(), 2);
 
     store.add_dcb_snapshot("c", None, b"a", 4, true, b"a4").await.unwrap();
-    assert_eq!(store.dcb_snapshots("c", b"a", 0, 10).await.unwrap().len(), 1);
+    assert_eq!(store.dcb_snapshots("c", b"a", 0, 10, 10).await.unwrap().len(), 1);
     store.delete_dcb_snapshots("c", None, b"b", 2).await.unwrap();
     assert!(store.last_dcb_snapshot("c", b"b").await.unwrap().is_none());
 }

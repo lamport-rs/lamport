@@ -21,12 +21,14 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Extensions, Request, Response, Status, Streaming};
 use tracing::Instrument as _;
 
+use crate::events::is_full;
 use crate::limits::{AppendSize, Limits};
 use crate::metrics::{Delivery, Operation, delivered};
 use crate::record::{event_body, shown_event, shown_snapshot as shown, snapshot_body, stored_event, stored_snapshot};
 use crate::route::Routing;
 use crate::{
-    READ_BATCH, REPLY_BUFFER, ReplyStream, after_first_reply, coded, context_of, reply_all, reply_channel, status,
+    READ_BATCH, REPLY_BUFFER, ReplyStream, SNAPSHOT_BATCH, after_first_reply, coded, context_of, reply_all,
+    reply_channel, reply_pages, status,
 };
 
 /// Serves the DCB event store, its snapshot store, and snapshot-aware sourcing.
@@ -586,23 +588,34 @@ impl DcbSnapshotStore for Dcb {
         if request.from_sequence >= request.to_sequence {
             return Err(Status::cancelled("fromSequence must be smaller than toSequence"));
         }
-        let stored = self
-            .store
-            .store()
-            .dcb_snapshots(&context, &request.key, request.from_sequence, request.to_sequence)
-            .await
-            .map_err(status)?;
-        let replies = stored
-            .iter()
-            .map(|stored| {
-                Ok(dcb::ListSnapshotsResponse {
-                    key: request.key.clone(),
-                    sequence: stored.position,
-                    snapshot: Some(shown_snapshot(&stored.body)?),
-                })
-            })
-            .collect::<Result<_, Status>>()?;
-        Ok(Response::new(reply_all(replies)))
+        let store = Arc::clone(&self.store);
+        let start = request.to_sequence;
+        let read = move |before| {
+            let (store, context, key) = (Arc::clone(&store), context.clone(), request.key.clone());
+            async move {
+                let stored = store
+                    .store()
+                    .dcb_snapshots(&context, &key, request.from_sequence, before, SNAPSHOT_BATCH)
+                    .await
+                    .map_err(status)?;
+                let next = stored
+                    .last()
+                    .filter(|_| is_full(&stored, SNAPSHOT_BATCH))
+                    .map(|last| last.position);
+                let snapshots = stored
+                    .iter()
+                    .map(|stored| {
+                        Ok(dcb::ListSnapshotsResponse {
+                            key: key.clone(),
+                            sequence: stored.position,
+                            snapshot: Some(shown_snapshot(&stored.body)?),
+                        })
+                    })
+                    .collect::<Result<_, Status>>()?;
+                Ok((snapshots, next))
+            }
+        };
+        Ok(Response::new(reply_pages(None, start, read).await?))
     }
 
     async fn get_last(

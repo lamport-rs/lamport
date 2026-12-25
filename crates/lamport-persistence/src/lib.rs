@@ -894,13 +894,21 @@ impl Store {
         self.engine.delete_dcb_snapshots(context, epoch, key, before).await
     }
 
-    /// Lists the snapshots of `key` with a sequence in `from..before`, newest first.
+    /// Lists the snapshots of `key` with a sequence in `from..before`, newest first, `limit` at
+    /// most.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn dcb_snapshots(&self, context: &str, key: &[u8], from: i64, before: i64) -> Result<Vec<Stored>> {
-        self.engine.dcb_snapshots(context, key, from, before).await
+    pub async fn dcb_snapshots(
+        &self,
+        context: &str,
+        key: &[u8],
+        from: i64,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<Stored>> {
+        self.engine.dcb_snapshots(context, key, from, before, limit).await
     }
 
     /// Lists every snapshot of the context as `(key, snapshot)`, by key and sequence, both
