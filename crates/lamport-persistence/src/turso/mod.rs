@@ -28,7 +28,7 @@ use crate::cluster::Heard;
 use crate::engine::{Contexts, Engine, Health, from_millis};
 use crate::tail::Tail;
 use crate::turso::sql::{Rows, Sql};
-use crate::{Change, ContextSummary, DatabaseError, Error, Reclaimed, Result};
+use crate::{Change, ContextHead, ContextSummary, DatabaseError, Error, Reclaimed, Result};
 
 impl From<::turso::Error> for Error {
     fn from(error: ::turso::Error) -> Self {
@@ -456,7 +456,7 @@ impl Contexts for Turso {
             .int(0)
     }
 
-    async fn next_positions(&self, contexts: &[String]) -> Result<Vec<(String, i64)>> {
+    async fn heads(&self, contexts: &[String]) -> Result<Vec<ContextHead>> {
         if contexts.is_empty() {
             return Ok(Vec::new());
         }
@@ -468,7 +468,13 @@ impl Contexts for Turso {
             )
             .await?
             .iter()
-            .map(|row| Ok((row.text(0)?, row.int(1)?)))
+            .map(|row| {
+                Ok(ContextHead {
+                    name: row.text(0)?,
+                    id: 0,
+                    position: row.int(1)?,
+                })
+            })
             .collect()
     }
 }

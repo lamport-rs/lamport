@@ -260,6 +260,18 @@ pub enum Reclaimed {
     Nothing,
 }
 
+/// Where a context stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextHead {
+    /// The name of the context.
+    pub name: String,
+    /// What tells it from one that had its name before, whose identifier is lower. Always 0 on
+    /// the engine of development servers.
+    pub id: i64,
+    /// The position the next event appended gets.
+    pub position: i64,
+}
+
 /// A context with the number of events and snapshots it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextSummary {
@@ -572,7 +584,8 @@ impl Store {
         self.engine.ping().await
     }
 
-    /// Checks that the replica answers, if the store has one; `None` if it has none.
+    /// Checks that the replica answers, if the store has one; `None` if it has none. A replica
+    /// that has not received the schema yet fails this check.
     pub async fn ping_replica(&self) -> Option<Result<()>> {
         self.engine.ping_replica().await
     }
@@ -607,14 +620,13 @@ impl Store {
         self.engine.next_position(context).await
     }
 
-    /// Returns the position the next event appended to each of `contexts` will get. A
-    /// context that does not exist is left out.
+    /// Returns where each of `contexts` stands. A context that does not exist is left out.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn next_positions(&self, contexts: &[String]) -> Result<Vec<(String, i64)>> {
-        self.engine.next_positions(contexts).await
+    pub async fn heads(&self, contexts: &[String]) -> Result<Vec<ContextHead>> {
+        self.engine.heads(contexts).await
     }
 }
 

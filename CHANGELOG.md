@@ -55,6 +55,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   after another. An append whose caller left while it waited is not stored
 - A database host that vanishes in the middle of a statement noticed within some 10 seconds, on the database
   and on a replica: what waits for its answer ends with an error, and the node goes on with the next host
+- Streams that read from a replica: ended when their context is deleted while the node cannot hear of it, and
+  woken in time when a context of that name is made anew
+- Readiness: a node whose replica has not received the schema yet does not serve
 - Events a node holds in memory given up once the database went back, after a failover that lost its last
   commits or a restore, and other events were stored in their place
 - Commands and queries across nodes: handlers reached whichever node they are connected to

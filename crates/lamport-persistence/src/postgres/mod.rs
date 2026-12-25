@@ -27,7 +27,7 @@ use crate::histories::Histories;
 use crate::known::Known;
 use crate::postgres::connections::{Connections, Session, give_up_when_silent};
 use crate::tail::Tail;
-use crate::{ContextSummary, DatabaseError, Error, Reclaimed, Result, Stored, Tag};
+use crate::{ContextHead, ContextSummary, DatabaseError, Error, Reclaimed, Result, Stored, Tag};
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
@@ -290,8 +290,9 @@ impl Health for Postgres {
 
     async fn ping_replica(&self) -> Option<Result<()>> {
         let replica = self.replica.as_ref()?;
+        // A replica that has not received the schema yet answers, and no read can use it.
         Some(
-            sqlx::query("SELECT 1")
+            sqlx::query("SELECT 1 FROM contexts LIMIT 1")
                 .execute(replica)
                 .await
                 .map(|_| ())
@@ -457,12 +458,20 @@ impl Contexts for Postgres {
             .ok_or_else(|| Error::UnknownContext(context.to_owned()))
     }
 
-    async fn next_positions(&self, contexts: &[String]) -> Result<Vec<(String, i64)>> {
-        let rows = sqlx::query("SELECT name, next_token FROM contexts WHERE name = ANY($1)")
+    async fn heads(&self, contexts: &[String]) -> Result<Vec<ContextHead>> {
+        let rows = sqlx::query("SELECT name, id, next_token FROM contexts WHERE name = ANY($1)")
             .bind(contexts)
             .fetch_all(&self.reads)
             .await?;
-        rows.iter().map(|row| Ok((row.try_get(0)?, row.try_get(1)?))).collect()
+        rows.iter()
+            .map(|row| {
+                Ok(ContextHead {
+                    name: row.try_get(0)?,
+                    id: row.try_get(1)?,
+                    position: row.try_get(2)?,
+                })
+            })
+            .collect()
     }
 }
 

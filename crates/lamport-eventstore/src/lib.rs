@@ -20,13 +20,14 @@
 //! What the body of a stored event or snapshot holds is [`record`]: every frontend writes
 //! and reads bodies in that form.
 
+mod followed;
 pub mod health;
 mod leaders;
 mod reclaim;
 pub mod record;
 mod watches;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ use lamport_persistence::{Change, Criterion, DcbAppend, NewDcbEvent, Result, Sto
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::time::MissedTickBehavior;
 
+use crate::followed::{Awaited, without};
 pub use crate::leaders::{LeaderSettings, Leaders, Located};
 pub use crate::reclaim::ReclaimSettings;
 use crate::watches::Watches;
@@ -287,25 +289,25 @@ impl EventStore {
         if !self.store.replicated() {
             return std::future::pending().await;
         }
-        // The position the replica must show of each context before its streams are woken.
-        let mut awaited: HashMap<String, i64> = HashMap::new();
-        // The contexts appended to again while they were awaited: followed anew afterwards,
-        // so that a context written to without pause still wakes its streams.
-        let mut again: HashSet<String> = HashSet::new();
+        let mut awaited = Awaited::default();
         loop {
             if awaited.is_empty() {
                 self.lagging.notified().await;
             }
-            let heard: Vec<String> = {
+            let heard = {
                 let mut behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
                 behind.drain().collect()
             };
-            let (known, fresh): (Vec<String>, Vec<String>) =
-                heard.into_iter().partition(|context| awaited.contains_key(context));
-            again.extend(known);
+            let fresh = awaited.appended(heard);
             if !fresh.is_empty() {
-                match self.store.next_positions(&fresh).await {
-                    Ok(heads) => awaited.extend(heads),
+                match self.store.heads(&fresh).await {
+                    Ok(heads) => {
+                        // Its deletion was announced while nobody here heard it.
+                        for deleted in without(fresh, &heads) {
+                            self.read_changes.remove(&deleted);
+                        }
+                        awaited.follow(heads);
+                    }
                     Err(error) => {
                         tracing::warn!(name: "eventstore.replica.head.failed", error = %error, "cannot read the positions the replica is to show");
                         self.await_replica(fresh);
@@ -316,9 +318,9 @@ impl EventStore {
             if awaited.is_empty() {
                 continue;
             }
-            let contexts: Vec<String> = awaited.keys().cloned().collect();
-            let shown: HashMap<String, i64> = match self.reader.next_positions(&contexts).await {
-                Ok(shown) => shown.into_iter().collect(),
+            let contexts = awaited.names();
+            let shown = match self.reader.heads(&contexts).await {
+                Ok(shown) => shown,
                 Err(error) => {
                     tracing::warn!(name: "eventstore.replica.failed", error = %error, "cannot read the replica");
                     tokio::time::sleep(RESUBSCRIBE_DELAY).await;
@@ -326,29 +328,20 @@ impl EventStore {
                 }
             };
             // A context the replica does not show may be one that was deleted since.
-            let missing: Vec<String> = contexts
-                .iter()
-                .filter(|context| !shown.contains_key(*context))
-                .cloned()
-                .collect();
+            let missing = without(contexts, &shown);
             if !missing.is_empty()
-                && let Ok(existing) = self.store.next_positions(&missing).await
+                && let Ok(existing) = self.store.heads(&missing).await
             {
-                let existing: HashSet<String> = existing.into_iter().map(|(context, _)| context).collect();
-                awaited.retain(|context, _| shown.contains_key(context) || existing.contains(context));
-            }
-            let mut caught_up = Vec::new();
-            awaited.retain(|context, head| {
-                let reached = shown.get(context).is_some_and(|position| position >= head);
-                if reached {
-                    caught_up.push(context.clone());
+                for deleted in without(missing, &existing) {
+                    awaited.forget(&deleted);
+                    self.read_changes.remove(&deleted);
                 }
-                !reached
-            });
+            }
+            let caught_up = awaited.shown(&shown);
             for context in &caught_up {
                 self.read_changes.changed(context);
             }
-            self.await_replica(caught_up.into_iter().filter(|context| again.remove(context)));
+            self.await_replica(awaited.again(&caught_up));
             if !awaited.is_empty() {
                 tokio::time::sleep(REPLICA_POLL).await;
             }

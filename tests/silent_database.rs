@@ -92,6 +92,11 @@ impl Behind {
         let fixture = Fixture::without_servers("node", Access::open()).await;
         let (relay, relayed) = relay_to(&fixture).await;
         let store = Store::connect(&relayed).await.unwrap();
+        Self::on(store, relay, fixture).await
+    }
+
+    /// Starts it on `store`, and returns once it hears of changes.
+    async fn on(store: Store, relay: Proxy, fixture: Fixture) -> Self {
         let events = Arc::new(EventStore::new(store.clone()));
         let running = Arc::clone(&events);
         tokio::spawn(async move {
@@ -428,4 +433,41 @@ async fn a_client_is_answered_when_the_database_of_its_node_vanishes() {
         "3",
         "each append is stored once"
     );
+}
+
+/// A context can be deleted while a node has no subscription to hear it on.
+#[tokio::test]
+async fn a_stream_from_the_replica_ends_when_its_context_is_found_gone() {
+    let fixture = Fixture::without_servers("node", Access::open()).await;
+    // The database itself, by another way.
+    let (relay, relayed) = relay_to(&fixture).await;
+    let store = Store::open(&Database::Postgres {
+        url: fixture.database_url().to_owned(),
+        replica_url: Some(relayed),
+        session_url: None,
+        connections: None,
+        event_cache: None,
+    })
+    .await
+    .unwrap();
+    store.create_context("orders").await.unwrap();
+    let node = Behind::on(store, relay, fixture).await;
+    let mut reads = node.events.watch_reads("orders", false);
+    tokio::time::timeout(EVENTUALLY, reads.changed())
+        .await
+        .expect("the replica is found to show the context")
+        .unwrap();
+
+    // Nobody is told.
+    node.fixture
+        .in_database(
+            "UPDATE contexts SET former_name = name, name = NULL, replication_group = NULL, deleted_at = now()",
+        )
+        .await;
+    node.fixture
+        .in_database("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'")
+        .await;
+    tokio::time::timeout(EVENTUALLY, async { while reads.changed().await.is_ok() {} })
+        .await
+        .expect("the stream ends");
 }

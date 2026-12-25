@@ -27,8 +27,8 @@ use crate::processors::{
 use crate::streams::{Assignment, SegmentStatus, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
-    AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, ContextSummary, EventCacheUsage, HandlerElsewhere,
-    HandlerRecord, HeldCommand, NodeRecord, OpenCommands, Reclaimed, Result, Stored,
+    AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, ContextHead, ContextSummary, EventCacheUsage,
+    HandlerElsewhere, HandlerRecord, HeldCommand, NodeRecord, OpenCommands, Reclaimed, Result, Stored,
 };
 
 /// A database engine: every concern of the store, and where it reads events from.
@@ -91,7 +91,7 @@ pub(crate) trait Contexts {
     async fn contexts(&self) -> Result<Vec<String>>;
     async fn context_summaries(&self) -> Result<Vec<ContextSummary>>;
     async fn next_position(&self, context: &str) -> Result<i64>;
-    async fn next_positions(&self, contexts: &[String]) -> Result<Vec<(String, i64)>>;
+    async fn heads(&self, contexts: &[String]) -> Result<Vec<ContextHead>>;
 }
 
 /// Tagged events: appending them, reading them, and changing their tags.

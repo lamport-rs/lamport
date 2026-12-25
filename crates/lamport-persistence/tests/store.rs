@@ -1133,6 +1133,23 @@ async fn conditions_hold_on_what_was_appended_and_tagged_since(subject: Subject)
     .unwrap();
 }
 
+async fn a_context_stands_where_its_last_append_left_it(subject: Subject) {
+    let store = subject.open().await;
+    let names = ["a", "b", "nowhere"].map(str::to_owned);
+    assert_eq!(store.heads(&[]).await.unwrap(), Vec::new());
+    for context in ["a", "b"] {
+        store.create_context(context).await.unwrap();
+    }
+    store
+        .append_dcb_events("b", None, None, None, vec![event("one", &[]), event("two", &[])])
+        .await
+        .unwrap();
+    let mut heads = store.heads(&names).await.unwrap();
+    heads.sort_by(|a, b| a.name.cmp(&b.name));
+    let stands: Vec<_> = heads.iter().map(|head| (head.name.as_str(), head.position)).collect();
+    assert_eq!(stands, [("a", 0), ("b", 2)]);
+}
+
 async fn the_database_answers_a_ping(subject: Subject) {
     let store = subject.open().await;
     store.ping().await.expect("the database answers");
@@ -2024,6 +2041,7 @@ on_every_engine!(
     a_node_that_stopped_refreshing_gets_no_clients_but_keeps_its_handlers,
     handlers_are_known_to_the_other_nodes_while_their_node_lives,
     events_matching_criteria_are_read_newest_first,
+    a_context_stands_where_its_last_append_left_it,
     the_database_answers_a_ping,
     contexts_are_created_once_and_deleted_with_what_they_hold,
     a_deleted_context_is_gone_at_once_and_what_it_stored_is_reclaimed_after,

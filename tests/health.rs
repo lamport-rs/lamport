@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use lamport_persistence::{Database, Store};
 use lamport_tests::Fixture;
 use serde_json::Value;
 use tonic_health::pb::HealthCheckRequest;
@@ -117,6 +118,29 @@ async fn a_node_checks_its_replica_too() {
         ]
     );
     assert_eq!(check(&report, "replica")["status"], "SERVING");
+}
+
+/// A replica that was just made answers before it has the tables that reads of it need.
+#[tokio::test]
+async fn a_replica_without_the_schema_does_not_count_as_there() {
+    let fixture = Fixture::without_servers("node", lamport_server::Access::open()).await;
+    assert_eq!(fixture.in_database("CREATE DATABASE replica").await, "CREATE DATABASE");
+    let (server, _) = fixture.database_url().rsplit_once('/').unwrap();
+    let replica = format!("{server}/replica");
+    let store = Store::open(&Database::Postgres {
+        url: fixture.database_url().to_owned(),
+        replica_url: Some(replica.clone()),
+        session_url: None,
+        connections: None,
+        event_cache: None,
+    })
+    .await
+    .unwrap();
+    store.ping_replica().await.expect("there is a replica").unwrap_err();
+
+    // Creates the schema there, as following the database does.
+    Store::connect(&replica).await.unwrap();
+    store.ping_replica().await.expect("there is a replica").unwrap();
 }
 
 #[tokio::test]
