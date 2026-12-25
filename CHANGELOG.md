@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Event store with DCB on PostgreSQL
 - Snapshots
+- Lamport's own protocol, `lamport.v1`, on the gRPC port. Not stable: it may change in any release. So far it
+  reads events, by criteria, positions and limit, and appends them under conditions, through any node
+  (`crates/lamport-frontend-native/README.md`)
 - Persistent streams. A segment whose client still has events it did not confirm goes to another client,
   or starts again after a reset, once its client is done with them, or after 30 seconds. A client that
   reads slowly keeps its segments
@@ -20,11 +23,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Opening a persistent stream that does not exist needs the `write` role, as creating one does
 - Names of contexts and replication groups: 1 to 255 ASCII letters, digits, `-`, `_`, `.` and `@`, and
   not `lamport-system`. A call whose context name is not ASCII is refused
-- Limits on what a client sends (`LAMPORT_LIMIT_*`): the segments of a persistent stream, the length,
-  depth and conditions of a filter, the events and bytes of an append, the bytes of the appends that wait
-  to be written, the names a handler subscribes to, the reports of an application's event processors, and
-  what handlers send for a query while its sender does not read. More is refused as `CANCELLED`, an
-  instruction by its acknowledgement, and a query ends with `AXONIQ-5002`
+- Limits on what a client sends (`LAMPORT_LIMIT_*`): the segments of a persistent stream, the length, depth
+  and conditions of a filter, the tags and names a read or a condition asks for, the events and bytes of an
+  append, the bytes of the appends that wait to be written, the names a handler subscribes to, the reports of
+  an application's event processors, and what handlers send for a query while its sender does not read. More
+  is refused as `CANCELLED` (`RESOURCE_EXHAUSTED` over Lamport's own protocol), an instruction by its
+  acknowledgement, and a query ends with `AXONIQ-5002`
 - Long replies read and sent in pages: the events of an aggregate, its snapshots, and
   `GET /api/v1/contexts/{context}/aggregates/{id}` (`from`, `limit`, `next`)
 - Prometheus metrics and OpenTelemetry export. Counters and durations name only methods the node serves,

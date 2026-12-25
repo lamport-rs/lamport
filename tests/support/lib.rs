@@ -17,6 +17,7 @@
 pub mod commands;
 pub mod connector;
 pub mod identity;
+pub mod native;
 pub mod pki;
 pub mod queries;
 
@@ -592,7 +593,7 @@ impl Fixture {
     /// calls apply to `context`.
     pub async fn channel_through(&self, endpoint: &str, context: &str) -> ContextChannel {
         let endpoint = Channel::from_shared(endpoint.to_owned()).expect("valid endpoint");
-        self.connect(endpoint, context).await
+        self.connect_in(endpoint, context).await
     }
 
     /// Returns a channel to the first server whose client holds little of what it did not
@@ -602,16 +603,26 @@ impl Fixture {
         let narrow = endpoint
             .initial_stream_window_size(65_535)
             .initial_connection_window_size(65_535);
-        self.connect(narrow, context).await
+        self.connect_in(narrow, context).await
     }
 
-    async fn connect(&self, mut endpoint: Endpoint, context: &str) -> ContextChannel {
+    async fn connect_in(&self, endpoint: Endpoint, context: &str) -> ContextChannel {
+        let channel = self.open(endpoint).await;
+        let context = MetadataValue::try_from(context).expect("context is ASCII");
+        InterceptedService::new(channel, InContext(context))
+    }
+
+    /// Connects to `endpoint` as this fixture's clients do, over TLS if they speak it.
+    pub async fn connect(&self, endpoint: &str) -> Channel {
+        self.open(Channel::from_shared(endpoint.to_owned()).expect("valid endpoint"))
+            .await
+    }
+
+    async fn open(&self, mut endpoint: Endpoint) -> Channel {
         if let Some(tls) = &self.client_tls {
             endpoint = endpoint.tls_config(tls.clone()).expect("usable TLS settings");
         }
-        let channel = endpoint.connect().await.expect("server accepts");
-        let context = MetadataValue::try_from(context).expect("context is ASCII");
-        InterceptedService::new(channel, InContext(context))
+        endpoint.connect().await.expect("server accepts")
     }
 
     /// Returns a channel to the first server whose calls apply to `context`.

@@ -14,6 +14,7 @@ mod access;
 mod admin;
 mod aggregate;
 mod api;
+mod appends;
 mod cancel;
 mod clients;
 mod commands;
@@ -66,12 +67,14 @@ use tonic::service::Routes;
 use tonic::transport::ClientTlsConfig;
 use tonic::{Request, Status};
 
+pub use crate::appends::{AppendCall, Appends};
 pub use crate::clients::{ClientSettings, Clients};
 pub use crate::commands::CommandSettings;
 pub use crate::control::{Control, ProcessorSettings};
 pub use crate::gateway::Gateway;
 pub use crate::http::{http_router, metrics_router};
 pub use crate::limits::Limits;
+pub use crate::observe::observed;
 pub use lamport_eventstore::{LeaderSettings, Node};
 
 /// Context used by calls that do not name one.
@@ -175,12 +178,8 @@ pub fn grpc_routes(
         .prepare()
         .into_axum_router()
         .layer(tower::util::MapRequestLayer::new(cancel::watch))
-        .layer(axum::middleware::from_fn_with_state(access, access::check_grpc))
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::<str>::from(name),
-            observe::rpc,
-        ));
-    Routes::from(checked)
+        .layer(axum::middleware::from_fn_with_state(access, access::check_grpc));
+    Routes::from(observed(checked, &name, CONTEXT_METADATA_KEY, access::serves))
 }
 
 /// A stream of replies sent to a client.

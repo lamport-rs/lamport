@@ -19,4 +19,4 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/lamport.store.v1.rs"));
 }
 
-pub use generated::{Event, Snapshot, Value, value};
+pub use generated::{Binary, Event, Snapshot, Value, value};

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use lamport_tests as common;
 
-use common::{ContextChannel, Fixture, commands, drain, event, queries};
+use common::{ContextChannel, Fixture, QUIET, commands, drain, event, native, queries};
 use lamport_frontend::proto::compat::{APPEND_TOO_LARGE_CODE, ERROR_CODE_METADATA_KEY, OTHER_ERROR_CODE};
 use lamport_frontend::proto::grpc::FlowControl;
 use lamport_frontend::proto::grpc::command::command_provider_outbound::Request as FromCommandHandler;
@@ -15,6 +15,7 @@ use lamport_frontend::proto::grpc::control::{
     ClientIdentification, EventProcessorInfo, PlatformInboundInstruction, PlatformOutboundInstruction,
 };
 use lamport_frontend::proto::grpc::event::dcb::dcb_event_store_client::DcbEventStoreClient;
+use lamport_frontend::proto::grpc::event::dcb::snapshotted_dcb_event_store_client::SnapshottedDcbEventStoreClient;
 use lamport_frontend::proto::grpc::event::dcb::{
     self, AppendEventsRequest, ConsistencyCondition, GetHeadRequest, TaggedEvent,
 };
@@ -30,6 +31,7 @@ use lamport_frontend::proto::grpc::streams::{
     CreateResult, CreateStreamRequest, InitializationProperties, ListStreamsRequest, Open, SequencingPolicy,
     StreamRequest, UpdateStreamRequest,
 };
+use lamport_frontend_native::proto::{AppendRequest, Event};
 use lamport_server::{Access, Limits};
 use prost::Message as _;
 use sqlx::Connection as _;
@@ -452,6 +454,18 @@ async fn appends_that_wait_for_the_database_take_no_more_than_the_limit() {
         (Code::Cancelled, Some(OTHER_ERROR_CODE)),
         "{refused:?}"
     );
+    let refused = native::client(&fixture, 0, "orders")
+        .await
+        .append(AppendRequest {
+            events: vec![Event {
+                payload: vec![b'z'; 4_000],
+                ..native::order_event("OrderPlaced", "1")
+            }],
+            ..AppendRequest::default()
+        })
+        .await
+        .expect_err("there is no room for the append of Lamport's own protocol either");
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
     // The limit is the node's, and one that fits is written.
     append(&invoices, ["y".repeat(2_000)]).await.unwrap_err();
     append(&invoices, ["small".to_owned()]).await.unwrap();
@@ -460,6 +474,106 @@ async fn appends_that_wait_for_the_database_take_no_more_than_the_limit() {
     waiting.await.unwrap().expect("the append that waited is stored");
     append(&orders, ["y".repeat(2_000)]).await.expect("there is room again");
     assert_eq!((head(&orders).await, head(&invoices).await), (3, 2));
+}
+
+/// Returns criteria that ask for `tags` tags, one each, and for `names` names in one more.
+fn criteria(tags: usize, names: usize) -> Vec<dcb::Criterion> {
+    let criterion = |tag, name| dcb::Criterion {
+        tags_and_names: Some(dcb::TagsAndNamesCriterion { name, tag }),
+    };
+    let tag = |number: usize| dcb::Tag {
+        key: b"order".to_vec(),
+        value: number.to_string().into_bytes(),
+    };
+    let names: Vec<_> = (0..names).map(|number| format!("name-{number}")).collect();
+    let named = (!names.is_empty()).then(|| criterion(Vec::new(), names));
+    (0..tags)
+        .map(|number| criterion(vec![tag(number)], Vec::new()))
+        .chain(named)
+        .collect()
+}
+
+/// Asks for `criteria` with every call that takes some, and returns the answers.
+async fn ask_for(channel: &ContextChannel, criteria: &[dcb::Criterion]) -> [(&'static str, Result<(), Status>); 4] {
+    let mut store = DcbEventStoreClient::new(channel.clone());
+    let source = dcb::SourceEventsRequest {
+        from_sequence: 0,
+        criterion: criteria.to_vec(),
+    };
+    let sourced = match store.source(source).await {
+        Ok(replies) => replies.into_inner().message().await.map(drop),
+        Err(refusal) => Err(refusal),
+    };
+    let snapshotted = dcb::SnapshottedSourceRequest {
+        snapshot_key: b"order-1".to_vec(),
+        criterion: criteria.to_vec(),
+    };
+    let snapshotted = match SnapshottedDcbEventStoreClient::new(channel.clone())
+        .source(snapshotted)
+        .await
+    {
+        Ok(replies) => replies.into_inner().message().await.map(drop),
+        Err(refusal) => Err(refusal),
+    };
+    // A stream that is taken says nothing until there is an event.
+    let stream = dcb::StreamEventsRequest {
+        from_sequence: 0,
+        criterion: criteria.to_vec(),
+    };
+    let streamed = match tokio::time::timeout(QUIET, store.stream(stream)).await {
+        Ok(opened) => opened.map(drop),
+        Err(_silent) => Ok(()),
+    };
+    let condition = AppendEventsRequest {
+        condition: Some(ConsistencyCondition {
+            consistency_marker: 0,
+            criterion: criteria.to_vec(),
+        }),
+        event: Vec::new(),
+    };
+    let appended = append_tagged(channel, vec![condition]).await;
+    [
+        ("source", sourced),
+        ("snapshotted source", snapshotted),
+        ("stream", streamed),
+        ("append", appended),
+    ]
+}
+
+#[tokio::test]
+async fn criteria_ask_for_no_more_tags_and_names_than_the_limit() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let empty = dcb::Criterion::default();
+    for allowed in [criteria(1_024, 0), criteria(1_000, 24), vec![empty.clone(); 1_024]] {
+        for (call, answer) in ask_for(&channel, &allowed).await {
+            answer.expect(call);
+        }
+    }
+    for refused in [criteria(1_025, 0), criteria(1_000, 25), vec![empty; 1_025]] {
+        for (call, answer) in ask_for(&channel, &refused).await {
+            let answer = answer.expect_err(call);
+            assert_eq!(
+                refusal(&answer),
+                (Code::Cancelled, Some(OTHER_ERROR_CODE)),
+                "{call}: {answer:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_database_takes_criteria_as_large_as_the_limit_may_be_set() {
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    fixture.limit_clients(Limits {
+        criteria_terms: Limits::HIGHEST_CRITERIA_TERMS,
+        ..Limits::default()
+    });
+    fixture.add_server().await;
+    let channel = fixture.context("orders").await;
+    for (call, answer) in ask_for(&channel, &criteria(Limits::HIGHEST_CRITERIA_TERMS, 0)).await {
+        answer.expect(call);
+    }
 }
 
 /// Asserts that a handler was refused `asked`, with the code of an instruction that failed.

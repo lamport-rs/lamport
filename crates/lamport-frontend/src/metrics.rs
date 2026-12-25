@@ -27,7 +27,6 @@ use lamport_gateway::Queue;
 use lamport_persistence::AcceptedCount;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 
-use crate::access::serves;
 use crate::proto::compat::is_error_code;
 
 /// Label naming the node that reports a metric.
@@ -81,6 +80,11 @@ pub const APPEND: Family = Family {
     count: Some("lamport_events_appended_total"),
     errors: Some("lamport_events_append_errors_total"),
 };
+
+/// Counter: appends over Lamport's own protocol that were refused because a condition did not
+/// hold, which is an answer there. Those of Axon Server's clients are failed appends with the
+/// status `CANCELLED`.
+pub const APPEND_CONFLICTS: &str = "lamport_events_append_conflicts_total";
 
 /// Reading the events of an aggregate; the unit of work is an aggregate read.
 pub const READ_AGGREGATE: Family = Family {
@@ -378,6 +382,10 @@ fn describe_leadership() {
         "Writes this node sent on again because the call failed on its way to the leader or back"
     );
     describe_counter!(
+        APPEND_CONFLICTS,
+        "Appends over Lamport's own protocol refused because a condition did not hold"
+    );
+    describe_counter!(
         WRITES_FENCED,
         "Writes the database refused because this node's term as leader had ended"
     );
@@ -510,6 +518,14 @@ impl Operation {
             (crate::route::Written::Here, _) => self.finish(result, units),
             (crate::route::Written::There, Ok(_)) => self.done(0),
             (crate::route::Written::There, Err(_)) => {}
+        }
+    }
+
+    /// Records that the append was refused because a condition did not hold, for a frontend
+    /// that answers so. The leader counts it, and nobody else.
+    pub(crate) fn conflicted(self, written: crate::route::Written) {
+        if written == crate::route::Written::Here {
+            counter!(APPEND_CONFLICTS, &self.labels()).increment(1);
         }
     }
 
@@ -692,16 +708,12 @@ pub(crate) fn delivered(node: &str, context: &str, kind: Delivery, events: u64) 
 
 /// Records one answered gRPC call.
 ///
-/// Only a method the node serves is a label. Calls to any other path share one series, under an
-/// empty service and method: a caller may make up any number of paths, before it is known who
-/// it is.
-pub(crate) fn rpc(node: &str, service: &str, method: &str, status: &str, elapsed: Duration) {
+/// Only a method the node serves is a label, given as `served` with its service. Calls to any
+/// other path share one series, under an empty service and method: a caller may make up any
+/// number of paths, before it is known who it is.
+pub(crate) fn rpc(node: &str, served: Option<(&str, &str)>, status: &str, elapsed: Duration) {
     ready();
-    let (service, method) = if serves(service, method) {
-        (service, method)
-    } else {
-        ("", "")
-    };
+    let (service, method) = served.unwrap_or_default();
     let labels = [
         (NODE_LABEL, node.to_owned()),
         ("service", service.to_owned()),

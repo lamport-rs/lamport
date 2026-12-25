@@ -1,0 +1,284 @@
+// Lamport's own protocol: events.
+//
+// Not stable yet: it may change until the first release that says otherwise.
+//
+// Every call names its context in the metadata `lamport-context`, or means the context
+// `default`. Where the server asks for a token, it is a bearer token in the metadata
+// `authorization`. Trace context (`traceparent`) is continued.
+//
+// Statuses are for faults:
+//
+//   UNAUTHENTICATED     no token, or one that is not valid
+//   PERMISSION_DENIED   the caller's roles do not allow the call in this context
+//   NOT_FOUND           no such context
+//   INVALID_ARGUMENT    a request that makes no sense, whatever is stored, or cannot be decoded
+//   RESOURCE_EXHAUSTED  a request larger than the server's limits, or too many appends that wait
+//   UNAVAILABLE         no node that leads the context answered in time
+//   INTERNAL            the server failed, or its database did
+//   UNIMPLEMENTED       a method, or a field of a request, that this server does not know how
+//                       to serve yet
+//
+// After UNAVAILABLE, INTERNAL, or no answer at all, an append may be stored all the same. Send
+// it again under its `write_id` to find out: it is stored once.
+//
+// What an application has to expect, such as a condition that does not hold, is an answer.
+syntax = "proto3";
+
+package lamport.v1;
+
+service Events {
+  // Stores events in one transaction, if every condition holds.
+  rpc Append(AppendRequest) returns (AppendReply);
+
+  // Reads events in the order of their positions.
+  rpc Read(ReadRequest) returns (stream ReadReply);
+
+  // Finds a position.
+  rpc Find(FindRequest) returns (FindReply);
+
+  // Says whether an append that named this message has been stored.
+  rpc IsHandled(Handled) returns (IsHandledReply);
+}
+
+// A label of an event, by which it is found. Key and value have at most 2048 bytes together.
+message Tag {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+// Bytes, and what they are.
+message Binary {
+  string type = 1;
+  string version = 2;
+  bytes data = 3;
+}
+
+// A value of metadata.
+message Value {
+  oneof kind {
+    string text = 1;
+    sint64 integer = 2;
+    bool boolean = 3;
+    double real = 4;
+    Binary binary = 5;
+  }
+}
+
+message Event {
+  // The identifier its writer gave the event. The server does not look for another of the same.
+  string identifier = 1;
+
+  // When its writer says it happened, in milliseconds since the Unix epoch. The server does not
+  // fill it in: without it, the event happened in 1970.
+  int64 time = 2;
+
+  // What kind of event it is: 1 to 2048 bytes, without a null character.
+  string name = 3;
+
+  // The version of its payload, such as `1`. An event without one is refused.
+  string version = 4;
+
+  bytes payload = 5;
+  map<string, Value> metadata = 6;
+
+  // In a reply, only if the request asks for tags.
+  repeated Tag tags = 7;
+}
+
+message StoredEvent {
+  // Its place among the events of the context, which are numbered from 0 without gaps.
+  int64 position = 1;
+
+  Event event = 2;
+}
+
+// Selects the events that carry all of the tags and, if there are names, one of the names.
+message Criterion {
+  repeated Tag tags = 1;
+  repeated string names = 2;
+}
+
+// Holds if no event at or after a position matches one of the criteria.
+message Condition {
+  // The position: `next` of the read that the append was decided on.
+  int64 next = 1;
+
+  // Without criteria, every event matches.
+  repeated Criterion criteria = 2;
+}
+
+// A message that Lamport did not deliver, or an event of a subscription.
+message Elsewhere {
+  // Where it came from.
+  string source = 1;
+
+  // What names it there.
+  string message = 2;
+
+  // Which of its handlers handled it.
+  string handler = 3;
+}
+
+// Names a message whose handling made an append.
+message Handled {
+  oneof of {
+    // The identifier of a message that Lamport delivered.
+    string delivered = 1;
+
+    Elsewhere elsewhere = 2;
+  }
+}
+
+message Message {
+  string id = 1;
+  string name = 2;
+  string version = 3;
+  string routing_key = 4;
+  sint64 priority = 5;
+  bytes payload = 6;
+  map<string, Value> metadata = 7;
+
+  // In milliseconds since the Unix epoch.
+  optional int64 deadline = 8;
+}
+
+message AppendRequest {
+  repeated Event events = 1;
+
+  // All of them have to hold. They start at one position: conditions with different `next`
+  // are not served yet.
+  repeated Condition conditions = 2;
+
+  // The first append that names a message is stored, and no later one. Not served yet.
+  repeated Handled handled = 3;
+
+  // Names this append among those of the context: sent again under the same name within 10
+  // minutes, to any node, it is stored once and answered as the first time. One without
+  // events is decided anew. 1 to 128 visible ASCII characters.
+  //
+  // Give every append a name of its own, such as a random UUID. What an append holds is not
+  // compared: another one under a name that was used is not stored, and gets the answer of the
+  // first. Appends that clients of Axon Server's protocol name count as well.
+  string write_id = 4;
+
+  // Messages to deliver, stored in the same transaction. Not served yet.
+  repeated Message messages = 5;
+}
+
+message AppendReply {
+  oneof outcome {
+    Appended appended = 1;
+    Conflict conflict = 2;
+    AlreadyHandled already_handled = 3;
+  }
+}
+
+// The append is stored. Without events, both positions are the head.
+message Appended {
+  // The position of its first event.
+  int64 first = 1;
+
+  // The position after its last event.
+  int64 next = 2;
+}
+
+// A condition does not hold. Nothing is stored.
+//
+// With `event`, read on from the `next` of the condition and decide again. Without it, and with
+// `head` below that `next`, what was read is not what the context holds now: it was deleted and
+// made again under its name. Forget what was read, and read from the start.
+message Conflict {
+  // The conditions that `event` breaks, by their index in the request. Later events may break
+  // others. Those that start beyond the head, if that is why.
+  repeated int32 conditions = 1;
+
+  // The first event in the way. None if a condition starts beyond the head, or if the event
+  // lost the tag that matched in the meantime.
+  EventInTheWay event = 2;
+
+  // The position the next event of the context gets.
+  int64 head = 3;
+}
+
+message EventInTheWay {
+  int64 position = 1;
+  string name = 2;
+  repeated Tag tags = 3;
+}
+
+// An append that named the same message is stored already. Nothing is stored now.
+message AlreadyHandled {}
+
+message ReadRequest {
+  // Events that match one of them are returned. Without criteria, every event is.
+  repeated Criterion criteria = 1;
+
+  // The lowest position to return.
+  int64 from = 2;
+
+  // Only events below this position are returned.
+  optional int64 before = 3;
+
+  // Return the events with the highest positions first.
+  bool backward = 4;
+
+  // The most events to return; 0 for no limit.
+  int64 limit = 5;
+
+  // Return the events with their tags.
+  bool tags = 6;
+
+  // Do not end at the head: go on with events as they are stored.
+  bool follow = 7;
+
+  // Begin with the newest snapshot under this key, and go on with the events after it.
+  optional bytes snapshot = 8;
+}
+
+// Part of the answer to a read. It has at most 1 MiB of events, or one larger event alone,
+// which a client receives if it allows messages of that size.
+message ReadReply {
+  Snapshot snapshot = 1;
+  repeated StoredEvent events = 2;
+
+  // The position up to which the reader has seen every event that matches: what a condition
+  // of an append decided on this read starts at, and where the next read goes on.
+  //
+  // It is the position after the last event if the limit ended the read, and otherwise the
+  // head, or `before` if that is lower. So it is never beyond the head, and can be below
+  // `from`. It comes with the last reply. A read that broke off has none.
+  optional int64 next = 3;
+}
+
+message Snapshot {
+  int64 position = 1;
+  string name = 2;
+  string version = 3;
+  bytes payload = 4;
+
+  // In milliseconds since the Unix epoch.
+  int64 time = 5;
+
+  map<string, Value> metadata = 6;
+}
+
+// The position the next event of the context gets.
+message Next {}
+
+message FindRequest {
+  oneof of {
+    Next next = 1;
+
+    // The position of the last event that is not after this time, in milliseconds since the
+    // Unix epoch; the head for a time after every event.
+    int64 time = 2;
+  }
+}
+
+message FindReply {
+  int64 position = 1;
+}
+
+message IsHandledReply {
+  bool handled = 1;
+}

@@ -24,6 +24,9 @@ pub struct Limits {
     pub filter_depth: usize,
     /// Conditions in a filter. Each value in the list of an `in` counts as one.
     pub filter_terms: usize,
+    /// Tags and names in the criteria of one read or one condition, a criterion without any
+    /// counting as one, at most [`Limits::HIGHEST_CRITERIA_TERMS`].
+    pub criteria_terms: usize,
     /// Events in one append.
     pub append_events: usize,
     /// Bytes of the events in one append, as the client sends them.
@@ -51,6 +54,10 @@ impl Limits {
     /// compared with the filter, and the stack has to hold them all.
     pub const HIGHEST_FILTER_DEPTH: usize = MAX_FILTER_DEPTH;
 
+    /// Highest [`Limits::criteria_terms`]: each criterion is a query within a query to the
+    /// database, whose stack was seen to hold 6,000 of them, and not 8,192.
+    pub const HIGHEST_CRITERIA_TERMS: usize = 4_096;
+
     /// Highest [`Limits::subscription_name_bytes`]: the name is part of a key in the database,
     /// which takes no key longer than a third of its page.
     pub const HIGHEST_SUBSCRIPTION_NAME_BYTES: usize = 2_048;
@@ -63,6 +70,7 @@ impl Default for Limits {
             filter_bytes: 16 * 1_024,
             filter_depth: 64,
             filter_terms: 1_024,
+            criteria_terms: 1_024,
             append_events: 10_000,
             append_bytes: 64 * 1_024 * 1_024,
             waiting_append_bytes: 256 * 1_024 * 1_024,
@@ -114,6 +122,21 @@ impl AppendSize {
         };
         Err(coded(Status::cancelled(message), APPEND_TOO_LARGE_CODE))
     }
+}
+
+/// Returns whether a read or a condition may have criteria with `terms` tags and names.
+///
+/// # Errors
+///
+/// Returns the refusal of the criteria.
+pub(crate) fn check_criteria(limits: Limits, terms: usize) -> Result<(), Status> {
+    let most = limits.criteria_terms;
+    if terms > most {
+        return Err(refused(format!(
+            "criteria ask for at most {most} tags and names, and these for {terms}"
+        )));
+    }
+    Ok(())
 }
 
 /// What a connection may name: itself, its application, and what it subscribes to or reports.

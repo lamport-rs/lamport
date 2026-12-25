@@ -236,7 +236,7 @@ pub(crate) enum Written {
 
 /// Whether `failure`, which carries no error code and so is not an answer of the leader,
 /// is that of a call that failed on its way there or back.
-fn in_transit(failure: &Status) -> bool {
+pub(crate) fn in_transit(failure: &Status) -> bool {
     matches!(
         failure.code(),
         Code::Unavailable | Code::Unknown | Code::Internal | Code::Cancelled | Code::DeadlineExceeded | Code::Aborted

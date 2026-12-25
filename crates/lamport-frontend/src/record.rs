@@ -96,6 +96,7 @@ mod tests {
     use prost::Message as _;
 
     use super::{event_body, shown_event, shown_snapshot, snapshot_body, stored_event, stored_snapshot};
+    use crate::proto::grpc::SerializedObject;
     use crate::proto::grpc::event::dcb;
 
     fn metadata() -> HashMap<String, String> {
@@ -152,5 +153,20 @@ mod tests {
             shown_snapshot(stored_snapshot(&expected.encode_to_vec()).unwrap()),
             snapshot
         );
+    }
+
+    #[test]
+    fn a_serialized_object_in_metadata_is_stored_as_the_binary_value_of_a_record() {
+        let object = SerializedObject {
+            r#type: "com.example.Trace".to_owned(),
+            revision: "2".to_owned(),
+            data: vec![0, 1, 255],
+        };
+        let expected = record::Binary {
+            r#type: "com.example.Trace".to_owned(),
+            version: "2".to_owned(),
+            data: vec![0, 1, 255],
+        };
+        assert_eq!(object.encode_to_vec(), expected.encode_to_vec());
     }
 }

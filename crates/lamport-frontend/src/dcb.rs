@@ -22,7 +22,7 @@ use tonic::{Extensions, Request, Response, Status, Streaming};
 use tracing::Instrument as _;
 
 use crate::events::is_full;
-use crate::limits::{AppendSize, Limits};
+use crate::limits::{AppendSize, Limits, check_criteria};
 use crate::metrics::{Delivery, Operation, delivered};
 use crate::record::{event_body, shown_event, shown_snapshot as shown, snapshot_body, stored_event, stored_snapshot};
 use crate::route::Routing;
@@ -119,6 +119,19 @@ fn tag(tag: dcb::Tag) -> Tag {
 
 fn tags(tags: Vec<dcb::Tag>) -> Vec<Tag> {
     tags.into_iter().map(tag).collect()
+}
+
+/// Returns whether a call may ask for `criteria`.
+///
+/// # Errors
+///
+/// Returns the refusal of the call if they are more than `limits` allow.
+fn check(criteria: &[dcb::Criterion], limits: Limits) -> Result<(), Status> {
+    let terms = criteria.iter().map(|criterion| {
+        let selection = criterion.tags_and_names.as_ref();
+        selection.map_or(1, |selection| (selection.tag.len() + selection.name.len()).max(1))
+    });
+    check_criteria(limits, terms.sum())
 }
 
 fn criteria(criteria: Vec<dcb::Criterion>) -> Vec<Criterion> {
@@ -252,7 +265,13 @@ impl DcbEventStore for Dcb {
             if conditional {
                 part.condition = None;
             }
-            conditional |= part.condition.is_some();
+            if let Some(condition) = &part.condition {
+                conditional = true;
+                if let Err(refusal) = check(&condition.criterion, self.limits) {
+                    operation.failed(&refusal);
+                    return Err(refusal);
+                }
+            }
             if part.condition.is_some() || !part.event.is_empty() {
                 parts.push(part);
             }
@@ -317,6 +336,10 @@ impl DcbEventStore for Dcb {
         let context = context_of(&request);
         let request = request.into_inner();
         let operation = Operation::start(&crate::metrics::SOURCE, self.routing.leaders(), &context);
+        if let Err(refusal) = check(&request.criterion, self.limits) {
+            operation.failed(&refusal);
+            return Err(refusal);
+        }
         let criteria = criteria(request.criterion);
         let wrap = |event| dcb::SourceEventsResponse {
             result: Some(SourceResult::Event(event)),
@@ -383,8 +406,10 @@ impl DcbEventStore for Dcb {
         let (replies, receiver) = mpsc::channel(REPLY_BUFFER);
         let sender = replies.clone();
         let node = self.node.clone();
+        let limits = self.limits;
         let operation = Operation::start(&crate::metrics::STREAM, self.routing.leaders(), &context);
         spawn_stream(replies, operation, async move {
+            check(&request.criterion, limits)?;
             let criteria = criteria(request.criterion);
             // A stream reads from the replica, if there is one.
             let reads = store.reads(false);
@@ -660,7 +685,9 @@ impl SnapshottedDcbEventStore for Dcb {
         let sender = replies.clone();
         let operation = Operation::start(&crate::metrics::SOURCE, self.routing.leaders(), &context);
         let node = self.node.clone();
+        let limits = self.limits;
         spawn_stream(replies, operation, async move {
+            check(&request.criterion, limits)?;
             let criteria = criteria(request.criterion);
             let head = store.store().next_position(&context).await.map_err(status)?;
             let mut from = 0;
