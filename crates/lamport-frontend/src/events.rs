@@ -20,7 +20,6 @@ use crate::proto::grpc::event::{
 use lamport_eventstore::EventStore as Store;
 use lamport_persistence::{Stored, Tag};
 use prost::Message as _;
-use tokio::sync::mpsc;
 use tonic::{Extensions, Request, Response, Status, Streaming};
 
 use crate::access::{Caller, READ};
@@ -29,12 +28,10 @@ use crate::expression::{self, Query, Record};
 use crate::limits::{AppendSize, Limits};
 use crate::metrics::{Delivery, Open, Operation, delivered};
 use crate::record::{shown_metadata, stored_event, stored_snapshot, value_text};
+use crate::replies::{Replies, ReplyStream, reply_queue};
 use crate::route::Routing;
 use crate::time::iso_instant;
-use crate::{
-    READ_BATCH, REPLY_BUFFER, ReplyStream, SNAPSHOT_BATCH, add_permits, after_first_reply, coded, context_of,
-    reply_channel, reply_pages, status,
-};
+use crate::{READ_BATCH, SNAPSHOT_BATCH, add_permits, after_first_reply, coded, context_of, reply_pages, status};
 use lamport_eventstore::record;
 
 /// Serves the aggregate-based event store.
@@ -293,7 +290,7 @@ struct Rows {
     query: Query,
     columns: Vec<String>,
     flow: Flow,
-    replies: mpsc::Sender<Result<QueryEventsResponse, Status>>,
+    replies: Replies<QueryEventsResponse>,
     /// Rows that passed the filter so far.
     matched: u64,
     /// Sort values of the first row that passed the filter, which a count is sorted by.
@@ -573,7 +570,7 @@ async fn run_event_stream(
     node: String,
     context: String,
     mut inbound: Streaming<GetEventsRequest>,
-    replies: mpsc::Sender<Result<EventWithToken, Status>>,
+    replies: Replies<EventWithToken>,
 ) -> Result<(), Status> {
     let Ok(Some(first)) = inbound.message().await else {
         return Ok(());
@@ -818,7 +815,7 @@ impl EventStore for Events {
         request: Request<Streaming<GetEventsRequest>>,
     ) -> Result<Response<Self::ListEventsStream>, Status> {
         let context = context_of(&request);
-        let (replies, receiver) = mpsc::channel(REPLY_BUFFER);
+        let (replies, stream) = reply_queue();
         let store = Arc::clone(&self.store);
         let node = self.node.clone();
         tokio::spawn(async move {
@@ -826,7 +823,7 @@ impl EventStore for Events {
                 let _ignored = replies.send(Err(error)).await;
             }
         });
-        Ok(Response::new(after_first_reply(receiver).await?))
+        Ok(Response::new(after_first_reply(stream).await?))
     }
 
     /// Refuses: an aggregate has no sequence numbers of its own in a tagged store.
@@ -846,7 +843,7 @@ impl EventStore for Events {
         let caller = Caller::of(&request)?;
         let context = context_of(&request);
         let mut inbound = request.into_inner();
-        let (replies, stream) = reply_channel();
+        let (replies, stream) = reply_queue();
         let Ok(Some(first)) = inbound.message().await else {
             return Ok(Response::new(stream));
         };

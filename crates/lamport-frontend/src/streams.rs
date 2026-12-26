@@ -25,8 +25,6 @@ use crate::proto::grpc::streams::{
 };
 use lamport_eventstore::EventStore;
 use lamport_persistence::{CLOSE_TIMEOUT, Claimed, Error, Following, ReadTo, StreamDefinition};
-use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::Instant;
 use tonic::{Request, Response, Status, Streaming};
 use uuid::Uuid;
@@ -37,7 +35,9 @@ use crate::events::load;
 use crate::expression::{DELIVERED_EVENT, Delivered, Expression};
 use crate::limits::Limits;
 use crate::metrics::{Delivery, Open, delivered};
-use crate::{READ_BATCH, ReplyStream, add_permits, coded, context_of, reply_all, reply_channel, status};
+use crate::replies::{Replies, ReplyStream, reply_queue};
+use crate::{READ_BATCH, add_permits, coded, context_of, reply_all, status};
+use prost::Message as _;
 
 /// Initial position that means "start after the newest event".
 const HEAD_POSITION: i64 = -99;
@@ -419,9 +419,11 @@ struct Connection {
     untold: VecDeque<StreamSignal>,
     /// Since when there is no room for what the client is sent, if there is none.
     full_since: Option<Instant>,
+    /// The size of what there is no room for then.
+    lacking: usize,
     /// Whether the client was told that all its segments are closed, because the call is to end.
     leaving: bool,
-    replies: mpsc::Sender<Result<StreamSignal, Status>>,
+    replies: Replies<StreamSignal>,
 }
 
 impl Connection {
@@ -502,7 +504,7 @@ impl Connection {
     /// Tells the client what it was not told yet, as far as there is room.
     fn tell_rest(&mut self) {
         while let Some(signal) = self.untold.pop_front() {
-            if let Err(TrySendError::Full(Ok(signal))) = self.replies.try_send(Ok(signal)) {
+            if let Err(signal) = self.replies.try_send(signal) {
                 self.untold.push_front(signal);
                 self.full_since.get_or_insert_with(Instant::now);
                 return;
@@ -724,21 +726,6 @@ impl Connection {
                 cut_short = true;
                 break;
             }
-            let asked = Instant::now();
-            let room = match tokio::time::timeout_at(until, replies.reserve()).await {
-                Ok(Ok(room)) => room,
-                Ok(Err(_)) => return Ok(None),
-                // What the client says is not heard meanwhile, so the rest is sent later.
-                Err(_) => {
-                    self.full_since = Some(asked);
-                    cut_short = true;
-                    break;
-                }
-            };
-            held.permits -= 1;
-            held.next = position + 1;
-            held.sent = position;
-            delivered(&self.node, &self.context, Delivery::Persistent, 1);
             let replay = position <= held.replay_until;
             let event = EventWithToken {
                 token: position,
@@ -748,10 +735,28 @@ impl Connection {
                 event: Some(event),
                 replay,
             });
-            room.send(Ok(StreamSignal {
+            let signal = StreamSignal {
                 segment: number,
                 r#type: Some(event),
-            }));
+            };
+            let asked = Instant::now();
+            let size = signal.encoded_len();
+            let room = match tokio::time::timeout_at(until, replies.reserve(size)).await {
+                Ok(Ok(room)) => room,
+                Ok(Err(_)) => return Ok(None),
+                // What the client says is not heard meanwhile, so the rest is sent later.
+                Err(_) => {
+                    self.full_since = Some(asked);
+                    self.lacking = size;
+                    cut_short = true;
+                    break;
+                }
+            };
+            held.permits -= 1;
+            held.next = position + 1;
+            held.sent = position;
+            delivered(&self.node, &self.context, Delivery::Persistent, 1);
+            room.send(signal);
         }
         if let Some(held) = self.held.get_mut(&number) {
             held.caught_up = !more && !cut_short;
@@ -816,7 +821,7 @@ impl Connection {
                     deliver = heard.asked || heard.done;
                 },
                 // Looks for room before the time, which may be up by the first look.
-                room = async { tokio::time::timeout_at(stuck, self.replies.reserve()).await.is_ok() }, if full => {
+                room = async { tokio::time::timeout_at(stuck, self.replies.reserve(self.lacking)).await.is_ok() }, if full => {
                     if !room {
                         tracing::warn!(
                             name: "streams.client.stuck",
@@ -827,6 +832,7 @@ impl Connection {
                         return Ok(End::Cut);
                     }
                     self.full_since = None;
+                    self.lacking = 0;
                     self.tell_rest();
                 }
                 appended = events.changed() => {
@@ -993,7 +999,7 @@ async fn run_connection(
     caller: Caller,
     context: String,
     mut inbound: Streaming<StreamRequest>,
-    replies: mpsc::Sender<Result<StreamSignal, Status>>,
+    replies: Replies<StreamSignal>,
 ) -> Result<(), Status> {
     let Ok(Some(StreamRequest {
         request: Some(Inbound::Open(open)),
@@ -1043,6 +1049,7 @@ async fn run_connection(
         renewed: Instant::now(),
         untold: VecDeque::new(),
         full_since: None,
+        lacking: 0,
         leaving: false,
         replies,
     };
@@ -1102,7 +1109,7 @@ impl PersistentStreamService for Streams {
     ) -> Result<Response<Self::OpenStreamStream>, Status> {
         let caller = Caller::of(&request)?;
         let context = context_of(&request);
-        let (replies, stream) = reply_channel();
+        let (replies, stream) = reply_queue();
         let store = Arc::clone(&self.store);
         let (node, limits) = (self.node.clone(), self.limits);
         tokio::spawn(async move {

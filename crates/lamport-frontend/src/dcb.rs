@@ -16,7 +16,6 @@ use crate::proto::{COMMAND_ID_MAX_LENGTH, COMMAND_ID_METADATA_KEY};
 use lamport_eventstore::EventStore;
 use lamport_persistence::{Criterion, NewDcbEvent, Store, Stored, Tag};
 use prost::Message as _;
-use tokio::sync::mpsc;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Extensions, Request, Response, Status, Streaming};
 use tracing::Instrument as _;
@@ -25,11 +24,9 @@ use crate::events::is_full;
 use crate::limits::{AppendSize, Limits, check_criteria};
 use crate::metrics::{Delivery, Operation, delivered};
 use crate::record::{event_body, shown_event, shown_snapshot as shown, snapshot_body, stored_event, stored_snapshot};
+use crate::replies::{Replies, ReplyStream, reply_queue};
 use crate::route::Routing;
-use crate::{
-    READ_BATCH, REPLY_BUFFER, ReplyStream, SNAPSHOT_BATCH, after_first_reply, coded, context_of, reply_all,
-    reply_channel, reply_pages, status,
-};
+use crate::{READ_BATCH, SNAPSHOT_BATCH, after_first_reply, coded, context_of, reply_all, reply_pages, status};
 
 /// Serves the DCB event store, its snapshot store, and snapshot-aware sourcing.
 #[derive(Debug)]
@@ -175,13 +172,13 @@ fn shown_snapshot(body: &[u8]) -> Result<dcb::Snapshot, Status> {
 /// Sends the events in `from..head` that match `criteria`, in order, as `reads` shows them.
 ///
 /// Returns how many were sent, or `None` when the client has gone away.
-async fn send_range<T: Send>(
+async fn send_range<T: prost::Message>(
     reads: &Store,
     context: &str,
     mut from: i64,
     head: i64,
     criteria: &[Criterion],
-    replies: &mpsc::Sender<Result<T, Status>>,
+    replies: &Replies<T>,
     wrap: fn(dcb::SequencedEvent) -> T,
 ) -> Result<Option<usize>, Status> {
     let mut sent = 0;
@@ -218,9 +215,9 @@ fn sourced(node: &str, context: &str, events: usize) {
 
 /// Spawns `work`, measured as `operation`, and forwards its failure, if any, to the client
 /// as the end of the stream.
-fn spawn_stream<T, F>(replies: mpsc::Sender<Result<T, Status>>, operation: Operation, work: F)
+fn spawn_stream<T, F>(replies: Replies<T>, operation: Operation, work: F)
 where
-    T: Send + 'static,
+    T: prost::Message + 'static,
     F: Future<Output = Result<(), Status>> + Send + 'static,
 {
     let task = async move {
@@ -378,7 +375,7 @@ impl DcbEventStore for Dcb {
         };
         // More than a page: the rest is read and sent while the first page goes out.
         let store = Arc::clone(&self.store);
-        let (sender, stream) = reply_channel();
+        let (sender, stream) = reply_queue();
         let forwarding = sender.clone();
         let node = self.node.clone();
         spawn_stream(forwarding, operation, async move {
@@ -402,7 +399,7 @@ impl DcbEventStore for Dcb {
         let context = context_of(&request);
         let request = request.into_inner();
         let store = Arc::clone(&self.store);
-        let (replies, receiver) = mpsc::channel(REPLY_BUFFER);
+        let (replies, stream) = reply_queue();
         let sender = replies.clone();
         let node = self.node.clone();
         let limits = self.limits;
@@ -449,7 +446,7 @@ impl DcbEventStore for Dcb {
                 }
             }
         });
-        Ok(Response::new(after_first_reply(receiver).await?))
+        Ok(Response::new(after_first_reply(stream).await?))
     }
 
     /// Replies with the sequence the next appended event will get.
@@ -678,7 +675,7 @@ impl SnapshottedDcbEventStore for Dcb {
         let context = context_of(&request);
         let request = request.into_inner();
         let store = Arc::clone(&self.store);
-        let (replies, stream) = reply_channel();
+        let (replies, stream) = reply_queue();
         let sender = replies.clone();
         let operation = Operation::start(&crate::metrics::SOURCE, self.routing.leaders(), &context);
         let node = self.node.clone();
