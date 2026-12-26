@@ -14,7 +14,7 @@ categories = ["database"]
 [dependencies]
 prost = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }

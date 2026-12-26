@@ -25,7 +25,8 @@ use async_trait::async_trait;
 use tokio::sync::oneshot;
 
 use crate::dcb::{Criterion, NewDcbEvent};
-use crate::tail::{self, Tail};
+use crate::ring;
+use crate::tail::Tail;
 use crate::{DatabaseError, Error, Result};
 
 /// Most appends committed in one transaction.
@@ -70,7 +71,7 @@ impl Write {
     /// Returns about how many bytes the append takes in memory, what it asks for included. The
     /// request it came in is not: only the frontend knows it.
     fn cost(&self) -> usize {
-        let events: usize = self.events.iter().map(tail::cost).sum();
+        let events: usize = self.events.iter().map(ring::cost).sum();
         let criteria = self.condition.iter().flat_map(|(_, criteria)| criteria);
         let condition: usize = criteria.map(Criterion::cost).sum();
         let names = [&self.receipt, &self.command].into_iter().flatten();
@@ -177,6 +178,8 @@ pub enum Durability {
 /// The position of a context, read while it is locked against other appends.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Locked {
+    /// The identifier of the context, which another one of its name does not have.
+    pub(crate) id: i64,
     /// Position the next event appended to the context gets.
     pub(crate) next_token: i64,
     /// Epoch of the context's current term of leadership.
@@ -842,6 +845,7 @@ mod tests {
     }
 
     const LOCKED: Locked = Locked {
+        id: 1,
         next_token: 10,
         leader_epoch: 3,
         revision: 7,

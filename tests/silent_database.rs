@@ -14,12 +14,11 @@ use common::commands::{command, dispatch, handler_of};
 use common::log::Log;
 use common::queries::{Handler as QueryHandler, ask, query};
 use common::{EVENTUALLY, Fixture, Proxy, QUIET, native};
-use lamport_eventstore::{EventStore, Node};
+use lamport_eventstore::{EventStore, Node, Watch};
 use lamport_frontend_native::proto::AppendRequest;
 use lamport_persistence::{Change, Database, NewDcbEvent, Store};
 use lamport_server::Access;
 use sqlx::Connection as _;
-use tokio::sync::watch;
 
 /// Longer than a node lets pass between two refreshes of its registration, three times over.
 const THREE_HEARTBEATS: Duration = Duration::from_secs(6);
@@ -144,7 +143,6 @@ impl Behind {
 async fn a_lost_subscription_is_made_again_without_haste() {
     let node = Behind::start().await;
     let mut changed = node.events.watch("orders");
-    changed.mark_unchanged();
 
     // Every connection is accepted and closed at once.
     node.relay.disable();
@@ -173,8 +171,6 @@ async fn streams_look_again_however_long_the_subscription_was_away() {
     node.relay.stall();
     tokio::time::sleep(THREE_HEARTBEATS).await;
     let mut changed = node.events.watch("orders");
-    changed.mark_unchanged();
-
     node.relay.enable();
     tokio::time::timeout(EVENTUALLY, changed.changed())
         .await
@@ -307,18 +303,22 @@ async fn a_statement_ends_when_the_node_cannot_subscribe() {
     let fixture = Fixture::without_servers("node", Access::open()).await;
     let (relay, relayed) = relay_to(&fixture).await;
     let store = Store::connect(&relayed).await.unwrap();
-    let mut lock = Lock::on(&fixture, "persistent_streams").await;
-    let reading = store.clone();
+    store.create_context("orders").await.unwrap();
+    let _heard = store.changes().await.unwrap();
+    store.share("orders");
+    let mut lock = Lock::on(&fixture, "persistent_streams, dcb_events").await;
+    let (reading, following) = (store.clone(), store.clone());
     let waiting = tokio::spawn(async move { reading.streams("orders").await });
-    lock.holds_up(1).await;
+    let for_all = tokio::spawn(async move { following.fill("orders", || {}).await });
+    lock.holds_up(2).await;
 
     relay.stall();
     store.changes().await.map(|_feed| ()).unwrap_err();
-    tokio::time::timeout(Duration::from_secs(1), waiting)
-        .await
-        .expect("the statement is given up with the subscription")
-        .unwrap()
-        .unwrap_err();
+    let ended = tokio::time::timeout(Duration::from_secs(1), waiting).await;
+    let ended = ended.expect("the statement is given up with the subscription");
+    ended.unwrap().unwrap_err();
+    let ended = tokio::time::timeout(Duration::from_secs(1), for_all).await;
+    ended.expect("the read for all streams is, too").unwrap();
 }
 
 /// The database closes a connection by itself only where it still runs.
@@ -630,7 +630,7 @@ async fn a_client_is_answered_when_the_database_of_its_node_vanishes() {
 
 /// A node with the context `orders` that reads events from a replica, which is the database
 /// itself by way of a relay, and what wakes a stream of them, once it was woken first.
-async fn with_replica_behind_a_relay() -> (Behind, watch::Receiver<u64>) {
+async fn with_replica_behind_a_relay() -> (Behind, Watch) {
     let fixture = Fixture::without_servers("node", Access::open()).await;
     // The database itself, by another way.
     let (relay, relayed) = relay_to(&fixture).await;
@@ -661,7 +661,7 @@ async fn end_subscription(node: &Behind) {
 
 /// Deletes the context a stream watches with `appended` while nobody hears of it, and waits
 /// until the stream is told.
-async fn ends_with_its_context(node: &Behind, mut appended: watch::Receiver<u64>) {
+async fn ends_with_its_context(node: &Behind, mut appended: Watch) {
     node.fixture
         .in_database(
             "UPDATE contexts SET former_name = name, name = NULL, replication_group = NULL, deleted_at = now()",
@@ -700,7 +700,9 @@ async fn a_stream_from_the_replica_does_not_wait_for_what_the_database_lost() {
         .in_database("DELETE FROM dcb_events; UPDATE contexts SET next_token = 0")
         .await;
     end_subscription(&node).await;
-    reads.borrow_and_update();
+    if reads.has_changed().unwrap() {
+        reads.changed().await.unwrap();
+    }
     node.relay.enable();
     tokio::time::timeout(EVENTUALLY, reads.changed())
         .await

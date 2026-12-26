@@ -175,26 +175,42 @@ async fn allow_transfer(connection: &mut Session, bytes: usize) -> sqlx::Result<
 /// Most connections the appends of a node use at once: one per context being appended to,
 /// and one that announces appends. What tells the other nodes of this one takes two at most, for
 /// a moment every few seconds: its registration, and the registry of handlers.
-const APPEND_CONNECTIONS: u32 = 16;
+///
+/// With [`FOLLOW_CONNECTIONS`], those of the main pool, the subscription to the changes and the
+/// leader session, a node takes 30 unless it is configured otherwise. Three nodes fit into the 100
+/// that PostgreSQL allows by default, and with one more for each kind they would not.
+const APPEND_CONNECTIONS: u32 = 12;
 
-/// Returns the settings of the sessions that store appends: those of every session, with every
-/// statement planned once for all its executions, by key.
+/// Most connections on which a node reads new events for all streams of a context at once. The
+/// contexts share them, each for a moment: a read brings what was stored since the one before.
+const FOLLOW_CONNECTIONS: u32 = 4;
+
+/// Returns the settings of the sessions that run few statements often, for the appends and for the
+/// read of new events for all streams: those of every session, with every statement planned once
+/// for all its executions, by key.
 ///
 /// The statement that stores appends takes arrays of the events' fields. Planned for each
 /// execution, which PostgreSQL does when a plan for the lengths of the arrays at hand looks
 /// cheaper than one for any, it spends more on planning than on storing. A plan made once is
 /// made when the session first runs the statement, possibly while the tables are still
-/// empty, when reading a whole table looks as cheap as looking a row up; the appends'
-/// statements all find their rows by key, so the session plans nothing else. The registry of
-/// handlers is written and read whole, in statements that need no other join than nested loops.
+/// empty, when reading a whole table looks as cheap as looking a row up; these statements find
+/// their rows by key, so the session plans nothing else. The registry of handlers is written and
+/// read whole, in statements that need no other join than nested loops.
+///
+/// Such a plan knows neither where a read begins nor how many rows it may return, and expects a
+/// share of all there are. So a read of a few events looks the dearer the larger the table is, until
+/// PostgreSQL compiles the plan each time it runs it: some milliseconds, for a read that takes a
+/// hundredth of one. So nothing is compiled.
+///
 /// Each setting is one the session may make for itself, as every user may, on Amazon RDS too.
-fn append_settings() -> Settings {
+fn planned_once() -> Settings {
     Settings::of_every_session().and([
         ("plan_cache_mode", "force_generic_plan"),
         ("enable_seqscan", "off"),
         ("enable_bitmapscan", "off"),
         ("enable_hashjoin", "off"),
         ("enable_mergejoin", "off"),
+        ("jit", "off"),
     ])
 }
 
@@ -207,6 +223,8 @@ pub(crate) struct Postgres {
     /// Where this handle reads stored events and the position of a context: the pool, or
     /// the replica's.
     reads: Connections,
+    /// Whether that is the replica's.
+    reads_replica: bool,
     /// The pool of the replica, if there is one.
     replica: Option<Connections>,
     /// The pool that appends are written on, and what tells that this node is there and which
@@ -214,6 +232,10 @@ pub(crate) struct Postgres {
     /// connection of the main pool; the node must not look gone then, nor its handlers. They
     /// still do if appends stand still in as many contexts as this pool has connections.
     append_pool: Connections,
+    /// The pool that new events are read on for all streams of a context. Those streams all wait for
+    /// that read, so it does not wait for clients; and one that stands still, which nobody ends, takes
+    /// no connection from the appends.
+    follow_pool: Connections,
     appends: Appends<append::Writer>,
     /// What this node knows of the contexts it appends to, whatever handle appends.
     known: Arc<Known>,
@@ -296,8 +318,11 @@ impl Postgres {
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         let pool = Connections::new(pool);
-        let append_pool =
-            Connections::new(pool_options(APPEND_CONNECTIONS, append_settings()).connect_lazy_with(options));
+        let often = |connections| {
+            let pool = pool_options(connections, planned_once()).connect_lazy_with(options.clone());
+            Connections::new(pool)
+        };
+        let (append_pool, follow_pool) = (often(APPEND_CONNECTIONS), often(FOLLOW_CONNECTIONS));
         let replica = match replica_url {
             Some(replica_url) => {
                 // Boxed, or whatever starts a node would be that much larger.
@@ -314,6 +339,7 @@ impl Postgres {
             process: Uuid::new_v4(),
             histories: Arc::new(Histories::new(event_cache)),
             reads: pool.clone(),
+            reads_replica: false,
             appends: Appends::new(
                 append::Writer::new(append_pool.clone(), Durability::default(), Arc::clone(&known)),
                 Arc::clone(&tail),
@@ -323,9 +349,15 @@ impl Postgres {
             tail,
             room,
             append_pool,
+            follow_pool,
             pool,
             replica,
         })
+    }
+
+    /// Every pool of connections to the database itself: what is lost with its host.
+    fn pools(&self) -> [Connections; 3] {
+        [&self.pool, &self.append_pool, &self.follow_pool].map(Connections::clone)
     }
 }
 
@@ -348,8 +380,13 @@ impl Engine for Postgres {
     fn reader(&self) -> Arc<dyn Engine> {
         Arc::new(Self {
             reads: self.replica.clone().unwrap_or_else(|| self.pool.clone()),
+            reads_replica: self.replica.is_some(),
             ..self.clone()
         })
+    }
+
+    fn reads_replica(&self) -> bool {
+        self.reads_replica
     }
 
     fn tail(&self) -> &Arc<Tail> {
@@ -364,10 +401,10 @@ impl Engine for Postgres {
         self.histories.usage()
     }
 
-    /// Both pools of the database together: the main one and the appends'.
+    /// Those to the database, without the replica's.
     fn pool_usage(&self) -> (u32, u32) {
-        [&self.pool, &self.append_pool]
-            .into_iter()
+        self.pools()
+            .iter()
             .map(Connections::usage)
             .fold((0, 0), |(in_use, idle), (more_in_use, more_idle)| {
                 (in_use + more_in_use, idle + more_idle)
@@ -589,10 +626,10 @@ async fn lock_context(connection: &mut Session, context: &str) -> Result<Locked>
 async fn lock_context_for(connection: &mut Session, context: &str, durability: Durability) -> Result<Locked> {
     let statement = match durability {
         Durability::Flushed => {
-            "SELECT next_token, leader_epoch, revision FROM contexts WHERE name = $1 FOR NO KEY UPDATE"
+            "SELECT id, next_token, leader_epoch, revision FROM contexts WHERE name = $1 FOR NO KEY UPDATE"
         }
         Durability::Deferred => {
-            "SELECT next_token, leader_epoch, revision, set_config('synchronous_commit', 'off', true) \
+            "SELECT id, next_token, leader_epoch, revision, set_config('synchronous_commit', 'off', true) \
              FROM contexts WHERE name = $1 FOR NO KEY UPDATE"
         }
     };
@@ -602,9 +639,10 @@ async fn lock_context_for(connection: &mut Session, context: &str, durability: D
         .await?
         .ok_or_else(|| Error::UnknownContext(context.to_owned()))?;
     Ok(Locked {
-        next_token: row.try_get(0)?,
-        leader_epoch: row.try_get(1)?,
-        revision: row.try_get(2)?,
+        id: row.try_get(0)?,
+        next_token: row.try_get(1)?,
+        leader_epoch: row.try_get(2)?,
+        revision: row.try_get(3)?,
     })
 }
 

@@ -13,17 +13,21 @@
 //!
 //! One node at a time leads a context and appends to it; see [`LeaderSession`]. The events
 //! a node appended last stay in its memory, and reads of them are served from there while
-//! the node listens to the changes ([`Store::changes`]); see `tail`.
+//! the node listens to the changes ([`Store::changes`]); see `tail`. What other nodes append
+//! can be read once for all streams of the node ([`Store::share`]); see `shared`.
 
 mod append;
 mod cluster;
 mod dcb;
 mod engine;
+mod following;
 mod histories;
 mod known;
 mod leadership;
 mod postgres;
 mod processors;
+mod ring;
+mod shared;
 mod streams;
 mod tail;
 mod turso;
@@ -39,11 +43,13 @@ use crate::engine::Engine;
 pub use crate::append::Durability;
 pub use crate::cluster::{Change, Changes, HandlerElsewhere, HandlerKind, HandlerRecord, NodeRecord};
 pub use crate::dcb::{Criterion, DcbAppend, NewDcbEvent, Tag};
+pub use crate::following::Following;
 pub use crate::leadership::{ContextLeader, LeaderSession};
 pub use crate::processors::{
     ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
+pub use crate::shared::FollowerReads;
 pub use crate::streams::{
     Assignment, CLOSE_TIMEOUT, Claimed, ReadTo, SegmentStatus, SelectionChange, StreamDefinition,
 };
@@ -377,7 +383,8 @@ pub enum Database {
         /// connections shows, all of them must show.
         replica_url: Option<String>,
         /// Most connections the node reads and writes through at once, besides those of the
-        /// appends; `None` for [`Database::DEFAULT_CONNECTIONS`].
+        /// appends and of the read of new events for all streams; `None` for
+        /// [`Database::DEFAULT_CONNECTIONS`].
         connections: Option<u32>,
         /// Bytes of memory for the bodies of events the node has read, which it answers
         /// later reads of the same tagged events with; `None` for
@@ -395,7 +402,7 @@ pub enum Database {
 
 impl Database {
     /// Most connections a node reads and writes through at once, besides those of the
-    /// appends, unless configured otherwise.
+    /// appends and of the read of new events for all streams, unless configured otherwise.
     ///
     /// Few: a statement that waits for a connection waits in this process, while one more
     /// statement running in the database shares the database's cores with the others. With

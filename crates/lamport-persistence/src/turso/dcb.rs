@@ -20,11 +20,12 @@ use async_trait::async_trait;
 use crate::append::{Appended, Decision, Write};
 use crate::dcb::{Range, selects_everything};
 use crate::engine::{Contexts as _, Events, Snapshots};
+use crate::shared::Page;
 use ::turso::Connection;
 
 use crate::turso::sql::{self, Rows, Sql};
 use crate::turso::{Db, Turso, Tx, now};
-use crate::{Criterion, DatabaseError, Error, Result, Stored, Tag};
+use crate::{Change, Criterion, DatabaseError, Error, NewDcbEvent, Result, Stored, Tag};
 
 /// Most values bound in one `IN` list.
 const IN_LIST: usize = 500;
@@ -434,7 +435,8 @@ async fn fence(tx: &Tx<'_>, context: &str, epoch: Option<i64>) -> Result<()> {
 /// fence lets it and the write through.
 macro_rules! fenced {
     ($db:expr, $context:expr, $epoch:expr, |$tx:ident| $write:block) => {{
-        let $tx = $db.begin().await?;
+        #[allow(unused_mut, reason = "only some writes announce something")]
+        let mut $tx = $db.begin().await?;
         let outcome: Result<()> = async {
             fence(&$tx, $context, $epoch).await?;
             $write
@@ -492,6 +494,57 @@ impl Events for Turso {
             newest_first: false,
         };
         Ok((head, read_events(&self.db, context, range, criteria, tags).await?))
+    }
+
+    /// The process that opened the database is alone with it, and what it keeps of a context goes
+    /// with the context ([`Tail::forget`](crate::tail::Tail::forget)). So nothing tells one
+    /// context, or one history of it, from another.
+    async fn read_dcb_page(&self, context: &str, from: Option<i64>, limit: i64) -> Result<Page> {
+        let connection = self.db.connection().await?;
+        let head = sql::query(
+            &connection,
+            Sql::new("SELECT next_token FROM contexts WHERE name = ").bind(context),
+        )
+        .await?
+        .first()
+        .ok_or_else(|| Error::UnknownContext(context.to_owned()))?
+        .int(0)?;
+        let mut page = Page {
+            of: (0, 0),
+            head,
+            events: Vec::new(),
+        };
+        let Some(from) = from else {
+            return Ok(page);
+        };
+        let rows = sql::query(
+            &connection,
+            Sql::new("SELECT sequence, timestamp, name, body FROM dcb_events WHERE context = ")
+                .bind(context)
+                .push(" AND sequence >= ")
+                .bind(from)
+                .push(" ORDER BY sequence LIMIT ")
+                .bind(limit),
+        )
+        .await?;
+        for row in rows.iter() {
+            let event = NewDcbEvent {
+                timestamp: row.int(1)?,
+                name: row.text(2)?,
+                tags: Vec::new(),
+                body: row.blob(3)?,
+            };
+            page.events.push((row.int(0)?, event));
+        }
+        let positions: Vec<i64> = page.events.iter().map(|(position, _)| *position).collect();
+        let mut events = page.events.iter_mut().peekable();
+        for (position, tag) in tags_of(&connection, context, &positions).await? {
+            while events.next_if(|(of, _)| *of < position).is_some() {}
+            if let Some((_, event)) = events.peek_mut() {
+                event.tags.push(tag);
+            }
+        }
+        Ok(page)
     }
 
     async fn read_dcb_events_backward(
@@ -615,26 +668,32 @@ impl Events for Turso {
                     .one()?
                     .int(0)?;
                 insert_tags(&tx, context, sequence, next, tags).await?;
+                tx.notify(Change::Tagged(context.to_owned(), sequence));
             }
         })
     }
 
     async fn remove_dcb_tags(&self, context: &str, epoch: Option<i64>, sequence: i64, tags: &[Tag]) -> Result<()> {
         fenced!(self.db, context, epoch, |tx| {
+            let mut removed = 0;
             for tag in tags {
-                tx.execute(
-                    Sql::new(&format!(
-                        "DELETE FROM dcb_tags INDEXED BY {TAGS_BY_TAG} WHERE context = "
-                    ))
-                    .bind(context)
-                    .push(" AND sequence = ")
-                    .bind(sequence)
-                    .push(" AND key = ")
-                    .bind(tag.key.as_slice())
-                    .push(" AND value = ")
-                    .bind(tag.value.as_slice()),
-                )
-                .await?;
+                removed += tx
+                    .execute(
+                        Sql::new(&format!(
+                            "DELETE FROM dcb_tags INDEXED BY {TAGS_BY_TAG} WHERE context = "
+                        ))
+                        .bind(context)
+                        .push(" AND sequence = ")
+                        .bind(sequence)
+                        .push(" AND key = ")
+                        .bind(tag.key.as_slice())
+                        .push(" AND value = ")
+                        .bind(tag.value.as_slice()),
+                    )
+                    .await?;
+            }
+            if removed > 0 {
+                tx.notify(Change::Tagged(context.to_owned(), sequence));
             }
         })
     }

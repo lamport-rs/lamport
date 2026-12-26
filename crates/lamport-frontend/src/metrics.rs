@@ -208,6 +208,20 @@ pub const EVENT_CACHE_BYTES: &str = "lamport_event_cache_bytes";
 /// after all.
 pub const RESULT_LABEL: &str = "result";
 
+/// Counter: reads of the streams that follow the head of a context, by where they were
+/// answered from ([`SOURCE_LABEL`]).
+pub const FOLLOWER_READS: &str = "lamport_follower_reads_total";
+
+/// Counter: reads of the database made once for all streams that follow a context.
+pub const SHARED_READS: &str = "lamport_shared_reads_total";
+
+/// Label saying where a stream's read was answered from.
+///
+/// `appended` are the events this node appended last, and `shared` those of other nodes it read
+/// once for all streams, both in its memory. `database` is the replica for a stream that reads
+/// from one.
+pub const SOURCE_LABEL: &str = "source";
+
 /// Gauge: last confirmed token of a persistent stream segment.
 const SEGMENT_POSITION: &str = "lamport_persistent_stream_segment_position";
 
@@ -331,6 +345,14 @@ fn ready() {
             EVENT_CACHE_BYTES,
             metrics::Unit::Bytes,
             "Bytes of event bodies this node holds in memory to answer reads with"
+        );
+        describe_counter!(
+            FOLLOWER_READS,
+            "Reads of the streams that follow the head of a context, by where they were answered from"
+        );
+        describe_counter!(
+            SHARED_READS,
+            "Reads of the database made once for all streams that follow a context"
         );
         describe_leadership();
         describe_requests();
@@ -781,6 +803,8 @@ pub(crate) struct Snapshot {
     pub(crate) pool: (u32, u32),
     /// How this node's cache of event bodies was used, and what it holds.
     pub(crate) event_cache: lamport_persistence::EventCacheUsage,
+    /// Where this node's streams at the head of a context got their events.
+    pub(crate) follower_reads: lamport_persistence::FollowerReads,
     /// Times this node lost its subscription to other nodes' changes.
     pub(crate) interruptions: u64,
     /// Contexts and replication groups this node leads, and the terms as leader of a group
@@ -920,6 +944,17 @@ pub(crate) fn render(node: &str, snapshot: &Snapshot) -> String {
         .absolute(bodies);
     }
     gauge!(EVENT_CACHE_BYTES, &[(NODE_LABEL, node.to_owned())]).set(cache.bytes as f64);
+
+    let reads = snapshot.follower_reads;
+    for (source, count) in [
+        ("appended", reads.appended),
+        ("shared", reads.shared),
+        ("database", reads.themselves),
+    ] {
+        let labels = [(NODE_LABEL, node.to_owned()), (SOURCE_LABEL, source.to_owned())];
+        counter!(FOLLOWER_READS, &labels).absolute(count);
+    }
+    counter!(SHARED_READS, &[(NODE_LABEL, node.to_owned())]).absolute(reads.once);
 
     counter!(SUBSCRIPTION_INTERRUPTIONS, &[(NODE_LABEL, node.to_owned())]).absolute(snapshot.interruptions);
 

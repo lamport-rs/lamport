@@ -8,6 +8,10 @@
 //! append a moment after the database does, so a stream that reads from it is woken only
 //! once the replica shows the append ([`EventStore::watch_reads`]).
 //!
+//! A node reads the new events of a context once for all its streams, if there are two or more of
+//! them (`sharing`). They are woken once the events are in memory, and take them from there with
+//! [`Store::following`].
+//!
 //! Several nodes can serve one database. [`EventStore::run`] is the background work that
 //! makes that hold together: it relays the changes other nodes make to this node's streams,
 //! and keeps this node registered.
@@ -29,6 +33,7 @@ pub mod health;
 mod leaders;
 mod reclaim;
 pub mod record;
+mod sharing;
 mod watches;
 
 use std::collections::HashSet;
@@ -43,6 +48,8 @@ use tokio::time::MissedTickBehavior;
 use crate::followed::{Awaited, without};
 pub use crate::leaders::{LeaderSettings, Leaders, Located, SessionFailure, claim_name};
 pub use crate::reclaim::ReclaimSettings;
+pub use crate::sharing::Watch;
+use crate::sharing::{Followed, News};
 use crate::watches::Watches;
 
 /// How often a node refreshes its registration.
@@ -97,7 +104,11 @@ pub struct EventStore {
     /// The store as streams of events read it: from the replica, if there is one.
     reader: Store,
     /// One change counter per context a stream watches.
-    changes: Watches,
+    changes: Arc<Watches>,
+    /// How much the streams of each context read, which decides whether its new events are read once.
+    followed: Arc<Followed>,
+    /// Tells those that read the contexts for all their streams of news.
+    news: News,
     /// The same for the streams that read from the replica: counted once the replica shows
     /// the change. Unused without a replica.
     read_changes: Watches,
@@ -144,7 +155,9 @@ impl EventStore {
         Self {
             reader: store.reader(),
             store,
-            changes: Watches::new(),
+            changes: Arc::new(Watches::new()),
+            followed: Arc::default(),
+            news: News::default(),
             read_changes: Watches::new(),
             behind: Mutex::new(HashSet::new()),
             lagging: Notify::new(),
@@ -218,31 +231,42 @@ impl EventStore {
             .map(|at| at.elapsed())
     }
 
-    /// Returns a receiver that changes whenever something is appended to `context`.
+    /// Returns a watch that changes whenever something is appended to `context`, for a stream
+    /// that reads the database itself.
     ///
-    /// The receiver reports its channel as closed when the context is deleted.
+    /// The watch reports an error once the context is deleted. The stream reads with
+    /// [`Store::following`]: if others follow the context too, what is new is in memory by the time
+    /// they are woken.
     #[must_use]
-    pub fn watch(&self, context: &str) -> watch::Receiver<u64> {
-        self.changes.subscribe(context.to_owned())
+    pub fn watch(&self, context: &str) -> Watch {
+        self.watch_costing(context, 1)
     }
 
-    /// Returns a receiver that changes whenever [`EventStore::reads`] shows something newly
+    /// Returns what [`EventStore::watch`] does, for a stream that makes so many `reads` for each
+    /// append until it says otherwise ([`Watch::costs`]).
+    pub(crate) fn watch_costing(&self, context: &str, reads: usize) -> Watch {
+        let changes = self.changes.subscribe(context.to_owned());
+        Watch::new(changes, self.followed.follower(context, reads))
+    }
+
+    /// Returns a watch that changes whenever [`EventStore::reads`] shows something newly
     /// appended to `context`: at once if it reads the database itself, and once the replica
     /// shows the append if it reads the replica.
     ///
-    /// The receiver reports its channel as closed when the context is deleted.
+    /// The watch reports an error once the context is deleted. The stream reads with
+    /// [`Store::following`], as for [`EventStore::watch`].
     ///
     /// The replica is followed for the context each time: while it is behind, the stream reads
     /// less than there is, and if the append was never announced here nothing else would tell it
     /// of the rest.
     #[must_use]
-    pub fn watch_reads(&self, context: &str, from_leader: bool) -> watch::Receiver<u64> {
+    pub fn watch_reads(&self, context: &str, from_leader: bool) -> Watch {
         if from_leader || !self.store.replicated() {
             return self.watch(context);
         }
         let reads = self.read_changes.subscribe(context.to_owned());
         self.await_replica([context.to_owned()]);
-        reads
+        reads.into()
     }
 
     /// Returns what is set as soon as this node stops: until when a client that is at work on
@@ -484,9 +508,10 @@ impl EventStore {
 
     /// Runs this node's background work until `shutdown` completes.
     ///
-    /// Relays changes made on other nodes to this node's streams, wakes the streams that
-    /// read from the replica as it catches up, and refreshes the registration of `node`. The
-    /// registration is removed on the way out, unless it may be another node's by then.
+    /// Relays changes made on other nodes to this node's streams, reads for them what several of them
+    /// follow, wakes the streams that read from the replica as it catches up, and refreshes the
+    /// registration of `node`. The registration is removed on the way out, unless it may be another
+    /// node's by then.
     ///
     /// All of it runs side by side, so that none waits while another waits for the database.
     ///
@@ -508,6 +533,7 @@ impl EventStore {
         tokio::select! {
             () = self.listen() => {}
             () = self.follow_replica() => {}
+            () = sharing::run(&self.store, &self.followed, &self.news, &self.changes) => {}
             () = self.end_deleted() => {}
             () = stopped => {}
             () = registered => {}
@@ -611,7 +637,17 @@ impl EventStore {
     /// Passes a change made on another node on to those on this node it concerns.
     fn relay(&self, change: Change) {
         match change {
-            Change::Appended(context) => self.changed(&context),
+            Change::Appended(context) => {
+                self.changed(&context);
+                // Memory begins with that, and the next append is read for all.
+                self.news.of(&context);
+            }
+            // The streams are woken once it is read for them. Those that read from the replica
+            // read for themselves.
+            Change::Shared(context) => {
+                self.news.of(&context);
+                self.await_replica([context]);
+            }
             Change::Deleted(context) => {
                 self.removed(&context);
                 let _ignored = self.context_changes.send(Arc::from(context));
@@ -636,8 +672,9 @@ impl EventStore {
             Change::Handlers(_) => {
                 self.handler_changes.send_replace(());
             }
-            // Handled where the subscription is.
-            Change::Interrupted => {}
+            // The end of the subscription is handled where that is, and no stream waits for a
+            // change of tags.
+            Change::Interrupted | Change::Tagged(..) => {}
         }
     }
 

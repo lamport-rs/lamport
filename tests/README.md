@@ -145,7 +145,7 @@ The connector's `QueryChannelIntegrationTest`, `QueryChannelLegacyApiIntegration
 The other files cover what Lamport does beyond those scenarios: the aggregate API in depth
 (`aggregate_api.rs`), the tagged store (`tagged_store.rs`), persistent streams, clustering,
 the leadership of contexts (`leaders.rs`), clients that go silent without closing their connection
-(`silent_peers.rs`, with a `Proxy` that stalls), Lamport's own protocol (`native.rs`, `native_appends.rs`, `native_follow.rs`,
+(`silent_peers.rs`, with a `Proxy` that stalls), events read once for all streams of a node (`shared_reads.rs`), Lamport's own protocol (`native.rs`, `native_appends.rs`, `native_follow.rs`,
 `native_backward.rs`, `native_subscriptions.rs`, `native_consume.rs`),
 access control by shared tokens and by the roles in tokens of an identity provider, the audit log
 included (`access.rs`, with `support/identity.rs`, which signs tokens and publishes its key), TLS and

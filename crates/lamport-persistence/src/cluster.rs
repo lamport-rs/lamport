@@ -31,8 +31,16 @@ pub(crate) const NODE_SERVING_SECONDS: f64 = 5.0;
 /// Something another connection, possibly on another node, did to a context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// Events or snapshots were appended to the context.
+    /// Events were appended to the context.
     Appended(String),
+    /// Events were appended to the context, which this node shares ([`Store::share`]). Its
+    /// streams are not to be woken for them: [`Store::fill`] does that once it has read them.
+    ///
+    /// [`Store::share`]: crate::Store::share
+    /// [`Store::fill`]: crate::Store::fill
+    Shared(String),
+    /// The tags of the event at the position in the context may have changed.
+    Tagged(String, i64),
     /// The context was deleted.
     Deleted(String),
     /// The context was created.
@@ -98,8 +106,11 @@ impl Changes {
     pub async fn next(&mut self) -> Change {
         let heard = self.feed.next().await;
         // Before anyone hears of it, and reads.
-        self.tail.heard(&heard.change, heard.head);
-        heard.change
+        let for_the_reader = self.tail.heard(&heard.change, heard.head);
+        match heard.change {
+            Change::Appended(context) if for_the_reader => Change::Shared(context),
+            change => change,
+        }
     }
 }
 

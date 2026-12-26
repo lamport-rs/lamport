@@ -7,7 +7,8 @@
 //!
 //! What is the same for every engine is not here: deciding an append
 //! ([`append`](crate::append)), the last events appended, kept in memory
-//! ([`tail`](crate::tail)), dividing segments, and the leader session's bookkeeping
+//! ([`tail`](crate::tail)), the events read once for all streams
+//! ([`shared`](crate::shared)), dividing segments, and the leader session's bookkeeping
 //! ([`LeaderSession`](crate::LeaderSession)).
 
 use std::fmt::Debug;
@@ -24,6 +25,7 @@ use crate::processors::{
     ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
+use crate::shared::Page;
 use crate::streams::{Assignment, ReadTo, SegmentStatus, SelectionChange, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
@@ -56,6 +58,11 @@ pub(crate) trait Engine:
     /// Returns an engine that reads stored events, their tags, and the position of a
     /// context from the replica, and does everything else as this one does.
     fn reader(&self) -> Arc<dyn Engine>;
+
+    /// Returns whether this is an engine that reads from a replica ([`Engine::reader`]).
+    fn reads_replica(&self) -> bool {
+        false
+    }
 
     /// Returns how many of the engine's connections are in use and how many are idle.
     fn pool_usage(&self) -> (u32, u32);
@@ -119,6 +126,9 @@ pub(crate) trait Events {
         limit: i64,
         tags: bool,
     ) -> Result<(i64, Vec<Stored>)>;
+    /// The events of a context from `from` on, `limit` at most, whole and with their tags, with
+    /// the head they lie below; without `from`, the head alone.
+    async fn read_dcb_page(&self, context: &str, from: Option<i64>, limit: i64) -> Result<Page>;
     async fn read_dcb_events_backward(
         &self,
         context: &str,

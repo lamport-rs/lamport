@@ -24,6 +24,10 @@ pub(crate) const APPENDED_CHANNEL: &str = "lamport_appended";
 /// Notification channel for context deletions. The payload is the context name.
 pub(crate) const DELETED_CHANNEL: &str = "lamport_deleted";
 
+/// Notification channel for changes of an event's tags. The payload is the position of the
+/// event, then a colon, then the context name.
+pub(crate) const TAGGED_CHANNEL: &str = "lamport_tagged";
+
 /// Notification channel for persistent stream changes. The payload is `context/stream`.
 pub(crate) const STREAM_CHANNEL: &str = "lamport_streams";
 
@@ -55,7 +59,7 @@ pub(crate) const HANDLERS_CHANNEL: &str = "lamport_handlers";
 struct Listener {
     notifications: PgListener,
     /// The other connections to the same host.
-    host: [Connections; 2],
+    host: [Connections; 3],
 }
 
 impl Listener {
@@ -93,6 +97,10 @@ impl ChangeFeed for Listener {
                     let payload = notification.payload().to_owned();
                     let change = match notification.channel() {
                         APPENDED_CHANNEL => return appended(&payload),
+                        TAGGED_CHANNEL => match tagged(&payload) {
+                            Some(change) => change,
+                            None => continue,
+                        },
                         DELETED_CHANNEL => Change::Deleted(payload),
                         CREATED_CHANNEL => Change::Created(payload),
                         LEADER_CHANNEL => Change::Leader(payload),
@@ -121,6 +129,7 @@ async fn listen(pool: &PgPool) -> sqlx::Result<PgListener> {
     listener
         .listen_all([
             APPENDED_CHANNEL,
+            TAGGED_CHANNEL,
             DELETED_CHANNEL,
             CREATED_CHANNEL,
             LEADER_CHANNEL,
@@ -158,6 +167,12 @@ fn appended(payload: &str) -> Heard {
         },
         None => Change::Appended(payload.to_owned()).into(),
     }
+}
+
+/// Reads the payload of a notification on [`TAGGED_CHANNEL`], if it is one.
+fn tagged(payload: &str) -> Option<Change> {
+    let (position, context) = payload.split_once(':')?;
+    Some(Change::Tagged(context.to_owned(), position.parse().ok()?))
 }
 
 /// One column of `handlers`, as a statement takes it.
@@ -213,7 +228,7 @@ impl Cluster for Postgres {
             .idle_timeout(None)
             .max_lifetime(None)
             .connect_lazy_with(options.clone());
-        let host = [self.pool.clone(), self.append_pool.clone()];
+        let host = self.pools();
         let subscribed = match answered_within(ANSWER, admitted(&options)).await {
             // A host that took a connection a moment ago is there, whatever comes of the next.
             Ok(()) => answered_within(ANSWER, listen(&pool)).await,
@@ -349,7 +364,7 @@ impl Cluster for Postgres {
 
 #[cfg(test)]
 mod tests {
-    use super::appended;
+    use super::{appended, tagged};
     use crate::Change;
 
     #[test]
@@ -360,5 +375,11 @@ mod tests {
         // Where the appends may have gone is not known.
         assert_eq!(appended(":orders").head, None);
         assert_eq!(appended(":orders").change, Change::Appended("orders".to_owned()));
+    }
+
+    #[test]
+    fn a_change_of_tags_is_announced_with_the_position_of_the_event() {
+        assert_eq!(tagged("12:orders:eu"), Some(Change::Tagged("orders:eu".to_owned(), 12)));
+        assert_eq!(tagged("orders"), None);
     }
 }

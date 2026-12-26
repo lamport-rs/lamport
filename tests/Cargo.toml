@@ -189,3 +189,7 @@ workspace = true
 name = "replica"
 path = "replica.rs"
 
+
+[[test]]
+name = "shared_reads"
+path = "shared_reads.rs"

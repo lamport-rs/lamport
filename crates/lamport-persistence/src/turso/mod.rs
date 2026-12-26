@@ -514,6 +514,8 @@ impl Batch for Writer {
             ));
         };
         let locked = Locked {
+            // As `heads` says.
+            id: 0,
             next_token: locked.int(0).map_err(before)?,
             leader_epoch: locked.int(1).map_err(before)?,
             // The database is this process's, and goes back with what it remembers.

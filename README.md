@@ -117,10 +117,13 @@ Every node picks the same handler for a routing key.
   it before that was noticed, are answered with `AXONIQ-4001` within about 10 seconds. Send such a command
   again: if its events were stored, nothing runs twice
 - **Once that is noticed**, new commands go to another handler, and new queries to another instance of the
-  application, on a node that can be reached. `AXONIQ-4001` if there is none. A host that vanished costs
-  each up to 2 seconds first, until the other nodes forget its handlers after about 15. While two nodes are
-  cut off from each other, commands with the same routing key can reach different handlers, depending on the
-  node they are sent to. [Durable commands](#durable-commands) wait for the same handler instead
+  application, on a node that can be reached. `AXONIQ-4001` if there is none. Those meant for a host that
+  vanished wait up to 2 seconds each first, until the other nodes forget its handlers after about 15. If
+  the network is cut, they do so for as long as the cut lasts, and commands with the same routing key can
+  reach different handlers meanwhile, depending on the node they are sent to.
+  [Durable commands](#durable-commands) wait for the same handler instead
+- **Handler's node stands still**, its host still there: commands and queries for its handlers are answered
+  with `AXONIQ-4001` after up to 10 seconds each, until the other nodes forget those handlers after about 15
 - **Handler goes silent**, its connection still open: taken for one that left, 10 to 15 seconds after it
   went silent. Any client that does not answer the node's HTTP/2 pings within 10 seconds is
   disconnected, so a pause that long, for garbage collection or in a debugger, ends its commands too

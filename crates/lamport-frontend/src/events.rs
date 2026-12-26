@@ -495,10 +495,11 @@ async fn run_query(
         return Ok(());
     };
 
+    let following = reads.following(&context);
     let mut position = head;
     loop {
-        let batch = reads
-            .read_dcb_events_tagged(&context, position, i64::MAX, &[], READ_BATCH)
+        let batch = following
+            .read_dcb_events_tagged(position, &[], READ_BATCH)
             .await
             .map_err(status)?;
         let quiet = batch.is_empty();
@@ -546,10 +547,11 @@ async fn run_event_stream(
     let from_leader = first.force_read_from_leader;
     let reads = store.reads(from_leader);
     let mut changes = store.watch_reads(&context, from_leader);
+    let following = reads.following(&context);
     loop {
         if permits > 0 {
-            let batch = reads
-                .read_dcb_events_tagged(&context, position, i64::MAX, &[], permits.min(READ_BATCH))
+            let batch = following
+                .read_dcb_events_tagged(position, &[], permits.min(READ_BATCH))
                 .await
                 .map_err(status)?;
             if !batch.is_empty() {

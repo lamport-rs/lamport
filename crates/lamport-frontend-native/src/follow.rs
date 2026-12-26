@@ -7,9 +7,9 @@
 
 use std::sync::Arc;
 
-use lamport_eventstore::EventStore;
-use lamport_persistence::Error;
-use tokio::sync::{mpsc, watch};
+use lamport_eventstore::{EventStore, Watch};
+use lamport_persistence::{Error, Following};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tracing::Instrument as _;
@@ -30,11 +30,12 @@ use crate::status;
 pub(crate) async fn follow(store: &Arc<EventStore>, selection: Selection, from: i64) -> Result<Replies, Status> {
     // Heard before the first look, or what is stored in between would go unnoticed.
     let changes = store.watch_reads(&selection.context, false);
-    let first = look(store, &selection, from).await?;
+    let following = store.reads(false).following(&selection.context);
+    let first = look(store, &following, &selection, from).await?;
     let (sender, receiver) = mpsc::channel(REPLY_BUFFER);
     let store = Arc::clone(store);
     let rest = async move {
-        if let Err(failure) = go_on(&store, &selection, first, changes, &sender).await {
+        if let Err(failure) = go_on(&store, &following, &selection, first, changes, &sender).await {
             // The client may have left, which is no failure.
             let _ignored = sender.send(Err(failure)).await;
         }
@@ -54,10 +55,9 @@ struct Look {
 }
 
 /// Looks for a page of events from the position `from` on.
-async fn look(store: &EventStore, selection: &Selection, from: i64) -> Result<Look, Status> {
-    let reads = store.reads(false);
-    let found = reads
-        .read_dcb_head_and_events(&selection.context, from, &selection.criteria, PAGE, selection.tags)
+async fn look(store: &EventStore, following: &Following, selection: &Selection, from: i64) -> Result<Look, Status> {
+    let found = following
+        .read_dcb_head_and_events(from, &selection.criteria, PAGE, selection.tags)
         .await;
     let (head, events) = match found {
         Ok((head, events)) if head >= from => (head, events),
@@ -80,7 +80,7 @@ async fn look(store: &EventStore, selection: &Selection, from: i64) -> Result<Lo
         Some(last) if more => last.position + 1,
         _ => head,
     };
-    let events = selection.shown(reads, events).await?;
+    let events = selection.shown(store.reads(false), events).await?;
     let mut replies = replies(events, Some(position));
     for reply in &mut replies {
         // Every reply says where to go on from, as any may be the last before a break.
@@ -102,9 +102,10 @@ async fn look(store: &EventStore, selection: &Selection, from: i64) -> Result<Lo
 /// Returns the failure of a look, and the end of the context.
 async fn go_on(
     store: &EventStore,
+    following: &Following,
     selection: &Selection,
     first: Look,
-    mut changes: watch::Receiver<u64>,
+    mut changes: Watch,
     sender: &mpsc::Sender<Result<ReadReply, Status>>,
 ) -> Result<(), Status> {
     let gone = || status(Error::UnknownContext(selection.context.clone()));
@@ -124,7 +125,7 @@ async fn go_on(
             }
         }
         let from = found.position;
-        found = look(store, selection, from).await?;
+        found = look(store, following, selection, from).await?;
         // What was found may be of a context made anew under the name.
         if changes.has_changed().is_err() {
             return Err(gone());
@@ -156,10 +157,11 @@ mod tests {
             tags: false,
         };
         let changes = store.watch_reads("orders", false);
+        let following = store.reads(false).following("orders");
         let (sender, receiver) = mpsc::channel(REPLY_BUFFER);
-        let first = look(&store, &selection, 0).await.unwrap();
+        let first = look(&store, &following, &selection, 0).await.unwrap();
         assert_eq!((first.replies.len(), first.position), (1, 0));
-        let going_on = go_on(&store, &selection, first, changes, &sender);
+        let going_on = go_on(&store, &following, &selection, first, changes, &sender);
         let client = async {
             let mut replies = ReceiverStream::new(receiver);
             assert_eq!(replies.next().await.unwrap().unwrap().next, Some(0));
@@ -182,10 +184,11 @@ mod tests {
             criteria: Vec::new(),
             tags: false,
         };
-        let (wake, changes) = watch::channel(0);
+        let (wake, changes) = tokio::sync::watch::channel(0);
+        let following = store.reads(false).following("orders");
         let (sender, mut receiver) = mpsc::channel(REPLY_BUFFER);
-        let first = look(&store, &selection, 0).await.unwrap();
-        let going_on = go_on(&store, &selection, first, changes, &sender);
+        let first = look(&store, &following, &selection, 0).await.unwrap();
+        let going_on = go_on(&store, &following, &selection, first, changes.into(), &sender);
         let client = async {
             assert_eq!(receiver.recv().await.unwrap().unwrap().next, Some(0));
             wake.send_modify(|count| *count += 1);
