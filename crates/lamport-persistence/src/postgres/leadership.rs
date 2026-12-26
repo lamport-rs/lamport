@@ -5,8 +5,8 @@
 //! another client between transactions. When the session ends, however it ends, PostgreSQL
 //! releases its locks and another node can take over.
 //!
-//! The session also holds a lock named after its node, a shared one that nobody ever waits
-//! for: while it is held, the node can lead. It says so without a row that could go stale.
+//! The session also holds a lock named after its node. While it is held, the node can lead,
+//! which it says without a row that could go stale, and no other node can have its name.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -19,13 +19,17 @@ use crate::engine::Leadership;
 use crate::leadership::{ContextLeader, LeaderLocks, Term};
 use crate::postgres::cluster::{LEADER_CHANNEL, nodes};
 use crate::postgres::{NODE_CUT_OFF, Postgres, Settings};
-use crate::{NodeRecord, Result};
+use crate::{Error, NodeRecord, Result};
 
 /// Prefix of the text an advisory lock key is derived from, followed by the group name.
 const LOCK_PREFIX: &str = "lamport/group-leader/";
 
 /// Prefix of the text the key of a node's own lock is derived from, followed by its name.
 const NODE_LOCK_PREFIX: &str = "lamport/leader-node/";
+
+/// Prefix of the text the key of the lock is derived from that tells which process has a node's
+/// name, followed by the process and the name.
+const PROCESS_LOCK_PREFIX: &str = "lamport/leader-process/";
 
 /// Prefix of the application name of a leader session, followed by the node name. It is
 /// what tells the session apart from the node's other connections in `pg_stat_activity`.
@@ -36,7 +40,8 @@ fn lock_of(group: &str) -> PgAdvisoryLock {
     PgAdvisoryLock::new(format!("{LOCK_PREFIX}{group}"))
 }
 
-/// Returns the advisory lock that shows that the node `node` has a leader session.
+/// Returns the advisory lock that gives the node `node` its name, for as long as its leader
+/// session is open.
 fn lock_of_node(node: &str) -> PgAdvisoryLock {
     PgAdvisoryLock::new(format!("{NODE_LOCK_PREFIX}{node}"))
 }
@@ -181,19 +186,34 @@ impl Leadership for Postgres {
         let mut connection = options.connect().await?;
         // Before it takes a lock: without them nothing ends the session of a node that froze.
         leader_settings(timeout).give(&mut connection).await?;
-        // Shared, so that a node that starts again does not wait for what is left of its
-        // last session. SQLx takes a lock by its name in exclusive mode only.
-        sqlx::query("SELECT pg_advisory_lock_shared($1)")
-            .bind(lock_of_node(node).key().as_bigint())
-            .execute(&mut connection)
-            .await?;
-        Ok(Box::new(Session {
-            connection,
-            patience: term_patience(timeout).to_string(),
-            limit: term_limit(timeout),
-        }))
+        // The second lock is looked at first: the session that has it has the name too, so if it
+        // is free, whoever has the name is not this process. `CASE` keeps the order.
+        let process = PgAdvisoryLock::new(format!("{PROCESS_LOCK_PREFIX}{}/{node}", self.process));
+        let named: Option<bool> = sqlx::query_scalar(&format!(
+            "SELECT CASE WHEN $2 IN ({HELD_LOCKS}) THEN NULL \
+             WHEN pg_try_advisory_lock($1) THEN pg_try_advisory_lock($2) ELSE false END"
+        ))
+        .bind(lock_of_node(node).key().as_bigint())
+        .bind(process.key().as_bigint())
+        .fetch_one(&mut connection)
+        .await?;
+        match named {
+            Some(true) => Ok(Box::new(Session {
+                connection,
+                patience: term_patience(timeout).to_string(),
+                limit: term_limit(timeout),
+            })),
+            Some(false) => Err(Error::NameTaken(node.to_owned())),
+            None => Err(Error::EarlierSession),
+        }
     }
 }
+
+/// Selects the keys of the advisory locks that any session of the database holds. A lock taken by
+/// one 64-bit key shows as the two halves of the key.
+const HELD_LOCKS: &str = "SELECT (classid::bigint << 32) | objid::bigint FROM pg_locks \
+     WHERE locktype = 'advisory' AND objsubid = 1 AND granted \
+     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
 
 /// The connection a node holds its group locks on.
 #[derive(Debug)]
@@ -208,14 +228,7 @@ struct Session {
 impl Session {
     /// Returns the keys of the advisory locks that any session of the database holds.
     async fn held(&mut self) -> Result<HashSet<i64>> {
-        // An advisory lock taken by one 64-bit key shows as the two halves of the key.
-        let held = sqlx::query_scalar(
-            "SELECT (classid::bigint << 32) | objid::bigint FROM pg_locks \
-             WHERE locktype = 'advisory' AND objsubid = 1 AND granted \
-             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
-        )
-        .fetch_all(&mut self.connection)
-        .await?;
+        let held = sqlx::query_scalar(HELD_LOCKS).fetch_all(&mut self.connection).await?;
         Ok(held.into_iter().collect())
     }
 

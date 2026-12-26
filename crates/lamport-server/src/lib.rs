@@ -30,12 +30,12 @@ use axum::serve::{Listener as _, ListenerExt as _};
 use futures_util::Stream;
 pub use lamport_eventstore::ReclaimSettings;
 use lamport_eventstore::health::Health;
-use lamport_eventstore::{EventStore, Leaders};
+use lamport_eventstore::{EventStore, Leaders, claim_name};
 pub use lamport_frontend::{ClientSettings, CommandSettings, LeaderSettings, Limits, ProcessorSettings};
 use lamport_frontend::{Clients, Control, Gateway, Node, grpc_routes, http_router, metrics_router, observed};
 use lamport_frontend_native as native;
-use lamport_persistence::Store;
 pub use lamport_persistence::{Database, Durability};
+use lamport_persistence::{LeaderSession, Store};
 pub use lamport_security as security;
 /// Who may call the server, through every frontend.
 pub use lamport_security::authentication::Authentication as Access;
@@ -72,7 +72,7 @@ const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum Error {
     /// The database could not be reached or migrated.
     #[error("cannot open the database: {0}")]
-    Storage(#[from] lamport_persistence::Error),
+    Storage(#[source] lamport_persistence::Error),
     /// The TLS settings cannot be used.
     #[error("cannot use the TLS settings: {0}")]
     Tls(#[from] TlsError),
@@ -82,12 +82,28 @@ pub enum Error {
     /// The gRPC server failed.
     #[error("the gRPC server failed: {0}")]
     Grpc(#[from] tonic::transport::Error),
+    /// Another node of the database has this one's name.
+    #[error(
+        "another node of this database is named {0}: give each node a LAMPORT_NODE_NAME of its own. If \
+         none has that name, a Lamport in another schema of the database does, or a connection pooler \
+         that kept the session of one that is gone"
+    )]
+    NameTaken(String),
     /// A server task panicked.
     #[error("a server task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
     /// A server task ended while the server was still to run.
     #[error("a server task ended before the server was asked to stop")]
     Ended,
+}
+
+impl From<lamport_persistence::Error> for Error {
+    fn from(error: lamport_persistence::Error) -> Self {
+        match error {
+            lamport_persistence::Error::NameTaken(name) => Self::NameTaken(name),
+            error => Self::Storage(error),
+        }
+    }
 }
 
 /// What a server needs to start.
@@ -388,6 +404,8 @@ struct Background {
     clients: Arc<Clients>,
     gateway: Gateway,
     leaders: Arc<Leaders>,
+    /// The leader session that came with the node's name, if there is one.
+    session: Option<LeaderSession>,
     /// The identity provider's keys, if calls are authorized by its tokens.
     keys: Option<Arc<KeyProvider>>,
 }
@@ -403,6 +421,7 @@ impl Background {
             clients,
             gateway,
             leaders,
+            session,
             keys,
         } = self;
         let done = stopped(draining.clone());
@@ -431,10 +450,7 @@ impl Background {
             Ok(())
         });
         let done = stopped(draining.clone());
-        tasks.spawn(async move {
-            leaders.run(done).await;
-            Ok(())
-        });
+        tasks.spawn(async move { Ok(leaders.run(session, done).await?) });
         let done = stopped(draining.clone());
         tasks.spawn(async move {
             tokio::pin!(done);
@@ -473,6 +489,17 @@ fn announce(grpc: SocketAddr, http: SocketAddr, metrics: SocketAddr) {
     );
 }
 
+/// Opens the database, and takes the name of the node before anything is written under it or
+/// anybody reaches the node.
+async fn open(config: &Config) -> Result<(Store, Option<LeaderSession>), Error> {
+    let store = Store::open(&config.database)
+        .await?
+        .with_durability(config.append_durability)
+        .with_waiting_appends(config.limits.waiting_append_bytes);
+    let session = claim_name(&store, &config.node_name, &config.leaders).await?;
+    Ok((store, session))
+}
+
 /// Starts a server and returns once it is accepting connections.
 ///
 /// # Errors
@@ -483,10 +510,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     lamport_security::tls::install_default_provider();
     let (grpc_tls, http_tls) = (config.tls.grpc_config()?, config.tls.http_config()?);
     let internode_tls = config.tls.internode_config()?;
-    let store = Store::open(&config.database)
-        .await?
-        .with_durability(config.append_durability)
-        .with_waiting_appends(config.limits.waiting_append_bytes);
+    let (store, session) = open(&config).await?;
     let events = Arc::new(EventStore::new(store));
     let grpc_listener = TcpListener::bind(config.grpc_addr).await?;
     let http_listener = TcpListener::bind(config.http_addr).await?;
@@ -567,6 +591,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         clients,
         gateway,
         leaders,
+        session,
         keys: config.access.keys(),
     };
     background.spawn(&mut tasks, &draining);

@@ -532,6 +532,9 @@ impl Commands {
         }
         let memory = &self.memory;
         memory.stopping.send_replace(true);
+        if memory.events.is_replaced() {
+            return;
+        }
         if let Err(error) = memory.events.store().release_commands(&memory.node).await {
             tracing::warn!(name: "commands.unreleased", error = %error, "cannot give back the commands of this node");
         }

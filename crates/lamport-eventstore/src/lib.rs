@@ -41,7 +41,7 @@ use tokio::sync::{Notify, broadcast, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::followed::{Awaited, without};
-pub use crate::leaders::{LeaderSettings, Leaders, Located};
+pub use crate::leaders::{LeaderSettings, Leaders, Located, claim_name};
 pub use crate::reclaim::ReclaimSettings;
 use crate::watches::Watches;
 
@@ -111,6 +111,8 @@ pub struct EventStore {
     registered_at: Mutex<Option<Instant>>,
     /// Told when a context is deleted, here or on another node, for the reclaimer.
     deletions: Notify,
+    /// Set once another node has the name of this one.
+    replaced: AtomicBool,
     /// Set once this node no longer hears of changes because it stops.
     stopping: watch::Sender<bool>,
 }
@@ -137,6 +139,7 @@ impl EventStore {
             listening: AtomicBool::new(false),
             registered_at: Mutex::new(None),
             deletions: Notify::new(),
+            replaced: AtomicBool::new(false),
             stopping: watch::Sender::new(false),
         }
     }
@@ -366,11 +369,18 @@ impl EventStore {
         }
     }
 
+    /// Returns whether another node has the name of this one. What the database keeps under the
+    /// name is that node's then, and this one leaves it alone as it stops.
+    #[must_use]
+    pub fn is_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Relaxed)
+    }
+
     /// Runs this node's background work until `shutdown` completes.
     ///
     /// Relays changes made on other nodes to this node's streams, wakes the streams that
     /// read from the replica as it catches up, and refreshes the registration of `node`. The
-    /// registration is removed on the way out.
+    /// registration is removed on the way out, unless it is another node's by then.
     ///
     /// All of it runs side by side, so that none waits while another waits for the database.
     pub async fn run(&self, node: &Node, shutdown: impl Future<Output = ()>) {
@@ -381,6 +391,9 @@ impl EventStore {
             () = self.keep_registered(node, shutdown) => {}
         }
         self.stopping.send_replace(true);
+        if self.is_replaced() {
+            return;
+        }
         if let Err(error) = self.store.remove_node(&node.name).await {
             tracing::warn!(name: "eventstore.deregister.failed", error = %error, "cannot remove the node registration");
         }

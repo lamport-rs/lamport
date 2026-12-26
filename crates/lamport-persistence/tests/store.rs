@@ -2486,13 +2486,8 @@ async fn postgres_a_node_is_present_for_as_long_as_its_leader_session() {
     let nodes = ["one".to_owned(), "two".to_owned(), "never".to_owned()];
     let mut one = store.leader_session("one", timeout).await.unwrap();
     let two = store.leader_session("two", timeout).await.unwrap();
-    // A node that starts again does not wait for what is left of its last session.
-    let two_again = store.leader_session("two", timeout).await.unwrap();
     assert_eq!(one.present(&nodes).await.unwrap(), ["one", "two"]);
-
-    two.close().await.unwrap();
-    assert_eq!(one.present(&nodes).await.unwrap(), ["one", "two"]);
-    drop(two_again);
+    drop(two);
     // PostgreSQL releases the locks once it notices that the connection has ended.
     tokio::time::timeout(Duration::from_secs(10), async {
         while one.present(&nodes).await.unwrap() != ["one"] {
@@ -2501,6 +2496,36 @@ async fn postgres_a_node_is_present_for_as_long_as_its_leader_session() {
     })
     .await
     .expect("a node without a session is not present");
+}
+
+/// A name is one node's at a time, and a node tells what is left of its own last session from
+/// another node.
+#[tokio::test]
+async fn postgres_a_name_is_taken_for_as_long_as_the_leader_session_of_its_node() {
+    let subject = Subject::postgres().await;
+    let (node, other) = (subject.store().await, subject.open().await);
+    let timeout = Duration::from_secs(5);
+    let held = node.leader_session("one", timeout).await.unwrap();
+    for _ in 0..2 {
+        let taken = other.leader_session("one", timeout).await.unwrap_err();
+        assert!(matches!(&taken, Error::NameTaken(name) if name == "one"), "{taken}");
+    }
+    let lingers = node.leader_session("one", timeout).await.unwrap_err();
+    assert!(matches!(lingers, Error::EarlierSession), "{lingers}");
+
+    held.close().await.unwrap();
+    // PostgreSQL releases the locks once it notices that the connection has ended.
+    let taken = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(session) = other.leader_session("one", timeout).await {
+                return session;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let _held = taken.await.expect("the name is free again");
+    let taken = node.leader_session("one", timeout).await.unwrap_err();
+    assert!(matches!(taken, Error::NameTaken(_)), "{taken}");
 }
 
 /// A node takes a condition as met from the events it wrote itself. That holds only if no

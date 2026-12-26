@@ -358,6 +358,31 @@ impl Fixture {
         self.add_server().await
     }
 
+    /// Starts another server under the name of `server`, which has not ended, and returns its
+    /// index.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it did not start.
+    pub async fn start_beside(
+        &mut self,
+        server: usize,
+        leaders: LeaderSettings,
+    ) -> Result<usize, lamport_server::Error> {
+        self.named_after = Some(server);
+        self.try_add_server_with(leaders, None).await
+    }
+
+    /// Waits until a server ends by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it did.
+    pub async fn ended(&mut self, server: usize) -> Result<(), lamport_server::Error> {
+        let running = self.servers[server].take().expect("the server is running");
+        running.run_until(std::future::pending()).await
+    }
+
     /// Has the web UI of the servers started from now on sign its users in as `sso` says.
     pub fn sign_in_with(&mut self, sso: SsoSettings) {
         self.sso = Some(sso);
@@ -377,6 +402,16 @@ impl Fixture {
     /// With `internal_grpc_port`, the other servers reach this one at that port, where a
     /// test has put something between them.
     pub async fn add_server_with(&mut self, leaders: LeaderSettings, internal_grpc_port: Option<u16>) -> usize {
+        self.try_add_server_with(leaders, internal_grpc_port)
+            .await
+            .expect("server starts")
+    }
+
+    async fn try_add_server_with(
+        &mut self,
+        leaders: LeaderSettings,
+        internal_grpc_port: Option<u16>,
+    ) -> Result<usize, lamport_server::Error> {
         let index = self.servers.len();
         let named_after = self.named_after.take().unwrap_or(index);
         let node_name = self.node(named_after);
@@ -416,12 +451,12 @@ impl Fixture {
             shutdown_delay: Duration::ZERO,
             shutdown_drain: Duration::from_secs(1),
         };
-        let server = lamport_server::start(config).await.expect("server starts");
+        let server = lamport_server::start(config).await?;
         self.addresses
             .push((server.grpc_addr, server.http_addr, server.metrics_addr));
         self.servers.push(Some(server));
         self.until_serving(index).await;
-        index
+        Ok(index)
     }
 
     /// Waits until a server reports that it serves, as a deployment waits for a node to be

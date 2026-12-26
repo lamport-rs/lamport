@@ -228,6 +228,12 @@ pub enum Error {
         /// Epoch the write carried.
         epoch: i64,
     },
+    /// Another node of the database holds the name of this one: only one at a time may.
+    #[error("another node of this database has the name {0}")]
+    NameTaken(String),
+    /// The leader session this node had before is still there. The database ends it soon.
+    #[error("the last leader session of this node has not ended yet")]
+    EarlierSession,
     /// The named persistent stream, given as `context/stream`, does not exist.
     #[error("cannot find stream: {0}")]
     UnknownStream(String),
@@ -1738,7 +1744,8 @@ impl Store {
         self.engine.prune_accepted_commands(rows).await
     }
 
-    /// Opens the session `node` takes its group locks on.
+    /// Opens the session `node` takes its group locks on, and with it takes the name: while the
+    /// session is open, no other node gets one under that name.
     ///
     /// `timeout` is how long the session may go unanswered before the database ends it and
     /// releases its locks: a node that vanished without closing its session is replaced
@@ -1748,7 +1755,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database is unreachable.
+    /// Returns [`Error::NameTaken`] if another node has the name, or had it and the database has
+    /// not ended its session yet, [`Error::EarlierSession`] if that session is one this store
+    /// opened, and another error if the database is unreachable.
     pub async fn leader_session(&self, node: &str, timeout: Duration) -> Result<LeaderSession> {
         let locks = self.engine.leader_session(node, timeout).await?;
         Ok(LeaderSession::new(locks, node))

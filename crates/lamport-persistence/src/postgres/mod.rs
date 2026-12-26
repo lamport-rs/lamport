@@ -20,6 +20,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Executor as _, PgConnection, Row};
+use uuid::Uuid;
 
 use crate::append::{Appends, Durability, Locked, Room};
 use crate::engine::{Contexts, Engine, Health, from_millis};
@@ -196,6 +197,8 @@ fn append_settings() -> Settings {
 /// The PostgreSQL engine. Cloning is cheap and shares the connection pools.
 #[derive(Debug, Clone)]
 pub(crate) struct Postgres {
+    /// Tells the leader sessions of this process from those of another under the same name.
+    process: Uuid,
     pool: Connections,
     /// Where this handle reads stored events and the position of a context: the pool, or
     /// the replica's.
@@ -250,6 +253,7 @@ impl Postgres {
         let tail = Arc::new(Tail::default());
         let room = Arc::new(Room::default());
         Ok(Self {
+            process: Uuid::new_v4(),
             histories: Arc::new(Histories::new(event_cache)),
             reads: pool.clone(),
             appends: Appends::new(

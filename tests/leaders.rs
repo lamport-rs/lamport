@@ -34,6 +34,7 @@ use lamport_persistence::{ContextLeader, Database, Error, NewDcbEvent, Store, St
 use lamport_server::{Access, LeaderSettings, Limits};
 use prost::Message as _;
 use sqlx::Connection as _;
+use sqlx::postgres::PgAdvisoryLock;
 use tokio_stream::StreamExt as _;
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
@@ -92,13 +93,28 @@ async fn connection(fixture: &Fixture) -> sqlx::PgConnection {
         .expect("the database is reachable")
 }
 
-/// Returns how many locks of replication groups are held in the database. The lock that
-/// shows a node's leader session is open is a shared one.
+/// Returns how many locks of replication groups are held in the database. A leader session holds
+/// others as well, for the name of its node.
 async fn advisory_locks(fixture: &Fixture) -> i64 {
+    let mut connection = connection(fixture).await;
+    let groups: Vec<String> = sqlx::query_scalar("SELECT name FROM replication_groups")
+        .fetch_all(&mut connection)
+        .await
+        .expect("the groups are listed");
+    let keys: Vec<i64> = groups
+        .iter()
+        .filter_map(|group| {
+            PgAdvisoryLock::new(format!("lamport/group-leader/{group}"))
+                .key()
+                .as_bigint()
+        })
+        .collect();
     sqlx::query_scalar(
-        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' AND granted",
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND granted \
+         AND ((classid::bigint << 32) | objid::bigint) = ANY($1)",
     )
-    .fetch_one(&mut connection(fixture).await)
+    .bind(keys)
+    .fetch_one(&mut connection)
     .await
     .expect("the locks are listed")
 }
@@ -2190,7 +2206,8 @@ async fn a_group_whose_lock_is_let_go_after_the_announcement_is_not_left_to_the_
     let mut resigning = Vec::new();
     for group in groups {
         assert!(store.create_context(group).await.unwrap());
-        let mut session = store.leader_session("resigning", SESSION_TIMEOUT).await.unwrap();
+        let node = format!("resigning-{group}");
+        let mut session = store.leader_session(&node, SESSION_TIMEOUT).await.unwrap();
         session.try_lead(group, "http://127.0.0.1:1").await.unwrap().unwrap();
         resigning.push(session);
     }
@@ -3278,11 +3295,11 @@ async fn the_database_ends_the_session_of_a_node_that_vanished() {
         .await
         .unwrap();
     let sessions = "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'lamport-leader/vanishing'";
-    let context_locks =
-        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND mode = 'ExclusiveLock'";
+    let its_locks = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1";
     let ordinary_locks = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 2";
     assert_eq!(fixture.in_database(sessions).await, "1");
-    assert_eq!(fixture.in_database(context_locks).await, "1");
+    // Of the group, of the node's name, and of its process.
+    assert_eq!(fixture.in_database(its_locks).await, "3");
     assert_eq!(fixture.in_database(ordinary_locks).await, "1");
 
     // The node vanishes: nothing is closed, and nothing the database sends is answered.
@@ -3302,7 +3319,7 @@ async fn the_database_ends_the_session_of_a_node_that_vanished() {
         "within a few times the session's timeout, not the hours an idle connection is given: {:?}",
         vanished.elapsed()
     );
-    assert_eq!(fixture.in_database(context_locks).await, "0");
+    assert_eq!(fixture.in_database(its_locks).await, "0");
     // It is the session's own settings that did it: the ordinary session, as cut off as the
     // other, is still there and still holds its lock.
     assert_eq!(fixture.in_database(ordinary_locks).await, "1");
@@ -3336,6 +3353,100 @@ async fn the_database_ends_the_session_of_a_node_that_froze() {
     }
     assert!(other.try_lead("orders", "http://other").await.unwrap().is_some());
 }
+
+// ---- One name, one node --------------------------------------------------------------------
+
+/// Settings under which a node that is gone is noticed within a second.
+fn soon_noticed() -> LeaderSettings {
+    LeaderSettings {
+        session_timeout: Duration::from_secs(1),
+        ..Fixture::leader_settings()
+    }
+}
+
+/// Two nodes of one name would take each other for themselves: each overwrites what the other
+/// registers, and neither sends the other a write.
+#[tokio::test]
+async fn a_second_node_of_a_name_does_not_start_and_says_why() {
+    let mut fixture = Fixture::without_servers("name", Access::open()).await;
+    let first = fixture.add_server_with(soon_noticed(), None).await;
+    fixture.context("orders").await;
+    let store = store(&fixture).await;
+    let leading = any_leader(&store, "orders").await;
+
+    let started = tokio::time::Instant::now();
+    let refused = fixture.start_beside(first, soon_noticed()).await.unwrap_err();
+    assert!(
+        matches!(&refused, lamport_server::Error::NameTaken(name) if name == "name-0"),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("LAMPORT_NODE_NAME"), "{refused}");
+    // It had to wait for as long as a node of its name that is gone keeps the name.
+    assert!(started.elapsed() > Duration::from_secs(1), "{:?}", started.elapsed());
+
+    // The first took no notice.
+    append(fixture.channel_to(first, "orders").await, "after")
+        .await
+        .unwrap();
+    assert_eq!(any_leader(&store, "orders").await, leading);
+}
+
+/// A process that stands still is replaced by another of its name, as a container is that was
+/// moved from a host that hangs. When it goes on it is one too many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_registered() {
+    let mut fixture = Fixture::without_servers("frozen", Access::open()).await;
+    let relay = Proxy::start(&fixture.database_address()).await;
+    fixture.reach_database_through(Some(&relay));
+    let frozen = fixture.add_server_with(soon_noticed(), None).await;
+    fixture.context("orders").await;
+    let store = store(&fixture).await;
+    let before = any_leader(&store, "orders").await;
+
+    relay.stall();
+    fixture.reach_database_through(None);
+    let next = fixture.start_beside(frozen, soon_noticed()).await.unwrap();
+    leader(&store, "orders", |leader| leader.epoch > before.epoch).await;
+
+    relay.enable();
+    let ended = tokio::time::timeout(EVENTUALLY, fixture.ended(frozen))
+        .await
+        .expect("the node ends")
+        .unwrap_err();
+    assert!(
+        matches!(&ended, lamport_server::Error::NameTaken(name) if name == "frozen-0"),
+        "{ended}"
+    );
+    let nodes: Vec<String> = store.nodes().await.unwrap().into_iter().map(|node| node.name).collect();
+    assert_eq!(nodes, ["frozen-0"]);
+    append(fixture.channel_to(next, "orders").await, "after").await.unwrap();
+}
+
+/// The database may keep a session for a while that its node has given up. That one is no
+/// other node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_waits_for_its_own_last_session_to_end() {
+    let mut fixture = Fixture::without_servers("lingering", Access::open()).await;
+    let relay = Proxy::leader_sessions(&fixture.database_address()).await;
+    fixture.reach_database_through(Some(&relay));
+    let leaders = LeaderSettings {
+        session_timeout: Duration::from_secs(2),
+        ..Fixture::leader_settings()
+    };
+    let server = fixture.add_server_with(leaders, None).await;
+    fixture.context("orders").await;
+    let store = store(&fixture).await;
+    let before = any_leader(&store, "orders").await;
+
+    // Its session gets no answer any more, and the next one it opens does.
+    relay.strand();
+    leader(&store, "orders", |leader| leader.epoch > before.epoch).await;
+    append(fixture.channel_to(server, "orders").await, "after")
+        .await
+        .unwrap();
+}
+
+// ---- What the database does for a node that is gone ----------------------------------------
 
 /// Counts which of the rows of the context `orders` and of its stream `s` nobody has locked.
 const UNLOCKED: &str = "SELECT \

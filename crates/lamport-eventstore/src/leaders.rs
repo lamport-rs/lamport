@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use lamport_persistence::{ContextLeader, LeaderSession, Result};
+use lamport_persistence::{ContextLeader, Error, LeaderSession, Result, Store};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -45,6 +45,13 @@ const RECEIPT_RETENTION: Duration = Duration::from_secs(600);
 
 /// How often a node removes the records older than that.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long a node that starts waits for its name beyond the time after which the database ends
+/// the session of a node that is gone.
+const NAME_GRACE: Duration = Duration::from_secs(1);
+
+/// How long it waits between two looks whether it can have its name.
+const NAME_RETRY: Duration = Duration::from_millis(250);
 
 /// Requests the elector takes one at a time; a handful is all that can be outstanding.
 const REQUEST_BUFFER: usize = 16;
@@ -508,14 +515,21 @@ impl Leaders {
 
     /// Stands for election until `shutdown` completes, then gives up what this node leads.
     ///
-    /// Runs once per [`Leaders`]; a second call returns at once.
-    pub async fn run(&self, shutdown: impl Future<Output = ()>) {
+    /// Begins on `session`, which [`claim_name`] opened, or opens one of its own. Runs once per
+    /// [`Leaders`]; a second call returns at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NameTaken`] once another node has the name of this one, which it can get
+    /// while this one has no session. There is no place for this node then.
+    pub async fn run(&self, session: Option<LeaderSession>, shutdown: impl Future<Output = ()>) -> Result<()> {
         let Some(mut inbox) = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).take() else {
-            return;
+            return Ok(());
         };
         let mut elector = Elector {
             leaders: self,
-            session: None,
+            session,
+            replaced: None,
             paused: HashMap::new(),
             vacant: HashMap::new(),
             again_at: None,
@@ -552,8 +566,13 @@ impl Leaders {
                     Err(RecvError::Closed) => break,
                 },
             }
+            if elector.replaced.is_some() {
+                break;
+            }
         }
+        let replaced = elector.replaced.take();
         elector.close().await;
+        replaced.map_or(Ok(()), Err)
     }
 }
 
@@ -565,11 +584,61 @@ async fn until(instant: Option<Instant>) {
     }
 }
 
+/// Takes the name `node` for a node that starts, on the leader session it is to run with.
+///
+/// Waits for as long as the database may keep the session of a node that had the name and is
+/// gone. Returns `None` if the database does not say whether the name can be had: the node then
+/// starts without a session, and [`Leaders::run`] opens one.
+///
+/// # Errors
+///
+/// Returns [`Error::NameTaken`] if another node has the name.
+pub async fn claim_name(store: &Store, node: &str, settings: &LeaderSettings) -> Result<Option<LeaderSession>> {
+    let limit = settings.session_timeout;
+    let until = Instant::now() + limit + NAME_GRACE;
+    let mut waits = false;
+    loop {
+        match bounded(limit, store.leader_session(node, limit)).await {
+            Ok(session) => return Ok(Some(session)),
+            Err(SessionFailure::Storage(taken @ Error::NameTaken(_))) => {
+                if Instant::now() >= until {
+                    return Err(taken);
+                }
+                if !waits {
+                    waits = true;
+                    tracing::info!(
+                        name: "leaders.name.taken",
+                        node,
+                        "another node of this database has the name {{node}}; waiting for it to be gone",
+                    );
+                }
+            }
+            Err(error) => {
+                unavailable(node, &error);
+                return Ok(None);
+            }
+        }
+        tokio::time::sleep(NAME_RETRY).await;
+    }
+}
+
+/// Logs that `node` could not open its leader session.
+fn unavailable(node: &str, error: &SessionFailure) {
+    tracing::warn!(
+        name: "leaders.session.unavailable",
+        node,
+        error = %error,
+        "cannot open the leader session",
+    );
+}
+
 /// The task that owns the leader session. Its end, however it comes about, ends every term
 /// of this node: nothing would notice the session going away any more.
 struct Elector<'a> {
     leaders: &'a Leaders,
     session: Option<LeaderSession>,
+    /// Why this node has to end: another has its name.
+    replaced: Option<Error>,
     /// Groups this node stepped down from, and until when it does not stand for them.
     paused: HashMap<String, Instant>,
     /// Groups seen without a leader, and since when.
@@ -703,14 +772,11 @@ impl Elector<'_> {
             let opened = bounded(limit, leaders.events.store().leader_session(&leaders.node, limit)).await;
             match opened {
                 Ok(session) => self.session = Some(session),
-                Err(error) => {
-                    tracing::warn!(
-                        name: "leaders.session.unavailable",
-                        node = leaders.node,
-                        error = %error,
-                        "cannot open the leader session",
-                    );
+                Err(SessionFailure::Storage(taken @ Error::NameTaken(_))) => {
+                    leaders.events.replaced.store(true, Ordering::Relaxed);
+                    self.replaced = Some(taken);
                 }
+                Err(error) => unavailable(&leaders.node, &error),
             }
         }
         let open = self.session.is_some();
@@ -1060,7 +1126,7 @@ impl Elector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lamport_persistence::{Database, Store};
+    use lamport_persistence::Database;
 
     /// A context may be created, and its first append be on its way, while this node reads a
     /// registry that does not have it yet.

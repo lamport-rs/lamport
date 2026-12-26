@@ -136,7 +136,9 @@ impl Gateway {
                 }
             }
         }
-        self.publish(&[]).await;
+        if !self.events.is_replaced() {
+            self.publish(&[]).await;
+        }
     }
 
     async fn publish(&self, handlers: &[HandlerRecord]) {
