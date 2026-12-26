@@ -630,6 +630,31 @@ async fn a_late_confirmation_does_not_undo_a_reset() {
     );
 }
 
+/// What a client confirms names a segment and a position only. If the segment opened again on the
+/// call where the client may still be at the events from before the reset, what it confirms of
+/// those would undo the reset, and the events after it would never come.
+#[tokio::test]
+async fn a_client_that_is_late_after_a_reset_has_to_open_its_stream_again() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 2).await;
+    let sequential = properties(1, "SequentialPolicy", 0);
+    let mut connection = Connection::open(&mut client, "replayed", "worker", Some(sequential)).await;
+    connection.opened(1, 100).await;
+    connection.events(6).await;
+    reset_to_tail(&mut client, "replayed").await;
+    assert_eq!(connection.closed(1).await, [0]);
+
+    // 30 seconds for the client, and the time to look.
+    let end = tokio::time::timeout(Duration::from_secs(40), connection.signals.message()).await;
+    let end = end.expect("the client is not waited for any longer");
+    assert_eq!(end.expect_err("the call ends").code(), Code::Unavailable);
+    let mut again = Connection::open(&mut client, "replayed", "worker", None).await;
+    again.opened(1, 100).await;
+    let tokens: Vec<i64> = again.events(6).await.iter().map(|(_, token, ..)| *token).collect();
+    assert_eq!(tokens, [0, 1, 2, 3, 4, 5]);
+}
+
 /// The segments of a stream that was divided anew hold other events than those of the same
 /// numbers before, so what is confirmed of the old ones says nothing of them.
 #[tokio::test]

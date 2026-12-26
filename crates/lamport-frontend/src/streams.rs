@@ -319,6 +319,11 @@ impl Closing {
         }
     }
 
+    /// Whether the client is still waited for.
+    fn is_awaited(&self, now: Instant) -> bool {
+        self.until > now
+    }
+
     /// Takes note that the segment is to go to another connection. From the first time on the
     /// database waits as long as for one that was open, so this connection does as well: until
     /// it says that its client is done, the segment is nobody's.
@@ -398,6 +403,8 @@ struct Connection {
     definition: StreamDefinition,
     filter: Expression,
     held: BTreeMap<i32, Held>,
+    /// Segments that the client did not say it is done with, also once it is not waited for
+    /// any longer.
     closing: BTreeMap<i32, Closing>,
     /// The segment that was read for last.
     read: i32,
@@ -483,17 +490,18 @@ impl Connection {
 
     /// Recomputes this connection's segments and tells the client what changed.
     ///
-    /// Returns `false` when the stream is gone, or the others took this connection for gone.
+    /// Returns `false` when the connection has to end: the stream is gone, the others took this
+    /// connection for gone, or it was given a segment again that its client never said it was
+    /// done with. What the client may still say of the segment as it was could not be told
+    /// from what it says of it now.
     async fn rebalance(&mut self) -> Result<bool, Status> {
         let now = Instant::now();
         self.renewed = now;
-        self.closing.retain(|_, closing| closing.until > now);
-        let unconfirmed: Vec<i32> = self
-            .held
-            .iter()
-            .filter(|(_, held)| held.is_unconfirmed())
+        let unconfirmed = self.held.iter().filter(|(_, held)| held.is_unconfirmed());
+        let awaited = self.closing.iter().filter(|(_, closing)| closing.is_awaited(now));
+        let unconfirmed: Vec<i32> = unconfirmed
             .map(|(segment, _)| *segment)
-            .chain(self.closing.keys().copied())
+            .chain(awaited.map(|(segment, _)| *segment))
             .collect();
         // What a client is still at counts as well: what it confirms of events that were lost
         // must not count for the ones in their place.
@@ -548,8 +556,14 @@ impl Connection {
             epoch,
         } in assignment.held
         {
-            if self.held.contains_key(&segment) || self.closing.contains_key(&segment) {
+            if self.held.contains_key(&segment) {
                 continue;
+            }
+            if let Some(closing) = self.closing.get(&segment) {
+                if closing.is_awaited(now) {
+                    continue;
+                }
+                return Ok(false);
             }
             self.held.insert(
                 segment,

@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`crates/lamport-frontend-native/README.md`)
 - Persistent streams. A segment whose client still has events it did not confirm goes to another client,
   or starts again after a reset, once its client is done with them, or after 30 seconds. A client that
+  was not done by then has to open the stream again before it gets that segment back. A client that
   reads slowly keeps its segments, and one that takes nothing for 30 seconds loses them. What it confirms
   counts meanwhile, and is stored once for many events. After a failover
   that lost the last commits, a stream goes on with the events there are. A stream that an interruption of
