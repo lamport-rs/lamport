@@ -261,6 +261,9 @@ pub enum Error {
     /// The schema could not be brought up to date.
     #[error(transparent)]
     Migration(DatabaseError),
+    /// The replica cannot be used: which one it is, and why.
+    #[error("cannot use the replica{0}. Without a replica the node starts, and reads everything from the database")]
+    Replica(String),
 }
 
 impl Error {
@@ -273,7 +276,7 @@ impl Error {
         match self {
             Self::Database(error) => error.0.downcast_ref().is_some_and(postgres::is_refusal),
             Self::SharedTransaction(error) => error.is_refusal(),
-            Self::Migration(_) => false,
+            Self::Migration(_) | Self::Replica(_) => false,
             _ => true,
         }
     }
@@ -428,9 +431,10 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database is unreachable, a URL is not a connection URL, the
-    /// file cannot be opened or is open in another process, or the schema cannot be brought
-    /// up to date.
+    /// Returns [`Error::Replica`] if there is to be a replica and it cannot be reached, or is
+    /// one of another database than this. Returns an error if the database is unreachable, its
+    /// URL is not a connection URL, the file cannot be opened or is open in another process, or
+    /// the schema cannot be brought up to date.
     pub async fn open(database: &Database) -> Result<Self> {
         let engine: Arc<dyn Engine> = match database {
             Database::Postgres {

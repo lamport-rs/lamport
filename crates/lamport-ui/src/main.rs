@@ -38,6 +38,19 @@ fn optional(variable: &str) -> Option<String> {
     std::env::var(variable).ok().filter(|value| !value.is_empty())
 }
 
+/// Reads the port of the UI from the text of its variable, `text`: none without one.
+///
+/// Kubernetes sets the variable to an address such as `tcp://10.96.0.12:80` for a Service named
+/// `lamport-ui`, and nobody means a port by that.
+fn port(text: Option<&str>) -> Result<Option<u16>, String> {
+    text.filter(|text| !text.starts_with("tcp://"))
+        .map(|text| {
+            text.parse()
+                .map_err(|error| format!("LAMPORT_UI_PORT is not a port: {error}"))
+        })
+        .transpose()
+}
+
 /// Reads the files of a certificate and its key from `cert` and `key`, which are set
 /// together or not at all.
 fn key_pair(cert: &str, key: &str) -> Result<Option<KeyPairFiles>, Box<dyn Error>> {
@@ -81,12 +94,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     lamport_security::tls::install_default_provider();
     tracing_subscriber::fmt().init();
     let upstream = optional("LAMPORT_UI_UPSTREAM").unwrap_or_else(|| DEFAULT_UPSTREAM.to_owned());
-    let port = match optional("LAMPORT_UI_PORT") {
-        Some(value) => value
-            .parse()
-            .map_err(|error| format!("LAMPORT_UI_PORT is not a port: {error}"))?,
-        None => DEFAULT_PORT,
-    };
+    let port = port(optional("LAMPORT_UI_PORT").as_deref())?.unwrap_or(DEFAULT_PORT);
     let upstream_tls = ClientTls {
         root_cas: optional("LAMPORT_UI_UPSTREAM_CA_CERT")
             .into_iter()
@@ -122,4 +130,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::port;
+
+    /// Kubernetes sets `LAMPORT_UI_PORT` to such an address for a Service named `lamport-ui`.
+    #[test]
+    fn a_port_is_a_number_and_the_address_of_a_service_is_none() {
+        assert_eq!(port(None), Ok(None));
+        assert_eq!(port(Some("8081")), Ok(Some(8081)));
+        assert_eq!(port(Some("tcp://10.96.0.12:80")), Ok(None));
+        port(Some("ui")).unwrap_err();
+    }
 }
