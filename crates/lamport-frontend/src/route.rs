@@ -334,11 +334,12 @@ impl Nodes {
         attempt.get_or_init(|| self.dialer.attempt(endpoint)).await.clone()
     }
 
-    /// Has the next call to the node that `connection` was made to make a new one, because a
-    /// call on it ended with `failure`. One made since then stays.
+    /// Has the next call to the node that `connection` was made to make a new one, if
+    /// `failure`, with which a call on it ended, is that of a call that broke. A refusal says
+    /// that the connection is good, and one made since then stays.
     pub(crate) fn disconnect(&self, connection: &Connection, failure: &Status) {
         // A connection that ended while nobody used it says nothing about the node.
-        if self.forget(connection) && broke(failure) && !never_sent(failure) {
+        if broke(failure) && self.forget(connection) && !never_sent(failure) {
             self.dialer.reach.silent(&connection.endpoint, failure);
         }
     }
@@ -895,6 +896,23 @@ mod tests {
         nodes.disconnect(&first, &failure);
         let third = nodes.connection(&endpoint).await.unwrap();
         assert!(third.open.same_channel(&second.open));
+    }
+
+    /// A refusal came over the connection, so the calls of everybody else can go on using it.
+    #[tokio::test]
+    async fn a_call_that_was_refused_takes_no_connection_away() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let nodes = Nodes::new(None, None);
+        let first = nodes.connection(&endpoint).await.unwrap();
+        let mut refusal = Status::unauthenticated("the token has expired");
+        refusal
+            .metadata_mut()
+            .insert(ERROR_CODE_METADATA_KEY, MetadataValue::from_static(OTHER_ERROR_CODE));
+        nodes.disconnect(&first, &refusal);
+        nodes.disconnect(&first, &Status::invalid_argument("the query cannot be read"));
+        let second = nodes.connection(&endpoint).await.unwrap();
+        assert!(second.open.same_channel(&first.open));
     }
 
     /// A leader that had its time to answer is not sent the write once more, which would let
