@@ -61,7 +61,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   statement, by the events' `causationId` or the request metadata `lamport-command-id`
 - Durable commands, turned on per context (`PUT /api/v1/contexts/{context}/commands`): stored before
   they are handled, kept until a handler connects, given to another handler or node when one dies,
-  answered from their record when sent again
+  answered from their record when sent again. After the database was away, every node keeps the
+  commands it has under way
 - Query bus: queries to one handler per application, whose instances take turns for each query name,
   streamed responses with permits, subscription queries. A handler that connects later, to any node, is
   told of the subscription queries that are open

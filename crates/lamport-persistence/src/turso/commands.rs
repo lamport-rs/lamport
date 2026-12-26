@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::cluster::NODE_TIMEOUT_SECONDS;
+use crate::cluster::{NODE_GAP_SECONDS, NODE_TIMEOUT_SECONDS};
 use crate::engine::{Commands, as_millis, counted, from_millis, from_seconds};
 use crate::turso::sql::Sql;
 use crate::turso::{Turso, now};
@@ -13,6 +13,21 @@ use crate::{
     AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, OpenCommand,
     OpenCommands, Result,
 };
+
+/// Goes on with `sql` after the name of a node: true if the node named `judge` takes it for
+/// gone at `at`. Its registration is old, and that of the judge is not and has been refreshed
+/// without a gap for as long as makes a node gone.
+fn push_gone(sql: &mut Sql, judge: &str, at: f64) {
+    sql.push(" NOT IN (SELECT name FROM nodes WHERE seen_at > ")
+        .bind(at - NODE_TIMEOUT_SECONDS)
+        .push(") AND EXISTS (SELECT 1 FROM nodes WHERE name = ")
+        .bind(judge)
+        .push(" AND seen_at > ")
+        .bind(at - NODE_GAP_SECONDS)
+        .push(" AND steady_since < ")
+        .bind(at - NODE_TIMEOUT_SECONDS)
+        .push(")");
+}
 
 #[async_trait]
 impl Commands for Turso {
@@ -120,18 +135,14 @@ impl Commands for Turso {
             tx.rollback().await?;
             return Err(Error::UnknownContext(context.to_owned()));
         }
-        let accepted = tx
-            .query(
-                Sql::new("SELECT node IS NULL OR node = ")
-                    .bind(node)
-                    .push(" OR node NOT IN (SELECT name FROM nodes WHERE seen_at > ")
-                    .bind(at - NODE_TIMEOUT_SECONDS)
-                    .push("), deadline_at FROM accepted_commands WHERE context = ")
-                    .bind(context)
-                    .push(" AND id = ")
-                    .bind(id),
-            )
-            .await?;
+        let mut free = Sql::new("SELECT node IS NULL OR node = ");
+        free.bind(node).push(" OR (node");
+        push_gone(&mut free, node, at);
+        free.push("), deadline_at FROM accepted_commands WHERE context = ")
+            .bind(context)
+            .push(" AND id = ")
+            .bind(id);
+        let accepted = tx.query(&free).await?;
         let mut deadline_at = at + deadline.as_secs_f64();
         if let Some(row) = accepted.first() {
             if !row.bool(0)? {
@@ -350,9 +361,9 @@ impl Commands for Turso {
         free.bind(at)
             .push(" AND (node IS NULL OR node <> ")
             .bind(node)
-            .push(" AND node NOT IN (SELECT name FROM nodes WHERE seen_at > ")
-            .bind(at - NODE_TIMEOUT_SECONDS)
-            .push(")) AND (0");
+            .push(" AND node");
+        push_gone(&mut free, node, at);
+        free.push(") AND (0");
         for (context, name) in handlers {
             free.push(" OR context = ")
                 .bind(context.as_str())
@@ -387,18 +398,14 @@ impl Commands for Turso {
         Ok(claimed)
     }
 
-    async fn prune_accepted_commands(&self, rows: i64) -> Result<u64> {
+    async fn prune_accepted_commands(&self, node: &str, rows: i64) -> Result<u64> {
         let at = now();
-        self.db
-            .execute(
-                Sql::new("DELETE FROM accepted_commands WHERE rowid IN (SELECT rowid FROM accepted_commands WHERE deadline_at <= ")
-                    .bind(at)
-                    .push(" AND (node IS NULL OR node NOT IN (SELECT name FROM nodes WHERE seen_at > ")
-                    .bind(at - NODE_TIMEOUT_SECONDS)
-                    .push(")) ORDER BY deadline_at LIMIT ")
-                    .bind(rows)
-                    .push(")"),
-            )
-            .await
+        let mut past = Sql::new(
+            "DELETE FROM accepted_commands WHERE rowid IN (SELECT rowid FROM accepted_commands WHERE deadline_at <= ",
+        );
+        past.bind(at).push(" AND (node IS NULL OR node");
+        push_gone(&mut past, node, at);
+        past.push(") ORDER BY deadline_at LIMIT ").bind(rows).push(")");
+        self.db.execute(&past).await
     }
 }

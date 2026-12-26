@@ -203,7 +203,10 @@ CREATE TABLE nodes (
     host_name text        NOT NULL,
     grpc_port integer     NOT NULL,
     http_port integer     NOT NULL,
-    seen_at   timestamptz NOT NULL DEFAULT now()
+    seen_at   timestamptz NOT NULL DEFAULT now(),
+    -- Since when it refreshes seen_at without a gap. After one, the others may have had the
+    -- same gap, as when the database was away, and it does not take over their commands.
+    steady_since timestamptz NOT NULL DEFAULT now()
 );
 
 -- ---- Persistent streams -----------------------------------------------------------------

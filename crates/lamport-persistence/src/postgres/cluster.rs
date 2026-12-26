@@ -10,7 +10,7 @@ use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPool, PgRow};
 use sqlx::{Acquire, Connection as _, PgExecutor, Row};
 
 use crate::cluster::{
-    ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_TIMEOUT_SECONDS, NodeRecord,
+    ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_GAP_SECONDS, NODE_TIMEOUT_SECONDS, NodeRecord,
 };
 use crate::engine::Cluster;
 use crate::postgres::connections::{ANSWER, Connections, QUIET, is_host_gone};
@@ -234,12 +234,14 @@ impl Cluster for Postgres {
         sqlx::query(
             "INSERT INTO nodes (name, host_name, grpc_port, http_port) VALUES ($1, $2, $3, $4) \
              ON CONFLICT (name) DO UPDATE SET host_name = EXCLUDED.host_name, grpc_port = EXCLUDED.grpc_port, \
-             http_port = EXCLUDED.http_port, seen_at = now()",
+             http_port = EXCLUDED.http_port, seen_at = now(), steady_since = \
+             CASE WHEN nodes.seen_at < now() - make_interval(secs => $5) THEN now() ELSE nodes.steady_since END",
         )
         .bind(name)
         .bind(host_name)
         .bind(grpc_port)
         .bind(http_port)
+        .bind(NODE_GAP_SECONDS)
         .execute(&self.append_pool)
         .await?;
         Ok(())

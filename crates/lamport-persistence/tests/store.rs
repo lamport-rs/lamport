@@ -6,7 +6,7 @@
 //! `postgres::`. What only one engine does is tested at the end, under that engine's name.
 
 use std::net::Ipv6Addr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lamport_persistence::{
     Accepted, AcceptedCommand, AcceptedCount, AcceptedState, Assignment, Change, Changes, CommandLookup, CommandRecord,
@@ -607,7 +607,7 @@ async fn accepted_commands_are_counted_by_name_until_they_end(subject: Subject) 
     assert_eq!(counted().await, ["c book 1"]);
 }
 
-async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(subject: Subject) {
+async fn the_accepted_commands_a_node_gave_back_are_claimed_by_another(subject: Subject) {
     let store = subject.store().await;
     store.register_node("one", "localhost", 8124, 9024).await.unwrap();
     store.register_node("two", "localhost", 8125, 9025).await.unwrap();
@@ -649,7 +649,7 @@ async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(sub
     store.release_command("c", "a", holds[0]).await.unwrap();
     assert_eq!(state(&store, "a", claimed[0].hold).await, AcceptedState::Held);
     // One that is sent again is taken by the node it is sent to.
-    let sent_again = held(&store, "one", "b", hour).await;
+    held(&store, "one", "b", hour).await;
     let claimed = store.claim_commands("two", &book, 10).await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].id, "d");
@@ -693,12 +693,8 @@ async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(sub
     store.end_command("c", "f", anew).await.unwrap();
     store.end_command("c", "g", given_back).await.unwrap();
 
-    // A node that is no longer registered is gone, and what it had is claimed or taken over.
-    store.remove_node("one").await.unwrap();
-    assert_eq!(ids(store.claim_commands("two", &book, 10).await.unwrap()), ["b"]);
-    assert_eq!(state(&store, "b", sent_again).await, AcceptedState::Gone);
-    store.remove_node("two").await.unwrap();
-    store.register_node("one", "localhost", 8124, 9024).await.unwrap();
+    // What a node gave back is taken by whoever is sent it.
+    store.release_commands("two").await.unwrap();
     assert!(matches!(accept(&store, "one", "a", hour).await, Accepted::Here { .. }));
 
     // Past its deadline a command is not claimed, only removed, a bounded number at a time.
@@ -710,14 +706,14 @@ async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(sub
     }
     // What a living node has is its own to end, past its deadline too: a handler may still
     // be at it.
-    assert_eq!(store.prune_accepted_commands(10).await.unwrap(), 0);
+    assert_eq!(store.prune_accepted_commands("two", 10).await.unwrap(), 0);
     store.release_commands("one").await.unwrap();
     assert_eq!(
         ids(store.claim_commands("one", &book, 10).await.unwrap()),
         ["a", "b", "d"]
     );
-    assert_eq!(store.prune_accepted_commands(1).await.unwrap(), 1);
-    assert_eq!(store.prune_accepted_commands(10).await.unwrap(), 1);
+    assert_eq!(store.prune_accepted_commands("one", 1).await.unwrap(), 1);
+    assert_eq!(store.prune_accepted_commands("one", 10).await.unwrap(), 1);
 
     // What a context accepted is not found once the context is gone, nor in the next one of
     // its name, and is removed with what the context stored.
@@ -728,7 +724,55 @@ async fn the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another(sub
     assert_eq!(store.claim_commands("one", &book, 10).await.unwrap(), []);
     assert_eq!(state(&store, "z", last).await, AcceptedState::Gone);
     reclaim_all(&store, 100).await;
-    assert_eq!(store.prune_accepted_commands(10).await.unwrap(), 0);
+    assert_eq!(store.prune_accepted_commands("one", 10).await.unwrap(), 0);
+}
+
+/// While the database is away no node can say that it is there. The first one back finds all the
+/// others silent for as long as itself, and they are still at their commands.
+async fn commands_are_taken_from_a_silent_node_only_by_one_that_was_not_silent_itself(subject: Subject) {
+    let store = subject.store().await;
+    let hour = Duration::from_secs(3600);
+    let book = [("c".to_owned(), "book".to_owned())];
+    let register = async |node| store.register_node(node, "localhost", 8124, 9024).await.unwrap();
+    register("one").await;
+    register("two").await;
+    let under_way = held(&store, "one", "a", hour).await;
+    let sent_again = held(&store, "one", "b", hour).await;
+    held(&store, "one", "past", Duration::ZERO).await;
+    let nothing_is_taken = async |when: &str| {
+        let claimed = store.claim_commands("two", &book, 10).await.unwrap();
+        assert_eq!(claimed, [], "{when}");
+        assert_eq!(accept(&store, "two", "b", hour).await, Accepted::Elsewhere, "{when}");
+        assert_eq!(store.prune_accepted_commands("two", 10).await.unwrap(), 0, "{when}");
+    };
+
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    // What a node asks for may reach the database before its registration does.
+    nothing_is_taken("before the node is there again").await;
+    register("two").await;
+    nothing_is_taken("as the node is there again").await;
+    assert_eq!(state(&store, "a", under_way).await, AcceptedState::Held);
+    assert_eq!(state(&store, "b", sent_again).await, AcceptedState::Held);
+
+    // The other does not come back, and is gone once it had the time to.
+    let back = Instant::now();
+    let claimed = loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        register("two").await;
+        let claimed = store.claim_commands("two", &book, 1).await.unwrap();
+        if !claimed.is_empty() {
+            break claimed;
+        }
+        assert!(
+            back.elapsed() < Duration::from_secs(60),
+            "the commands stay with nobody"
+        );
+    };
+    assert!(back.elapsed() > Duration::from_secs(9), "{:?}", back.elapsed());
+    assert_eq!(claimed[0].id, "a");
+    assert_eq!(state(&store, "a", under_way).await, AcceptedState::Gone);
+    assert!(matches!(accept(&store, "two", "b", hour).await, Accepted::Here { .. }));
+    assert_eq!(store.prune_accepted_commands("two", 10).await.unwrap(), 1);
 }
 
 async fn a_command_is_recorded_once_and_answered_from_its_record(subject: Subject) {
@@ -2326,7 +2370,8 @@ on_every_engine!(
     accepted_commands_are_counted_by_name_until_they_end,
     the_accepted_commands_that_have_not_ended_are_listed_with_the_node_that_has_them,
     the_handlers_of_a_context_are_listed_whatever_node_they_are_connected_to,
-    the_accepted_commands_of_a_node_that_is_gone_are_claimed_by_another,
+    the_accepted_commands_a_node_gave_back_are_claimed_by_another,
+    commands_are_taken_from_a_silent_node_only_by_one_that_was_not_silent_itself,
     an_append_of_a_recorded_command_is_refused_for_its_record_before_its_condition,
     an_append_of_a_recorded_command_is_refused_whatever_shares_its_transaction,
     the_events_of_a_command_are_appended_once_and_recorded_with_it,

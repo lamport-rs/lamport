@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::cluster::{
-    ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_TIMEOUT_SECONDS, NodeRecord,
+    ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_GAP_SECONDS, NODE_TIMEOUT_SECONDS, NodeRecord,
 };
 use crate::engine::Cluster;
 use crate::turso::sql::{Row, Sql};
@@ -81,9 +81,10 @@ impl Cluster for Turso {
     }
 
     async fn register_node(&self, name: &str, host_name: &str, grpc_port: i32, http_port: i32) -> Result<()> {
+        let at = now();
         self.db
             .execute(
-                Sql::new("INSERT INTO nodes (name, host_name, grpc_port, http_port, seen_at) VALUES (")
+                Sql::new("INSERT INTO nodes (name, host_name, grpc_port, http_port, seen_at, steady_since) VALUES (")
                     .bind(name)
                     .push(", ")
                     .bind(host_name)
@@ -92,11 +93,16 @@ impl Cluster for Turso {
                     .push(", ")
                     .bind(http_port)
                     .push(", ")
-                    .bind(now())
+                    .bind(at)
+                    .push(", ")
+                    .bind(at)
                     .push(
                         ") ON CONFLICT (name) DO UPDATE SET host_name = excluded.host_name, \
-                         grpc_port = excluded.grpc_port, http_port = excluded.http_port, seen_at = excluded.seen_at",
-                    ),
+                         grpc_port = excluded.grpc_port, http_port = excluded.http_port, seen_at = excluded.seen_at, \
+                         steady_since = CASE WHEN nodes.seen_at < ",
+                    )
+                    .bind(at - NODE_GAP_SECONDS)
+                    .push(" THEN excluded.seen_at ELSE nodes.steady_since END"),
             )
             .await?;
         Ok(())

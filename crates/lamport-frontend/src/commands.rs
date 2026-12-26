@@ -311,7 +311,9 @@ impl Commands {
     async fn prune_some(&self) -> lamport_persistence::Result<bool> {
         let store = self.memory.events.store();
         let records = store.prune_commands(self.settings.retention, PRUNE_BATCH_ROWS).await?;
-        let accepted = store.prune_accepted_commands(PRUNE_BATCH_ROWS).await?;
+        let accepted = store
+            .prune_accepted_commands(&self.memory.node, PRUNE_BATCH_ROWS)
+            .await?;
         Ok(records.max(accepted) >= PRUNE_BATCH_ROWS.unsigned_abs())
     }
 }

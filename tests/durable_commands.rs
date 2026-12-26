@@ -595,6 +595,32 @@ async fn a_node_that_stops_gives_its_commands_back() {
     until_finished(&fixture, "c-1").await;
 }
 
+/// While the database is away no node can say that it is there, and each is still at its commands.
+#[tokio::test]
+async fn a_command_under_way_stays_with_its_node_after_the_database_was_away() {
+    let Some(fixture) = nodes_accepting("durable-outage", 2).await else {
+        return;
+    };
+    let first = fixture.channel_to(0, "default").await;
+    let second = fixture.channel_to(1, "default").await;
+    let mut working = handler_of(&first, "durable.outage").await;
+    let sent = start(&first, command("c-1", "durable.outage"));
+    let received = working.command().await;
+    let mut idle = handler_of(&second, "durable.outage").await;
+
+    let away = "UPDATE nodes SET seen_at = seen_at - interval '15 s'";
+    assert_eq!(fixture.in_database(away).await, "UPDATE 2");
+    let again = start(&second, command("c-1", "durable.outage"));
+    assert_eq!(idle.command_soon().await, None);
+    assert_eq!(working.command_soon().await, None);
+
+    working.answer(&received).await;
+    let answer = answer_of(sent).await;
+    assert_eq!(text_of(answer.payload.as_ref()), "handler-1");
+    assert_eq!(answer_of(again).await, answer);
+    assert_eq!(idle.command_soon().await, None);
+}
+
 #[tokio::test]
 async fn a_node_that_starts_again_gives_back_what_it_had() {
     let Some(mut fixture) = nodes_accepting("durable-again", 2).await else {
