@@ -152,6 +152,9 @@ time gets the kept answer and is not handled again, so a sender that stopped wai
 again and find its answer. A second copy that arrives while the first still runs waits for the
 first one's answer.
 
+An identifier belongs to one command. A command with another name under it is refused with
+`AXONIQ-4005` and reaches no handler. Lamport compares the names, not the payloads.
+
 The events a handler appends while it handles a command belong to that command. The statement that
 stores them records the command, so events and record are stored together or not at all:
 

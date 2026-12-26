@@ -16,7 +16,7 @@ impl Commands for Turso {
         let rows = self
             .db
             .query(
-                Sql::new("SELECT answer IS NOT NULL, COALESCE(answer, x'') FROM commands WHERE context = ")
+                Sql::new("SELECT answer IS NOT NULL, COALESCE(answer, x''), name FROM commands WHERE context = ")
                     .bind(context)
                     .push(" AND id = ")
                     .bind(id),
@@ -26,7 +26,10 @@ impl Commands for Turso {
             return Ok(None);
         };
         Ok(Some(if row.bool(0)? {
-            CommandRecord::Answered(row.blob(1)?)
+            CommandRecord::Answered {
+                name: row.text(2)?,
+                answer: row.blob(1)?,
+            }
         } else {
             CommandRecord::Appended
         }))

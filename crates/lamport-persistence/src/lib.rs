@@ -85,10 +85,16 @@ impl std::error::Error for DatabaseError {
 /// What is recorded of a command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandRecord {
-    /// The command was answered with success, with this answer.
-    Answered(Vec<u8>),
+    /// The command was answered with success.
+    Answered {
+        /// The name of the command. Whatever is sent under its identifier by another name is
+        /// another command.
+        name: String,
+        /// What it was answered with.
+        answer: Vec<u8>,
+    },
     /// The events the command's handling made were appended, and no answer is recorded:
-    /// its handler has not answered yet, or stopped before it did.
+    /// its handler has not answered yet, or stopped before it did. An append says no name.
     Appended,
 }
 

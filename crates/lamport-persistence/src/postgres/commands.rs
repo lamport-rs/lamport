@@ -15,7 +15,7 @@ use crate::{CommandRecord, Result};
 impl Commands for Postgres {
     async fn command(&self, context: &str, id: &str) -> Result<Option<CommandRecord>> {
         let row = sqlx::query(
-            "SELECT answer FROM commands WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND id = $2",
+            "SELECT answer, name FROM commands WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND id = $2",
         )
         .bind(context)
         .bind(id)
@@ -25,7 +25,10 @@ impl Commands for Postgres {
             return Ok(None);
         };
         let answer: Option<Vec<u8>> = row.try_get(0)?;
-        Ok(Some(answer.map_or(CommandRecord::Appended, CommandRecord::Answered)))
+        let name = row.try_get(1)?;
+        Ok(Some(answer.map_or(CommandRecord::Appended, |answer| {
+            CommandRecord::Answered { name, answer }
+        })))
     }
 
     async fn record_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<bool> {

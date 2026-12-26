@@ -130,6 +130,11 @@ pub const COMMAND_DISPATCH_ERROR_CODE: &str = "AXONIQ-4003";
 /// subscription query nobody handles fails with.
 pub const NO_HANDLER_FOR_QUERY_CODE: &str = "AXONIQ-5000";
 
+/// Error code of the answer to a command whose identifier is another command's.
+///
+/// Clients take it for a refusal and don't send the command again.
+pub const COMMAND_DUPLICATED_CODE: &str = "AXONIQ-4005";
+
 /// Error code of the answer to a query that could not be given to a handler.
 pub const QUERY_DISPATCH_ERROR_CODE: &str = "AXONIQ-5002";
 

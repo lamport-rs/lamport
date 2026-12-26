@@ -452,12 +452,15 @@ async fn a_command_is_recorded_once_and_answered_from_its_record(subject: Subjec
     assert!(store.create_context("d").await.unwrap());
     assert_eq!(store.command("c", "id").await.unwrap(), None);
 
-    // The first answer under an identifier is the one that stays.
+    // The first answer under an identifier is the one that stays, with its command's name.
     assert!(store.record_command("c", "id", "book", b"first").await.unwrap());
-    assert!(!store.record_command("c", "id", "book", b"second").await.unwrap());
+    assert!(!store.record_command("c", "id", "cancel", b"second").await.unwrap());
     assert_eq!(
         store.command("c", "id").await.unwrap(),
-        Some(CommandRecord::Answered(b"first".to_vec()))
+        Some(CommandRecord::Answered {
+            name: "book".to_owned(),
+            answer: b"first".to_vec(),
+        })
     );
 
     // An identifier names a command of one context, and nothing is recorded for a context
@@ -598,7 +601,10 @@ async fn the_events_of_a_command_are_appended_once_and_recorded_with_it(subject:
     assert!(!store.record_command("c", "command", "book", b"another").await.unwrap());
     assert_eq!(
         store.command("c", "command").await.unwrap(),
-        Some(CommandRecord::Answered(b"answer".to_vec()))
+        Some(CommandRecord::Answered {
+            name: "book".to_owned(),
+            answer: b"answer".to_vec(),
+        })
     );
     assert!(store.record_command("c", "answered", "book", b"answer").await.unwrap());
     assert!(matches!(

@@ -13,6 +13,8 @@
 //! recorded and sending it again runs it again. The records are rows of the database, which
 //! every node reads, and are removed once they are older than the retention.
 //!
+//! An identifier is one command's. Another one, told by its name, is refused under it.
+//!
 //! A command has a time limit, from when its node receives it. It ends the wait of the sender
 //! and never the work of a handler: a command that still waits for a permit is taken back then,
 //! and one that is with its handler goes on, so that a success that comes later is recorded.
@@ -46,8 +48,8 @@ use crate::gateway::{MAX_BETWEEN_NODES, acknowledgement, unknown_instruction};
 use crate::limits::{Limits, Names};
 use crate::metrics::{COMMAND, Operation};
 use crate::proto::compat::{
-    COMMAND_DISPATCH_ERROR_CODE, COMMAND_EXECUTION_ERROR_CODE, COMMAND_HANDLER_LOST_CODE, ERROR_CODE_METADATA_KEY,
-    INVALID_TOKEN_CODE, NO_HANDLER_FOR_COMMAND_CODE, NO_HANDLER_FOR_COMMAND_START,
+    COMMAND_DISPATCH_ERROR_CODE, COMMAND_DUPLICATED_CODE, COMMAND_EXECUTION_ERROR_CODE, COMMAND_HANDLER_LOST_CODE,
+    ERROR_CODE_METADATA_KEY, INVALID_TOKEN_CODE, NO_HANDLER_FOR_COMMAND_CODE, NO_HANDLER_FOR_COMMAND_START,
 };
 use crate::proto::grpc::command::command_provider_inbound::Request as ToHandler;
 use crate::proto::grpc::command::command_provider_outbound::Request as FromHandler;
@@ -106,9 +108,17 @@ impl Default for CommandSettings {
 /// A command as it is remembered: its context and its message identifier.
 type Key = (String, String);
 
-/// The remembered commands that are under way on this node, each with where its answer
-/// will be.
-type Running = Mutex<HashMap<Key, watch::Receiver<Option<CommandResponse>>>>;
+/// The remembered commands that are under way on this node.
+type Running = Mutex<HashMap<Key, UnderWay>>;
+
+/// A remembered command that is under way on this node.
+#[derive(Debug)]
+struct UnderWay {
+    /// The name of the command.
+    name: String,
+    /// Where its answer will be.
+    answer: watch::Receiver<Option<CommandResponse>>,
+}
 
 /// The commands other nodes sent to handlers connected to this one, each with how many of
 /// them are under way.
@@ -313,6 +323,13 @@ impl Handling {
     /// handler, or nothing.
     fn shown<'a>(&self, context: &str, name: &'a str) -> &'a str {
         if self.bus.handles(context, name) { name } else { "" }
+    }
+
+    /// Builds the answer to the command `id` named `name` whose identifier is that of a command
+    /// named `other`. It is given to no handler, and must not have the other's answer.
+    fn another(&self, id: String, name: &str, other: &str) -> CommandResponse {
+        let message = format!("the command {name} was sent under the identifier of the command {other}");
+        failed(id, COMMAND_DUPLICATED_CODE, message, &self.node)
     }
 
     /// Returns the answer to the command `id` named `name` for what became of it: its
@@ -527,6 +544,11 @@ impl Remembered {
         let Some(record) = record else {
             return self.handled_once(command).await;
         };
+        if let CommandRecord::Answered { name: other, .. } = &record
+            && *other != command.name
+        {
+            return self.handling.another(id.clone(), &command.name, other);
+        }
         let name = self.handling.shown(context, &command.name);
         crate::metrics::recalled(&self.handling.node, context, name);
         self.recorded(record)
@@ -562,7 +584,7 @@ impl Remembered {
         let (context, id) = &self.key;
         match record {
             CommandRecord::Appended => done_without_result(id),
-            CommandRecord::Answered(recorded) => CommandResponse::decode(recorded.as_slice()).unwrap_or_else(|error| {
+            CommandRecord::Answered { answer, .. } => CommandResponse::decode(answer.as_slice()).unwrap_or_else(|error| {
                 tracing::error!(name: "commands.record.unreadable", context, error = %error, "a command's recorded answer cannot be read");
                 self.unknown(id, "its recorded answer cannot be read")
             }),
@@ -751,7 +773,11 @@ impl Commands {
             return self.handling.handled(&context, &call, command).await;
         }
         let id = command.message_identifier.clone();
-        let mut answer = self.under_way_or_started((context, id.clone()), call, command);
+        let name = command.name.clone();
+        let mut answer = match self.under_way_or_started((context, id.clone()), call, command) {
+            Ok(answer) => answer,
+            Err(other) => return self.handling.another(id, &name, &other),
+        };
         let answered = answer.wait_for(Option::is_some).await;
         answered.ok().and_then(|answered| answered.clone()).unwrap_or_else(|| {
             failed(
@@ -765,13 +791,32 @@ impl Commands {
 
     /// Returns where the answer of the command `key` will be. If the command is not under way
     /// on this node, it is started: `command`, sent by `call`.
-    fn under_way_or_started(&self, key: Key, call: Call, command: Command) -> watch::Receiver<Option<CommandResponse>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the name of the command that is under way under `key` if it is another one.
+    fn under_way_or_started(
+        &self,
+        key: Key,
+        call: Call,
+        command: Command,
+    ) -> Result<watch::Receiver<Option<CommandResponse>>, String> {
         let mut running = self.memory.running.lock().unwrap_or_else(PoisonError::into_inner);
         match running.entry(key.clone()) {
-            Entry::Occupied(running) => running.get().clone(),
+            Entry::Occupied(running) => {
+                let UnderWay { name, answer } = running.get();
+                if *name == command.name {
+                    Ok(answer.clone())
+                } else {
+                    Err(name.clone())
+                }
+            }
             Entry::Vacant(free) => {
                 let (done, answer) = watch::channel(None);
-                free.insert(answer.clone());
+                free.insert(UnderWay {
+                    name: command.name.clone(),
+                    answer: answer.clone(),
+                });
                 let remembered = Remembered {
                     handling: Arc::clone(&self.handling),
                     memory: Arc::clone(&self.memory),
@@ -781,7 +826,7 @@ impl Commands {
                 // The task ends when the command is answered, which it is at the latest when
                 // the node stops: that ends its handler's stream.
                 tokio::spawn(remembered.run(command, done).in_current_span());
-                answer
+                Ok(answer)
             }
         }
     }

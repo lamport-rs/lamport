@@ -38,6 +38,9 @@ const HANDLER_LOST: &str = "AXONIQ-4001";
 /// Error code a handler reports for a command it could not execute.
 const EXECUTION_ERROR: &str = "AXONIQ-4002";
 
+/// Error code of a command under the identifier of another.
+const NOT_THAT_COMMAND: &str = "AXONIQ-4005";
+
 /// Error code of an instruction the server does not know.
 const UNSUPPORTED_INSTRUCTION: &str = "AXONIQ-1002";
 
@@ -599,6 +602,64 @@ async fn the_answer_a_sender_did_not_wait_for_is_there_when_it_sends_the_command
     assert_eq!(text_of(answer.payload.as_ref()), "handler-1");
 }
 
+/// Asserts that `response` refuses the command named `name` because its identifier is that of
+/// one named `other`.
+fn assert_another_command(response: &CommandResponse, name: &str, other: &str) {
+    assert_eq!(response.error_code, NOT_THAT_COMMAND, "{response:?}");
+    assert_eq!(response.request_identifier, "c-1");
+    let message = &response
+        .error_message
+        .as_ref()
+        .expect("a refusal has a message")
+        .message;
+    assert!(message.contains(name) && message.contains(other), "{message}");
+}
+
+/// Answered with the result of the other command, its sender would take that for its own.
+#[tokio::test]
+async fn a_command_under_the_identifier_of_another_is_refused() {
+    let target = Target::start().await;
+    if !target.in_process() {
+        return;
+    }
+    let (book, cancel) = ("commands.book", "commands.cancel");
+    let channel = target.channel().await;
+    let mut booking = handler_of(&channel, book).await;
+    let mut cancelling = handler_of(&channel, cancel).await;
+
+    // While the other command runs, and once it is answered.
+    let pending = start(&channel, command("c-1", book));
+    let received = booking.command().await;
+    let refused = dispatch(&channel, command("c-1", cancel)).await;
+    assert_another_command(&refused, cancel, book);
+    booking.answer(&received).await;
+    let booked = answer_of(pending).await;
+    let refused = dispatch(&channel, command("c-1", cancel)).await;
+    assert_another_command(&refused, cancel, book);
+    assert_eq!(cancelling.command_soon().await, None);
+
+    // The command itself is answered as ever, whatever it carries.
+    let mut again = command("c-1", book);
+    again.payload = Some(payload("another"));
+    assert_eq!(dispatch(&channel, again).await, booked);
+    assert_eq!(booking.command_soon().await, None);
+}
+
+/// An identifier is only taken once something changed under it.
+#[tokio::test]
+async fn a_command_that_failed_leaves_its_identifier_to_another() {
+    let target = Target::start().await;
+    if !target.in_process() {
+        return;
+    }
+    let channel = target.channel().await;
+    let unhandled = dispatch(&channel, command("c-1", "commands.nobody")).await;
+    assert_no_handler(&unhandled, "c-1", "commands.nobody");
+    let mut handler = handler_of(&channel, "commands.somebody").await;
+    let answer = handled_by(&mut handler, &channel, "c-1", "commands.somebody").await;
+    assert_eq!(answer.error_code, "");
+}
+
 /// Starts a server that keeps the answer of a command for `retention`, with a handler of
 /// `name` connected to it.
 async fn remembering_for(retention: Duration, name: &str) -> (Fixture, ContextChannel, Handler) {
@@ -675,6 +736,9 @@ async fn a_handler_that_stops_after_its_append_leaves_one_set_of_events_however_
         assert_eq!(handler.command_soon().await, None);
         assert_done_without_result(&answer_of(again).await, "c-1");
     }
+    // The append named the command by its identifier only, so no name is another's.
+    let named = dispatch(&channel, command("c-1", "commands.renamed")).await;
+    assert_done_without_result(&named, "c-1");
     assert_eq!(events_stored(&channel).await, 1);
 }
 
