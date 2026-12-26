@@ -29,6 +29,7 @@
 //! pages, as [`Shared::step`] says.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -38,7 +39,10 @@ use crate::Stored;
 use crate::dcb::{Criterion, NewDcbEvent};
 use crate::ring::{self, MAX_BYTES, Ring};
 
-/// Most contexts a node shares at a time. Each holds up to [`MAX_BYTES`], together 64 MiB.
+/// Most contexts with a memory at a time. Each holds up to [`MAX_BYTES`], together 64 MiB.
+///
+/// The streams of the others read for themselves. A context gets its memory with the next append
+/// after there is room, and one whose appends are made here has none.
 const MAX_CONTEXTS: usize = 16;
 
 /// Most events of a page.
@@ -129,6 +133,8 @@ struct Memory {
     /// The context and the history its events are of, as [`Page::of`] says.
     of: (i64, i64),
     ring: Ring,
+    /// Where the ring ended when old events were last forgotten ([`Shared::age`]).
+    aged: i64,
 }
 
 /// What is known of a shared context.
@@ -165,7 +171,15 @@ impl Context {
         }
         self.missing = missing;
         self.drops = 0;
+        self.limit = FIRST_PAGE;
         self.memory.take().is_some()
+    }
+
+    /// Forgets as [`Context::forget`] does, for something that wakes the streams by itself, or
+    /// comes to nothing. An append that was left to the reader still has them woken by it.
+    fn forget_but_wake(&mut self, missing: Option<Missing>) {
+        let owed = self.missing.is_some();
+        self.wake |= self.forget(missing) && owed;
     }
 
     /// Goes on after the page `fill`, with `reading` as it ended.
@@ -181,6 +195,7 @@ impl Context {
                 self.memory = Some(Memory {
                     of: page.of,
                     ring: Ring::at(page.head),
+                    aged: page.head,
                 });
                 self.missing = beyond(page.head, reading.announced, now);
                 self.wake = true;
@@ -214,9 +229,12 @@ impl Context {
         self.drops = 0;
         let bytes: usize = page.events.iter().map(|(_, event)| ring::cost(event)).sum();
         if count > 0 {
-            let fitting = MAX_BYTES.saturating_mul(count) / bytes.max(1);
+            // The next events may be larger: half of what memory takes, and more of them than
+            // before only if there were that many.
+            let fitting = (MAX_BYTES / 2).saturating_mul(count) / bytes.max(1);
             let fitting = i64::try_from(fitting).unwrap_or(i64::MAX);
-            self.limit = fitting.min(self.limit * 2).clamp(1, PAGE);
+            let most = if end < page.head { limit * 2 } else { limit };
+            self.limit = fitting.min(most).clamp(1, PAGE);
         }
         for (_, event) in page.events {
             memory.ring.push(event);
@@ -233,6 +251,43 @@ fn beyond(end: i64, announced: Option<i64>, now: Instant) -> Option<Missing> {
         .map(|head| Missing { head, since: now })
 }
 
+/// Where the streams that follow the head of a context got their events since the node started.
+///
+/// Each read of such a stream is counted once. A context that many streams follow costs the
+/// database `once`, and only what memory could not answer costs it `themselves`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FollowerReads {
+    /// Reads answered from the events this node appended last.
+    pub appended: u64,
+    /// Reads answered from the events of other nodes that were read once for all streams.
+    pub shared: u64,
+    /// Reads of the database, or of the replica, that a stream made for itself.
+    pub themselves: u64,
+    /// Reads of the database made for all streams of a context at once.
+    pub once: u64,
+}
+
+/// Counts what [`FollowerReads`] tells.
+#[derive(Debug, Default)]
+pub(crate) struct Counted {
+    pub(crate) appended: AtomicU64,
+    pub(crate) shared: AtomicU64,
+    pub(crate) themselves: AtomicU64,
+    pub(crate) once: AtomicU64,
+}
+
+impl Counted {
+    fn so_far(&self) -> FollowerReads {
+        let count = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        FollowerReads {
+            appended: count(&self.appended),
+            shared: count(&self.shared),
+            themselves: count(&self.themselves),
+            once: count(&self.once),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     contexts: HashMap<String, Context>,
@@ -246,6 +301,7 @@ struct State {
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
     state: Mutex<State>,
+    pub(crate) counted: Counted,
 }
 
 impl Shared {
@@ -253,20 +309,15 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Shares `context` from now on. Returns `false` if as many are shared as may be.
-    ///
-    /// The reader has something to do then: memory begins with its first read.
-    pub(crate) fn share(&self, context: &str, now: Instant) -> bool {
+    /// Shares `context` from now on. The reader has something to do then: memory begins with its
+    /// first read.
+    pub(crate) fn share(&self, context: &str, now: Instant) {
         let mut state = self.lock();
-        if state.contexts.contains_key(context) {
-            return true;
-        }
-        if state.contexts.len() >= MAX_CONTEXTS {
-            return false;
-        }
         let missing = state.listening.then(|| Missing::anything(now));
-        state.contexts.insert(context.to_owned(), Context::new(missing));
-        true
+        state
+            .contexts
+            .entry(context.to_owned())
+            .or_insert_with(|| Context::new(missing));
     }
 
     /// Shares `context` no longer. Its streams are to be woken then.
@@ -290,7 +341,7 @@ impl Shared {
         let mut state = self.lock();
         let missing = state.listening.then(|| Missing::anything(now));
         if let Some(context) = state.contexts.get_mut(context) {
-            context.forget(missing);
+            context.forget_but_wake(missing);
         }
     }
 
@@ -300,15 +351,16 @@ impl Shared {
     /// already, or another append is missing, the reader does.
     pub(crate) fn appended_here(&self, context: &str) {
         if let Some(context) = self.lock().contexts.get_mut(context) {
-            let missing = context.missing.is_some();
-            context.wake |= context.forget(None) && missing;
+            context.forget_but_wake(None);
         }
     }
 
     /// Records that an append left `context` at `head`, if the announcement says, and whether
-    /// the events this node appended last reach that far (`own`).
+    /// it may be one of this node's `own`, which are in the [`Tail`](crate::tail::Tail) or soon will be.
     ///
-    /// Returns whether the reader has to see to it. If not, the streams are to be woken.
+    /// Returns whether the streams are left to the reader. If not, they are to be woken. They
+    /// always are for an append of this node: the tail may have hidden it from them until now,
+    /// also when memory had it.
     pub(crate) fn announced(&self, context: &str, head: Option<i64>, own: bool, now: Instant) -> bool {
         let mut state = self.lock();
         let Some(context) = state.contexts.get_mut(context) else {
@@ -316,9 +368,12 @@ impl Shared {
         };
         let head = head.unwrap_or(ANYWHERE);
         let end = context.memory.as_ref().map(|memory| memory.ring.end());
+        if let Some(reading) = &mut context.reading {
+            reading.announced = reading.announced.max(Some(head));
+        }
         if end.is_some_and(|end| head <= end) {
             // The streams were woken when memory got it.
-            return true;
+            return !own;
         }
         if end.is_none() && own {
             return false;
@@ -327,10 +382,7 @@ impl Shared {
             head: context.missing.map_or(head, |missing| missing.head.max(head)),
             since: context.missing.map_or(now, |missing| missing.since),
         });
-        if let Some(reading) = &mut context.reading {
-            reading.announced = reading.announced.max(Some(head));
-        }
-        end.is_some()
+        end.is_some() && !own
     }
 
     /// Forgets the event at `position` of `context`, whose tags changed, and those before it.
@@ -350,14 +402,31 @@ impl Shared {
         }
     }
 
+    /// Forgets the events of `context` that were in memory at the last call already. Where memory
+    /// ends stays known, so streams at that end are answered from it as before.
+    pub(crate) fn age(&self, context: &str) {
+        let mut state = self.lock();
+        if let Some(memory) = state
+            .contexts
+            .get_mut(context)
+            .and_then(|context| context.memory.as_mut())
+        {
+            memory.ring.forget_through(memory.aged - 1);
+            memory.aged = memory.ring.end();
+        }
+    }
+
     /// What the reader of `context` has to do next. One page is under way at a time.
-    pub(crate) fn step(&self, context: &str, now: Instant) -> Step {
+    pub(crate) fn step(&self, context: &str) -> Step {
         let mut state = self.lock();
         let State {
             contexts,
             listening,
             pages,
         } = &mut *state;
+        // One whose memory is about to begin has its place already.
+        let in_use = |context: &&Context| context.memory.is_some() || context.reading.is_some();
+        let full = contexts.values().filter(in_use).count() >= MAX_CONTEXTS;
         let Some(context) = contexts.get_mut(context) else {
             return Step::Rest;
         };
@@ -367,15 +436,19 @@ impl Shared {
         let Some(missing) = context.missing.filter(|_| *listening && context.reading.is_none()) else {
             return Step::Rest;
         };
+        let from = context.memory.as_ref().map(|memory| memory.ring.end());
+        if from.is_none() && full {
+            context.missing = None;
+            return Step::Rest;
+        }
         let number = *pages;
         *pages += 1;
-        let from = context.memory.as_ref().map(|memory| memory.ring.end());
         let fill = Fill {
             number,
             from,
             limit: context.limit,
             // Without memory the streams were woken already.
-            deadline: from.map(|_| (missing.since + PATIENCE).max(now)),
+            deadline: from.map(|_| missing.since + PATIENCE),
         };
         context.reading = Some(Reading {
             number,
@@ -388,7 +461,7 @@ impl Shared {
     }
 
     /// Forgets the memory of `context` if an announced append has been missing for too long.
-    /// Returns whether the streams are to be woken for it.
+    /// Returns whether the streams are to be woken, for that or since something else forgot it.
     ///
     /// The reader rests then until another append is announced, once the page under way has
     /// ended. It is not cut short: a database that is slow already gets no second one.
@@ -401,7 +474,10 @@ impl Shared {
             && context
                 .missing
                 .is_some_and(|missing| now.duration_since(missing.since) >= PATIENCE);
-        overdue && context.forget(None)
+        if overdue {
+            context.forget_but_wake(None);
+        }
+        std::mem::take(&mut context.wake)
     }
 
     /// Records what came of the page `fill` of `context`: the `page`, or nothing if it could
@@ -419,6 +495,11 @@ impl Shared {
         std::mem::take(&mut context.wake)
     }
 
+    /// How often streams were answered from where.
+    pub(crate) fn reads(&self) -> FollowerReads {
+        self.counted.so_far()
+    }
+
     /// The positions of the events of `context` in memory, if it has one.
     pub(crate) fn held(&self, context: &str) -> Option<std::ops::Range<i64>> {
         let state = self.lock();
@@ -426,9 +507,13 @@ impl Shared {
         Some(ring.start()..ring.end())
     }
 
-    /// The end of the memory of `context`, which its streams take for the head, and up to
-    /// `limit` events from `from` on that match `criteria`, in order, with their tags if
-    /// `tags` is set; `None` if memory does not hold them all, or does not reach up to `from`.
+    /// The identifier of `context` as memory has it, the end of that memory, which its streams
+    /// take for the head, and up to `limit` events from `from` on that match `criteria`, in
+    /// order, with their tags if `tags` is set; `None` if memory does not hold them all, or does
+    /// not reach up to `from`.
+    ///
+    /// Memory may be of a context that was deleted and made anew since. Whoever reads makes sure
+    /// that it is of the one meant.
     pub(crate) fn read(
         &self,
         context: &str,
@@ -436,16 +521,16 @@ impl Shared {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Option<(i64, Vec<Stored>)> {
-        let (head, found) = {
+    ) -> Option<(i64, i64, Vec<Stored>)> {
+        let (id, head, found) = {
             let state = self.lock();
-            let ring = &state.contexts.get(context)?.memory.as_ref()?.ring;
+            let Memory { of: (id, _), ring, .. } = state.contexts.get(context)?.memory.as_ref()?;
             if from < ring.start() || from > ring.end() {
                 return None;
             }
-            (ring.end(), ring.matching(from, ring.end(), criteria, limit)?)
+            (*id, ring.end(), ring.matching(from, ring.end(), criteria, limit)?)
         };
-        Some((head, found.stored(tags)))
+        Some((id, head, found.stored(tags)))
     }
 }
 
@@ -501,7 +586,7 @@ mod tests {
                 now: Instant::now(),
             };
             node.shared.start_over(true, node.now);
-            assert!(node.shared.share("c", node.now));
+            node.shared.share("c", node.now);
             node
         }
 
@@ -522,14 +607,14 @@ mod tests {
 
         /// The page the reader has to read now.
         fn reads(&self) -> Fill {
-            match self.shared.step("c", self.now) {
+            match self.shared.step("c") {
                 Step::Read(fill) => fill,
                 other => panic!("no page to read: {other:?}"),
             }
         }
 
         fn rests(&self) {
-            let step = self.shared.step("c", self.now);
+            let step = self.shared.step("c");
             assert!(matches!(step, Step::Rest), "{step:?}");
         }
 
@@ -550,7 +635,7 @@ mod tests {
 
         /// What a stream at `from` reads: the head, and the positions of the events.
         fn read(&self, from: i64) -> Option<(i64, Vec<i64>)> {
-            let (head, events) = self.shared.read("c", from, &[], 10_000, true)?;
+            let (_, head, events) = self.shared.read("c", from, &[], 10_000, true)?;
             Some((head, events.iter().map(|event| event.position).collect()))
         }
     }
@@ -698,20 +783,24 @@ mod tests {
     #[test]
     fn a_page_is_dropped_if_memory_was_forgotten_meanwhile() {
         type Forget = fn(&Node);
-        let forget: [Forget; 3] = [
-            |node| node.shared.start_over(true, node.now),
-            |node| node.shared.forget("c", node.now),
-            |node| {
-                node.shared.unshare("c");
-                assert!(node.shared.share("c", node.now));
-            },
+        // Whether the reader has to wake the streams, or whoever has the memory forgotten does.
+        let forget: [(Forget, bool); 3] = [
+            (|node| node.shared.start_over(true, node.now), false),
+            (|node| node.shared.forget("c", node.now), true),
+            (
+                |node| {
+                    node.shared.unshare("c");
+                    node.shared.share("c", node.now);
+                },
+                false,
+            ),
         ];
-        for forget in forget {
+        for (forget, wakes) in forget {
             let node = Node::at(5);
             assert!(node.announced(6));
             let fill = node.reads();
             forget(&node);
-            assert!(!node.finish(&fill, page(5..6, 6)));
+            assert_eq!(node.finish(&fill, page(5..6, 6)), wakes);
             assert_eq!(node.shared.held("c"), None);
 
             // Also if there was no memory yet.
@@ -812,7 +901,7 @@ mod tests {
                 assert!(node.finish(&fill, page(7..8, 8)));
             } else {
                 node.shared.appended_here("c");
-                let step = node.shared.step("c", node.now);
+                let step = node.shared.step("c");
                 assert!(matches!(step, Step::Wake), "{step:?}");
             }
             assert_eq!(node.read(7), None);
@@ -822,17 +911,100 @@ mod tests {
         }
     }
 
+    /// The deletion of a context may fail once its memory is forgotten, and the way of an append
+    /// of this node to its caller may end.
     #[test]
-    fn a_node_shares_so_many_contexts_and_no_more() {
-        let node = Node::new();
-        for other in 1..MAX_CONTEXTS {
-            assert!(node.shared.share(&other.to_string(), node.now));
-        }
-        assert!(!node.shared.share("one more", node.now));
-        assert!(node.shared.share("c", node.now), "it is shared already");
-        assert!(!node.shared.announced("one more", Some(1), false, node.now));
+    fn a_wake_up_the_streams_are_owed_outlasts_the_memory() {
+        type Forget = fn(&Node);
+        let forget: [Forget; 2] = [
+            |node| node.shared.forget("c", node.now),
+            |node| node.shared.appended_here("c"),
+        ];
+        for forget in forget {
+            // The page under way does not come in time.
+            let node = Node::at(5);
+            assert!(node.announced(6));
+            let fill = node.reads();
+            forget(&node);
+            forget(&node);
+            assert!(node.shared.overdue("c", node.now + PATIENCE));
+            assert!(!node.shared.overdue("c", node.now + PATIENCE), "once");
+            assert!(!node.finish(&fill, page(5..6, 6)));
 
-        node.begin(5);
+            // It cannot be read.
+            let node = Node::at(5);
+            assert!(node.announced(6));
+            let fill = node.reads();
+            forget(&node);
+            assert!(node.fails(&fill));
+
+            // Nothing was announced that they were not woken for.
+            let node = Node::at(5);
+            forget(&node);
+            assert!(!node.shared.overdue("c", node.now + PATIENCE));
+        }
+    }
+
+    /// Two appends that were to be written together are written one by one, and both are in
+    /// the tail only after the second. The first may be announced before.
+    #[test]
+    fn an_append_of_this_node_may_be_announced_before_the_tail_has_it() {
+        let own = |node: &Node, head| node.shared.announced("c", Some(head), true, node.now);
+        // Memory began after it, and the tail told the streams that there is nothing more.
+        let node = Node::at(6);
+        assert!(!own(&node, 6));
+        node.rests();
+        assert!(
+            node.announced(6),
+            "of another node, as they were woken with it in memory"
+        );
+
+        // The page under way did not see it.
+        let node = Node::new();
+        let fill = node.reads();
+        assert!(!own(&node, 6));
+        assert!(node.finish(&fill, page(0..0, 5)));
+        assert_eq!(node.reads().from, Some(5));
+
+        // Memory ends before it, and says so to whoever is woken now.
+        let node = Node::at(5);
+        assert!(!own(&node, 6));
+        assert_eq!(node.read(5), Some((5, vec![])));
+        assert!(node.finish(&node.reads(), page(5..6, 6)));
+    }
+
+    #[test]
+    fn a_node_has_memory_for_so_many_contexts_and_no_more() {
+        let node = Node::at(5);
+        for other in 1..MAX_CONTEXTS {
+            let other = other.to_string();
+            node.shared.share(&other, node.now);
+            // One that is about to begin has its place already.
+            assert!(matches!(node.shared.step(&other), Step::Read(_)));
+        }
+        node.shared.share("one more", node.now);
+        let steps = |context| match node.shared.step(context) {
+            Step::Read(fill) => Some(fill.from),
+            _ => None,
+        };
+        assert_eq!(steps("one more"), None);
+        assert!(!node.shared.announced("one more", Some(1), false, node.now));
+        assert_eq!(steps("one more"), None);
+        // The others go on.
+        assert!(node.announced(6));
+        assert!(node.finish(&node.reads(), page(5..6, 6)));
+
+        // One that this node leads by now leaves its place to whoever has news next.
+        node.shared.appended_here("c");
+        assert!(!node.shared.announced("one more", Some(2), false, node.now));
+        assert_eq!(steps("one more"), Some(None));
+        assert!(!node.announced(8));
+        node.rests();
+    }
+
+    #[test]
+    fn a_context_that_is_shared_no_longer_has_no_memory() {
+        let node = Node::at(5);
         assert!(node.announced(6));
         let fill = node.reads();
         node.shared.unshare("c");
@@ -840,7 +1012,6 @@ mod tests {
         assert!(!node.finish(&fill, page(5..6, 6)));
         assert!(!node.announced(7));
         node.rests();
-        assert!(node.shared.share("one more", node.now));
     }
 
     #[test]
@@ -849,7 +1020,7 @@ mod tests {
         assert!(node.announced(6));
         let earlier = node.reads();
         node.shared.unshare("c");
-        assert!(node.shared.share("c", node.now));
+        node.shared.share("c", node.now);
         let fill = node.reads();
         assert!(!node.finish(&earlier, page(5..6, 6)));
         // Nor does that end the read that is under way now.
@@ -887,6 +1058,27 @@ mod tests {
     }
 
     #[test]
+    fn events_are_forgotten_after_a_while_and_the_end_is_not() {
+        let node = Node::at(5);
+        assert!(node.announced(7));
+        assert!(node.finish(&node.reads(), page(5..7, 7)));
+        node.shared.age("c");
+        assert_eq!(node.shared.held("c"), Some(5..7));
+        assert!(node.announced(8));
+        assert!(node.finish(&node.reads(), page(7..8, 8)));
+        node.shared.age("c");
+        assert_eq!(node.shared.held("c"), Some(7..8));
+        node.shared.age("c");
+        assert_eq!(node.shared.held("c"), Some(8..8));
+        assert_eq!(node.read(8), Some((8, vec![])));
+        node.rests();
+        // The reader goes on from there.
+        assert!(node.announced(9));
+        assert!(node.finish(&node.reads(), page(8..9, 9)));
+        assert_eq!(node.read(8), Some((9, vec![8])));
+    }
+
+    #[test]
     fn a_page_of_large_events_is_small() {
         let node = Node::at(0);
         let large = |position| NewDcbEvent {
@@ -903,7 +1095,30 @@ mod tests {
         assert_eq!(fill.limit, FIRST_PAGE);
         assert!(node.finish(&fill, page(0..FIRST_PAGE, 40)));
         assert_eq!(node.shared.held("c"), Some(FIRST_PAGE - 3..FIRST_PAGE));
-        assert_eq!(node.reads().limit, 3);
+        // Half of what memory takes, as the next may be larger.
+        assert_eq!(node.reads().limit, 1);
+    }
+
+    /// Whatever is appended next may be a burst of large ones.
+    #[test]
+    fn a_few_small_events_say_nothing_of_the_next() {
+        let node = Node::at(0);
+        for position in 0..20 {
+            assert!(node.announced(position + 1));
+            let fill = node.reads();
+            assert_eq!(fill.limit, FIRST_PAGE);
+            assert!(node.finish(&fill, page(position..position + 1, position + 1)));
+        }
+        // Nor does what was read before the database failed.
+        assert!(node.announced(120));
+        assert!(node.finish(&node.reads(), page(20..36, 120)));
+        let fill = node.reads();
+        assert_eq!(fill.limit, 32);
+        assert!(node.fails(&fill));
+        assert!(!node.announced(121));
+        node.begin(121);
+        assert!(node.announced(122));
+        assert_eq!(node.reads().limit, FIRST_PAGE);
     }
 
     #[test]
@@ -952,8 +1167,8 @@ mod tests {
             names: vec!["odd".to_owned()],
             tags: Vec::new(),
         }];
-        let (head, events) = node.shared.read("c", 4, &odd, 10, true).unwrap();
-        assert_eq!(head, 9);
+        let (id, head, events) = node.shared.read("c", 4, &odd, 10, true).unwrap();
+        assert_eq!((id, head), (OF.0, 9));
         for (found, position) in events.iter().zip([5, 7]) {
             let expected = event(position);
             assert_eq!(found.position, position);
@@ -961,7 +1176,7 @@ mod tests {
             assert_eq!(found.tags.as_ref(), Some(&expected.tags));
         }
         assert_eq!(events.len(), 2);
-        let (_, events) = node.shared.read("c", 6, &odd, 1, false).unwrap();
+        let (.., events) = node.shared.read("c", 6, &odd, 1, false).unwrap();
         assert_eq!((events[0].position, &events[0].tags), (7, &None));
         assert!(node.shared.read("other", 4, &odd, 1, false).is_none());
     }

@@ -233,6 +233,7 @@ mod tests {
 
     fn at(next_token: i64) -> Locked {
         Locked {
+            id: 1,
             next_token,
             leader_epoch: 1,
             revision: 1,

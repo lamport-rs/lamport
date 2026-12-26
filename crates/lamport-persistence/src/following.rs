@@ -2,12 +2,14 @@
 
 use std::ops::Range;
 use std::pin::pin;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use crate::dcb::selects_everything;
-use crate::shared::{Fill, Page, Shared, Step};
+use crate::shared::{Counted, Fill, FollowerReads, Page, Shared, Step};
 use crate::{Criterion, Error, Result, Store, Stored};
 
 /// A failed read is made again if it took no longer than this: its connection had broken, most
@@ -18,21 +20,25 @@ const FAILS_AT_ONCE: Duration = Duration::from_secs(1);
 impl Store {
     /// Shares the reads of what other nodes append to `context` from now on: [`Store::fill`]
     /// reads each new event once and keeps it in memory, where the streams of this node take
-    /// it from ([`Store::following`]). Returns `false` if this node shares as many contexts as
-    /// it may.
+    /// it from ([`Store::following`]). A node has memory for so many contexts at a time. The
+    /// streams of the others read for themselves until there is room.
     ///
-    /// Whoever shares a context listens to the changes ([`Store::changes`]), and fills it now,
-    /// whenever it is reported as appended to or created, and all of them after a change of leader
-    /// and at the beginning of a subscription. Filling a context without news costs nothing.
-    #[must_use = "a context that is not shared has to do without"]
-    pub fn share(&self, context: &str) -> bool {
-        self.shared().share(context, Instant::now())
+    /// Whoever shares a context listens to the changes ([`Store::changes`]), and fills it now and
+    /// whenever it is reported as appended to. Filling a context without news costs nothing.
+    pub fn share(&self, context: &str) {
+        self.shared().share(context, Instant::now());
     }
 
     /// Shares the reads of `context` no longer. Its streams have to be woken then: some may
     /// have been told that there is nothing more, and wait for what is no longer read for them.
     pub fn unshare(&self, context: &str) {
         self.shared().unshare(context);
+    }
+
+    /// Forgets the events of `context` in shared memory that were there at the last call already.
+    /// Called every few seconds, it keeps no event for long that nobody reads any more.
+    pub fn forget_shared_events(&self, context: &str) {
+        self.shared().age(context);
     }
 
     /// Returns the positions of the events of `context` that are in memory because it is
@@ -55,7 +61,7 @@ impl Store {
     pub async fn fill(&self, context: &str, wake: impl Fn() + Send + Sync) {
         let shared = self.shared();
         loop {
-            let fill = match shared.step(context, Instant::now()) {
+            let fill = match shared.step(context) {
                 Step::Rest => return,
                 Step::Wake => {
                     wake();
@@ -86,10 +92,22 @@ impl Store {
         }
     }
 
-    /// Returns what a stream that follows the head of a context reads with.
+    /// Returns what a stream that opens now, and follows the head of `context`, reads with until
+    /// it ends.
     #[must_use]
-    pub fn following(&self) -> Following<'_> {
-        Following { store: self }
+    pub fn following(&self, context: &str) -> Following {
+        Following {
+            store: self.clone(),
+            context: context.to_owned(),
+            of: OnceLock::new(),
+        }
+    }
+
+    /// Returns where the streams that follow the head of a context got their events since the
+    /// node started.
+    #[must_use]
+    pub fn follower_reads(&self) -> FollowerReads {
+        self.shared().reads()
     }
 
     fn shared(&self) -> &Shared {
@@ -97,10 +115,14 @@ impl Store {
     }
 
     async fn read_page(&self, context: &str, fill: &Fill) -> Option<Page> {
+        let page = || {
+            count(&self.shared().counted.once);
+            self.engine.read_dcb_page(context, fill.from, fill.limit)
+        };
         let began = Instant::now();
-        let mut read = self.engine.read_dcb_page(context, fill.from, fill.limit).await;
+        let mut read = page().await;
         if !matches!(read, Ok(_) | Err(Error::UnknownContext(_))) && began.elapsed() < FAILS_AT_ONCE {
-            read = self.engine.read_dcb_page(context, fill.from, fill.limit).await;
+            read = page().await;
         }
         match read {
             Ok(page) => Some(page),
@@ -115,6 +137,10 @@ impl Store {
             }
         }
     }
+}
+
+fn count(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 /// A page that is being read. Whatever ends it, it is recorded.
@@ -142,39 +168,45 @@ impl<W: Fn()> Drop for UnderWay<'_, W> {
 /// Its answers may come from the memory of a shared context, and end where that does: an append
 /// that another node confirmed a moment ago may be missing, and the stream is woken once it is
 /// there. Whoever decides something by what it reads asks the [`Store`].
-#[derive(Debug, Clone, Copy)]
-pub struct Following<'a> {
-    store: &'a Store,
+///
+/// They are never of another context than the stream follows. One may be deleted, and made
+/// anew under its name, before this node hears of it. So a stream finds out which one it follows
+/// when memory first has an answer for it.
+#[derive(Debug)]
+pub struct Following {
+    store: Store,
+    context: String,
+    /// The identifier of the context, once it had to be known.
+    of: OnceLock<i64>,
 }
 
-impl Following<'_> {
+impl Following {
     /// Reads up to `limit` tagged events from `from` on that match `criteria`, in order, as
-    /// [`Store::read_dcb_events_tagged`] does. Those from memory have their tags in any case.
+    /// [`Store::read_dcb_events_tagged`] does.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn read_dcb_events_tagged(
-        &self,
-        context: &str,
-        from: i64,
-        criteria: &[Criterion],
-        limit: i64,
-    ) -> Result<Vec<Stored>> {
-        let engine = &self.store.engine;
+    pub async fn read_dcb_events_tagged(&self, from: i64, criteria: &[Criterion], limit: i64) -> Result<Vec<Stored>> {
+        let (engine, context) = (&self.store.engine, &self.context);
         let tags = engine.rows_hold_tags() || !selects_everything(criteria);
-        if let Some(read) = engine.tail().read(context, from, i64::MAX, criteria, limit, tags) {
+        if self.follows(engine.tail().id(context)).await?
+            && let Some(read) = engine.tail().read(context, from, i64::MAX, criteria, limit, tags)
+        {
+            count(&self.counted().appended);
             return Ok(read);
         }
-        if let Some((_, read)) = self.shared(context, from, criteria, limit, true) {
+        if let Some((_, read)) = self.shared(from, criteria, limit, tags).await? {
+            count(&self.counted().shared);
             return Ok(read);
         }
+        count(&self.counted().themselves);
         engine
             .read_dcb_events(context, from, i64::MAX, criteria, limit, tags)
             .await
     }
 
-    /// Reads the head of `context` and up to `limit` tagged events from `from` on that match
+    /// Reads the head of the context and up to `limit` tagged events from `from` on that match
     /// `criteria`, in order, as [`Store::read_dcb_head_and_events`] does. The head is that of the
     /// memory if they come from there.
     ///
@@ -183,38 +215,68 @@ impl Following<'_> {
     /// Returns [`Error::UnknownContext`] if the context does not exist.
     pub async fn read_dcb_head_and_events(
         &self,
-        context: &str,
         from: i64,
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
     ) -> Result<(i64, Vec<Stored>)> {
-        let engine = &self.store.engine;
-        if let Some(read) = engine.tail().read_with_head(context, from, criteria, limit, tags) {
+        let (engine, context) = (&self.store.engine, &self.context);
+        if self.follows(engine.tail().id(context)).await?
+            && let Some(read) = engine.tail().read_with_head(context, from, criteria, limit, tags)
+        {
+            count(&self.counted().appended);
             return Ok(read);
         }
-        if let Some(read) = self.shared(context, from, criteria, limit, tags) {
+        if let Some(read) = self.shared(from, criteria, limit, tags).await? {
+            count(&self.counted().shared);
             return Ok(read);
         }
+        count(&self.counted().themselves);
         engine
             .read_dcb_head_and_events(context, from, criteria, limit, tags)
             .await
     }
 
+    fn counted(&self) -> &Counted {
+        &self.store.shared().counted
+    }
+
     /// Reads from the memory of a shared context. A stream that reads from a replica does not:
     /// it is woken once the replica shows an append, and memory may still end before it.
-    fn shared(
-        self,
-        context: &str,
+    async fn shared(
+        &self,
         from: i64,
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Option<(i64, Vec<Stored>)> {
+    ) -> Result<Option<(i64, Vec<Stored>)>> {
         if self.store.engine.reads_replica() {
-            return None;
+            return Ok(None);
         }
-        self.store.shared().read(context, from, criteria, limit, tags)
+        let shared = self.store.shared();
+        let Some((of, head, events)) = shared.read(&self.context, from, criteria, limit, tags) else {
+            return Ok(None);
+        };
+        Ok(self.follows(Some(of)).await?.then_some((head, events)))
+    }
+
+    /// Returns whether a memory is of the context this stream follows, by the identifier of
+    /// what it holds. Asks the database which one that is at first, and never again: a stream
+    /// ends with its context.
+    ///
+    /// Memory may become a later context's between this and a read of it. The database would
+    /// answer with the events of that one as well.
+    async fn follows(&self, of: Option<i64>) -> Result<bool> {
+        let Some(of) = of else { return Ok(false) };
+        if self.of.get().is_none() {
+            let heads = self.store.heads(std::slice::from_ref(&self.context)).await?;
+            let Some(context) = heads.first() else {
+                return Ok(false);
+            };
+            // Another read of the stream may have found out meanwhile, and counts then.
+            let _found = self.of.set(context.id);
+        }
+        Ok(self.of.get() == Some(&of))
     }
 }
 

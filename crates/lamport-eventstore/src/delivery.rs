@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use lamport_persistence::{Criterion, Error, Stored};
+use lamport_persistence::{Criterion, Error, Following, Stored};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -33,7 +33,7 @@ use tokio_stream::Stream;
 use uuid::Uuid;
 
 use self::grants::{Grants, Settled, Storing, until};
-use crate::EventStore;
+use crate::{EventStore, Watch};
 
 /// How often a consumer renews its claim on its segments and looks at the subscription. The
 /// others take one for gone that did not for 10 seconds.
@@ -301,6 +301,7 @@ pub async fn consume<E>(
     let mut service = Service {
         store: Arc::clone(&store),
         grants: Grants::new(consumer.window.clamp(1, LARGEST_WINDOW)),
+        following: Arc::new(store.store().following(&context)),
         consumer: Arc::new(consumer),
         connection,
         page: FIRST_PAGE,
@@ -319,6 +320,9 @@ pub async fn consume<E>(
 /// The service of one consumer.
 struct Service {
     store: Arc<EventStore>,
+    /// What it reads events with. They are of the context that the claims are in, and of no
+    /// other of its name, because positions are stored for them.
+    following: Arc<Following>,
     consumer: Arc<Consumer>,
     /// Names the consumer in the database.
     connection: String,
@@ -355,7 +359,7 @@ impl Service {
     async fn serve<E>(
         &mut self,
         mut requests: impl Stream<Item = Result<Asked, E>> + Unpin,
-        mut appended: watch::Receiver<u64>,
+        mut appended: Watch,
         mut changed: watch::Receiver<u64>,
     ) -> Result<std::convert::Infallible, End<E>> {
         let first = self.claims().await?;
@@ -366,6 +370,8 @@ impl Service {
         let mut refresh = tokio::time::interval(REFRESH);
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            // One read serves every segment it has, and without one it reads nothing.
+            appended.costs(usize::from(self.grants.has_any()));
             // Before any events are read: there is no time to lose.
             let stop = *stopping.borrow_and_update();
             if let Some(until) = stop
@@ -701,24 +707,18 @@ impl Service {
 
     /// Reads a page of events and sends the consumer those that are for its segments. Returns
     /// whether there may be more to send.
-    async fn deliver<E>(&mut self, appended: &watch::Receiver<u64>) -> Result<bool, End<E>> {
+    async fn deliver<E>(&mut self, appended: &Watch) -> Result<bool, End<E>> {
         let Some((from, room)) = self.grants.next_turn() else {
             return Ok(false);
         };
         let consumer = Arc::clone(&self.consumer);
         let Consumer {
-            context,
-            criteria,
-            order,
-            tags,
-            ..
+            criteria, order, tags, ..
         } = &*consumer;
         let with_tags = *tags || *order != Order::Everything;
         let limit = room.min(self.page);
-        let store = Arc::clone(&self.store);
-        let reading = store
-            .store()
-            .read_dcb_head_and_events(context, from, criteria, limit, with_tags);
+        let (store, following) = (Arc::clone(&self.store), Arc::clone(&self.following));
+        let reading = following.read_dcb_head_and_events(from, criteria, limit, with_tags);
         let mut stopping = store.stopping.subscribe();
         let read = tokio::select! {
             biased;

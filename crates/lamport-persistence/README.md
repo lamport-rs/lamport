@@ -51,6 +51,10 @@ By default an append is confirmed once its commit is on disk (`synchronous_commi
 
 A node keeps the events it appended last to each context in memory (`src/tail.rs`), up to 4096 events or 4 MiB per context, and serves reads of them from there, so that a stream following the head reads what was just appended without a query. It does so only while a subscription to the changes is open, which tells it when another node appended or a context changed leader; for that, appends are announced on `lamport_appended` with the position they left the context at, as `<head>:<context>`. Nothing about the database changes; both engines do the same.
 
+### The events of other nodes, in memory
+
+What another node appended is not in that memory, so each stream that follows a context would read it from the database. In a context that is shared (`Store::share`), one reader fetches the new events whenever they are announced (`Store::fill`), up to 256 at a time and fewer if those before them were large, and the streams take them from memory (`Store::following`). The statement brings the identifier and the `revision` of the context along, so that nothing stays of another context of the name, or of a history the database lost. Each stream asks once for the identifier of the context it follows, and is given nothing of another from memory: this node may not have heard yet that a context was deleted and made anew. A change of an event's tags is announced on `lamport_tagged`, as `<position>:<context>`, and forgets the events up to there. The rules are in `src/shared.rs`.
+
 ### A database that goes back
 
 A crash or a failover can cost the database its last commits (with `deferred` appends, or an asynchronous standby), and a restore costs more. Positions are then given out a second time, to other events, while nodes still hold the first ones in memory. `contexts.revision` tells the two apart: a random value that an append replaces unless it finds the context exactly as its own node left it, and that everything a node remembers of a context is kept under.

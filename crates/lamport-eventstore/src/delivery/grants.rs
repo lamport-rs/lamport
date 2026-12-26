@@ -400,6 +400,11 @@ impl Grants {
         }
     }
 
+    /// Whether the consumer has a segment.
+    pub(super) fn has_any(&self) -> bool {
+        !self.given.is_empty()
+    }
+
     /// Whether a grant wants events.
     pub(super) fn wants_any(&self) -> bool {
         self.given.values().any(|grant| grant.wants(self.window))

@@ -24,7 +24,7 @@ use crate::proto::grpc::streams::{
     StreamRequest, StreamSignal, StreamStatus, UpdateStreamRequest,
 };
 use lamport_eventstore::EventStore;
-use lamport_persistence::{CLOSE_TIMEOUT, Claimed, Error, ReadTo, StreamDefinition};
+use lamport_persistence::{CLOSE_TIMEOUT, Claimed, Error, Following, ReadTo, StreamDefinition};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::Instant;
@@ -371,6 +371,8 @@ struct Connection {
     store: Arc<EventStore>,
     node: String,
     context: String,
+    /// What it reads events with.
+    following: Arc<Following>,
     id: String,
     definition: StreamDefinition,
     filter: Expression,
@@ -596,10 +598,10 @@ impl Connection {
         };
         let began = Instant::now();
         let (store, context) = (Arc::clone(&self.store), self.context.clone());
+        let following = Arc::clone(&self.following);
         let mut reading = pin!(async {
-            let batch = store
-                .reads(false)
-                .read_dcb_events_tagged(&context, next, i64::MAX, &[], READ_BATCH)
+            let batch = following
+                .read_dcb_events_tagged(next, &[], READ_BATCH)
                 .await
                 .map_err(status)?;
             let read = i64::try_from(batch.len()).unwrap_or(i64::MAX);
@@ -676,6 +678,8 @@ impl Connection {
         let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
         let mut deliver = true;
         loop {
+            // Each segment is read for by itself.
+            events.costs(self.held.len());
             if deliver && !self.deliver().await? {
                 return Ok(());
             }
@@ -818,6 +822,7 @@ async fn run_connection(
     let mut connection = Connection {
         store: Arc::clone(&store),
         node,
+        following: Arc::new(store.reads(false).following(&context)),
         context,
         id,
         definition,

@@ -518,10 +518,10 @@ async fn lock_context(connection: &mut Session, context: &str) -> Result<Locked>
 async fn lock_context_for(connection: &mut Session, context: &str, durability: Durability) -> Result<Locked> {
     let statement = match durability {
         Durability::Flushed => {
-            "SELECT next_token, leader_epoch, revision FROM contexts WHERE name = $1 FOR NO KEY UPDATE"
+            "SELECT id, next_token, leader_epoch, revision FROM contexts WHERE name = $1 FOR NO KEY UPDATE"
         }
         Durability::Deferred => {
-            "SELECT next_token, leader_epoch, revision, set_config('synchronous_commit', 'off', true) \
+            "SELECT id, next_token, leader_epoch, revision, set_config('synchronous_commit', 'off', true) \
              FROM contexts WHERE name = $1 FOR NO KEY UPDATE"
         }
     };
@@ -531,9 +531,10 @@ async fn lock_context_for(connection: &mut Session, context: &str, durability: D
         .await?
         .ok_or_else(|| Error::UnknownContext(context.to_owned()))?;
     Ok(Locked {
-        next_token: row.try_get(0)?,
-        leader_epoch: row.try_get(1)?,
-        revision: row.try_get(2)?,
+        id: row.try_get(0)?,
+        next_token: row.try_get(1)?,
+        leader_epoch: row.try_get(2)?,
+        revision: row.try_get(3)?,
     })
 }
 

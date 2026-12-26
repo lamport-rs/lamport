@@ -178,6 +178,8 @@ pub enum Durability {
 /// The position of a context, read while it is locked against other appends.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Locked {
+    /// The identifier of the context, which another one of its name does not have.
+    pub(crate) id: i64,
     /// Position the next event appended to the context gets.
     pub(crate) next_token: i64,
     /// Epoch of the context's current term of leadership.
@@ -843,6 +845,7 @@ mod tests {
     }
 
     const LOCKED: Locked = Locked {
+        id: 1,
         next_token: 10,
         leader_epoch: 3,
         revision: 7,

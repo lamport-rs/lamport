@@ -412,7 +412,7 @@ impl DcbEventStore for Dcb {
             check(&request.criterion, limits)?;
             let criteria = criteria(request.criterion);
             // A stream reads from the replica, if there is one.
-            let reads = store.reads(false);
+            let following = store.reads(false).following(&context);
             let mut changes = store.watch_reads(&context, false);
             let mut position = request.from_sequence;
             loop {
@@ -421,8 +421,8 @@ impl DcbEventStore for Dcb {
                 // matched the criteria. A batch that fills its limit may have more after it,
                 // which the next read takes up from its last event: a later head from another
                 // source never makes the stream skip, and an earlier one never takes it back.
-                let (head, batch) = reads
-                    .read_dcb_head_and_events(&context, position, &criteria, READ_BATCH, false)
+                let (head, batch) = following
+                    .read_dcb_head_and_events(position, &criteria, READ_BATCH, false)
                     .await
                     .map_err(status)?;
                 let full = i64::try_from(batch.len()).unwrap_or(i64::MAX) >= READ_BATCH;

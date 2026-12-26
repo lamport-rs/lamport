@@ -49,6 +49,7 @@ pub use crate::processors::{
     ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
     ProcessorInstance, ProcessorReport, Refreshed,
 };
+pub use crate::shared::FollowerReads;
 pub use crate::streams::{
     Assignment, CLOSE_TIMEOUT, Claimed, ReadTo, SegmentStatus, SelectionChange, StreamDefinition,
 };

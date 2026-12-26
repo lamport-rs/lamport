@@ -46,6 +46,8 @@ use crate::{Change, Stored};
 /// The events this node appended last to one context.
 #[derive(Debug)]
 struct Held {
+    /// The identifier of the context.
+    id: i64,
     /// Epoch of the term the events were appended in.
     epoch: i64,
     /// Which history of the context the events belong to.
@@ -56,6 +58,7 @@ struct Held {
 impl Held {
     fn at(head: Locked) -> Self {
         Self {
+            id: head.id,
             epoch: head.leader_epoch,
             revision: head.revision,
             ring: Ring::at(head.next_token),
@@ -389,6 +392,13 @@ impl Tail {
         Some(ring.start()..ring.end())
     }
 
+    /// The identifier of `context` as it was when this node appended the events that reads are
+    /// served from memory, if any. It may have been deleted and made anew since.
+    pub(crate) fn id(&self, context: &str) -> Option<i64> {
+        let state = self.lock();
+        Some(state.readable(context)?.held.as_ref()?.id)
+    }
+
     /// Up to `limit` events in `from..before` that match `criteria`, in order, with their
     /// tags if `tags` is set, as the database would read them; `None` if the ring of the
     /// context does not hold the range.
@@ -531,6 +541,7 @@ mod tests {
 
     fn at(next_token: i64, leader_epoch: i64) -> Locked {
         Locked {
+            id: 1,
             next_token,
             leader_epoch,
             revision: 1,
