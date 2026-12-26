@@ -373,10 +373,56 @@ async fn query_snapshots(store: &Store, context: &str, rows: &mut Rows) -> Resul
     Ok(())
 }
 
+/// Bytes of matches a query with a limit keeps in memory: what a page of a read holds at most.
+const KEPT_BYTES: usize = 4 << 20;
+
+/// What a query with a limit has found so far: the matches themselves while they are no more than
+/// a page of a read holds, and otherwise only where the last one is.
+#[derive(Debug)]
+struct Matches {
+    /// How many are wanted.
+    limit: u64,
+    count: u64,
+    /// Sequence of the last match.
+    last: Option<i64>,
+    /// The matches, oldest first, or `None` once they were too many or too large to keep.
+    kept: Option<Vec<Loaded>>,
+    /// Size of the events in `kept`.
+    bytes: usize,
+}
+
+impl Matches {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            count: 0,
+            last: None,
+            kept: Some(Vec::new()),
+            bytes: 0,
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.count >= self.limit
+    }
+
+    fn add(&mut self, loaded: Loaded) {
+        self.count += 1;
+        self.last = Some(loaded.sequence);
+        self.bytes += loaded.event.encoded_len();
+        if self.count > READ_BATCH.unsigned_abs() || self.bytes > KEPT_BYTES {
+            self.kept = None;
+        }
+        if let Some(kept) = &mut self.kept {
+            kept.push(loaded);
+        }
+    }
+}
+
 /// Runs a query with a limit: the first rows that pass the filter, oldest first, are the
 /// result, and are sent newest first. Such a query ends there, live or not.
 ///
-/// A result of more than a batch is read twice, first to find where it ends, so that it is never
+/// A result of more than a page is read twice, first to find where it ends, so that it is never
 /// all in memory. Tags that change in between count as they are when an event is sent, as in a
 /// query without a limit; the oldest rows can then be missing.
 async fn query_first(
@@ -385,13 +431,9 @@ async fn query_first(
     rows: &mut Rows,
     limit: u64,
 ) -> Result<(), Status> {
-    // Few matches are kept as they are found. Of more, only where the last one is: they are
-    // read again from there backward, a batch at a time.
-    let kept = limit.min(READ_BATCH.unsigned_abs());
-    let mut found: Vec<Loaded> = Vec::new();
-    let (mut matches, mut last_match) = (0, None);
+    let mut matches = Matches::new(limit);
     let mut from = 0;
-    while matches < limit {
+    while !matches.is_complete() {
         let page = reads
             .read_dcb_events_tagged(context, from, i64::MAX, &[], READ_BATCH)
             .await
@@ -399,27 +441,23 @@ async fn query_first(
         let Some(last) = page.events.last() else { break };
         from = last.position + 1;
         for loaded in load(reads, context, page.events).await? {
-            if matches < limit && rows.query.filter.matches(&loaded) {
-                matches += 1;
-                last_match = Some(loaded.sequence);
-                if matches <= kept {
-                    found.push(loaded);
-                }
+            if !matches.is_complete() && rows.query.filter.matches(&loaded) {
+                matches.add(loaded);
             }
         }
         if !page.more {
             break;
         }
     }
-    if matches <= kept {
-        for loaded in found.iter().rev() {
+    if let Some(kept) = matches.kept {
+        for loaded in kept.iter().rev() {
             if !rows.offer(loaded, || loaded.row()).await {
                 return Ok(());
             }
         }
     } else {
-        drop(found);
-        let mut before = last_match.map_or(0, |last| last + 1);
+        // Read again from the last match backward, a page at a time.
+        let mut before = matches.last.map_or(0, |last| last + 1);
         while !rows.complete() {
             let batch = reads
                 .read_dcb_events_backward(context, before, &[], READ_BATCH, true)
@@ -874,5 +912,39 @@ impl EventStore for Events {
             .await
             .map_err(status)?;
         Ok(Response::new(TrackingToken { token }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Loaded, Matches, READ_BATCH};
+    use lamport_eventstore::record;
+
+    /// Adds `count` matches of `size` bytes each, and returns how many are kept, if they are.
+    fn kept(count: i64, size: usize) -> Option<usize> {
+        let mut matches = Matches::new(1_000);
+        for sequence in 0..count {
+            matches.add(Loaded {
+                sequence,
+                event: record::Event {
+                    payload: vec![0; size],
+                    ..record::Event::default()
+                },
+                tags: Vec::new(),
+            });
+        }
+        assert_eq!(matches.last, (count > 0).then(|| count - 1));
+        assert!(!matches.is_complete());
+        matches.kept.map(|kept| kept.len())
+    }
+
+    #[test]
+    fn matches_are_kept_while_they_are_few_and_small() {
+        assert_eq!(kept(0, 0), Some(0));
+        assert_eq!(kept(READ_BATCH, 100), Some(256));
+        assert_eq!(kept(READ_BATCH + 1, 100), None, "too many");
+        assert_eq!(kept(3, 1 << 20), Some(3));
+        assert_eq!(kept(5, 1 << 20), None, "too large together");
+        assert_eq!(kept(1, 5 << 20), None, "too large by itself");
     }
 }

@@ -310,6 +310,52 @@ async fn concurrent_conditional_appends_admit_exactly_one_writer_per_marker() {
     assert_eq!(source(&mut store, 0, Vec::new()).await.1, 1);
 }
 
+/// Pages end by their size too, and every read goes on where the page before it ended.
+#[tokio::test]
+async fn large_events_between_small_ones_are_sourced_and_streamed_once_and_in_order() {
+    const COUNT: usize = 40;
+    let fixture = Fixture::start().await;
+    let mut store = DcbEventStoreClient::new(fixture.context("courses").await);
+    let course = tag("course", "a");
+    let mut requests = Vec::new();
+    for index in 0..COUNT {
+        let mut event = tagged(&index.to_string(), "renamed", 1, std::slice::from_ref(&course));
+        if index % 2 == 1 {
+            event.event.as_mut().unwrap().payload = vec![7; 1024 * 1024];
+        }
+        requests.push(AppendEventsRequest {
+            condition: None,
+            event: vec![event],
+        });
+    }
+    store.append(tokio_stream::iter(requests)).await.unwrap();
+    let ids: Vec<String> = (0..COUNT).map(|index| index.to_string()).collect();
+    let head = i64::try_from(COUNT).unwrap();
+
+    for criteria in [Vec::new(), vec![criterion(&[], &[course])]] {
+        // Twice: the second may find what the node kept of the first.
+        for _ in 0..2 {
+            assert_eq!(
+                source(&mut store, 0, criteria.clone()).await,
+                (ids.clone(), head),
+                "{criteria:?}"
+            );
+        }
+        let request = StreamEventsRequest {
+            from_sequence: 0,
+            criterion: criteria.clone(),
+        };
+        let mut store = store.clone();
+        let streamed: Vec<String> = subscribe(async move { store.stream(request).await })
+            .take(COUNT)
+            .await
+            .into_iter()
+            .map(|reply| reply.event.unwrap().event.unwrap().identifier)
+            .collect();
+        assert_eq!(streamed, ids, "{criteria:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_stream_delivers_every_matching_event_in_order_while_writers_append() {
     let fixture = Fixture::start().await;

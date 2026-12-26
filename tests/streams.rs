@@ -211,6 +211,44 @@ async fn append_orders(fixture: &Fixture, context: &str, rounds: i64) -> Vec<Str
     payloads
 }
 
+/// Pages end by their size too, and a stream goes on where the page before it ended.
+#[tokio::test]
+async fn large_events_between_small_ones_are_delivered_once_and_in_order() {
+    const COUNT: usize = 40;
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut events = Vec::new();
+    for index in 0..COUNT {
+        let mut stored = domain_event(&index.to_string(), &format!("order-{}", index % 3), 0);
+        if index % 2 == 1 {
+            let text = format!("{index} {}", "x".repeat(1024 * 1024));
+            stored.payload.as_mut().unwrap().data = text.into_bytes();
+        }
+        events.push(stored);
+    }
+    let expected: Vec<(i64, String)> = (0..).zip(events.iter().map(common::payload)).collect();
+    let mut store = EventStoreClient::new(channel.clone());
+    store.append_event(tokio_stream::iter(events)).await.unwrap();
+
+    let mut client = PersistentStreamServiceClient::new(channel);
+    let created = Some(properties(2, PER_AGGREGATE, 0));
+    let mut connection = Connection::open(&mut client, "projection", "c", created).await;
+    connection.opened(2, 1_000).await;
+    let events = connection.events(COUNT).await;
+    for number in 0..2 {
+        let of_segment = events.iter().filter(|(segment, ..)| *segment == number);
+        let tokens: Vec<i64> = of_segment.map(|(_, token, ..)| *token).collect();
+        assert!(!tokens.is_empty() && tokens.is_sorted(), "segment {number}: {tokens:?}");
+    }
+    let mut delivered: Vec<(i64, String)> = events
+        .into_iter()
+        .map(|(_, token, payload, _)| (token, payload))
+        .collect();
+    delivered.sort_unstable();
+    // Compared without printing them: they are 20 MiB.
+    assert!(delivered == expected, "{} events", delivered.len());
+}
+
 #[tokio::test]
 async fn streams_are_created_once_and_start_where_asked() {
     let fixture = Fixture::start().await;

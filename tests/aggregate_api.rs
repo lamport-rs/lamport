@@ -706,6 +706,56 @@ async fn long_histories_snapshots_and_queries_are_answered_whole() {
     }
 }
 
+/// Pages end by their size too, and every read goes on where the page before it ended.
+#[tokio::test]
+async fn large_events_between_small_ones_are_read_once_and_in_order_by_every_read() {
+    const COUNT: usize = 40;
+    let fixture = Fixture::start().await;
+    let mut store = EventStoreClient::new(fixture.context("orders").await);
+    let text = |index: usize| match index % 2 {
+        0 => index.to_string(),
+        _ => format!("{index} {}", "x".repeat(1024 * 1024)),
+    };
+    let events = (0..COUNT)
+        .map(|index| {
+            let mut event = domain_event(&index.to_string(), "order-1", 0);
+            event.payload.as_mut().unwrap().data = text(index).into_bytes();
+            event
+        })
+        .collect();
+    append(&mut store, events).await.unwrap();
+    // Compared without printing them: they are 20 MiB.
+    let all: Vec<String> = (0..COUNT).map(text).collect();
+
+    assert!(
+        payloads(&aggregate_events(&store, of("order-1")).await) == all,
+        "the events of an aggregate"
+    );
+
+    let tracked: Vec<Event> = open(&store, 0, 1_000)
+        .take(COUNT)
+        .await
+        .into_iter()
+        .map(|tracked| tracked.event.unwrap())
+        .collect();
+    assert!(payloads(&tracked) == all, "the tracking stream");
+
+    let query = async |expression: &str| {
+        let rows = query(&store, expression, false).await.unwrap();
+        let mut found = column(&rows, "data");
+        found.reverse();
+        found
+    };
+    assert!(query("").await == all, "a query without a limit");
+    // More than a page holds, and all there are.
+    for limit in [3, 30, COUNT, COUNT + 1] {
+        assert!(
+            query(&format!("limit({limit})")).await == all[..limit.min(COUNT)],
+            "limit({limit})"
+        );
+    }
+}
+
 /// Appends made at the same time share transactions. Each must still be stored whole, in
 /// order, and be accepted or refused for its own aggregate alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
