@@ -42,7 +42,8 @@ use crate::ring::{self, MAX_BYTES, Ring};
 /// Most contexts with a memory at a time. Each holds up to [`MAX_BYTES`], together 64 MiB.
 ///
 /// The streams of the others read for themselves. A context gets its memory with the next append
-/// after there is room, and one whose appends are made here has none.
+/// after there is room, which one that got nothing for a while makes ([`make_room`]). One whose
+/// appends are made here has none.
 const MAX_CONTEXTS: usize = 16;
 
 /// Most events of a page.
@@ -135,6 +136,8 @@ struct Memory {
     ring: Ring,
     /// Where the ring ended when old events were last forgotten ([`Shared::age`]).
     aged: i64,
+    /// Nothing had come by then since the time before, and nothing has since.
+    idle: bool,
 }
 
 /// What is known of a shared context.
@@ -196,6 +199,7 @@ impl Context {
                     of: page.of,
                     ring: Ring::at(page.head),
                     aged: page.head,
+                    idle: false,
                 });
                 self.missing = beyond(page.head, reading.announced, now);
                 self.wake = true;
@@ -236,12 +240,29 @@ impl Context {
             let most = if end < page.head { limit * 2 } else { limit };
             self.limit = fitting.min(most).clamp(1, PAGE);
         }
+        memory.idle &= count == 0;
         for (_, event) in page.events {
             memory.ring.push(event);
         }
         self.missing = beyond(end, reading.announced.max(Some(page.head)), now);
         self.wake |= count > 0;
     }
+}
+
+/// Whether there is room for the memory of one context more. A context without news makes it, if
+/// there is one.
+fn make_room(contexts: &mut HashMap<String, Context>) -> bool {
+    // One whose memory is about to begin has its place already.
+    let in_use = |context: &&Context| context.memory.is_some() || context.reading.is_some();
+    if contexts.values().filter(in_use).count() < MAX_CONTEXTS {
+        return true;
+    }
+    let idle = contexts.values_mut().find(|context| {
+        let is_idle = |memory: &Memory| memory.idle && context.missing.is_none();
+        context.memory.as_ref().is_some_and(is_idle)
+    });
+    // Its streams have all there is, and without memory the next announcement wakes them.
+    idle.is_some_and(|context| context.forget(None))
 }
 
 /// What is missing once memory reaches up to `end`, with the highest position `announced`.
@@ -253,7 +274,7 @@ fn beyond(end: i64, announced: Option<i64>, now: Instant) -> Option<Missing> {
 
 /// Where the streams that follow the head of a context got their events since the node started.
 ///
-/// Each read of such a stream is counted once. A context that many streams follow costs the
+/// Each read of such a stream is counted once. A context that several streams follow costs the
 /// database `once`, and only what memory could not answer costs it `themselves`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FollowerReads {
@@ -403,7 +424,8 @@ impl Shared {
     }
 
     /// Forgets the events of `context` that were in memory at the last call already. Where memory
-    /// ends stays known, so streams at that end are answered from it as before.
+    /// ends stays known, so streams at that end are answered from it as before, unless another
+    /// context needs the place of one that got nothing since.
     pub(crate) fn age(&self, context: &str) {
         let mut state = self.lock();
         if let Some(memory) = state
@@ -412,6 +434,7 @@ impl Shared {
             .and_then(|context| context.memory.as_mut())
         {
             memory.ring.forget_through(memory.aged - 1);
+            memory.idle = memory.aged == memory.ring.end();
             memory.aged = memory.ring.end();
         }
     }
@@ -424,20 +447,21 @@ impl Shared {
             listening,
             pages,
         } = &mut *state;
-        // One whose memory is about to begin has its place already.
-        let in_use = |context: &&Context| context.memory.is_some() || context.reading.is_some();
-        let full = contexts.values().filter(in_use).count() >= MAX_CONTEXTS;
+        let Some(shared) = contexts.get_mut(context) else {
+            return Step::Rest;
+        };
+        if std::mem::take(&mut shared.wake) {
+            return Step::Wake;
+        }
+        let Some(missing) = shared.missing.filter(|_| *listening && shared.reading.is_none()) else {
+            return Step::Rest;
+        };
+        let from = shared.memory.as_ref().map(|memory| memory.ring.end());
+        let has_room = from.is_some() || make_room(contexts);
         let Some(context) = contexts.get_mut(context) else {
             return Step::Rest;
         };
-        if std::mem::take(&mut context.wake) {
-            return Step::Wake;
-        }
-        let Some(missing) = context.missing.filter(|_| *listening && context.reading.is_none()) else {
-            return Step::Rest;
-        };
-        let from = context.memory.as_ref().map(|memory| memory.ring.end());
-        if from.is_none() && full {
+        if !has_room {
             context.missing = None;
             return Step::Rest;
         }
@@ -998,6 +1022,46 @@ mod tests {
         node.shared.appended_here("c");
         assert!(!node.shared.announced("one more", Some(2), false, node.now));
         assert_eq!(steps("one more"), Some(None));
+        assert!(!node.announced(8));
+        node.rests();
+    }
+
+    /// Or contexts in which nothing happens would keep the others out for as long as they are shared.
+    #[test]
+    fn a_context_without_news_leaves_its_place_to_one_that_has_some() {
+        let node = Node::at(5);
+        for other in 1..MAX_CONTEXTS {
+            let other = other.to_string();
+            node.shared.share(&other, node.now);
+            assert!(matches!(node.shared.step(&other), Step::Read(_)));
+        }
+        node.shared.share("busy", node.now);
+        let is_let_in = || {
+            assert!(!node.shared.announced("busy", Some(1), false, node.now));
+            matches!(node.shared.step("busy"), Step::Read(_))
+        };
+        assert!(!is_let_in(), "every place is taken");
+        // One that got something since the last look, is missing something, or is reading it.
+        assert!(node.announced(6));
+        assert!(node.finish(&node.reads(), page(5..6, 6)));
+        node.shared.age("c");
+        assert!(!is_let_in());
+        node.shared.age("c");
+        assert!(node.announced(7));
+        assert!(!is_let_in());
+        let fill = node.reads();
+        assert!(!is_let_in());
+        assert!(node.finish(&fill, page(6..7, 7)));
+        assert!(!is_let_in());
+        node.shared.age("c");
+        assert!(!is_let_in());
+        assert_eq!(node.read(6), Some((7, vec![6])));
+
+        node.shared.age("c");
+        assert!(is_let_in());
+        assert_eq!(node.shared.held("c"), None);
+        // Its streams have all there is, and are woken for what comes next.
+        node.rests();
         assert!(!node.announced(8));
         node.rests();
     }
