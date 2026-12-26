@@ -2194,6 +2194,54 @@ async fn the_groups_of_a_node_that_stops_are_led_again_long_before_the_next_elec
     }
 }
 
+/// A node announces that it gave a group up, and lets go of its lock a moment later. Whoever
+/// hears of it first may be too early, and must not leave it at that.
+#[tokio::test]
+async fn a_group_whose_lock_is_let_go_after_the_announcement_is_not_left_to_the_next_election() {
+    let mut fixture = Fixture::without_servers("early", Access::open()).await;
+    let store = store(&fixture).await;
+    let groups = ["a", "b", "c", "d", "e"];
+    let mut resigning = Vec::new();
+    for group in groups {
+        assert!(store.create_context(group).await.unwrap());
+        let mut session = store.leader_session("resigning", SESSION_TIMEOUT).await.unwrap();
+        session.try_lead(group, "http://127.0.0.1:1").await.unwrap().unwrap();
+        resigning.push(session);
+    }
+    let settings = LeaderSettings {
+        election_interval: Duration::from_secs(30),
+        ..Fixture::leader_settings()
+    };
+    fixture.add_server_with(settings, None).await;
+
+    let mut connection = connection(&fixture).await;
+    for (group, session) in groups.into_iter().zip(resigning) {
+        sqlx::raw_sql(&format!(
+            "BEGIN; \
+             UPDATE replication_groups SET epoch = nextval('replication_group_epochs'), \
+                 node_id = NULL, endpoint = NULL WHERE name = '{group}'; \
+             UPDATE contexts SET leader_epoch = (SELECT epoch FROM replication_groups WHERE name = '{group}') \
+                 WHERE name = '{group}'; \
+             SELECT pg_notify('lamport_leaders', '{group}'); \
+             COMMIT",
+        ))
+        .execute(&mut connection)
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(session);
+    }
+
+    // Not all: on a busy machine a lock may be let go too late.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let leaders = store.context_leaders().await.unwrap();
+    let led = leaders
+        .iter()
+        .filter(|leader| leader.node.as_deref() == Some("early-0"))
+        .count();
+    assert!(led >= 3, "{leaders:?}");
+}
+
 /// A node serves and registers without a leader session, but cannot take what it is given.
 #[tokio::test]
 async fn a_group_is_not_handed_to_a_node_that_cannot_lead() {

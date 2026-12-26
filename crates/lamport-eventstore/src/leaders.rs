@@ -518,7 +518,7 @@ impl Leaders {
             session: None,
             paused: HashMap::new(),
             vacant: HashMap::new(),
-            left_until: None,
+            again_at: None,
             serving: Vec::new(),
             shed_at: None,
             pruned_at: Instant::now(),
@@ -545,7 +545,7 @@ impl Leaders {
                 // Before the announcements, of which there may be no end.
                 _ = using.tick() => elector.use_session().await,
                 _ = tick.tick() => elector.reconcile().await,
-                () = until(elector.left_until) => elector.stand_after_all().await,
+                () = until(elector.again_at) => elector.stand_after_all().await,
                 announced = announcements.recv() => match announced {
                     Ok(name) if !name.is_empty() => elector.observe(&name).await,
                     Ok(_) | Err(RecvError::Lagged(_)) => elector.reconcile().await,
@@ -574,9 +574,9 @@ struct Elector<'a> {
     paused: HashMap<String, Instant>,
     /// Groups seen without a leader, and since when.
     vacant: HashMap<String, Instant>,
-    /// When to stand for the first of the groups that this node leaves to the others, if there
-    /// is one.
-    left_until: Option<Instant>,
+    /// When to stand again for the groups nobody leads: this node left one to the others, or
+    /// came too early for its lock.
+    again_at: Option<Instant>,
     /// Names of the nodes that were serving and could lead at the last look, this one
     /// included.
     serving: Vec<String>,
@@ -736,14 +736,15 @@ impl Elector<'_> {
         }
         self.paused.remove(group);
         let leaders = self.leaders;
+        let mut until = now;
         if matches!(leaders.group(group), Some(Located::Vacant { .. })) {
             // A node that leads its share already leaves a group that was given up to the
             // nodes that lead fewer, and takes it only if none of them did.
             let since = *self.vacant.entry(group.to_owned()).or_insert(now);
             let full = leaders.groups_led() >= self.share();
-            let until = since + COURTESY.min(leaders.settings.election_interval);
+            until = since + COURTESY.min(leaders.settings.election_interval);
             if full && now < until {
-                self.left_until = Some(self.left_until.map_or(until, |first| first.min(until)));
+                self.stand_again(until);
                 return;
             }
         }
@@ -771,15 +772,23 @@ impl Elector<'_> {
                     "leading {{group}} in the term with epoch {{epoch}}",
                 );
             }
+            // The node that gave the group up lets go of the lock a moment after it announced
+            // that, and nothing announces the lock.
+            Ok(None) if now < until => self.stand_again(Instant::now() + COURTESY / 4),
             Ok(None) => {}
             Err(error) => self.lost(&error),
         }
     }
 
-    /// Stands for the groups this node left to the others, which none of them took in time.
+    /// Has this node stand at `at` for the groups nobody leads, if not before.
+    fn stand_again(&mut self, at: Instant) {
+        self.again_at = Some(self.again_at.map_or(at, |first| first.min(at)));
+    }
+
+    /// Stands for the groups that nobody took since this node last did.
     async fn stand_after_all(&mut self) {
         // Set again by those whose time is not up yet.
-        self.left_until = None;
+        self.again_at = None;
         let left: Vec<String> = self.vacant.keys().cloned().collect();
         for group in left {
             if matches!(self.leaders.group(&group), Some(Located::Vacant { .. })) {
