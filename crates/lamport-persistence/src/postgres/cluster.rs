@@ -226,6 +226,7 @@ impl Cluster for Postgres {
             }
         };
         let notifications = subscribed?;
+        host.iter().for_each(Connections::start_over);
         Ok(Box::new(Listener { notifications, host }))
     }
 

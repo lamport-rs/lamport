@@ -274,6 +274,11 @@ fn refusal(code: Option<&str>) -> Refusal {
     }
 }
 
+/// Whether PostgreSQL said that it refused a statement, which stored nothing then.
+pub(crate) fn is_refusal(error: &sqlx::Error) -> bool {
+    fault(error) != Refusal::Unknown
+}
+
 /// Returns whose fault `error` is.
 fn fault(error: &sqlx::Error) -> Refusal {
     match error {

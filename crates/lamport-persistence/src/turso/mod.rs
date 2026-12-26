@@ -336,9 +336,12 @@ impl Health for Turso {
 impl Contexts for Turso {
     async fn create_context_in(&self, name: &str, group: &str) -> Result<bool> {
         let mut tx = self.db.begin().await?;
+        let new = Db::take(&tx, "epoch", 1).await?;
         tx.execute(
-            Sql::new("INSERT INTO replication_groups (name) VALUES (")
+            Sql::new("INSERT INTO replication_groups (name, epoch) VALUES (")
                 .bind(group)
+                .push(", ")
+                .bind(new)
                 .push(") ON CONFLICT DO NOTHING"),
         )
         .await?;

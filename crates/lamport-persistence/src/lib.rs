@@ -263,6 +263,22 @@ pub enum Error {
     Migration(DatabaseError),
 }
 
+impl Error {
+    /// Whether the database answered that it refuses the operation, so nothing of it was stored.
+    ///
+    /// Any other failure of the database leaves that open: the answer may have been lost, and
+    /// not the operation.
+    #[must_use]
+    pub fn is_refusal(&self) -> bool {
+        match self {
+            Self::Database(error) => error.0.downcast_ref().is_some_and(postgres::is_refusal),
+            Self::SharedTransaction(error) => error.is_refusal(),
+            Self::Migration(_) => false,
+            _ => true,
+        }
+    }
+}
+
 /// Result of a storage operation.
 pub type Result<T> = std::result::Result<T, Error>;
 

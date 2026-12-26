@@ -17,7 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Persistent streams. A segment whose client still has events it did not confirm goes to another client,
   or starts again after a reset, once its client is done with them, or after 30 seconds. A client that
   reads slowly keeps its segments, and one that takes nothing for 30 seconds loses them. After a failover
-  that lost the last commits, a stream goes on with the events there are
+  that lost the last commits, a stream goes on with the events there are. A stream that an interruption of
+  the database ended goes on as soon as its client opens it again
 - Open streams hear of every append on every node, also after a failure of the database or of the leader
 - Event processor administration. Rebalancing by a stored strategy is made again until it is done
 - Web UI
@@ -80,10 +81,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   after another. An append whose caller left while it waited is not stored
 - A database host that vanishes in the middle of a statement noticed within some 10 seconds, on the database
   and on a replica: what waits for its answer ends with an error, and the node goes on with the next host
+- Work that waits for the database goes on about a second after it is back, instead of up to 6
+- Confirmed writes kept, also when a call that shares their database connection is cancelled as its
+  transaction begins
 - Streams ended when their context is deleted while the node cannot hear of it. Those that read from a
   replica are woken in time when a context of that name is made anew, or the database lost its last commits
 - Readiness: a node whose replica has not received the schema yet does not serve
 - The database sessions of a node that vanished ended after 40 seconds at most, instead of two hours
 - Events a node holds in memory given up once the database went back, after a failover that lost its last
   commits or a restore, and other events were stored in their place
+- Writes that find their leader through every node, also after a failover or a restore that lost the last
+  changes of leader
 - Commands and queries across nodes: handlers reached whichever node they are connected to

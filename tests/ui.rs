@@ -148,8 +148,11 @@ async fn the_api_lists_events_aggregates_streams_and_nodes() {
         .unwrap();
 
     let contexts = get(format!("{api}/contexts")).await;
-    // The one node leads the context; where it is reached depends on the port it got.
+    // The one node leads the context; where it is reached depends on the port it got, and in
+    // which term on what took an epoch before.
     let endpoint = contexts[0]["leaderEndpoint"].clone();
+    let epoch = contexts[0]["leaderEpoch"].clone();
+    assert!(epoch.as_i64() > Some(0), "{epoch}");
     assert!(
         endpoint
             .as_str()
@@ -166,7 +169,7 @@ async fn the_api_lists_events_aggregates_streams_and_nodes() {
             "commandDeadlineMs": null,
             "leader": "node-0",
             "leaderEndpoint": endpoint,
-            "leaderEpoch": 1,
+            "leaderEpoch": epoch,
         }])
     );
 

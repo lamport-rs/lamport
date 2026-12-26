@@ -53,6 +53,10 @@ const NAME_GRACE: Duration = Duration::from_secs(1);
 /// How long it waits between two looks whether it can have its name.
 const NAME_RETRY: Duration = Duration::from_millis(250);
 
+/// How often a node says at most that the database went back: each look may find it again while
+/// the node reaches two databases, one of which is further than the other.
+const WENT_BACK_EVERY: Duration = Duration::from_secs(60);
+
 /// Requests the elector takes one at a time; a handful is all that can be outstanding.
 const REQUEST_BUFFER: usize = 16;
 
@@ -126,7 +130,7 @@ pub enum Located {
     },
     /// The context has no leader at the moment.
     Vacant {
-        /// Epoch of the term that ended, or 0 if the context never had a leader.
+        /// Epoch of the term that ended, or that a new group has before its first leader.
         epoch: i64,
     },
     /// The context does not exist.
@@ -150,6 +154,8 @@ struct Term {
     epoch: i64,
     node: Option<String>,
     endpoint: Option<String>,
+    /// When this node first heard of the term.
+    heard: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -160,6 +166,8 @@ struct State {
     known: HashMap<String, Term>,
     /// The groups this node leads, with the epoch of its term.
     held: HashMap<String, i64>,
+    /// When this node last said that the database went back.
+    went_back: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -348,8 +356,10 @@ impl Leaders {
     ///
     /// Returns an error if the database fails.
     pub async fn refresh(&self, context: &str) -> Result<Located> {
+        // Before anything waits for a connection.
+        let asked = Instant::now();
         match self.events.store().context_leader(context).await? {
-            Some(registered) => self.learn(registered),
+            Some(registered) => self.learn(registered, asked),
             None => self.forget(context),
         }
         Ok(self.cached(context).unwrap_or(Located::Unknown))
@@ -387,15 +397,17 @@ impl Leaders {
         tokio::time::timeout(wait, other).await.ok().flatten()
     }
 
-    /// Waits until a node leads `context` in a later term than the one with `epoch`, or until
-    /// there is no such context.
+    /// Waits until a node leads `context` in another term than `before`, or until there is no
+    /// such context.
     ///
-    /// Not for as long as nobody leads it: the node whose term ended may still be at work.
-    pub async fn succeeded(&self, context: &str, epoch: i64) {
+    /// Not for as long as nobody leads it: the node whose term ended may still be at work. The
+    /// other term is a later one, also with a lower epoch, or with the same and another leader:
+    /// the database went back then.
+    pub async fn succeeded(&self, context: &str, before: &Located) {
         let mut changed = self.changed.subscribe();
         loop {
             match self.cached(context) {
-                Some(Located::Here { epoch: later } | Located::There { epoch: later, .. }) if later > epoch => return,
+                Some(other @ (Located::Here { .. } | Located::There { .. })) if other != *before => return,
                 None | Some(Located::Unknown) => return,
                 Some(_) => {}
             }
@@ -405,9 +417,14 @@ impl Leaders {
         }
     }
 
-    /// Takes in what the registry says about a context, which is what it says about the
-    /// context's replication group.
-    fn learn(&self, registered: ContextLeader) {
+    /// Takes in what the registry, asked at `asked`, says about a context, which is what it says
+    /// about the context's replication group.
+    ///
+    /// Epochs grow, so an earlier one than the known is old news: the look began before the known
+    /// term did, and ended after this node had heard of that. If it began later, it had to show
+    /// the known term. That it does not means the database went back: it lost its last commits
+    /// in a failover, or was restored. Then what it says now is what holds.
+    fn learn(&self, registered: ContextLeader, asked: Instant) {
         let ContextLeader {
             context,
             group,
@@ -416,14 +433,10 @@ impl Leaders {
             endpoint,
         } = registered;
         let mut state = self.state();
-        // News of an earlier term than the one already known, or than the one this node
-        // has since begun, arrived late.
-        let latest = state
-            .known
-            .get(&group)
-            .map(|known| known.epoch)
-            .max(state.held.get(&group).copied());
-        if latest.is_some_and(|latest| latest > epoch) {
+        let known = state.known.get(&group).map(|known| (known.epoch, known.heard));
+        let late = known.is_some_and(|(known, heard)| known > epoch && heard >= asked);
+        // A term of this node ends with its lock, or when a write of it is refused.
+        if late || state.held.get(&group).is_some_and(|held| *held > epoch) {
             if state.groups.get(&context) != Some(&group) {
                 state.groups.insert(context, group);
                 drop(state);
@@ -432,20 +445,46 @@ impl Leaders {
             return;
         }
         if state.held.get(&group).is_some_and(|held| *held != epoch) {
-            // Another term began while this node believed it was leading: it lost the lock
-            // without noticing, which only a lost session explains.
             state.held.remove(&group);
-            self.losses.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                name: "leaders.superseded",
-                group,
-                node = self.node,
-                epoch,
-                "lost the leadership of {{group}}: its term with epoch {{epoch}} began elsewhere",
-            );
+            // With a leader, another term began while this node believed it was leading: it lost
+            // the lock without noticing, which only a lost session explains. Without one, the
+            // group was deleted and made anew, and nobody took the lead from this node.
+            if node.is_some() {
+                self.losses.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    name: "leaders.superseded",
+                    group,
+                    node = self.node,
+                    epoch,
+                    "lost the leadership of {{group}}: its term with epoch {{epoch}} began elsewhere",
+                );
+            }
             let _full_means_one_is_coming = self.requests.try_send(Request::Reconcile);
         }
-        state.known.insert(group.clone(), Term { epoch, node, endpoint });
+        let now = Instant::now();
+        let went_back = known.map(|(known, _)| known).filter(|known| *known > epoch);
+        if let Some(known) = went_back
+            && state.went_back.is_none_or(|said| now - said >= WENT_BACK_EVERY)
+        {
+            state.went_back = Some(now);
+            tracing::warn!(
+                name: "leaders.went_back",
+                group,
+                node = self.node,
+                known,
+                epoch,
+                "the database went back: {{group}} was in the term with epoch {{known}}, and is in that with {{epoch}}",
+            );
+        }
+        let same = |known: &&Term| known.epoch == epoch && known.node == node;
+        let heard = state.known.get(&group).filter(same).map_or(now, |known| known.heard);
+        let term = Term {
+            epoch,
+            node,
+            endpoint,
+            heard,
+        };
+        state.known.insert(group.clone(), term);
         state.groups.insert(context, group);
         drop(state);
         self.announce();
@@ -822,6 +861,7 @@ impl Elector<'_> {
                     epoch,
                     node: Some(leaders.node.clone()),
                     endpoint: Some(leaders.endpoint.clone()),
+                    heard: Instant::now(),
                 };
                 let mut state = leaders.state();
                 state.held.insert(group.to_owned(), epoch);
@@ -894,6 +934,7 @@ impl Elector<'_> {
     async fn observe(&mut self, name: &str) {
         let leaders = self.leaders;
         let connected = self.session.is_some();
+        let asked = Instant::now();
         let registry = self.registry(Some(name)).await;
         if connected && self.session.is_none() {
             // The terms of this node ended with its session, whatever was announced.
@@ -912,7 +953,7 @@ impl Elector<'_> {
         }
         let groups: BTreeSet<String> = registry.iter().map(|registered| registered.group.clone()).collect();
         for registered in registry {
-            leaders.learn(registered);
+            leaders.learn(registered, asked);
         }
         let (vacant, led): (Vec<String>, Vec<String>) = groups
             .into_iter()
@@ -936,6 +977,7 @@ impl Elector<'_> {
         let leaders = self.leaders;
         // A context this node hears of from now on may be missing from what it reads.
         let before: Vec<String> = leaders.state().groups.keys().cloned().collect();
+        let asked = Instant::now();
         let registry = match self.registry(None).await {
             Ok(registry) => registry,
             Err(error) => {
@@ -951,7 +993,7 @@ impl Elector<'_> {
         let mut registered: HashMap<String, Option<String>> = HashMap::new();
         for context in registry {
             registered.insert(context.group.clone(), context.node.clone());
-            leaders.learn(context);
+            leaders.learn(context, asked);
         }
         self.vacant
             .retain(|group, _| matches!(leaders.group(group), Some(Located::Vacant { .. })));
@@ -1128,21 +1170,91 @@ mod tests {
     use super::*;
     use lamport_persistence::Database;
 
+    /// Returns the part of a node named `node` that has heard of nothing yet.
+    async fn part() -> Leaders {
+        let store = Store::open(&Database::Embedded { path: None }).await.unwrap();
+        let events = Arc::new(EventStore::new(store));
+        Leaders::new(events, "node".to_owned(), String::new(), LeaderSettings::default())
+    }
+
+    /// What the registry says while `node` leads the context `orders` in the term with `epoch`.
+    fn led_by(node: &str, epoch: i64) -> ContextLeader {
+        ContextLeader {
+            context: "orders".to_owned(),
+            group: "orders".to_owned(),
+            epoch,
+            node: Some(node.to_owned()),
+            endpoint: Some(format!("http://{node}")),
+        }
+    }
+
+    /// Returns a moment later than everything heard so far.
+    async fn later() -> Instant {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        Instant::now()
+    }
+
+    /// A database that failed may come back without its last changes of leader, and give the
+    /// terms that begin then lower numbers than this node remembers.
+    #[tokio::test]
+    async fn an_earlier_term_is_late_news_unless_the_database_went_back() {
+        let leaders = part().await;
+        let before = later().await;
+        leaders.learn(led_by("first", 50), before);
+        let known = leaders.cached("orders").unwrap();
+        leaders.learn(led_by("second", 37), before);
+        assert_eq!(
+            leaders.cached("orders").unwrap(),
+            known,
+            "that look began before the known term was heard of"
+        );
+
+        let after = later().await;
+        leaders.learn(led_by("second", 37), after);
+        let next = leaders.cached("orders").unwrap();
+        assert_eq!(
+            next.epoch(),
+            37,
+            "a later look has to show the known term, if there still is one"
+        );
+        let moment = Duration::from_millis(50);
+        tokio::time::timeout(moment, leaders.succeeded("orders", &known))
+            .await
+            .expect("a write that waits for the leader before is given up");
+
+        // The numbers go back with the database, so one may come again, with another leader.
+        let sent_to = leaders.cached("orders").unwrap();
+        let before = later().await;
+        leaders.learn(led_by("third", 37), before);
+        tokio::time::timeout(moment, leaders.succeeded("orders", &sent_to))
+            .await
+            .expect("a write that waits for the leader before is given up");
+        let known = leaders.cached("orders").unwrap();
+        leaders.learn(led_by("fourth", 36), before);
+        assert_eq!(
+            leaders.cached("orders").unwrap(),
+            known,
+            "that look is older than the term"
+        );
+
+        // What the node leads, it leads until it loses its lock or a write is refused.
+        leaders.state().held.insert("orders".to_owned(), 60);
+        leaders.learn(led_by("second", 37), later().await);
+        assert_eq!(leaders.cached("orders"), Some(Located::Here { epoch: 60 }));
+        // A group that is made anew is in a later term from the start.
+        let mut anew = led_by("", 61);
+        (anew.node, anew.endpoint) = (None, None);
+        leaders.learn(anew, later().await);
+        assert_eq!(leaders.cached("orders"), Some(Located::Vacant { epoch: 61 }));
+        assert_eq!(leaders.losses(), 0, "nobody took the lead from this node");
+    }
+
     /// A context may be created, and its first append be on its way, while this node reads a
     /// registry that does not have it yet.
     #[tokio::test]
     async fn a_context_that_is_not_known_here_is_not_heard_to_be_gone() {
-        let store = Store::open(&Database::Embedded { path: None }).await.unwrap();
-        let events = Arc::new(EventStore::new(store));
-        let leaders = Leaders::new(events, "node".to_owned(), String::new(), LeaderSettings::default());
-        let led = |epoch| ContextLeader {
-            context: "orders".to_owned(),
-            group: "orders".to_owned(),
-            epoch,
-            node: Some("other".to_owned()),
-            endpoint: Some("http://other".to_owned()),
-        };
-        leaders.learn(led(1));
+        let leaders = part().await;
+        leaders.learn(led_by("other", 1), Instant::now());
         let seen = leaders.cached("orders").unwrap();
 
         leaders.forget("orders");
@@ -1150,7 +1262,7 @@ mod tests {
         assert_eq!(leaders.heard_within("orders", &seen, moment).await, None);
         let (heard, ()) = tokio::join!(leaders.heard_within("orders", &seen, Duration::from_secs(5)), async {
             tokio::time::sleep(moment).await;
-            leaders.learn(led(2));
+            leaders.learn(led_by("other", 2), Instant::now());
         });
         assert_eq!(heard.map(|heard| heard.epoch()), Some(2));
     }
