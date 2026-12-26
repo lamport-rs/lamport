@@ -67,6 +67,13 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// garbage. Axon Server gives a silent client up after about 14 seconds.
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How many bytes a client may send over one connection ahead of what is read.
+///
+/// The transport closes a connection, with all its calls, once small messages that wait to be
+/// read use up half as much, and counts each as up to 256 bytes. This is room for about 8,000
+/// of them: the confirmations of a stream wait while the node waits for the database.
+const CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
+
 /// Failure to start or run the server.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -290,6 +297,7 @@ fn serve_grpc(
 ) -> Result<(), Error> {
     let connections = connections(listener, draining);
     let mut server = Server::builder()
+        .initial_connection_window_size(CONNECTION_WINDOW)
         .http2_keepalive_interval(Some(KEEP_ALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(KEEP_ALIVE_TIMEOUT));
     if let Some(tls) = tls {

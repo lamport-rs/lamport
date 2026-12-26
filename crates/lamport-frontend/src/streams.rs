@@ -5,7 +5,7 @@
 //! a stream, on whichever node, share its segments; each connection is sent the events of
 //! the segments it holds and confirms how far it has processed them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::pin::pin;
 use std::sync::Arc;
@@ -47,6 +47,9 @@ const SEGMENT_DONE_MARKER: i64 = -45;
 
 /// How often a connection refreshes itself and rechecks its share of the segments.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How many of the messages that have arrived a connection takes in before it does anything else.
+const MESSAGES_AT_ONCE: usize = 1_000;
 
 /// Sequencing policies, by the names clients use for them.
 const POLICIES: [&str; 5] = [
@@ -327,14 +330,25 @@ impl Closing {
     }
 }
 
-/// What a connection does after it took in what its client sent.
-enum Next {
-    /// There may be more to send.
-    Deliver,
-    /// Nothing changed that gives the client more.
-    Wait,
-    /// The client is done with a segment, which may open again, here or elsewhere.
-    Rebalance,
+/// What came of what a client sent.
+#[derive(Default)]
+struct Heard {
+    /// It asked for events, so there may be more to send.
+    asked: bool,
+    /// It is done with a segment, which may open again, here or elsewhere.
+    done: bool,
+    /// It ended its side of the call, or is gone.
+    left: bool,
+}
+
+/// What a client confirmed of a segment that is not stored yet.
+struct Confirmed {
+    /// Number of the delivery the client was sent the events in.
+    epoch: i64,
+    /// The position it confirmed last, if any.
+    position: Option<i64>,
+    /// Whether it is done with the segment, which was closed.
+    done: bool,
 }
 
 impl Held {
@@ -389,6 +403,10 @@ struct Connection {
     read: i32,
     /// When the claim on the segments was last renewed, or was to be.
     renewed: Instant,
+    /// What the client is still to be told of its segments, for which there was no room.
+    untold: VecDeque<StreamSignal>,
+    /// Since when there is no room for what the client is sent, if there is none.
+    full_since: Option<Instant>,
     replies: mpsc::Sender<Result<StreamSignal, Status>>,
 }
 
@@ -398,8 +416,7 @@ impl Connection {
     ///
     /// The two run side by side, because both may need a connection to the database, and
     /// `work` may have the last. A renewal that has begun is waited for, also when `work` is
-    /// done: given up, it would keep its connection until the database is through with it,
-    /// and the next signal of a slow client would begin another.
+    /// done: given up, it would keep its connection until the database is through with it.
     async fn holding<T>(&mut self, work: impl Future<Output = T>) -> Result<T, Unfinished> {
         let mut work = pin!(work);
         let mut late = pin!(tokio::time::sleep(CLOSE_TIMEOUT));
@@ -433,41 +450,40 @@ impl Connection {
         }
     }
 
-    /// Sends the client a signal, and holds the segments while the client leaves no room for
-    /// it: a client that is slow is not gone.
-    ///
-    /// Returns `false` when the client has gone away or took nothing for [`CLOSE_TIMEOUT`], or
-    /// the others took this connection for gone. The segments of a client that is stuck are of
-    /// more use to the others, though its transport still answers for it.
-    async fn signal(&mut self, segment: i32, signal: Signal) -> bool {
-        let signal = StreamSignal {
+    /// Tells the client what became of a segment, once there is room for it: a connection that
+    /// waited for a client to read would not hear what the client says.
+    fn tell(&mut self, segment: i32, signal: Signal) {
+        // A client that does not know yet that the segment opened again is told neither.
+        if signal == Signal::Closed(true) {
+            let opening = |untold: &StreamSignal| {
+                untold.segment == segment && untold.r#type == Some(Signal::Open(OpenSegment {}))
+            };
+            if let Some(opening) = self.untold.iter().position(opening) {
+                self.untold.remove(opening);
+                return;
+            }
+        }
+        self.untold.push_back(StreamSignal {
             segment,
             r#type: Some(signal),
-        };
-        let signal = match self.replies.try_send(Ok(signal)) {
-            Ok(()) => return true,
-            Err(TrySendError::Closed(_)) => return false,
-            Err(TrySendError::Full(signal)) => signal,
-        };
-        let replies = self.replies.clone();
-        match self.holding(replies.send(signal)).await {
-            Ok(sent) => sent.is_ok(),
-            Err(Unfinished::Over) => false,
-            Err(Unfinished::Late) => {
-                tracing::warn!(
-                    name: "streams.client.stuck",
-                    stream = %self.definition.stream_id,
-                    context = %self.context,
-                    "a client of {{stream}} in {{context}} takes nothing any more; giving up its segments",
-                );
-                false
+        });
+        self.tell_rest();
+    }
+
+    /// Tells the client what it was not told yet, as far as there is room.
+    fn tell_rest(&mut self) {
+        while let Some(signal) = self.untold.pop_front() {
+            if let Err(TrySendError::Full(Ok(signal))) = self.replies.try_send(Ok(signal)) {
+                self.untold.push_front(signal);
+                self.full_since.get_or_insert_with(Instant::now);
+                return;
             }
         }
     }
 
     /// Recomputes this connection's segments and tells the client what changed.
     ///
-    /// Returns `false` when the stream is gone or the client has gone away.
+    /// Returns `false` when the stream is gone, or the others took this connection for gone.
     async fn rebalance(&mut self) -> Result<bool, Status> {
         let now = Instant::now();
         self.renewed = now;
@@ -523,9 +539,7 @@ impl Connection {
                 let closing = Closing::since(Instant::now(), &held, given_up(segment));
                 self.closing.insert(segment, closing);
             }
-            if !self.signal(segment, Signal::Closed(true)).await {
-                return Ok(false);
-            }
+            self.tell(segment, Signal::Closed(true));
         }
         for Claimed {
             segment,
@@ -550,9 +564,7 @@ impl Connection {
                     confirmed: position,
                 },
             );
-            if !self.signal(segment, Signal::Open(OpenSegment {})).await {
-                return Ok(false);
-            }
+            self.tell(segment, Signal::Open(OpenSegment {}));
         }
         Ok(true)
     }
@@ -567,7 +579,8 @@ impl Connection {
     }
 
     /// Sends the held segments events they have permits for, until about a batch of stored
-    /// events has been considered, the time for another look is there, or none wants more.
+    /// events has been considered, the time for another look is there, none wants more, or
+    /// the client leaves no room.
     ///
     /// A filter that matches little, or a segment that few events fall into, has this read
     /// far more than it sends. What it leaves is for the next call, so that the connection
@@ -577,7 +590,7 @@ impl Connection {
     async fn deliver(&mut self) -> Result<bool, Status> {
         let until = Instant::now() + REFRESH_INTERVAL;
         let mut considered = 0;
-        while considered < READ_BATCH && Instant::now() < until {
+        while considered < READ_BATCH && Instant::now() < until && self.full_since.is_none() {
             let Some(number) = self.next_wanting() else { break };
             self.read = number;
             let Some(read) = self.deliver_batch(number).await? else {
@@ -625,12 +638,14 @@ impl Connection {
             if !self.rebalance().await? {
                 return Ok(None);
             }
-            // It may be another's now, or begin anew.
-            if self.held.get(&number).is_none_or(|held| held.epoch != epoch) {
+            // It may be another's now, or begin anew. Without room the client was not told yet
+            // which segments it has.
+            if self.held.get(&number).is_none_or(|held| held.epoch != epoch) || self.full_since.is_some() {
                 return Ok(Some(read));
             }
         }
         let mut cut_short = false;
+        let replies = self.replies.clone();
         let until = Instant::now() + REFRESH_INTERVAL;
         for loaded in events {
             let position = loaded.sequence;
@@ -650,6 +665,17 @@ impl Connection {
                 cut_short = true;
                 break;
             }
+            let asked = Instant::now();
+            let room = match tokio::time::timeout_at(until, replies.reserve()).await {
+                Ok(Ok(room)) => room,
+                Ok(Err(_)) => return Ok(None),
+                // What the client says is not heard meanwhile, so the rest is sent later.
+                Err(_) => {
+                    self.full_since = Some(asked);
+                    cut_short = true;
+                    break;
+                }
+            };
             held.permits -= 1;
             held.next = position + 1;
             held.sent = position;
@@ -663,9 +689,10 @@ impl Connection {
                 event: Some(event),
                 replay,
             });
-            if !self.signal(number, event).await {
-                return Ok(None);
-            }
+            room.send(Ok(StreamSignal {
+                segment: number,
+                r#type: Some(event),
+            }));
         }
         if let Some(held) = self.held.get_mut(&number) {
             held.caught_up = read < READ_BATCH && !cut_short;
@@ -678,6 +705,10 @@ impl Connection {
     /// However far behind its segments are, a turn reads about a batch of events, and then
     /// what the client sent, what became of the stream, and the claim on the segments have
     /// theirs. Others take the segments of a connection that does not renew its claim.
+    ///
+    /// The client is heard however little it reads. One that leaves no room for
+    /// [`CLOSE_TIMEOUT`] loses its segments: they are of more use to the others, though its
+    /// transport still answers for it.
     async fn serve(&mut self, mut inbound: Streaming<StreamRequest>) -> Result<End, Status> {
         let stream_id = self.definition.stream_id.clone();
         let mut events = self.store.watch_reads(&self.context, false);
@@ -685,22 +716,39 @@ impl Connection {
         let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
         let mut deliver = true;
         loop {
-            if deliver && !self.deliver().await? {
+            if deliver && self.full_since.is_none() && !self.deliver().await? {
                 return Ok(End::Cut);
             }
             deliver = true;
-            let more = self.held.values().any(Held::wants);
+            let full = self.full_since.is_some();
+            let more = !full && self.held.values().any(Held::wants);
+            let stuck = self.full_since.unwrap_or_else(Instant::now) + CLOSE_TIMEOUT;
             tokio::select! {
-                message = inbound.message() => match message {
+                message = inbound.message() => {
+                    let heard = self.take_in(message, &mut inbound).await?;
+                    if heard.left {
+                        return Ok(End::Left);
+                    }
+                    if heard.done && !self.rebalance().await? {
+                        return Ok(End::Cut);
+                    }
                     // What gives nothing to send is not followed by a read, or a client's
                     // many confirmations would wait for as many batches.
-                    Ok(Some(request)) => match self.handle(request.request).await? {
-                        Next::Deliver => {}
-                        Next::Wait => deliver = false,
-                        Next::Rebalance => if !self.rebalance().await? { return Ok(End::Cut) },
-                    },
-                    Ok(None) | Err(_) => return Ok(End::Left),
+                    deliver = heard.asked || heard.done;
                 },
+                () = async { drop(self.replies.reserve().await) }, if full => {
+                    self.full_since = None;
+                    self.tell_rest();
+                }
+                () = tokio::time::sleep_until(stuck), if full => {
+                    tracing::warn!(
+                        name: "streams.client.stuck",
+                        stream = %self.definition.stream_id,
+                        context = %self.context,
+                        "a client of {{stream}} in {{context}} takes nothing any more; giving up its segments",
+                    );
+                    return Ok(End::Cut);
+                }
                 appended = events.changed() => {
                     if appended.is_err() {
                         return Ok(End::Cut);
@@ -718,29 +766,57 @@ impl Connection {
         }
     }
 
-    /// Takes in what the client sent.
-    async fn handle(&mut self, request: Option<Inbound>) -> Result<Next, Status> {
-        match request {
-            Some(Inbound::Requests(requests)) => {
-                if let Some(held) = self.held.get_mut(&requests.segment) {
-                    add_permits(&mut held.permits, requests.requests.into());
+    /// Takes in `message` and what else the client has sent by now, so that a client that
+    /// confirms each event costs the database as little as one that confirms the last of many.
+    async fn take_in(
+        &mut self,
+        mut message: Result<Option<StreamRequest>, Status>,
+        inbound: &mut Streaming<StreamRequest>,
+    ) -> Result<Heard, Status> {
+        let mut heard = Heard::default();
+        let mut confirmed = BTreeMap::new();
+        let mut taken = 0;
+        loop {
+            let Ok(Some(request)) = message else {
+                heard.left = true;
+                break;
+            };
+            match request.request {
+                Some(Inbound::Requests(requests)) => {
+                    if let Some(held) = self.held.get_mut(&requests.segment) {
+                        add_permits(&mut held.permits, requests.requests.into());
+                    }
+                    heard.asked = true;
                 }
-                Ok(Next::Deliver)
-            }
-            Some(Inbound::AcknowledgeProgress(progress)) => self.confirmed(progress.segment, progress.position).await,
-            Some(Inbound::Error(error)) => {
-                if let Some(epoch) = self.epoch(error.segment) {
-                    let stream_id = &self.definition.stream_id;
-                    self.store
-                        .store()
-                        .report_stream_error(&self.context, stream_id, &self.id, error.segment, epoch, &error.error)
-                        .await
-                        .map_err(status)?;
+                Some(Inbound::AcknowledgeProgress(progress)) => {
+                    self.confirm(progress.segment, progress.position, &mut confirmed);
                 }
-                Ok(Next::Wait)
+                Some(Inbound::Error(error)) => {
+                    // In turn, because a confirmation takes the error before it off the segment.
+                    heard.done |= self.store_confirmed(std::mem::take(&mut confirmed)).await?;
+                    if let Some(epoch) = self.epoch(error.segment) {
+                        let stream_id = &self.definition.stream_id;
+                        self.store
+                            .store()
+                            .report_stream_error(&self.context, stream_id, &self.id, error.segment, epoch, &error.error)
+                            .await
+                            .map_err(status)?;
+                    }
+                }
+                Some(Inbound::Open(_)) | None => {}
             }
-            Some(Inbound::Open(_)) | None => Ok(Next::Wait),
+            taken += 1;
+            if taken == MESSAGES_AT_ONCE {
+                break;
+            }
+            message = tokio::select! {
+                biased;
+                message = inbound.message() => message,
+                () = std::future::ready(()) => break,
+            };
         }
+        heard.done |= self.store_confirmed(confirmed).await?;
+        Ok(heard)
     }
 
     /// Returns the number of the delivery the client was sent the events of a segment in, if
@@ -750,33 +826,51 @@ impl Connection {
         closing.or_else(|| self.held.get(&segment).map(|held| held.epoch))
     }
 
-    /// Takes in the position a client confirmed for a segment, or that it is done with it.
-    async fn confirmed(&mut self, segment: i32, position: i64) -> Result<Next, Status> {
-        let Some(epoch) = self.epoch(segment) else {
-            return Ok(Next::Wait);
-        };
-        let stream_id = &self.definition.stream_id;
+    /// Adds the position a client confirmed for a segment, or that it is done with it, to what
+    /// is to be stored.
+    fn confirm(&mut self, segment: i32, position: i64, confirmed: &mut BTreeMap<i32, Confirmed>) {
+        let Some(epoch) = self.epoch(segment) else { return };
+        let confirmed = confirmed.entry(segment).or_insert(Confirmed {
+            epoch,
+            position: None,
+            done: false,
+        });
+        if confirmed.done {
+            return;
+        }
         if position != SEGMENT_DONE_MARKER {
-            self.store
-                .store()
-                .confirm_stream_position(&self.context, stream_id, &self.id, segment, epoch, position)
-                .await
-                .map_err(status)?;
+            confirmed.position = Some(position);
         }
         if let Some(held) = self.held.get_mut(&segment) {
             held.confirmed = held.confirmed.max(position);
         }
         let done = |closing: &Closing| position == SEGMENT_DONE_MARKER || position >= closing.sent;
-        if !self.closing.get(&segment).is_some_and(done) {
-            return Ok(Next::Wait);
+        confirmed.done = self.closing.get(&segment).is_some_and(done);
+    }
+
+    /// Stores what the client confirmed, once for each segment, and frees the segments that it
+    /// is done with. Returns whether there are any.
+    async fn store_confirmed(&mut self, confirmed: BTreeMap<i32, Confirmed>) -> Result<bool, Status> {
+        let stream_id = &self.definition.stream_id;
+        let mut done = false;
+        for (segment, confirmed) in confirmed {
+            let store = self.store.store();
+            if let Some(position) = confirmed.position {
+                store
+                    .confirm_stream_position(&self.context, stream_id, &self.id, segment, confirmed.epoch, position)
+                    .await
+                    .map_err(status)?;
+            }
+            if confirmed.done {
+                self.closing.remove(&segment);
+                store
+                    .release_stream_segment(&self.context, stream_id, &self.id, segment)
+                    .await
+                    .map_err(status)?;
+                done = true;
+            }
         }
-        self.closing.remove(&segment);
-        self.store
-            .store()
-            .release_stream_segment(&self.context, stream_id, &self.id, segment)
-            .await
-            .map_err(status)?;
-        Ok(Next::Rebalance)
+        Ok(done)
     }
 
     /// Returns what a client is told whose connection ended without its doing.
@@ -854,6 +948,8 @@ async fn run_connection(
         closing: BTreeMap::new(),
         read: -1,
         renewed: Instant::now(),
+        untold: VecDeque::new(),
+        full_since: None,
         replies,
     };
 
