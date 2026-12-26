@@ -614,6 +614,9 @@ impl Leaders {
                 return Err(taken);
             }
         }
+        // Whoever cleans up waits to hear that the name was this node's when it was asked to stop.
+        self.events.stopped_at();
+        elector.check().await;
         elector.resign_all().await;
         tokio::pin!(cleaned);
         // The session is used as before, or the database would end it, and the name be free.
@@ -714,6 +717,13 @@ impl Drop for Elector<'_> {
     fn drop(&mut self) {
         self.leaders.state().held.clear();
         self.leaders.announce();
+        self.leaders.events.name.send_if_modified(|name| {
+            let had = matches!(name, Name::Held(_));
+            if had {
+                *name = Name::Unsure;
+            }
+            had
+        });
     }
 }
 

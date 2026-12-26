@@ -161,7 +161,7 @@ impl Gateway {
             }
         }
         // Without the name, what is published under it may be another node's.
-        if self.events.has_name() {
+        if self.events.had_name_at_stop().await {
             self.publish(&[]).await;
         }
     }

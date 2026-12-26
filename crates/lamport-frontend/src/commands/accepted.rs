@@ -557,7 +557,7 @@ impl Commands {
         let memory = &self.memory;
         memory.stopping.send_replace(true);
         // Without the name, what is accepted under it may be another node's.
-        if !memory.events.has_name() {
+        if !memory.events.had_name_at_stop().await {
             return;
         }
         if let Err(error) = memory.events.store().release_commands(&memory.node).await {

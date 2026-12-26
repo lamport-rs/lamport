@@ -33,7 +33,7 @@ mod watches;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use lamport_persistence::{Change, Criterion, DcbAppend, NewDcbEvent, Result, Store};
@@ -130,6 +130,8 @@ pub struct EventStore {
     deletions: Notify,
     /// Whose the name of this node is, as far as it knows.
     name: watch::Sender<Name>,
+    /// When the first part of this node that has to know heard that the node stops.
+    stopped_at: OnceLock<tokio::time::Instant>,
     /// Set as soon as this node stops: until when the consumers of subscriptions have time to
     /// finish what they are at.
     stopping: watch::Sender<Option<tokio::time::Instant>>,
@@ -158,6 +160,7 @@ impl EventStore {
             registered_at: Mutex::new(None),
             deletions: Notify::new(),
             name: watch::Sender::new(Name::Unsure),
+            stopped_at: OnceLock::new(),
             stopping: watch::Sender::new(None),
         }
     }
@@ -422,10 +425,8 @@ impl EventStore {
         }
     }
 
-    /// Returns whether this node has its name, which it has while its leader session is open.
-    ///
-    /// What the database keeps under the name may be another node's otherwise: a node that stops
-    /// removes it only if it has the name.
+    /// Returns whether this node has its name, as far as it knows: its leader session
+    /// answered when it was last asked.
     #[must_use]
     pub fn has_name(&self) -> bool {
         matches!(*self.name.borrow(), Name::Held(_))
@@ -442,6 +443,19 @@ impl EventStore {
         // The sender lives as long as this does.
         let known = name.wait_for(|name| !matches!(name, Name::Held(asked) if *asked <= instant));
         matches!(known.await.as_deref(), Ok(Name::Held(_)))
+    }
+
+    /// Returns when this node was asked to stop: now, unless somebody asked before.
+    pub(crate) fn stopped_at(&self) -> tokio::time::Instant {
+        *self.stopped_at.get_or_init(tokio::time::Instant::now)
+    }
+
+    /// Returns whether this node, which has been asked to stop, had its name at that time.
+    ///
+    /// What the database keeps under the name may be another node's otherwise: a node that stops
+    /// removes it only if this is so.
+    pub async fn had_name_at_stop(&self) -> bool {
+        self.had_name_at(self.stopped_at()).await
     }
 
     /// Completes once another node has the name of this one. There is no place for this one then.
@@ -481,7 +495,7 @@ impl EventStore {
             () = stopped => {}
             () = registered => {}
         }
-        if !self.has_name() {
+        if !self.had_name_at_stop().await {
             return;
         }
         if let Err(error) = self.store.remove_node(&node.name).await {
