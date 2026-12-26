@@ -1576,6 +1576,42 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
         relays.pop()
     }
 
+    /// Asks another handler for the initial results of the subscription query `id` that this
+    /// relay did not bring to its own: another instance of the application that holds the
+    /// subscription, one connected to this bus if there is one.
+    ///
+    /// `asked` are the requests that were read from `deliveries` before, which is what the relay
+    /// is sent. The relay has no part in the subscription any more then. If no other instance
+    /// holds it, nobody is asked, and the subscriber is not told.
+    pub fn hand_on_initial(&self, id: &str, asked: Vec<S>, deliveries: &mut Deliveries<Q, S>) {
+        let mut state = self.bus.state();
+        let Some(watch) = state.watched(self.connection, id) else {
+            return;
+        };
+        let State { handlers, watches, .. } = &mut *state;
+        let (Some(relay), Some(watching)) = (handlers.get(&self.connection), watches.get_mut(&watch)) else {
+            return;
+        };
+        // From here on it is sent nothing more, so what has come is all there is. The
+        // subscription goes on, so that is requests for initial results only.
+        watching.handlers.retain(|connection| *connection != self.connection);
+        let come = std::iter::from_fn(|| deliveries.try_recv().ok()).filter_map(|delivery| match delivery {
+            Delivery::Subscription(request) => Some(request),
+            Delivery::Query { .. } | Delivery::Responses { .. } | Delivery::Cancel { .. } => None,
+        });
+        let others = watching
+            .handlers
+            .iter()
+            .filter_map(|connection| handlers.get(connection));
+        let instances = others.filter(|other| other.component == relay.component);
+        let Some(next) = instances.min_by_key(|instance| instance.relay.is_some()) else {
+            return;
+        };
+        for request in asked.into_iter().chain(come) {
+            let _gone = next.deliveries.send(Delivery::Subscription(request));
+        }
+    }
+
     /// Ends the subscription query `id`, as the handler's own node holds more of what the
     /// handler sent for it than it may.
     pub fn overrun(&self, id: &str)
@@ -2897,6 +2933,65 @@ mod tests {
         let mut come: Vec<_> = relays.try_iter().collect();
         come.sort_by_key(relay_of);
         (come.iter().map(relay_of).collect(), come)
+    }
+
+    #[test]
+    fn an_initial_result_a_handler_was_never_asked_for_is_asked_of_another_instance() {
+        let (here, there) = (Arc::new(Bus::new()), Arc::new(Bus::new()));
+        let (_a1, _) = handler(&there, "a-1", "a", "name", 0);
+        let (_a2, _) = handler(&there, "a-2", "a", "name", 0);
+        let (_b1, mut b1_sent) = handler(&here, "b-1", "b", "name", 0);
+        here.know(at("there", &there));
+        let (subscriber, relayed) = watch_everywhere(&here, "s-1");
+        let (_, mut relays) = come(&relayed);
+        for relay in &mut relays {
+            assert_eq!(sent(&mut relay.deliveries), ["subscription subscribe"]);
+        }
+        assert_eq!(sent(&mut b1_sent), ["subscription subscribe"]);
+
+        // Each instance has its turn. What the first is asked for goes to the second.
+        subscriber.initial(&"initial 1");
+        subscriber.initial(&"initial 2");
+        assert_eq!(sent(&mut b1_sent).len(), 2);
+        let (mut second, mut first) = (relays.remove(1), relays.remove(0));
+        let own = sent(&mut second.deliveries);
+        assert_eq!(own.len(), 1);
+        first
+            .handler
+            .hand_on_initial("s-1", vec!["read before"], &mut first.deliveries);
+        let handed = sent(&mut second.deliveries);
+        assert_eq!(handed.len(), 2, "{handed:?}");
+        assert_eq!(handed[0], "subscription read before");
+        assert_ne!(handed[1], own[0]);
+
+        // It is asked no more, though it has not left.
+        subscriber.initial(&"initial 3");
+        subscriber.initial(&"initial 4");
+        assert_eq!(sent(&mut first.deliveries), Vec::<String>::new());
+        assert_eq!(sent(&mut second.deliveries).len(), 2);
+        assert_eq!(sent(&mut b1_sent).len(), 2);
+
+        // One that is connected here comes before one elsewhere.
+        here.know(at("there", &there));
+        let (names, mut again) = come(&relayed);
+        assert_eq!(names, ["a-1"], "the way to it is tried again");
+        assert_eq!(sent(&mut again[0].deliveries), ["subscription subscribe"]);
+        let (_a3, mut a3_sent) = handler(&here, "a-3", "a", "name", 0);
+        assert_eq!(sent(&mut a3_sent), ["subscription subscribe"]);
+        second
+            .handler
+            .hand_on_initial("s-1", vec!["of the second"], &mut second.deliveries);
+        assert_eq!(sent(&mut a3_sent), ["subscription of the second"]);
+        assert_eq!(sent(&mut b1_sent), Vec::<String>::new());
+
+        // The other application has one instance, and one that has ended nobody is asked for.
+        subscriber.unsubscribe();
+        assert_eq!(sent(&mut again[0].deliveries), ["subscription unsubscribe"]);
+        assert_eq!(sent(&mut a3_sent), ["subscription unsubscribe"]);
+        let mut last = again.remove(0);
+        last.handler
+            .hand_on_initial("s-1", vec!["too late"], &mut last.deliveries);
+        assert_eq!(sent(&mut a3_sent), Vec::<String>::new());
     }
 
     #[test]

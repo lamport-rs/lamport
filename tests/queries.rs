@@ -1230,27 +1230,34 @@ async fn a_query_goes_to_another_instance_when_the_node_of_its_own_cannot_be_rea
     assert_ended(&mut responses).await;
 }
 
+/// Has the first node take a handler of the queries `names` for one of the second, which has left
+/// it: that node is asked for it. The second node puts that right when it next says which
+/// handlers it has, every 5 seconds.
+async fn leave_behind(fixture: &Fixture, names: &[&str]) {
+    let stale = format!(
+        "INSERT INTO request_handlers (connection, kind, name, context, client_id, component, load, node, endpoint) \
+           SELECT 'stale-0', 'query', name, 'default', 'gone', 'app', 0, '{}', '{}' \
+             FROM unnest(ARRAY['{}']) AS name \
+           ON CONFLICT DO NOTHING",
+        fixture.node(1),
+        fixture.grpc(1),
+        names.join("', '")
+    );
+    fixture.in_database(&stale).await;
+    fixture.in_database("NOTIFY lamport_handlers").await;
+    tokio::time::sleep(SETTLE).await;
+}
+
 #[tokio::test]
 async fn a_query_goes_to_another_instance_when_its_own_has_left_the_node_it_was_on() {
     let Some((fixture, channels)) = nodes("stale", 2).await else {
         return;
     };
-    // A handler that has left and still counts as there: the node it was on is asked for it.
-    let stale = format!(
-        "INSERT INTO request_handlers (connection, kind, name, context, client_id, component, load, node, endpoint) \
-           SELECT 'stale-0', 'query', name, 'default', 'gone', 'app', 0, '{}', '{}' \
-             FROM unnest(ARRAY['queries.stale', 'queries.gone']) AS name",
-        fixture.node(1),
-        fixture.grpc(1)
-    );
     answering(Handler::of(&channels[0], "here", "app", "queries.stale").await);
 
     let mut lost = false;
     for number in 0..10 {
-        // The node takes the row away when it next says which handlers it has.
-        fixture.in_database(&format!("{stale} ON CONFLICT DO NOTHING")).await;
-        fixture.in_database("NOTIFY lamport_handlers").await;
-        tokio::time::sleep(SETTLE).await;
+        leave_behind(&fixture, &["queries.stale", "queries.gone"]).await;
         let mut responses = ask(&channels[0], query(&format!("q-{number}"), "queries.stale"));
         assert_eq!(responses_of(&mut responses).await, ["here (1)"]);
         // One that nobody else handles is lost with it, as long as it counts as there.
@@ -1258,6 +1265,33 @@ async fn a_query_goes_to_another_instance_when_its_own_has_left_the_node_it_was_
         lost |= responses.next().await.error_code == HANDLER_LOST;
     }
     assert!(lost, "the first node never knew of the handler that left");
+}
+
+#[tokio::test]
+async fn an_initial_result_is_asked_of_another_instance_when_its_own_has_left_the_node_it_was_on() {
+    let Some((fixture, channels)) = nodes("stale-initial", 2).await else {
+        return;
+    };
+    let name = "queries.initial.stale";
+    let mut handler = Handler::of(&channels[0], "here", "app", name).await;
+    for number in 0..10 {
+        leave_behind(&fixture, &[name]).await;
+        let id = format!("s-{number}");
+        let subscriber = Subscriber::connect(&channels[0], &id, name);
+        subscriber.subscribe().await;
+        // One for each of the two instances.
+        subscriber.ask_initial_result().await;
+        subscriber.ask_initial_result().await;
+
+        assert_eq!(begun(&handler.said().await), Some(id.as_str()));
+        #[expect(deprecated, reason = "clients still ask for an initial result this way")]
+        let initial = Said::GetInitialResult(subscriber.subscription(0));
+        for _ in 0..2 {
+            assert_eq!(handler.said().await, initial);
+        }
+        drop(subscriber);
+        assert_eq!(ended(&handler.said().await), Some(id.as_str()));
+    }
 }
 
 #[tokio::test]

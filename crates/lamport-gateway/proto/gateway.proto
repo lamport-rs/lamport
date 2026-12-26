@@ -61,7 +61,8 @@ service QueryHandlers {
   // before that has the query cancelled.
   rpc HandleQuery(stream QueryCall) returns (stream QueryReply);
   // Tells a handler connected to the node that is called of a subscription query, and
-  // returns what it sends for it. The subscription ends with the call.
+  // returns what it sends for it. The subscription ends with the call. A handler that had
+  // left before is NOT_FOUND.
   rpc HandleSubscription(stream SubscriptionCall) returns (stream SubscriptionReply);
 }
 

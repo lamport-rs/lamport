@@ -108,4 +108,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   changes of leader
 - Commands and queries across nodes: handlers reached whichever node they are connected to, also while a
   database that crashed is told of them again. One that never got to its handler, because there is no way
-  to its node or the handler had left, goes to another
+  to its node or the handler had left, goes to another, and so does the request for the initial result of a
+  subscription query

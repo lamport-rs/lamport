@@ -125,10 +125,10 @@ Every node picks the same handler for a routing key.
   went silent. Any client that does not answer the node's HTTP/2 pings within 10 seconds is
   disconnected, so a pause that long, for garbage collection or in a debugger, ends its commands too
 - **Subscription query**: goes on with the handlers there are, on any node, those that connect or
-  come back later included. Its sender is not told that a handler or its node is gone. Updates sent
-  while the way between two nodes is broken, and up to 5 seconds after, are lost. If the sender's
-  token has expired, handlers that connect to its own node are still told, and those on other nodes
-  are not
+  come back later included. An initial result is asked of another instance if there is no way to the
+  first one's node. Its sender is not told that a handler or its node is gone. Updates sent while the
+  way between two nodes is broken, and up to 5 seconds after, are lost. If the sender's token has
+  expired, handlers that connect to its own node are still told, and those on other nodes are not
 - **Ports**: nodes reach each other at `LAMPORT_INTERNAL_HOST_NAME` and `LAMPORT_INTERNAL_GRPC_PORT`
 
 ### Commands sent twice

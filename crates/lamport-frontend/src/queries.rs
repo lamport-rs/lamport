@@ -32,7 +32,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::metadata::MetadataMap;
 use tonic::transport::{Channel, ClientTlsConfig};
-use tonic::{Extensions, Request, Response, Status, Streaming};
+use tonic::{Code, Extensions, Request, Response, Status, Streaming};
 use tracing::Instrument as _;
 use uuid::Uuid;
 
@@ -405,6 +405,9 @@ struct Line {
     metadata: MetadataMap,
 }
 
+/// What a node refuses a subscription query with that is for a handler that has left it.
+const HANDLER_HAS_LEFT: Code = Code::NotFound;
+
 /// Why a call to another node brought no replies.
 enum Unanswered {
     /// There was no connection to the node, so nothing of the call was sent.
@@ -596,6 +599,9 @@ impl Line {
     /// When the call to the handler's node breaks, the relay goes, and the bus has another
     /// carried here once it is told of the handler again. So a node that cannot be reached is
     /// only logged where the connections are made, not for each of its subscriptions each time.
+    ///
+    /// What the subscriber asks of the handler before its node took the call is asked of another
+    /// instance if it takes none: updates come from any, an initial result from the one asked.
     async fn subscription(self, relay: Relay, named: Arc<str>) {
         let Relay {
             elsewhere: Elsewhere { endpoint, subscription },
@@ -608,6 +614,7 @@ impl Line {
         else {
             return;
         };
+        let id = &subscribed.subscription_identifier;
         let (calls, outbound) = mpsc::unbounded_channel();
         let call = |call| {
             // A call that is over takes nothing more.
@@ -618,52 +625,75 @@ impl Line {
             body: subscribed.encode_to_vec(),
             subscription: named.to_string(),
         }));
+        let mut asked = Vec::new();
+        let taken = tokio::select! {
+            taken = self.replies(&endpoint, async |mut handlers| {
+                handlers.handle_subscription(self.call(outbound)).await
+            }) => taken,
+            () = async {
+                while let Some(said) = said_next(&mut deliveries).await {
+                    asked.push(said);
+                }
+            } => return,
+        };
+        let (mut replies, connection) = match taken {
+            Ok(taken) => taken,
+            Err(untaken) => {
+                if let Unanswered::Failed(error) = untaken
+                    && error.code() != HANDLER_HAS_LEFT
+                    && !route::broke(&error)
+                    && handler.refused(id, &endpoint)
+                {
+                    Self::unanswered(&endpoint, &error);
+                }
+                handler.hand_on_initial(id, asked, &mut deliveries);
+                return;
+            }
+        };
         let answered = async {
-            let (mut replies, connection) = self
-                .replies(&endpoint, async |mut handlers| {
-                    handlers.handle_subscription(self.call(outbound)).await
-                })
-                .await
-                .inspect_err(|unanswered| {
-                    if let Unanswered::Failed(error) = unanswered
-                        && !route::broke(error)
-                        && handler.refused(&subscribed.subscription_identifier, &endpoint)
-                    {
-                        Self::unanswered(&endpoint, error);
-                    }
-                })
-                .ok()?;
             loop {
                 match replies.message().await {
-                    Ok(Some(SubscriptionReply { unread: true, .. })) => {
-                        handler.overrun(&subscribed.subscription_identifier);
-                    }
+                    Ok(Some(SubscriptionReply { unread: true, .. })) => handler.overrun(id),
                     Ok(Some(SubscriptionReply { update, .. })) => {
-                        let update = SubscriptionQueryResponse::decode(update.as_slice()).ok()?;
-                        handler.update(&subscribed.subscription_identifier, update);
+                        let Ok(update) = SubscriptionQueryResponse::decode(update.as_slice()) else {
+                            return;
+                        };
+                        handler.update(id, update);
                     }
-                    Ok(None) => return Some(()),
+                    Ok(None) => return,
                     Err(error) => {
                         self.nodes.disconnect(&connection, &error);
-                        return None;
+                        return;
                     }
                 }
             }
         };
         let sent = async {
-            while let Some(delivery) = deliveries.recv().await {
-                match delivery {
-                    Delivery::Subscription(SubscriptionQueryRequest {
-                        request: Some(FromSubscriber::Unsubscribe(_)),
-                    }) => return,
-                    Delivery::Subscription(said) => call(subscription_call::Call::Initial(said.encode_to_vec())),
-                    Delivery::Query { .. } | Delivery::Responses { .. } | Delivery::Cancel { .. } => {}
-                }
+            let initial = |said: SubscriptionQueryRequest| call(subscription_call::Call::Initial(said.encode_to_vec()));
+            asked.into_iter().for_each(initial);
+            while let Some(said) = said_next(&mut deliveries).await {
+                initial(said);
             }
         };
         tokio::select! {
-            _ = answered => {}
+            () = answered => {}
             () = sent => {}
+        }
+    }
+}
+
+/// Waits for what a relay is to bring its handler of the subscription query it told it of, and
+/// returns `None` once that has ended.
+async fn said_next(
+    deliveries: &mut Deliveries<QueryRequest, SubscriptionQueryRequest>,
+) -> Option<SubscriptionQueryRequest> {
+    loop {
+        match deliveries.recv().await? {
+            Delivery::Subscription(SubscriptionQueryRequest {
+                request: Some(FromSubscriber::Unsubscribe(_)),
+            }) => return None,
+            Delivery::Subscription(said) => return Some(said),
+            Delivery::Query { .. } | Delivery::Responses { .. } | Delivery::Cancel { .. } => {}
         }
     }
 }
@@ -826,9 +856,7 @@ impl QueryHandlers for Queries {
             &query.subscription_identifier,
             (&subscribe, unsubscribe),
         );
-        let Some(watch) = watch else {
-            return Ok(Response::new(reply_all(Vec::new())));
-        };
+        let watch = watch.ok_or_else(|| Status::new(HANDLER_HAS_LEFT, "the handler has left this node"))?;
         let calls = Calls { calls, over: false };
         Ok(Response::new(Box::pin(Watched { watch, calls })))
     }
@@ -1115,9 +1143,11 @@ mod tests {
     use lamport_gateway::{Delivery, Elsewhere, Query, QuerySubscription, Reply};
     use tonic::metadata::MetadataMap;
 
-    use super::{Asked, Bus, Line, as_handled, held_response, held_update, single};
+    use super::{Asked, Bus, FromSubscriber, Line, as_handled, held_response, held_update, single, told};
     use crate::proto::grpc::meta_data_value::Data;
-    use crate::proto::grpc::query::{QueryRequest, QueryResponse, SubscriptionQueryResponse};
+    use crate::proto::grpc::query::{
+        QueryRequest, QueryResponse, SubscriptionQuery, SubscriptionQueryRequest, SubscriptionQueryResponse,
+    };
     use crate::proto::grpc::{ErrorMessage, MetaDataValue, ProcessingInstruction, ProcessingKey};
     use crate::route::Nodes;
 
@@ -1134,13 +1164,17 @@ mod tests {
         }
     }
 
-    /// Asks the query `id` of `bus`, whose handlers on other nodes are at nodes that are gone.
-    fn ask(bus: &Arc<Bus>, id: &str) -> Asked {
-        let line = Line {
+    fn line() -> Line {
+        Line {
             nodes: Arc::new(Nodes::new(None, None)),
             node: "node".into(),
             metadata: MetadataMap::new(),
-        };
+        }
+    }
+
+    /// Asks the query `id` of `bus`, whose handlers on other nodes are at nodes that are gone.
+    fn ask(bus: &Arc<Bus>, id: &str) -> Asked {
+        let line = line();
         let query = Query {
             id: id.to_owned(),
             name: "find".to_owned(),
@@ -1207,6 +1241,44 @@ mod tests {
         let reply = asked.next().await;
         assert!(matches!(reply, Some(Reply::HandlerLost { .. })), "{reply:?}");
         assert_eq!(asked.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn an_initial_result_is_asked_of_another_instance_when_the_node_of_its_own_cannot_be_reached() {
+        let bus = beside_nodes_that_are_gone();
+        let (handler, mut deliveries) = bus.connect("orders");
+        handler.name("handler-4", "app");
+        handler.subscribe("find");
+        let subscription = SubscriptionQuery {
+            subscription_identifier: "s-1".to_owned(),
+            ..SubscriptionQuery::default()
+        };
+        let (subscribe, unsubscribe) = told(&subscription);
+        let (carried, relays) = std::sync::mpsc::channel();
+        let carry = move |relay| carried.send(relay).expect("the test takes the relays");
+        let watch = bus
+            .watch("orders", "find", "s-1", (&subscribe, unsubscribe), carry)
+            .expect("there are handlers");
+        assert!(matches!(deliveries.try_recv(), Ok(Delivery::Subscription(said)) if said == subscribe));
+
+        // Each of the four instances has its turn.
+        #[expect(deprecated, reason = "clients still ask for an initial result this way")]
+        let initial = SubscriptionQueryRequest {
+            request: Some(FromSubscriber::GetInitialResult(subscription)),
+        };
+        for _ in 0..4 {
+            watch.initial(&initial);
+        }
+        for relay in relays.try_iter() {
+            line().subscription(relay, "named".into()).await;
+        }
+
+        let mut asked = 0;
+        while let Ok(Delivery::Subscription(said)) = deliveries.try_recv() {
+            assert_eq!(said, initial);
+            asked += 1;
+        }
+        assert_eq!(asked, 4);
     }
 
     #[test]
