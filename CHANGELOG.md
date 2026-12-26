@@ -96,6 +96,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   refused at the start
 - Appends answered together when the database cannot be reached, after 30 seconds at most, instead of one
   after another. An append whose caller left while it waited is not stored
+- Appends under an identifier (`write_id`, `lamport-write-id`, and every append a node sends on to the leader)
+  stored in one statement, as others are, not in several under a lock. How a node wrote its appends is counted
+  by `lamport_append_transactions_total`
 - A database host that vanishes in the middle of a statement noticed within some 10 seconds, on the database
   and on a replica: what waits for its answer ends with an error, and the node goes on with the next host
 - Work that waits for the database goes on about a second after it is back, instead of up to 6

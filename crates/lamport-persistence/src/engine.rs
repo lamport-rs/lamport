@@ -29,8 +29,8 @@ use crate::shared::Page;
 use crate::streams::{Assignment, ReadTo, SegmentStatus, SelectionChange, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
-    AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, ContextHead, ContextSummary, EventCacheUsage,
-    HandlerElsewhere, HandlerRecord, HeldCommand, NodeRecord, OpenCommands, Reclaimed, Result, Stored,
+    AcceptedCommand, AcceptedCount, AcceptedState, AppendPaths, CommandLookup, ContextHead, ContextSummary,
+    EventCacheUsage, HandlerElsewhere, HandlerRecord, HeldCommand, NodeRecord, OpenCommands, Reclaimed, Result, Stored,
 };
 
 /// A database engine: every concern of the store, and where it reads events from.
@@ -71,6 +71,12 @@ pub(crate) trait Engine:
     /// zero for an engine that keeps none.
     fn event_cache_usage(&self) -> EventCacheUsage {
         EventCacheUsage::default()
+    }
+
+    /// Returns how the engine's transactions of appends were written; all zero for an engine
+    /// that writes them in one way only.
+    fn append_paths(&self) -> AppendPaths {
+        AppendPaths::default()
     }
 
     /// Returns the last events this node appended to each context, which its appends fill,

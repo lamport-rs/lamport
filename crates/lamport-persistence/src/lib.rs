@@ -357,6 +357,18 @@ pub struct EventCacheUsage {
     pub bytes: u64,
 }
 
+/// How a node's transactions of appends were written since the node started.
+///
+/// A transaction holds the appends to one context that waited together, and is counted once
+/// it is answered, whether its appends were stored or refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppendPaths {
+    /// Written from where the node's last append left the context, in one statement.
+    pub statement: u64,
+    /// Written under a lock taken first, which costs several statements.
+    pub locked: u64,
+}
+
 /// Handle to the database. Cloning is cheap and shares the engine's connections.
 ///
 /// A store may have a replica: a hot standby of the database that reads of stored events
@@ -633,6 +645,13 @@ impl Store {
     #[must_use]
     pub fn event_cache_usage(&self) -> EventCacheUsage {
         self.engine.event_cache_usage()
+    }
+
+    /// Returns how this node's transactions of appends were written since the node started;
+    /// all zero where the engine writes them in one way only.
+    #[must_use]
+    pub fn append_paths(&self) -> AppendPaths {
+        self.engine.append_paths()
     }
 
     /// Returns the positions of the events of `context` that this node holds in memory and

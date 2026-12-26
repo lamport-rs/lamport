@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -24,7 +25,6 @@ use async_trait::async_trait;
 use sqlx::Row as _;
 use tokio::sync::Notify;
 
-use crate::Error;
 use crate::append::{self, Batch, Decision, Durability, Failure, Link, Locked, Write, Written};
 use crate::dcb::NewDcbEvent;
 use crate::known::Known;
@@ -32,6 +32,23 @@ use crate::postgres::cluster::APPENDED_CHANNEL;
 use crate::postgres::connections::{Connections, Session};
 use crate::postgres::dcb::conditions_violated;
 use crate::postgres::{allow_transfer, lock_context_for};
+use crate::{AppendPaths, Error};
+
+/// Counts what [`AppendPaths`] tells.
+#[derive(Debug, Default)]
+pub(crate) struct Paths {
+    statement: AtomicU64,
+    locked: AtomicU64,
+}
+
+impl Paths {
+    pub(crate) fn so_far(&self) -> AppendPaths {
+        AppendPaths {
+            statement: self.statement.load(Ordering::Relaxed),
+            locked: self.locked.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Writes appends to PostgreSQL, confirmed as `durability` says.
 #[derive(Debug)]
@@ -41,17 +58,19 @@ pub(crate) struct Writer {
     /// Where each context's positions stand, as this node's last append to it left them, and
     /// what it knows of the events from there back.
     known: Arc<Known>,
+    paths: Arc<Paths>,
     /// The contexts appended to since they were last announced.
     announcer: Announcer,
 }
 
 impl Writer {
-    pub(crate) fn new(pool: Connections, durability: Durability, known: Arc<Known>) -> Self {
+    pub(crate) fn new(pool: Connections, durability: Durability, known: Arc<Known>, paths: Arc<Paths>) -> Self {
         Self {
             announcer: Announcer::new(pool.clone()),
             pool,
             durability,
             known,
+            paths,
         }
     }
 
@@ -60,9 +79,9 @@ impl Writer {
     ///
     /// Returns `None`, having stored nothing, when the context is no longer where this node
     /// left it, when an append would be refused for a reason that a head this node does not
-    /// know may have caused, when the appends accepted have no events, or when an append's
-    /// command has a record that decides instead: then the appends must be written under
-    /// the lock.
+    /// know may have caused, when the appends accepted have no events, or when an append was
+    /// made before under its identifier or its command has a record, which decide instead: then
+    /// the appends must be written under the lock.
     async fn write_from<'a>(
         &self,
         context: &str,
@@ -96,10 +115,11 @@ impl Writer {
         if unsure {
             return Ok(None);
         }
-        // The statement asks for records of the commands whose events it stores, and of no
-        // others. The other appends may have been made before, and be refused for the events
-        // they stored then. Those events were committed with the record, so a condition that
-        // saw them was read before the record is looked for here, and finds it.
+        // The statement asks for the receipts of the appends whose events it stores and for the
+        // records of their commands, and for no others. The other appends may have been made
+        // before, and be refused for the events they stored then. Those events were committed
+        // with the receipt and the record, so a condition that saw them was read before these
+        // are looked for here, and they are found.
         let unasked: Vec<&Write> = writes
             .iter()
             .zip(&decision.outcomes)
@@ -109,10 +129,10 @@ impl Writer {
             })
             .map(|(write, _)| *write)
             .collect();
-        let recorded = recorded_commands(&mut connection, context, &unasked)
+        let made_before = any_made_before(&mut connection, context, &unasked)
             .await
             .map_err(before_commit)?;
-        if !recorded.is_empty() {
+        if made_before {
             return Ok(None);
         }
         if !decision.stores {
@@ -211,20 +231,20 @@ impl Batch for Writer {
         writes: &[&'a Write],
     ) -> std::result::Result<Written<'a>, Failure> {
         let mut outcome = None;
-        // An identifier asks for appends made before, which only the lock makes safe to read.
-        if writes.iter().all(|write| write.receipt.is_none())
-            && let Some(head) = self.known.head(context)
-        {
+        if let Some(head) = self.known.head(context) {
             match self.write_from(context, head, writes).await {
                 Ok(Some(outcomes)) => outcome = Some(Ok(outcomes)),
                 Ok(None) => {}
                 Err(failure) => outcome = Some(Err(failure)),
             }
         }
-        let outcome = match outcome {
-            Some(outcome) => outcome,
-            None => self.write_locked(context, writes).await,
+        let (outcome, path) = match outcome {
+            Some(outcome) => (outcome, &self.paths.statement),
+            None => (self.write_locked(context, writes).await, &self.paths.locked),
         };
+        if outcome.is_ok() {
+            path.fetch_add(1, Ordering::Relaxed);
+        }
         match &outcome {
             Ok(written) => {
                 // Appends answered as written before are announced again, in case the first
@@ -388,6 +408,26 @@ async fn written_before(
         .collect()
 }
 
+/// Reads whether any of `writes` was written before under its identifier, or names a command
+/// that has a record. Costs nothing for appends that have neither.
+async fn any_made_before(connection: &mut Session, context: &str, writes: &[&Write]) -> sqlx::Result<bool> {
+    let ids: Vec<&str> = writes.iter().filter_map(|write| write.receipt.as_deref()).collect();
+    let commands: Vec<&str> = writes.iter().filter_map(|write| write.command.as_deref()).collect();
+    if ids.is_empty() && commands.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM append_receipts WHERE context = $1 AND id = ANY($2)) \
+         OR EXISTS (SELECT 1 FROM commands WHERE context_id = (SELECT id FROM contexts WHERE name = $1) \
+         AND id = ANY($3))",
+    )
+    .bind(context)
+    .bind(&ids)
+    .bind(&commands)
+    .fetch_one(connection)
+    .await
+}
+
 /// Reads which of the commands that `writes` name have a record. Costs nothing for appends
 /// that name none.
 async fn recorded_commands(
@@ -419,9 +459,13 @@ async fn recorded_commands(
 ///
 /// The context's history is the one of `head` from here on. With `checks`, the position is
 /// moved on only if it stands at that head in that term and history, no stored event violates
-/// one of the checks, and none of the commands has a record, and nothing is stored otherwise;
-/// the statement then takes the context's lock itself. Returns whether the position was moved
-/// on.
+/// one of the checks, none of the appends has a receipt, and none of the commands has a record,
+/// and nothing is stored otherwise; the statement then takes the context's lock itself. Returns
+/// whether the position was moved on.
+///
+/// The statement sees the receipts that were committed before it began. One that another
+/// transaction commits while this statement waits for the context's lock it does not see, but
+/// then finds the context moved on: a receipt is only ever stored with events.
 ///
 /// A command's row is written by its append or by its answer. Appends to a context follow
 /// one another, so two of one command never both find it without a row; an answer recorded
@@ -472,6 +516,7 @@ async fn store(
     let moved = sqlx::query(
         "WITH moved AS (UPDATE contexts SET next_token = $12, revision = $22 WHERE name = $1 \
          AND ($13::bigint IS NULL OR (next_token = $13 AND leader_epoch = $14 AND revision = $22 \
+         AND NOT EXISTS (SELECT 1 FROM append_receipts r WHERE r.context = contexts.name AND r.id = ANY($9::text[])) \
          AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.context_id = contexts.id AND c.id = ANY($21::text[])))) \
          AND NOT EXISTS (SELECT 1 FROM UNNEST($16::bigint[], $17::bytea[], $18::bytea[]) w (marker, key, value) \
          WHERE EXISTS (SELECT 1 FROM dcb_tags t WHERE t.context_id = contexts.id AND t.key = w.key \

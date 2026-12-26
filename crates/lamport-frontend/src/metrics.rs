@@ -208,6 +208,14 @@ pub const EVENT_CACHE_BYTES: &str = "lamport_event_cache_bytes";
 /// after all.
 pub const RESULT_LABEL: &str = "result";
 
+/// Counter: transactions of appends, by how they were written ([`PATH_LABEL`]). One holds the
+/// appends to a context that waited together.
+pub const APPEND_TRANSACTIONS: &str = "lamport_append_transactions_total";
+
+/// Label saying how a transaction of appends was written: in one `statement`, from where the
+/// node's last append left the context, or `locked`, in several under a lock taken first.
+pub const PATH_LABEL: &str = "path";
+
 /// Counter: reads of the streams that follow the head of a context, by where they were
 /// answered from ([`SOURCE_LABEL`]).
 pub const FOLLOWER_READS: &str = "lamport_follower_reads_total";
@@ -345,6 +353,10 @@ fn ready() {
             EVENT_CACHE_BYTES,
             metrics::Unit::Bytes,
             "Bytes of event bodies this node holds in memory to answer reads with"
+        );
+        describe_counter!(
+            APPEND_TRANSACTIONS,
+            "Transactions of appends, by how they were written: in one statement, or locked"
         );
         describe_counter!(
             FOLLOWER_READS,
@@ -803,6 +815,8 @@ pub(crate) struct Snapshot {
     pub(crate) pool: (u32, u32),
     /// How this node's cache of event bodies was used, and what it holds.
     pub(crate) event_cache: lamport_persistence::EventCacheUsage,
+    /// How this node's transactions of appends were written.
+    pub(crate) append_paths: lamport_persistence::AppendPaths,
     /// Where this node's streams at the head of a context got their events.
     pub(crate) follower_reads: lamport_persistence::FollowerReads,
     /// Times this node lost its subscription to other nodes' changes.
@@ -944,6 +958,12 @@ pub(crate) fn render(node: &str, snapshot: &Snapshot) -> String {
         .absolute(bodies);
     }
     gauge!(EVENT_CACHE_BYTES, &[(NODE_LABEL, node.to_owned())]).set(cache.bytes as f64);
+
+    let paths = snapshot.append_paths;
+    for (path, count) in [("statement", paths.statement), ("locked", paths.locked)] {
+        let labels = [(NODE_LABEL, node.to_owned()), (PATH_LABEL, path.to_owned())];
+        counter!(APPEND_TRANSACTIONS, &labels).absolute(count);
+    }
 
     let reads = snapshot.follower_reads;
     for (source, count) in [

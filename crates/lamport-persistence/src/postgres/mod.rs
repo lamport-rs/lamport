@@ -239,6 +239,8 @@ pub(crate) struct Postgres {
     appends: Appends<append::Writer>,
     /// What this node knows of the contexts it appends to, whatever handle appends.
     known: Arc<Known>,
+    /// How this node's appends were written, whatever handle appends.
+    paths: Arc<append::Paths>,
     /// The last events this node appended to each context, whatever handle appends.
     tail: Arc<Tail>,
     /// What the appends that wait may take, whatever handle appends.
@@ -333,6 +335,7 @@ impl Postgres {
             None => None,
         };
         let known = Arc::new(Known::default());
+        let paths = Arc::new(append::Paths::default());
         let tail = Arc::new(Tail::default());
         let room = Arc::new(Room::default());
         Ok(Self {
@@ -341,11 +344,17 @@ impl Postgres {
             reads: pool.clone(),
             reads_replica: false,
             appends: Appends::new(
-                append::Writer::new(append_pool.clone(), Durability::default(), Arc::clone(&known)),
+                append::Writer::new(
+                    append_pool.clone(),
+                    Durability::default(),
+                    Arc::clone(&known),
+                    Arc::clone(&paths),
+                ),
                 Arc::clone(&tail),
                 Arc::clone(&room),
             ),
             known,
+            paths,
             tail,
             room,
             append_pool,
@@ -365,7 +374,12 @@ impl Engine for Postgres {
     fn with_durability(&self, durability: Durability) -> Arc<dyn Engine> {
         Arc::new(Self {
             appends: Appends::new(
-                append::Writer::new(self.append_pool.clone(), durability, Arc::clone(&self.known)),
+                append::Writer::new(
+                    self.append_pool.clone(),
+                    durability,
+                    Arc::clone(&self.known),
+                    Arc::clone(&self.paths),
+                ),
                 Arc::clone(&self.tail),
                 Arc::clone(&self.room),
             ),
@@ -399,6 +413,10 @@ impl Engine for Postgres {
 
     fn event_cache_usage(&self) -> crate::EventCacheUsage {
         self.histories.usage()
+    }
+
+    fn append_paths(&self) -> crate::AppendPaths {
+        self.paths.so_far()
     }
 
     /// Those to the database, without the replica's.

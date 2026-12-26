@@ -10,6 +10,7 @@ use common::commands::{self, answer_of, command, dispatch, start};
 use common::queries::{self, ask, query};
 use common::{EVENTUALLY, Fixture, assert_quiet, domain_event, drain, event, next, take};
 use lamport_frontend::metrics::{self as metric, Family};
+use lamport_frontend::proto::WRITE_ID_METADATA_KEY;
 use lamport_frontend::proto::grpc::command::CommandResponse;
 use lamport_frontend::proto::grpc::control::platform_inbound_instruction::Request as Inbound;
 use lamport_frontend::proto::grpc::control::platform_service_client::PlatformServiceClient;
@@ -35,6 +36,7 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::Service as _;
+use tonic::metadata::MetadataValue;
 
 /// Returns the value of the sample with this name whose labels include all of `labels`.
 fn sample(scrape: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
@@ -331,6 +333,44 @@ async fn bodies_that_sources_take_from_memory_are_counted() {
     );
     let kept = sample(&scraped, metric::EVENT_CACHE_BYTES, &[(metric::NODE_LABEL, "bodies-0")]);
     assert_eq!(kept.is_some_and(|bytes| bytes > 0.0), !common::embedded());
+}
+
+/// A node says how it wrote its transactions of appends. An append that carries an identifier is
+/// written in one statement, unless it is sent again.
+#[tokio::test]
+async fn transactions_of_appends_are_counted_by_how_they_were_written() {
+    let fixture = Fixture::start_as("paths", Access::open()).await;
+    let mut store = DcbEventStoreClient::new(fixture.context("courses").await);
+    for id in ["first", "second", "third", "third"] {
+        let booked = AppendEventsRequest {
+            condition: None,
+            event: vec![TaggedEvent {
+                event: Some(TaggedBody {
+                    identifier: id.to_owned(),
+                    name: "booked".to_owned(),
+                    ..TaggedBody::default()
+                }),
+                tag: Vec::new(),
+            }],
+        };
+        let mut append = tonic::Request::new(tokio_stream::iter(vec![booked]));
+        append
+            .metadata_mut()
+            .insert(WRITE_ID_METADATA_KEY, MetadataValue::from_static(id));
+        store.append(append).await.unwrap();
+    }
+    let scraped = scrape(&fixture).await;
+    let written = |path| {
+        let labels = [(metric::NODE_LABEL, "paths-0"), (metric::PATH_LABEL, path)];
+        sample(&scraped, metric::APPEND_TRANSACTIONS, &labels)
+    };
+    // The first is written under the lock, as the node has to learn where the context stands, and
+    // so is the one sent again. A development server has one way to write, and counts none.
+    let expected = if common::embedded() { (0.0, 0.0) } else { (2.0, 2.0) };
+    assert_eq!(
+        (written("statement"), written("locked")),
+        (Some(expected.0), Some(expected.1))
+    );
 }
 
 #[tokio::test]

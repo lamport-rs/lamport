@@ -382,6 +382,52 @@ async fn an_append_made_again_under_its_receipt_is_answered_as_the_first_time(su
     assert_eq!(store.prune_append_receipts(Duration::ZERO).await.unwrap(), 1);
 }
 
+/// An append sent again finds the events it stored the first time in its own way. It is
+/// answered all the same, whatever its condition asks for and whatever waits with it.
+async fn an_append_made_again_is_answered_although_its_own_events_break_its_condition(subject: Subject) {
+    let store = subject.store().await;
+    let seat = [tag("show", "1"), tag("seat", "7")];
+    let conditions = [
+        ("one tag", by_tag(tag("seat", "7"))),
+        (
+            "two tags",
+            vec![Criterion {
+                names: Vec::new(),
+                tags: seat.to_vec(),
+            }],
+        ),
+        (
+            "a name",
+            vec![Criterion {
+                names: vec!["booked".to_owned()],
+                tags: Vec::new(),
+            }],
+        ),
+    ];
+    for (id, criteria) in conditions {
+        let from = store.next_position("c").await.unwrap();
+        let book = || {
+            let condition = Some((from, criteria.clone()));
+            store.append_dcb_events("c", None, Some(id), condition, vec![event("booked", &seat)])
+        };
+        let first = book().await.unwrap();
+        assert_eq!(book().await.unwrap(), first, "{id}");
+        let (again, other) = tokio::join!(
+            book(),
+            store.append_dcb_events("c", None, None, None, vec![event("other", &[])])
+        );
+        assert_eq!(again.unwrap(), first, "{id}");
+        other.unwrap();
+        // Under another identifier it is another append, and refused.
+        let condition = Some((from, criteria.clone()));
+        let another = store
+            .append_dcb_events("c", None, Some("another"), condition, vec![event("booked", &seat)])
+            .await;
+        assert!(matches!(another, Err(Error::ConditionNotMet)), "{id}: {another:?}");
+        assert_eq!(store.next_position("c").await.unwrap(), from + 2, "{id}");
+    }
+}
+
 /// Has `node` take the command `id` of the context `c`, a command named `book`.
 async fn accept(store: &Store, node: &str, id: &str, deadline: Duration) -> Accepted {
     store
@@ -2445,6 +2491,7 @@ on_every_engine!(
     appends_get_gap_free_positions_and_keep_their_conditions,
     concurrent_appends_to_one_context_never_share_a_position,
     an_append_made_again_under_its_receipt_is_answered_as_the_first_time,
+    an_append_made_again_is_answered_although_its_own_events_break_its_condition,
     a_command_is_recorded_once_and_answered_from_its_record,
     an_accepted_command_is_one_nodes_until_it_ends,
     accepted_commands_are_counted_by_name_until_they_end,
@@ -2727,6 +2774,121 @@ async fn postgres_an_append_without_events_sees_what_another_node_appended_since
         .append_dcb_events("c", None, None, Some((1, by_tag(tag("k", "1")))), Vec::new())
         .await;
     assert!(matches!(refused, Err(Error::ConditionNotMet)), "{refused:?}");
+}
+
+/// The appends `store` had written in one statement, and under the lock.
+fn written(store: &Store) -> (u64, u64) {
+    let paths = store.append_paths();
+    (paths.statement, paths.locked)
+}
+
+/// A node that knows where it left the context writes an append that carries an identifier in
+/// one statement, as any other, and those that wait with it. Only one sent again takes the lock.
+#[tokio::test]
+async fn postgres_an_append_under_an_identifier_is_written_in_one_statement() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    let append = |id: Option<&'static str>, name: &'static str| {
+        store.append_dcb_events("c", None, id, None, vec![event(name, &[tag("k", name)])])
+    };
+    // Where the context stands is read under the lock once.
+    append(None, "first").await.unwrap();
+    assert_eq!(written(&store), (0, 1));
+
+    let named = append(Some("id"), "named").await.unwrap();
+    assert_eq!(written(&store), (1, 1));
+    let (one, other, unnamed) = tokio::join!(
+        append(Some("one"), "one"),
+        append(Some("other"), "other"),
+        append(None, "unnamed"),
+    );
+    for stored in [one, other, unnamed] {
+        stored.unwrap();
+    }
+    let (_, locked) = written(&store);
+    assert_eq!(locked, 1);
+    assert_eq!(store.next_position("c").await.unwrap(), 5);
+
+    // Whichever way it was written, the append sent again is answered as the first time.
+    assert_eq!(append(Some("id"), "named").await.unwrap(), named);
+    assert_eq!(written(&store).1, 2);
+    assert_eq!(store.next_position("c").await.unwrap(), 5);
+    assert_eq!(store.prune_append_receipts(Duration::ZERO).await.unwrap(), 3);
+}
+
+/// A named append that is refused for what others stored is refused without the lock, as one
+/// without an identifier is.
+#[tokio::test]
+async fn postgres_a_refused_append_under_an_identifier_takes_no_lock() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    append(&store, vec![event("a", &[tag("k", "1"), tag("l", "1")])]).await;
+    let criteria = vec![Criterion {
+        names: Vec::new(),
+        tags: vec![tag("k", "1"), tag("l", "1")],
+    }];
+    let refused = store
+        .append_dcb_events("c", None, Some("id"), Some((0, criteria)), vec![event("b", &[])])
+        .await;
+    assert!(matches!(refused, Err(Error::ConditionNotMet)), "{refused:?}");
+    assert_eq!(written(&store), (1, 1));
+}
+
+/// An append that another node stored under the same identifier is stored once, whether that
+/// node was done before or is at it while this one writes. The statement then waits for the other's
+/// transaction, whose receipt it did not see, and has to find that the context moved.
+#[tokio::test]
+async fn postgres_an_append_another_node_made_under_its_identifier_is_stored_once() {
+    let subject = Subject::postgres().await;
+    let (store, other) = (subject.store().await, subject.open().await);
+    let named = |node: &Store, id: &'static str| {
+        let node = node.clone();
+        async move {
+            node.append_dcb_events("c", None, Some(id), None, vec![event("a", &[])])
+                .await
+                .unwrap()
+        }
+    };
+    append(&store, vec![event("a", &[])]).await;
+    let before = named(&other, "before").await;
+    assert_eq!(named(&store, "before").await, before);
+    assert_eq!(store.next_position("c").await.unwrap(), 2);
+
+    // This node knows where the context stands again, while the other node's transaction is
+    // held open until this one waits for it. What that one stores is what an append stores.
+    append(&store, vec![event("a", &[])]).await;
+    let mut under_way = connection(&subject).await;
+    sqlx::raw_sql(
+        "BEGIN; UPDATE contexts SET next_token = 4 WHERE name = 'c'; \
+         INSERT INTO dcb_events (context_id, sequence, timestamp, name, body) \
+         SELECT id, 3, 0, 'a', 'a' FROM contexts WHERE name = 'c'; \
+         INSERT INTO append_receipts (context, id, first_position, next_position) VALUES ('c', 'under way', 3, 4)",
+    )
+    .execute(&mut under_way)
+    .await
+    .unwrap();
+    let locked = written(&store).1;
+    let again = tokio::spawn(named(&store, "under way"));
+    let mut watching = connection(&subject).await;
+    let waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'WITH moved%'";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sqlx::query_scalar::<_, i64>(waiting)
+        .fetch_one(&mut watching)
+        .await
+        .unwrap()
+        == 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the statement does not wait for the other node"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    sqlx::raw_sql("COMMIT").execute(&mut under_way).await.unwrap();
+    let answered = again.await.unwrap();
+    assert_eq!((answered.first_sequence, answered.head), (3, 4));
+    assert_eq!(written(&store).1, locked + 1);
+    assert_eq!(store.next_position("c").await.unwrap(), 4);
 }
 
 /// Appends that arrive together share a transaction, and one the database does not take
