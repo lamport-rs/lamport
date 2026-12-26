@@ -463,6 +463,63 @@ async fn a_node_whose_reads_hold_every_connection_still_serves() {
     }
 }
 
+/// Its registration says that it is there, so the others must be told what it handles, and it what
+/// they do. Whatever clients read meanwhile, queries need nothing of the database themselves.
+#[tokio::test]
+async fn a_node_whose_reads_hold_every_connection_shares_its_handlers_with_the_others() {
+    let Some(fixture) = common::commands::nodes("held", 2).await else {
+        return;
+    };
+    let (held, free) = (
+        fixture.channel_to(0, "default").await,
+        fixture.channel_to(1, "default").await,
+    );
+    let mut lock = Lock::on(&fixture, "dcb_snapshots").await;
+    let connections = Database::DEFAULT_CONNECTIONS;
+    let contexts = format!("{}/api/v1/contexts", fixture.http(0));
+    let waiting: Vec<_> = (0..=connections)
+        .map(|_| tokio::spawn(reqwest::get(contexts.clone())))
+        .collect();
+    lock.holds_up(i64::from(connections)).await;
+
+    // They connect once no connection is to be had.
+    for (channel, client, name) in [
+        (&held, "handler-1", "orders.here"),
+        (&free, "handler-2", "orders.there"),
+    ] {
+        let mut handler = QueryHandler::of(channel, client, "app", name).await;
+        handler.permit(10_000).await;
+        tokio::spawn(async move {
+            loop {
+                if let Some(query) = handler.query_soon().await {
+                    handler.answer(&query).await;
+                }
+            }
+        });
+    }
+    let codes = async || {
+        let here = ask(&free, query("q-1", "orders.here")).next().await;
+        let there = ask(&held, query("q-2", "orders.there")).next().await;
+        [here.error_code, there.error_code]
+    };
+    let deadline = tokio::time::Instant::now() + EVENTUALLY;
+    let mut answered = codes().await;
+    while answered != ["", ""] && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(QUIET).await;
+        answered = codes().await;
+    }
+    assert_eq!(
+        answered,
+        ["", ""],
+        "asked through the other node, of each node's handler"
+    );
+
+    lock.release().await;
+    for answer in waiting {
+        assert_eq!(answer.await.unwrap().unwrap().status(), 200);
+    }
+}
+
 /// Far more than one transaction takes, so that they would be given up one after another.
 #[tokio::test]
 async fn appends_are_answered_together_when_no_host_takes_the_place_of_the_one_that_vanished() {

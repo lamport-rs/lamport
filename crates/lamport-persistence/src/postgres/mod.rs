@@ -173,7 +173,7 @@ async fn allow_transfer(connection: &mut Session, bytes: usize) -> sqlx::Result<
 }
 
 /// Most connections the appends of a node use at once: one per context being appended to,
-/// and one that announces appends.
+/// and one that announces appends. What tells the other nodes of this one takes one at a time.
 const APPEND_CONNECTIONS: u32 = 16;
 
 /// Returns the settings of the sessions that store appends: those of every session, with every
@@ -184,8 +184,9 @@ const APPEND_CONNECTIONS: u32 = 16;
 /// cheaper than one for any, it spends more on planning than on storing. A plan made once is
 /// made when the session first runs the statement, possibly while the tables are still
 /// empty, when reading a whole table looks as cheap as looking a row up; the appends'
-/// statements all find their rows by key, so the session plans nothing else. Each setting is
-/// one the session may make for itself, as every user may, on Amazon RDS too.
+/// statements all find their rows by key, so the session plans nothing else. The registry of
+/// handlers is written and read whole, in statements that need no other join than nested loops.
+/// Each setting is one the session may make for itself, as every user may, on Amazon RDS too.
 fn append_settings() -> Settings {
     Settings::of_every_session().and([
         ("plan_cache_mode", "force_generic_plan"),
@@ -207,9 +208,10 @@ pub(crate) struct Postgres {
     reads: Connections,
     /// The pool of the replica, if there is one.
     replica: Option<Connections>,
-    /// The pool that appends are written on, and what tells that this node is there. Clients
-    /// that read can hold every connection of the main pool; the node must not look gone then. It
-    /// still does if appends stand still in as many contexts as this pool has connections.
+    /// The pool that appends are written on, and what tells that this node is there and which
+    /// handlers it has, and reads those of the others. Clients that read can hold every
+    /// connection of the main pool; the node must not look gone then, nor its handlers. They
+    /// still do if appends stand still in as many contexts as this pool has connections.
     append_pool: Connections,
     appends: Appends<append::Writer>,
     /// What this node knows of the contexts it appends to, whatever handle appends.

@@ -58,7 +58,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   answer stops without waiting for the health check under way
 - As many connections to a node as its hard limit of open files allows, not its soft one. A node that
   reached the limit logs so once a second
-- A node whose reads hold all their connections to the main database still serves, and still counts as there
+- A node whose reads hold all their connections to the main database still serves, still counts as there, and
+  the other nodes still learn of the handlers that connect to it
 - Command bus: subscription, routing by key and load factor, permits, priorities. A command that waits
   for a handler that leaves goes to another, on any node
 - Commands remembered by their identifier: a command answered with success and sent again gets the

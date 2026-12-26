@@ -279,13 +279,15 @@ impl Cluster for Postgres {
 
     async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()> {
         // Only what differs is written, so a node may publish what it has as often as it likes.
+        // Sessions of this pool join in nested loops only, which over two lists of handlers would
+        // take seconds for a few thousand. `NOT IN` is looked up in a hash there. No column is null.
         sqlx::query(
             "WITH given AS ( \
                SELECT * FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::int[]) \
                  AS g (connection, kind, name, context, client_id, component, load) \
              ), gone AS ( \
-               DELETE FROM request_handlers h WHERE h.node = $1 AND NOT EXISTS ( \
-                 SELECT 1 FROM given g WHERE g.connection = h.connection AND g.kind = h.kind AND g.name = h.name) \
+               DELETE FROM request_handlers h WHERE h.node = $1 \
+                 AND (h.connection, h.kind, h.name) NOT IN (SELECT connection, kind, name FROM given) \
                RETURNING 1 \
              ), put AS ( \
                INSERT INTO request_handlers AS h \
@@ -311,7 +313,7 @@ impl Cluster for Postgres {
         .bind(column(handlers, |handler| handler.component.as_str()))
         .bind(column(handlers, |handler| handler.load))
         .bind(HANDLERS_CHANNEL)
-        .execute(&self.pool)
+        .execute(&self.append_pool)
         .await?;
         Ok(())
     }
@@ -339,7 +341,7 @@ impl Cluster for Postgres {
         )
         .bind(node)
         .bind(NODE_TIMEOUT_SECONDS)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.append_pool)
         .await?;
         rows.iter().map(connected).collect()
     }
