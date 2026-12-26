@@ -130,7 +130,6 @@ async fn a_replica_without_the_schema_does_not_count_as_there() {
     let store = Store::open(&Database::Postgres {
         url: fixture.database_url().to_owned(),
         replica_url: Some(replica.clone()),
-        session_url: None,
         connections: None,
         event_cache: None,
     })

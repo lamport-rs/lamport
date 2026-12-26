@@ -1620,18 +1620,14 @@ async fn led_through_relays(
 ) -> (Fixture, Proxy, Proxy, ContextChannel) {
     let mut fixture = Fixture::without_servers(prefix, Access::open()).await;
     fixture.limit_clients(limits);
-    let (_, address) = fixture.database_url().rsplit_once('@').unwrap();
-    let session = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let session = Proxy::leader_sessions(&fixture.database_address()).await;
     let between = Proxy::unbound().await;
-    fixture.open_leader_sessions_at(Some(format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        session.port()
-    )));
+    fixture.reach_database_through(Some(&session));
     let first = fixture
         .add_server_with(Fixture::leader_settings(), Some(between.port()))
         .await;
     between.forward_to(&fixture.grpc(first));
-    fixture.open_leader_sessions_at(None);
+    fixture.reach_database_through(None);
     fixture.context("orders").await;
     any_leader(&store(&fixture).await, "orders").await;
 
@@ -1890,19 +1886,9 @@ async fn clients_calling_a_leader_that_stops_lose_nothing_and_write_nothing_twic
 #[tokio::test]
 async fn a_node_that_cannot_reach_its_session_stops_leading() {
     // The first server holds its context locks on a session that goes through a relay.
-    let fixture = Fixture::without_servers("cut", Access::open()).await;
-    let relay = Proxy::start(
-        &fixture
-            .database_url()
-            .replace("postgres://postgres:postgres@", "http://")
-            .replace("/postgres", ""),
-    )
-    .await;
-    let mut fixture = fixture;
-    fixture.open_leader_sessions_at(Some(format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        relay.port()
-    )));
+    let mut fixture = Fixture::without_servers("cut", Access::open()).await;
+    let relay = Proxy::leader_sessions(&fixture.database_address()).await;
+    fixture.reach_database_through(Some(&relay));
     fixture
         .add_server_with(
             LeaderSettings {
@@ -1912,7 +1898,7 @@ async fn a_node_that_cannot_reach_its_session_stops_leading() {
             None,
         )
         .await;
-    fixture.open_leader_sessions_at(None);
+    fixture.reach_database_through(None);
     let store = store(&fixture).await;
     fixture.context("orders").await;
     let first = any_leader(&store, "orders").await;
@@ -2258,13 +2244,9 @@ async fn a_group_is_not_handed_to_a_node_that_cannot_lead() {
     }
     let before = store.context_leaders().await.unwrap();
 
-    let (_, address) = fixture.database_url().rsplit_once('@').unwrap();
-    let session = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let session = Proxy::leader_sessions(&fixture.database_address()).await;
     session.disable();
-    fixture.open_leader_sessions_at(Some(format!(
-        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
-        session.port()
-    )));
+    fixture.reach_database_through(Some(&session));
     fixture.add_server_with(evening_out(), None).await;
     tokio::time::sleep(ELECTION_INTERVAL * 12).await;
     assert_eq!(store.context_leaders().await.unwrap(), before);

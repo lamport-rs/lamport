@@ -130,9 +130,6 @@ pub struct Fixture {
     limits: Limits,
     /// The replica of the database the servers started from now on read streams from.
     replica: Option<Replica>,
-    /// Where the servers started from now on open their leader sessions, if not at the
-    /// database.
-    session_url: Option<String>,
     /// Where the servers started from now on reach the database, if not at its own URL.
     relayed_url: Option<String>,
     /// The servers in the order they were started; `None` once stopped or crashed.
@@ -207,7 +204,6 @@ impl Fixture {
             commands: CommandSettings::default(),
             limits: Limits::default(),
             replica: None,
-            session_url: None,
             relayed_url: None,
             servers: Vec::new(),
             addresses: Vec::new(),
@@ -253,10 +249,20 @@ impl Fixture {
         self.relayed_url = Some(url);
     }
 
-    /// Has the servers started from now on open their leader sessions at `url`, where a test
-    /// has put something between them and the database, or at the database with `None`.
-    pub fn open_leader_sessions_at(&mut self, url: Option<String>) {
-        self.session_url = url;
+    /// Has the servers started from now on reach the database through `relay`, or at its own
+    /// address with `None`.
+    pub fn reach_database_through(&mut self, relay: Option<&Proxy>) {
+        self.relayed_url = relay.map(|relay| {
+            let (_, address) = self.database_url().split_once('@').expect("the URL names a user");
+            let (_, database) = address.split_once('/').expect("the URL names a database");
+            format!("postgres://postgres:postgres@127.0.0.1:{}/{database}", relay.port())
+        });
+    }
+
+    /// Returns where the database's port is, as [`Proxy`] takes it.
+    pub fn database_address(&self) -> String {
+        let (_, address) = self.database_url().split_once('@').expect("the URL names a user");
+        format!("http://{}", address.split('/').next().expect("an address"))
     }
 
     /// Starts a replica of the database, a hot standby that follows it, and has the servers
@@ -378,7 +384,6 @@ impl Fixture {
             Database::Postgres {
                 url: self.relayed_url.as_ref().unwrap_or(url).clone(),
                 replica_url: self.replica.as_ref().map(|replica| replica.url.clone()),
-                session_url: self.session_url.clone(),
                 connections: None,
                 event_cache: None,
             }
@@ -1096,9 +1101,22 @@ pub struct Proxy {
     relay: tokio::sync::watch::Sender<Relay>,
     upstream: tokio::sync::watch::Sender<String>,
     task: tokio::task::JoinHandle<()>,
-    /// Whether it stands in for a connection pooler; see [`Proxy::pooler`].
-    pools: bool,
+    upstream_is: Upstream,
 }
+
+/// What a [`Proxy`] knows of the server it relays to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Upstream {
+    /// Nothing: it treats all connections alike.
+    Any,
+    /// PostgreSQL, for which it stands in as a connection pooler; see [`Proxy::pooler`].
+    Pooled,
+    /// PostgreSQL, of whose connections only some are to fail; see [`Proxy::leader_sessions`].
+    LeaderSessions,
+}
+
+/// How the name begins under which a node opens the connection it holds its leadership on.
+const LEADER_SESSION: &[u8] = b"lamport-leader/";
 
 /// Returns `message` of a client of PostgreSQL without the `options` it starts its session
 /// with, if it is the message that does.
@@ -1115,7 +1133,7 @@ fn without_options(message: &[u8]) -> Vec<u8> {
     // Names and values by turns, each with a zero at its end, and one more zero after the last.
     let strings: Vec<&[u8]> = parameters.split(|byte| *byte == 0).collect();
     let mut kept = STARTS_SESSION.to_vec();
-    for pair in strings.chunks_exact(2) {
+    for pair in strings.as_chunks::<2>().0 {
         if !pair[0].is_empty() && pair[0] != b"options" {
             kept.extend_from_slice(&[pair[0], b"\0", pair[1], b"\0"].concat());
         }
@@ -1130,7 +1148,7 @@ async fn relay_connection(
     client: tokio::net::TcpStream,
     upstream: String,
     mut relay: tokio::sync::watch::Receiver<Relay>,
-    pools: bool,
+    upstream_is: Upstream,
 ) {
     let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
         return;
@@ -1140,8 +1158,10 @@ async fn relay_connection(
     let (mut sent, mut answered) = (vec![0_u8; 16 * 1024], vec![0_u8; 16 * 1024]);
     let since = *relay.borrow();
     let mut listens = false;
+    let mut fails = upstream_is != Upstream::LeaderSessions;
     loop {
         let now = match *relay.borrow_and_update() {
+            _ if !fails => Relay::Open,
             now @ (Relay::Stranded | Relay::Forgotten) if since == now => Relay::Open,
             now => now,
         };
@@ -1163,8 +1183,15 @@ async fn relay_connection(
                 tokio::select! {
                     read = from_client.read(&mut sent) => match read {
                         Ok(length) if length > 0 => {
-                            listens |= sent[..length].windows(6).any(|word| word == b"LISTEN");
-                            let passed_on = if pools {
+                            let sends = |word: &[u8]| sent[..length].windows(word.len()).any(|sent| sent == word);
+                            listens |= sends(b"LISTEN");
+                            if !fails && sends(LEADER_SESSION) {
+                                fails = true;
+                                if matches!(*relay.borrow(), Relay::Cut | Relay::Stalled) {
+                                    continue;
+                                }
+                            }
+                            let passed_on = if upstream_is == Upstream::Pooled {
                                 to_server.write_all(&without_options(&sent[..length])).await
                             } else {
                                 to_server.write_all(&sent[..length]).await
@@ -1199,18 +1226,18 @@ async fn accept(
     listener: tokio::net::TcpListener,
     state: tokio::sync::watch::Sender<Relay>,
     target: tokio::sync::watch::Sender<String>,
-    pools: bool,
+    upstream_is: Upstream,
 ) {
     loop {
         let Ok((client, _)) = listener.accept().await else {
             return;
         };
         let relay = state.subscribe();
-        if *relay.borrow() == Relay::Cut {
+        if *relay.borrow() == Relay::Cut && upstream_is != Upstream::LeaderSessions {
             continue;
         }
         let upstream = target.borrow().clone();
-        tokio::spawn(relay_connection(client, upstream, relay, pools));
+        tokio::spawn(relay_connection(client, upstream, relay, upstream_is));
     }
 }
 
@@ -1226,7 +1253,16 @@ impl Proxy {
     /// connection pooler in session mode does: what a client asks for as it connects does not
     /// reach the database.
     pub async fn pooler(upstream: &str) -> Self {
-        let proxy = Self::bind(true).await;
+        let proxy = Self::bind(Upstream::Pooled).await;
+        proxy.forward_to(upstream);
+        proxy
+    }
+
+    /// Starts relaying to the PostgreSQL at `upstream`, given as `http://host:port`. What is
+    /// done to the relay is done to the connections on which nodes hold their leadership only.
+    /// All others are passed on.
+    pub async fn leader_sessions(upstream: &str) -> Self {
+        let proxy = Self::bind(Upstream::LeaderSessions).await;
         proxy.forward_to(upstream);
         proxy
     }
@@ -1234,23 +1270,23 @@ impl Proxy {
     /// Starts a relay that is told later where to relay to, for a server that has to know
     /// the relay's address before it starts.
     pub async fn unbound() -> Self {
-        Self::bind(false).await
+        Self::bind(Upstream::Any).await
     }
 
-    async fn bind(pools: bool) -> Self {
+    async fn bind(upstream_is: Upstream) -> Self {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("the relay binds");
         let address = listener.local_addr().expect("the relay has an address");
         let (relay, _) = tokio::sync::watch::channel(Relay::Open);
         let (upstream, _) = tokio::sync::watch::channel(String::new());
-        let task = tokio::spawn(accept(listener, relay.clone(), upstream.clone(), pools));
+        let task = tokio::spawn(accept(listener, relay.clone(), upstream.clone(), upstream_is));
         Self {
             address,
             relay,
             upstream,
             task,
-            pools,
+            upstream_is,
         }
     }
 
@@ -1317,7 +1353,12 @@ impl Proxy {
         let listener = tokio::net::TcpListener::bind(self.address)
             .await
             .expect("the relay binds again");
-        self.task = tokio::spawn(accept(listener, self.relay.clone(), self.upstream.clone(), self.pools));
+        self.task = tokio::spawn(accept(
+            listener,
+            self.relay.clone(),
+            self.upstream.clone(),
+            self.upstream_is,
+        ));
     }
 
     /// Accepts connections again. The connections that were stalled are closed.

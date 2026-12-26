@@ -202,8 +202,6 @@ pub(crate) struct Postgres {
     reads: Connections,
     /// The pool of the replica, if there is one.
     replica: Option<Connections>,
-    /// Where the leader session connects, if not where the pool does.
-    session: Option<SessionOptions>,
     /// The pool that appends are written on, and what tells that this node is there. Clients
     /// that read can hold every connection of the main pool; the node must not look gone then. It
     /// still does if appends stand still in as many contexts as this pool has connections.
@@ -220,30 +218,16 @@ pub(crate) struct Postgres {
     histories: Arc<Histories>,
 }
 
-/// How a leader session connects. The options carry a password, which `Debug` leaves out.
-#[derive(Clone)]
-struct SessionOptions(PgConnectOptions);
-
-impl std::fmt::Debug for SessionOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<set>")
-    }
-}
-
 impl Postgres {
     /// Connects to the database at `url`, brings the schema up to date, and connects to the
-    /// replica at `replica_url`, if one is given. Leader sessions connect to `session_url`,
-    /// if one is given, and to `url` otherwise. Up to `event_cache` bytes of the bodies of
+    /// replica at `replica_url`, if one is given. Up to `event_cache` bytes of the bodies of
     /// events it reads are kept in memory.
     pub(crate) async fn connect(
         url: &str,
         replica_url: Option<&str>,
-        session_url: Option<&str>,
         connections: u32,
         event_cache: usize,
     ) -> Result<Self> {
-        // Read before anything connects, so that a URL that is not one fails at the start.
-        let session = session_url.map(|url| url.parse().map(SessionOptions)).transpose()?;
         let options: PgConnectOptions = url.parse()?;
         let every = Settings::of_every_session();
         let pool = pool_options(connections, every.clone())
@@ -279,7 +263,6 @@ impl Postgres {
             append_pool,
             pool,
             replica,
-            session,
         })
     }
 }

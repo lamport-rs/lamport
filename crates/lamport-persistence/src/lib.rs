@@ -351,10 +351,6 @@ pub enum Database {
         /// is one: a single hot standby, not several behind one address. What one of its
         /// connections shows, all of them must show.
         replica_url: Option<String>,
-        /// Connection URL of the leader session, if not `url`. Give one when `url` goes
-        /// through a connection pooler: the session must reach PostgreSQL itself, or
-        /// through a pooler that keeps one server session per client session.
-        session_url: Option<String>,
         /// Most connections the node reads and writes through at once, besides those of the
         /// appends; `None` for [`Database::DEFAULT_CONNECTIONS`].
         connections: Option<u32>,
@@ -394,15 +390,10 @@ impl fmt::Debug for Database {
         // A URL may carry a password; only say whether there is one.
         let set = |url: &Option<String>| url.as_ref().map(|_| "<set>");
         match self {
-            Self::Postgres {
-                replica_url,
-                session_url,
-                ..
-            } => f
+            Self::Postgres { replica_url, .. } => f
                 .debug_struct("Postgres")
                 .field("url", &"<set>")
                 .field("replica_url", &set(replica_url))
-                .field("session_url", &set(session_url))
                 .finish(),
             Self::Embedded { path } => f.debug_struct("Embedded").field("path", path).finish(),
         }
@@ -423,14 +414,12 @@ impl Store {
             Database::Postgres {
                 url,
                 replica_url,
-                session_url,
                 connections,
                 event_cache,
             } => Arc::new(
                 postgres::Postgres::connect(
                     url,
                     replica_url.as_deref(),
-                    session_url.as_deref(),
                     connections.unwrap_or(Database::DEFAULT_CONNECTIONS),
                     event_cache.unwrap_or(Database::DEFAULT_EVENT_CACHE),
                 )
@@ -451,7 +440,6 @@ impl Store {
         Self::open(&Database::Postgres {
             url: url.to_owned(),
             replica_url: None,
-            session_url: None,
             connections: None,
             event_cache: None,
         })

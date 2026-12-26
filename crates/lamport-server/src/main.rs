@@ -51,7 +51,6 @@
 //! | `LAMPORT_LEADER_WAIT_MS` | How long an append waits for its context to get a leader before it is refused. Replacing a leader whose host vanished, or whose process stands still, takes the session timeout and the election interval; writes that wait less fail then | 8000 |
 //! | `LAMPORT_LEADER_SESSION_TIMEOUT_MS` | How long the session holding the context locks may go unanswered; a node that is cut off from the database, or whose process stands still, is replaced this much later | 5000 |
 //! | `LAMPORT_LEADER_BALANCING` | Whether the node hands contexts over to nodes that lead fewer: `true` or `false` | `true` |
-//! | `LAMPORT_LEADER_DATABASE_URL` | PostgreSQL connection URL of the session the node holds its context locks on; set it when `LAMPORT_DATABASE_URL` goes through a connection pooler, and point it at PostgreSQL itself | `LAMPORT_DATABASE_URL` |
 //! | `LAMPORT_AUTO_BALANCING` | Whether the node sends clients to the node that holds fewest of their application, when they ask where to connect and by asking one to connect again when it holds too many: `true` or `false`. Clients are sent to `LAMPORT_HOST_NAME` and the gRPC port of a node, so turn it off where clients reach the nodes at other addresses | `true` |
 //! | `LAMPORT_BALANCING_RATE_MS` | How often the node asks one client of an application it holds too many of to connect again | 15000 |
 //! | `LAMPORT_RECLAIM_BATCH_ROWS` | Most rows of a deleted context's events, tags, and snapshots the node removes in one transaction. A deleted context is gone at once; what it stored is removed afterwards, by every node, a batch at a time | 5000 |
@@ -506,9 +505,6 @@ fn node() -> Result<Config, Box<dyn Error>> {
         database: Database::Postgres {
             url: database_url,
             replica_url: std::env::var("LAMPORT_REPLICA_DATABASE_URL")
-                .ok()
-                .filter(|url| !url.is_empty()),
-            session_url: std::env::var("LAMPORT_LEADER_DATABASE_URL")
                 .ok()
                 .filter(|url| !url.is_empty()),
             connections: match optional("LAMPORT_DATABASE_MAX_CONNECTIONS") {

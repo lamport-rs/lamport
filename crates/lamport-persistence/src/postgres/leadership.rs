@@ -176,11 +176,8 @@ impl Leadership for Postgres {
     }
 
     async fn leader_session(&self, node: &str, timeout: Duration) -> Result<Box<dyn LeaderLocks>> {
-        let options = match &self.session {
-            Some(options) => options.0.clone(),
-            None => self.pool.options(),
-        };
-        let options = options.application_name(&format!("{LEADER_SESSION_PREFIX}{node}"));
+        let name = format!("{LEADER_SESSION_PREFIX}{node}");
+        let options = self.pool.options().application_name(&name);
         let mut connection = options.connect().await?;
         // Before it takes a lock: without them nothing ends the session of a node that froze.
         leader_settings(timeout).give(&mut connection).await?;

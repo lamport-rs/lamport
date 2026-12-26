@@ -49,7 +49,6 @@ impl Subject {
                     mapped_address(&container).await
                 ),
                 replica_url: None,
-                session_url: None,
                 connections: None,
                 event_cache: None,
             },
@@ -2504,35 +2503,6 @@ async fn postgres_a_node_is_present_for_as_long_as_its_leader_session() {
     .expect("a node without a session is not present");
 }
 
-/// The leader session connects where the database says, which may be elsewhere than the
-/// rest of the store: here nowhere, so that the store works and the session does not.
-#[tokio::test]
-async fn postgres_a_leader_session_connects_to_its_own_url() {
-    let subject = Subject::postgres().await;
-    let Database::Postgres { url, .. } = &subject.database else {
-        unreachable!("a PostgreSQL subject")
-    };
-    let elsewhere = Database::Postgres {
-        url: url.clone(),
-        replica_url: None,
-        session_url: Some("postgres://postgres:postgres@127.0.0.1:1/postgres".to_owned()),
-        connections: None,
-        event_cache: None,
-    };
-    let store = Store::open(&elsewhere).await.unwrap();
-    assert!(store.create_context("c").await.unwrap());
-    store.leader_session("node", Duration::from_secs(1)).await.unwrap_err();
-
-    let not_a_url = Database::Postgres {
-        url: url.clone(),
-        replica_url: None,
-        session_url: Some("not a url".to_owned()),
-        connections: None,
-        event_cache: None,
-    };
-    Store::open(&not_a_url).await.unwrap_err();
-}
-
 /// A node takes a condition as met from the events it wrote itself. That holds only if no
 /// other node appended since, which an append without events has to ask about.
 #[tokio::test]
@@ -2660,7 +2630,6 @@ async fn store_keeping(subject: &Subject, event_cache: usize) -> Store {
     let store = Store::open(&Database::Postgres {
         url: url.clone(),
         replica_url: None,
-        session_url: None,
         connections: None,
         event_cache: Some(event_cache),
     })
@@ -2759,7 +2728,6 @@ async fn rows_read_under_a_plan_made_on_empty_tables(
     let store = Store::open(&Database::Postgres {
         url: url.clone(),
         replica_url: None,
-        session_url: None,
         // One, so that every read finds the plans of those before it.
         connections: Some(1),
         event_cache,
