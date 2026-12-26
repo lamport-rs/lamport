@@ -249,8 +249,8 @@ Not measured yet.
 
 [`tests/README.md`](tests/README.md) says what the tests cover and how to run
 them. The Java connector's own tests are run against Lamport too, outside this repository. Of its
-378 tests, 308 pass, 60 are skipped and 10 fail, because a DCB context answers differently from a
-classic one ([`tests/README.md`](tests/README.md) says how).
+378 tests, 308 pass, 60 are skipped and 10 fail, because they need a context for aggregates, which
+Lamport doesn't have ([`tests/README.md`](tests/README.md) says how a DCB context answers).
 
 ## Acknowledgements
 
