@@ -155,7 +155,8 @@ connected to receives it:
 - **Query with responses that isn't completed**: ends with `AXONIQ-5006` after them, unless its sender takes
   streamed responses. Then it goes on as long as it likes
 - **Handler**: told that the query is over. It never gets a query that was still waiting for a permit
-- **Subscription query**: no time limit
+- **Subscription query**: no time limit for its updates. Its first result has one if the client gets it with a
+  query of its own, as Axon Framework 5 does
 
 Axon Server never ends a query whose sender takes streamed responses, even without any response. Axon
 Framework 5 asks every query that way, so a handler of it that needs more than 5 minutes before its first

@@ -81,7 +81,7 @@ type Relay = lamport_gateway::Relay<QueryRequest, QueryResponse, SubscriptionQue
 pub struct QuerySettings {
     /// How long a query may take from when a node receives it. One without a response by then
     /// ends. So does one that has responses and is not completed, unless its sender takes them
-    /// as a stream. Subscription queries go on.
+    /// as a stream. Subscription queries have no limit.
     pub timeout: Duration,
 }
 
