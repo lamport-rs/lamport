@@ -262,7 +262,7 @@ fn in_transit(failure: &Status) -> bool {
 
 /// Whether `failure` is that of a call that broke, and not what the node answered: an answer
 /// carries an error code.
-fn broke(failure: &Status) -> bool {
+pub(crate) fn broke(failure: &Status) -> bool {
     !failure.metadata().contains_key(ERROR_CODE_METADATA_KEY) && in_transit(failure)
 }
 

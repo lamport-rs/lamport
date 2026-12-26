@@ -10,6 +10,8 @@ use lamport_tests as common;
 
 use std::time::Duration;
 
+use common::identity::Issuer;
+use common::log::Log;
 use common::queries::{Handler, ask, asking_for, carried, instruction, query, text_of};
 use common::{ContextChannel, DEATH_NOTICED, Fixture, Proxy, QUIET, Subscription, Target, subscribe};
 use lamport_frontend::proto::grpc::ProcessingKey;
@@ -1108,4 +1110,176 @@ async fn a_subscription_query_that_ends_is_ended_at_its_handlers_on_other_nodes(
     assert_eq!(begun(&handler.said().await), Some("s-2"));
     drop(subscriber);
     assert_eq!(ended(&handler.said().await), Some("s-2"));
+}
+
+/// Has `handler`, which was just told of the subscription query `subscriber` began, send update
+/// `number` for it, and reads it there.
+async fn takes_part(handler: &Handler, subscriber: &mut Subscriber, number: u32) {
+    let update = handler.update(&subscriber.id, number);
+    handler.publish(update.clone()).await;
+    assert_eq!(subscriber.updates.next().await, update);
+}
+
+#[tokio::test]
+async fn a_handler_that_connects_to_another_node_later_is_told_of_the_open_subscription_queries() {
+    let Some((_fixture, channels)) = nodes("joined", 2).await else {
+        return;
+    };
+    let name = "queries.joined";
+    let mut first = Handler::of(&channels[0], "handler-1", "app-a", name).await;
+    let mut subscriber = Subscriber::subscribed(&channels[0], "s-1", name, 10).await;
+    assert_eq!(begun(&first.said().await), Some("s-1"));
+
+    let mut later = Handler::of(&channels[1], "handler-2", "app-a", name).await;
+    assert_eq!(later.said().await, Said::Subscribe(subscriber.subscription(0)));
+    takes_part(&later, &mut subscriber, 1).await;
+
+    // One more, which has the subscriber's node look at all of them again.
+    let mut last = Handler::of(&channels[1], "handler-3", "app-b", name).await;
+    assert_eq!(begun(&last.said().await), Some("s-1"));
+    assert_eq!(first.said_soon().await, None, "it was told when the subscription began");
+    assert_eq!(later.said_soon().await, None, "it was told when it connected");
+    for (number, handler) in [(2, &first), (3, &later), (4, &last)] {
+        takes_part(handler, &mut subscriber, number).await;
+    }
+    subscriber.updates.assert_quiet().await;
+
+    subscriber.unsubscribe().await;
+    for handler in [&mut first, &mut later, &mut last] {
+        assert_eq!(ended(&handler.said().await), Some("s-1"));
+    }
+    let mut after = Handler::of(&channels[1], "handler-4", "app-b", name).await;
+    assert_eq!(after.said_soon().await, None, "the subscription is over");
+}
+
+#[tokio::test]
+async fn a_handler_that_moves_between_nodes_goes_on_with_the_open_subscription_queries() {
+    let Some((_fixture, channels)) = nodes("moving", 3).await else {
+        return;
+    };
+    let name = "queries.moving";
+    let mut handler = Handler::of(&channels[1], "handler-1", "app", name).await;
+    introduce(&channels[0], name, &mut [&mut handler]).await;
+    let mut subscriber = Subscriber::subscribed(&channels[0], "s-1", name, 10).await;
+    assert_eq!(begun(&handler.said().await), Some("s-1"));
+
+    // To a third node, to the subscriber's own, and back to where it was.
+    for (number, node) in [(1, 2), (2, 0), (3, 1)] {
+        handler.hang_up();
+        handler = Handler::of(&channels[node], "handler-1", "app", name).await;
+        assert_eq!(begun(&handler.said().await), Some("s-1"), "on node {node}");
+        takes_part(&handler, &mut subscriber, number).await;
+    }
+    subscriber.updates.assert_quiet().await;
+}
+
+/// Starts two nodes, the second of which the first reaches through a relay only, with a
+/// channel to each.
+async fn node_behind_a_relay(prefix: &str) -> Option<(Fixture, [ContextChannel; 2], Proxy)> {
+    let (fixture, node, relay) = common::commands::node_behind_a_relay(prefix).await?;
+    let channels = [
+        fixture.channel_to(0, "default").await,
+        fixture.channel_to(node, "default").await,
+    ];
+    Some((fixture, channels, relay))
+}
+
+#[tokio::test]
+async fn a_subscription_query_is_brought_to_its_handler_again_after_the_call_between_the_nodes_broke() {
+    let Some((_fixture, channels, relay)) = node_behind_a_relay("broken").await else {
+        return;
+    };
+    let name = "queries.broken";
+    let mut handler = Handler::of(&channels[1], "handler-1", "app", name).await;
+    introduce(&channels[0], name, &mut [&mut handler]).await;
+    let mut subscriber = Subscriber::subscribed(&channels[0], "s-1", name, 10).await;
+    assert_eq!(begun(&handler.said().await), Some("s-1"));
+
+    relay.disable();
+    // Its node takes the end of the call for the end of the subscription.
+    assert_eq!(ended(&handler.said().await), Some("s-1"));
+    relay.enable();
+    assert_eq!(begun(&handler.said().await), Some("s-1"));
+    takes_part(&handler, &mut subscriber, 1).await;
+    subscriber.updates.assert_quiet().await;
+}
+
+/// The subscriber's node finds the connection silent after 10 seconds, and the handler's
+/// after 15. In between the handler is brought a subscription that it still holds.
+#[tokio::test]
+async fn a_subscription_query_that_is_brought_again_early_is_neither_told_twice_nor_ended() {
+    let Some((_fixture, channels, relay)) = node_behind_a_relay("early").await else {
+        return;
+    };
+    let name = "queries.early";
+    let mut handler = Handler::of(&channels[1], "handler-1", "app", name).await;
+    introduce(&channels[0], name, &mut [&mut handler]).await;
+    let mut subscriber = Subscriber::subscribed(&channels[0], "s-1", name, 100).await;
+    assert_eq!(begun(&handler.said().await), Some("s-1"));
+
+    relay.strand();
+    // Handlers come and go, so the subscriber's node looks for the ones it goes on without. An
+    // update that gets through says that it brought the subscription again.
+    let brought = async {
+        for number in 1.. {
+            let other = format!("queries.other-{number}");
+            let _passing = Handler::of(&channels[1], "handler-2", "app", &other).await;
+            handler.publish(handler.update("s-1", number)).await;
+            if let Some(update) = subscriber.updates.next_within(MOMENT).await {
+                assert_eq!(update, handler.update("s-1", number));
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(DEATH_NOTICED, brought)
+        .await
+        .expect("the subscription is brought again");
+
+    let until = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < until {
+        assert_eq!(handler.said_soon().await, None, "it holds the subscription all along");
+    }
+    takes_part(&handler, &mut subscriber, 1_000).await;
+    subscriber.updates.assert_quiet().await;
+}
+
+/// A subscriber presents its token once, when it begins, and each node that is brought its
+/// subscription checks it then.
+#[tokio::test]
+async fn a_subscription_query_older_than_its_token_goes_on_without_the_handlers_that_join_other_nodes() {
+    if common::embedded() {
+        return;
+    }
+    let log = Log::collect();
+    let issuer = Issuer::new();
+    let mut fixture = Fixture::start_as("outlived", issuer.access().await).await;
+    let second = fixture.add_server().await;
+    let token = issuer.token("orders-service", &["orders:write"]);
+    let here = fixture.channel_presenting(0, "orders", &token).await;
+    let there = fixture.channel_presenting(second, "orders", &token).await;
+    let name = "queries.outlived";
+    let mut before = Handler::of(&there, "handler-1", "app", name).await;
+    introduce(&here, name, &mut [&mut before]).await;
+
+    let lifetime = 3;
+    let brief = issuer.sign(&serde_json::json!({
+        "sub": "orders-service", "exp": common::identity::now() + lifetime, "permissions": ["orders:write"],
+    }));
+    let subscribing = fixture.channel_presenting(0, "orders", &brief).await;
+    let mut subscriber = Subscriber::subscribed(&subscribing, "s-1", name, 10).await;
+    assert_eq!(begun(&before.said().await), Some("s-1"));
+    tokio::time::sleep(Duration::from_secs(lifetime + 1)).await;
+
+    let mut elsewhere = Handler::of(&there, "handler-2", "app", name).await;
+    let mut own = Handler::of(&here, "handler-3", "app", name).await;
+    assert_eq!(begun(&own.said().await), Some("s-1"));
+    assert_eq!(elsewhere.said_soon().await, None);
+    takes_part(&before, &mut subscriber, 1).await;
+    takes_part(&own, &mut subscriber, 2).await;
+    subscriber.updates.assert_quiet().await;
+
+    // The other node refused it once, and is not asked again with each look at its handlers.
+    let _last = Handler::of(&there, "handler-4", "app", name).await;
+    assert_eq!(elsewhere.said_soon().await, None);
+    assert_eq!(log.named("queries.node.unanswered").len(), 1);
 }

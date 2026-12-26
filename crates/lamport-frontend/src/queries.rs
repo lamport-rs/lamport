@@ -105,7 +105,7 @@ impl Queries {
         }
     }
 
-    pub(crate) fn bus(&self) -> &Bus {
+    pub(crate) fn bus(&self) -> &Arc<Bus> {
         &self.bus
     }
 
@@ -405,26 +405,24 @@ struct Line {
 
 impl Line {
     /// Makes a call on a connection to the node at `endpoint`, and returns the replies with
-    /// the connection they come on, or `None` if the node cannot be reached or does not answer.
+    /// the connection they come on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node cannot be reached, does not answer, or refuses the call.
     async fn replies<T>(
         &self,
         endpoint: &str,
         make: impl AsyncFnOnce(QueryHandlersClient<Channel>) -> Result<Response<Streaming<T>>, Status>,
-    ) -> Option<(Streaming<T>, route::Connection)> {
-        let connection = match self.nodes.connection(endpoint).await {
-            Ok(connection) => connection,
-            Err(error) => {
-                Self::unanswered(endpoint, &*error);
-                return None;
-            }
-        };
-
+    ) -> Result<(Streaming<T>, route::Connection), Status> {
+        let connection = self.nodes.connection(endpoint).await;
+        let connection = connection.map_err(|error| Status::from_error(Box::new(error)))?;
         let call = |channel| make(QueryHandlersClient::new(channel).max_decoding_message_size(MAX_BETWEEN_NODES));
         match connection.call(call).await {
-            Ok(replies) => Some((replies.into_inner(), connection)),
+            Ok(replies) => Ok((replies.into_inner(), connection)),
             Err(error) => {
-                self.broken(&connection, endpoint, &error);
-                None
+                self.nodes.disconnect(&connection, &error);
+                Err(error)
             }
         }
     }
@@ -437,18 +435,12 @@ impl Line {
         )
     }
 
-    /// Notes that a call on `connection`, to the node at `endpoint`, failed.
-    fn broken(&self, connection: &route::Connection, endpoint: &str, error: &Status) {
-        self.nodes.disconnect(connection, error);
-        Self::unanswered(endpoint, error);
-    }
-
     /// Notes that a call to the node at `endpoint` failed.
-    fn unanswered(endpoint: &str, error: &(dyn std::error::Error + 'static)) {
+    fn unanswered(endpoint: &str, error: &Status) {
         tracing::warn!(
             name: "queries.node.unanswered",
             endpoint,
-            error,
+            error = error as &(dyn std::error::Error + 'static),
             "the node at {{endpoint}} did not answer for its handler",
         );
     }
@@ -485,13 +477,16 @@ impl Line {
                 .replies(&endpoint, async |mut handlers| {
                     handlers.handle_query(self.call(outbound)).await
                 })
-                .await?;
+                .await
+                .inspect_err(|error| Self::unanswered(&endpoint, error))
+                .ok()?;
             loop {
                 let reply = match replies.message().await {
                     Ok(Some(reply)) => reply.reply?,
                     Ok(None) => break,
                     Err(error) => {
-                        self.broken(&connection, &endpoint, &error);
+                        self.nodes.disconnect(&connection, &error);
+                        Self::unanswered(&endpoint, &error);
                         return None;
                     }
                 };
@@ -529,8 +524,12 @@ impl Line {
     }
 
     /// Carries a subscription query between `relay` and the handler it stands for, until
-    /// the subscription ends or the handler leaves.
-    async fn subscription(self, relay: Relay) {
+    /// the subscription ends or the handler leaves. The nodes call it `named`.
+    ///
+    /// When the call to the handler's node breaks, the relay goes, and the bus has another
+    /// carried here once it is told of the handler again. So a node that cannot be reached is
+    /// only logged where the connections are made, not for each of its subscriptions each time.
+    async fn subscription(self, relay: Relay, named: Arc<str>) {
         let Relay {
             elsewhere: Elsewhere { endpoint, subscription },
             handler,
@@ -550,13 +549,21 @@ impl Line {
         call(subscription_call::Call::Subscription(between::Subscription {
             connection: subscription.connection,
             body: subscribed.encode_to_vec(),
+            subscription: named.to_string(),
         }));
         let answered = async {
             let (mut replies, connection) = self
                 .replies(&endpoint, async |mut handlers| {
                     handlers.handle_subscription(self.call(outbound)).await
                 })
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    if !route::broke(error) {
+                        Self::unanswered(&endpoint, error);
+                        handler.refused(&subscribed.subscription_identifier);
+                    }
+                })
+                .ok()?;
             loop {
                 match replies.message().await {
                     Ok(Some(SubscriptionReply { unread: true, .. })) => {
@@ -568,7 +575,7 @@ impl Line {
                     }
                     Ok(None) => return Some(()),
                     Err(error) => {
-                        self.broken(&connection, &endpoint, &error);
+                        self.nodes.disconnect(&connection, &error);
                         return None;
                     }
                 }
@@ -744,6 +751,7 @@ impl QueryHandlers for Queries {
         let watch = self.bus.deliver_subscription(
             &context,
             &subscription.connection,
+            &subscription.subscription,
             &query.subscription_identifier,
             (&subscribe, unsubscribe),
         );
@@ -996,14 +1004,18 @@ impl Subscriber {
             .as_ref()
             .map_or("", |query| query.query.as_str());
         let (subscribe, unsubscribe) = told(subscription);
+        // Handlers are told of it for as long as it goes on, long after this call.
+        let (line, span) = (self.line.clone(), tracing::Span::current());
+        let named: Arc<str> = Arc::from(Uuid::new_v4().to_string());
         let Some(watch) = self.bus.watch(
             &self.context,
             name,
             &subscription.subscription_identifier,
             (&subscribe, unsubscribe),
-            |relay| {
+            move |relay| {
                 // The task ends with the subscription, or with its handler.
-                tokio::spawn(self.line.clone().subscription(relay).in_current_span());
+                let carried = line.clone().subscription(relay, Arc::clone(&named));
+                tokio::spawn(carried.instrument(span.clone()));
             },
         ) else {
             // The status and the message are what clients take for "nobody handles it".
