@@ -886,7 +886,7 @@ async fn large_events_come_in_messages_a_client_takes() {
 }
 
 /// Its connection lives, and what it was not sent yet fits into the server: a message on the way
-/// to it, and a second one that waits for the first.
+/// to it, and others that wait for that one.
 #[tokio::test]
 async fn a_client_that_takes_nothing_gives_up_its_segments_but_not_at_once() {
     let fixture = Fixture::start().await;
@@ -895,16 +895,18 @@ async fn a_client_that_takes_nothing_gives_up_its_segments_but_not_at_once() {
         payload: vec![7; 64 * 1_024],
         ..order_event("Placed", "1")
     };
-    append(&fixture, (0..20).map(large).collect()).await;
+    append(&fixture, (0..40).map(large).collect()).await;
     let mut client = subscriptions(&fixture, 0, "orders").await;
     let mails = everything(&mut client, "mails").await;
     let mut narrow = narrow_subscriptions(&fixture, "orders").await;
     let mut stuck = Consumer::open(&mut narrow, &mails, "stuck", 1_000).await;
+    stuck.granted().await;
+    // A segment that its consumer was sent nothing of would go to the other one at once.
+    let first = stuck.next().await;
+    assert!(matches!(first, Kind::Delivery(_)), "{first:?}");
     let since = Instant::now();
     let holder = async |client: &mut Subscriptions| listed(client, "mails").await.segments[0].consumer.clone();
-    while holder(&mut client).await != "stuck" {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert_eq!(holder(&mut client).await, "stuck");
 
     // Longer than a consumer counts that is not renewed, and than one looks for others.
     let mut other = Consumer::open(&mut client, &mails, "other", 1).await;
