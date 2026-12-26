@@ -161,27 +161,49 @@ pub(crate) async fn conditions_violated(
 /// tags were given or added.
 const TAGS: &str = "e.tag_keys, e.tag_values";
 
-/// The body of the event `e` if it is small enough to come with its event, and how large it is.
-fn body() -> String {
-    format!("CASE WHEN octet_length(e.body) <= {SENT_ALONG} THEN e.body END AS body, octet_length(e.body) AS size")
+/// What a statement returns of the body of the event `e`: a zero and the body if it has up to
+/// `most` bytes, and otherwise a one and its size in four bytes.
+///
+/// One value, so that a read can ask for it in a subquery and only where the node does not hold the
+/// body already. Two columns need a join, which runs for every event: with 200 events whose bodies
+/// are held, that takes 0.096 ms in place of 0.081.
+fn body_up_to(most: impl std::fmt::Display) -> String {
+    format!(
+        "CASE WHEN octet_length(e.body) <= {most} THEN '\\x00'::bytea || e.body \
+         ELSE '\\x01'::bytea || int4send(octet_length(e.body)) END"
+    )
 }
 
-/// Reads the event in the first columns of `row`: its position, what [`body`] says of its body,
-/// and with `tags` its tags, from the column `tags` on. A row may hold none.
+/// The [`body_up_to`] what comes along with its event.
+fn body() -> String {
+    body_up_to(SENT_ALONG)
+}
+
+/// Reads what [`body_up_to`] made of a body, or that a statement did not ask for it.
+fn body_in(value: Option<&[u8]>) -> Body {
+    match value {
+        None => Body::Missing,
+        Some([0, body @ ..]) => Body::Read(body.to_vec()),
+        Some([_, size @ ..]) => Body::LeftOut(size.iter().fold(0, |size, byte| size << 8 | usize::from(*byte))),
+        Some([]) => Body::LeftOut(0),
+    }
+}
+
+/// Reads the event in the first columns of `row`: its position, what [`body_up_to`] made of its
+/// body, and with `tags` its tags, from the column `tags` on. A row may hold none.
 fn found(row: &PgRow, tags: Option<usize>) -> Result<Option<Found>> {
     let Some(position) = row.try_get::<Option<i64>, _>(0)? else {
         return Ok(None);
     };
-    let size: Option<i32> = row.try_get(2)?;
     Ok(Some(Found {
         position,
-        body: Body::sent(row.try_get(1)?, size.map(i64::from)),
+        body: body_in(row.try_get(1)?),
         tags: tags.map(|column| tags_of(row, column)).transpose()?,
     }))
 }
 
 /// Where the tags are in a row of [`push_read`].
-const TAGS_AT: usize = 4;
+const TAGS_AT: usize = 3;
 
 /// Builds the query for the events in `range` that match `criteria`, in order, with the
 /// identifier of their context, and their tags if `tags` is set.
@@ -240,9 +262,9 @@ fn push_read<'a>(
 }
 
 /// Appends a query for the positions in `range` that match `criteria`, in order, each with
-/// what [`body`] says of its body if it lies at or after `bodies_from` and with nulls otherwise.
+/// its [`body`] if it lies at or after `bodies_from` and with null otherwise.
 ///
-/// The event is looked up per position in a subquery of its own, as [`push_read`] does and for
+/// The body is looked up per position in a subquery of its own, as [`push_read`] does and for
 /// the same reason.
 fn push_positions<'a>(
     query: &mut QueryBuilder<'a, Pg>,
@@ -261,22 +283,21 @@ fn push_positions<'a>(
     query
         .push(format!(") u ORDER BY u.sequence{} LIMIT ", order(range)))
         .push_bind(range.limit.unwrap_or(i64::MAX))
-        .push(format!(
-            ") SELECT m.sequence, b.body, b.size FROM matches m LEFT JOIN LATERAL \
-             (SELECT {} FROM dcb_events e WHERE m.sequence >= ",
-            body()
-        ))
+        .push(") SELECT m.sequence, CASE WHEN m.sequence >= ")
         .push_bind(bodies_from)
-        .push(" AND e.context_id = ");
+        .push(format!(
+            " THEN (SELECT {} FROM dcb_events e WHERE e.context_id = ",
+            body()
+        ));
     push_id(query, context);
-    query.push(" AND e.sequence = m.sequence LIMIT 1) b ON true");
+    query.push(" AND e.sequence = m.sequence LIMIT 1) END AS body FROM matches m");
 }
 
 impl Postgres {
     /// Makes a page of `rows`, which a query of [`push_read`] for up to `limit` events of
     /// `context` returned.
     async fn page(&self, context: &str, rows: Vec<PgRow>, limit: i64, tags: bool) -> Result<EventPage> {
-        let of: Option<i64> = rows.first().map(|row| row.try_get(3)).transpose()?.flatten();
+        let of: Option<i64> = rows.first().map(|row| row.try_get(2)).transpose()?.flatten();
         let events = rows.iter().map(|row| found(row, tags.then_some(TAGS_AT)));
         let events = events.filter_map(Result::transpose).collect::<Result<_>>()?;
         drop(rows);
@@ -312,7 +333,7 @@ impl Postgres {
         let Some(first) = answer.first() else {
             return Err(crate::Error::UnknownContext(context.to_owned()));
         };
-        let (head, id, revision): (i64, i64, i64) = (first.try_get(3)?, first.try_get(4)?, first.try_get(5)?);
+        let (head, id, revision): (i64, i64, i64) = (first.try_get(2)?, first.try_get(3)?, first.try_get(4)?);
 
         // A context without a match answers with one row that holds its head alone.
         let events = answer.iter().map(|row| found(row, None)).filter_map(Result::transpose);
@@ -345,16 +366,18 @@ async fn complete(reads: &Connections, of: i64, draft: &mut Draft) -> Result<()>
 /// Reads the bodies of up to `size` bytes of the events at `positions`, and the sizes of
 /// larger ones. Each is looked up by itself, as [`push_read`] does and for the same reason.
 async fn bodies(reads: &Connections, of: i64, positions: &[i64], size: usize) -> Result<Vec<(i64, Body)>> {
-    let rows = sqlx::query(
-        "SELECT p.sequence, CASE WHEN e.size <= $3 THEN e.body END, e.size FROM UNNEST($2) p (sequence) \
-         CROSS JOIN LATERAL (SELECT e.body, octet_length(e.body) AS size FROM dcb_events e \
-                             WHERE e.context_id = $1 AND e.sequence = p.sequence LIMIT 1) e",
-    )
-    .bind(of)
-    .bind(positions)
-    .bind(i32::try_from(size).unwrap_or(i32::MAX))
-    .fetch_all(reads)
-    .await?;
+    let query = format!(
+        "SELECT p.sequence, (SELECT {} FROM dcb_events e \
+                             WHERE e.context_id = $1 AND e.sequence = p.sequence LIMIT 1) \
+         FROM UNNEST($2) p (sequence)",
+        body_up_to("$3")
+    );
+    let rows = sqlx::query(&query)
+        .bind(of)
+        .bind(positions)
+        .bind(i32::try_from(size).unwrap_or(i32::MAX))
+        .fetch_all(reads)
+        .await?;
     let events = rows.iter().map(|row| found(row, None)).filter_map(Result::transpose);
     events
         .map(|event| event.map(|event| (event.position, event.body)))
@@ -462,13 +485,13 @@ impl Events for Postgres {
         let Some(first) = rows.first() else {
             return Err(crate::Error::UnknownContext(context.to_owned()));
         };
-        let (of, head) = ((first.try_get(7)?, first.try_get(8)?), first.try_get(9)?);
+        let (of, head) = ((first.try_get(6)?, first.try_get(7)?), first.try_get(8)?);
         let (mut events, mut rest) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
         for row in &rows {
             // Without events one row holds the head.
-            if let Some(event) = found(row, Some(3))? {
+            if let Some(event) = found(row, Some(2))? {
                 events.push(event);
-                rest.push((row.try_get(5)?, row.try_get(6)?));
+                rest.push((row.try_get(4)?, row.try_get(5)?));
             }
         }
         drop(rows);
