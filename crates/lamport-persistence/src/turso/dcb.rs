@@ -25,7 +25,7 @@ use ::turso::Connection;
 
 use crate::turso::sql::{self, Rows, Sql};
 use crate::turso::{Db, Turso, Tx, now};
-use crate::{Change, Criterion, DatabaseError, Error, NewDcbEvent, Result, Stored, Tag};
+use crate::{Change, Criterion, DatabaseError, Error, EventPage, NewDcbEvent, Result, Stored, Tag};
 
 /// Most values bound in one `IN` list.
 const IN_LIST: usize = 500;
@@ -208,7 +208,7 @@ async fn tags_of(connection: &Connection, context: &str, sequences: &[i64]) -> R
 /// Reads up to `limit` events in `range` that match `criteria`, in order, with their tags if
 /// `tags` is set. Everything is read on one connection, which nothing else uses in between,
 /// so the events and their tags are read as they were at one moment.
-async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion], tags: bool) -> Result<Vec<Stored>> {
+async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion], tags: bool) -> Result<EventPage> {
     let connection = db.connection().await?;
     let mut events = if selects_everything(criteria) {
         let mut sql = Sql::new("SELECT e.sequence, e.body FROM dcb_events e WHERE e.context = ");
@@ -250,7 +250,7 @@ async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion
             event.tags = Some(tags.remove(&event.position).unwrap_or_default());
         }
     }
-    Ok(events)
+    Ok(EventPage::of(events, range.limit.unwrap_or(i64::MAX)))
 }
 
 /// Tells for each `(marker, criteria)` of `conditions` whether an event at or after the
@@ -467,7 +467,7 @@ impl Events for Turso {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<Vec<Stored>> {
+    ) -> Result<EventPage> {
         let range = Range {
             from,
             before: Some(before),
@@ -485,7 +485,7 @@ impl Events for Turso {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<(i64, Vec<Stored>)> {
+    ) -> Result<(i64, EventPage)> {
         let head = self.next_position(context).await?;
         let range = Range {
             from,
@@ -554,7 +554,7 @@ impl Events for Turso {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<Vec<Stored>> {
+    ) -> Result<EventPage> {
         let range = Range {
             from: 0,
             before: Some(before),
@@ -564,7 +564,7 @@ impl Events for Turso {
         read_events(&self.db, context, range, criteria, tags).await
     }
 
-    async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<Vec<Stored>> {
+    async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<EventPage> {
         let connection = self.db.connection().await?;
         let mut sql = Sql::new("SELECT e.sequence, e.body FROM dcb_events e WHERE e.context = ");
         sql.bind(context)
@@ -582,7 +582,7 @@ impl Events for Turso {
         for event in &mut events {
             event.tags = Some(tags.remove(&event.position).unwrap_or_default());
         }
-        Ok(events)
+        Ok(EventPage::of(events, limit))
     }
 
     async fn dcb_tags_of(&self, context: &str, sequences: &[i64]) -> Result<Vec<(i64, Tag)>> {

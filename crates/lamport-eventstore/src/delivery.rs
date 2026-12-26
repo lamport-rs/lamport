@@ -731,18 +731,17 @@ impl Service {
         if appended.has_changed().is_err() {
             return Err(End::Deleted);
         }
-        let (head, events) = match read {
+        let (head, page) = match read {
             Ok(read) => read,
             Err(Error::UnknownContext(_)) => return Err(End::Deleted),
             Err(error) => return Err(End::Failed(error)),
         };
-        let full = i64::try_from(events.len()).is_ok_and(|count| count >= limit);
-        self.page = next_page(self.page, &events);
-        let covered = match events.last() {
-            Some(last) if full => last.position + 1,
+        self.page = next_page(self.page, &page.events);
+        let covered = match page.events.last() {
+            Some(last) if page.more => last.position + 1,
             _ => head.max(from),
         };
-        let mut said = self.grants.deliver(order, from, covered, head, events);
+        let mut said = self.grants.deliver(order, from, covered, head, page.events);
         if with_tags && !tags {
             for said in &mut said {
                 if let Said::Events { events, .. } = said {

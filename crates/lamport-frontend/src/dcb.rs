@@ -186,23 +186,21 @@ async fn send_range<T: Send>(
 ) -> Result<Option<usize>, Status> {
     let mut sent = 0;
     loop {
-        let batch = reads
+        let page = reads
             .read_dcb_events(context, from, head, criteria, READ_BATCH)
             .await
             .map_err(status)?;
-        let Some(last) = batch.last() else {
+        let Some(last) = page.events.last() else {
             return Ok(Some(sent));
         };
         from = last.position + 1;
-        // A batch short of the limit holds every match up to the head.
-        let complete = i64::try_from(batch.len()).unwrap_or(i64::MAX) < READ_BATCH;
-        for stored in &batch {
+        for stored in &page.events {
             if replies.send(Ok(wrap(sequenced(stored)?))).await.is_err() {
                 return Ok(None);
             }
             sent += 1;
         }
-        if complete {
+        if !page.more {
             return Ok(Some(sent));
         }
     }
@@ -353,12 +351,14 @@ impl DcbEventStore for Dcb {
             .map_err(status)
             .and_then(|(head, first)| {
                 let replies = first
+                    .events
                     .iter()
                     .map(|stored| sequenced(stored).map(wrap))
                     .collect::<Result<Vec<_>, Status>>()?;
-                Ok((head, first.last().map(|stored| stored.position + 1), replies))
+                let rest_from = first.events.last().map(|last| last.position + 1).filter(|_| first.more);
+                Ok((head, rest_from, replies))
             });
-        let (head, after_last, mut replies) = match first {
+        let (head, rest_from, mut replies) = match first {
             Ok(first) => first,
             Err(failure) => {
                 operation.failed(&failure);
@@ -369,18 +369,17 @@ impl DcbEventStore for Dcb {
             result: Some(SourceResult::ConsistencyMarker(head.max(request.from_sequence))),
         };
         sourced(&self.node, &context, replies.len());
-        if i64::try_from(replies.len()).unwrap_or(i64::MAX) < READ_BATCH {
+        let Some(rest_from) = rest_from else {
             // Everything there is: the reply is complete before it is sent, and goes out as
             // one, with no task or channel between the database and the client.
             replies.push(marker);
             operation.finish(&Ok(()), 1);
             return Ok(Response::new(reply_all(replies)));
-        }
-        // More than a batch: the rest is read and sent while the first batch goes out.
+        };
+        // More than a page: the rest is read and sent while the first page goes out.
         let store = Arc::clone(&self.store);
         let (sender, stream) = reply_channel();
         let forwarding = sender.clone();
-        let rest_from = after_last.unwrap_or(request.from_sequence);
         let node = self.node.clone();
         spawn_stream(forwarding, operation, async move {
             for reply in replies {
@@ -418,16 +417,14 @@ impl DcbEventStore for Dcb {
             loop {
                 // The head comes with the events below it, from one source, so the next round
                 // starts exactly where this one ended, whether or not the events in between
-                // matched the criteria. A batch that fills its limit may have more after it,
-                // which the next read takes up from its last event: a later head from another
-                // source never makes the stream skip, and an earlier one never takes it back.
-                let (head, batch) = following
+                // matched the criteria. A page may have more after it, which the next read takes
+                // up from its last event: a later head from another source never makes the stream
+                // skip, and an earlier one never takes it back.
+                let (head, page) = following
                     .read_dcb_head_and_events(position, &criteria, READ_BATCH, false)
                     .await
                     .map_err(status)?;
-                let full = i64::try_from(batch.len()).unwrap_or(i64::MAX) >= READ_BATCH;
-                let last = batch.last().map(|stored| stored.position);
-                for stored in &batch {
+                for stored in &page.events {
                     let reply = dcb::StreamEventsResponse {
                         event: Some(sequenced(stored)?),
                     };
@@ -439,10 +436,10 @@ impl DcbEventStore for Dcb {
                     &node,
                     &context,
                     Delivery::Tagged,
-                    u64::try_from(batch.len()).unwrap_or(0),
+                    u64::try_from(page.events.len()).unwrap_or(0),
                 );
-                if let (true, Some(last)) = (full, last) {
-                    position = last + 1;
+                if let (true, Some(last)) = (page.more, page.events.last()) {
+                    position = last.position + 1;
                     continue;
                 }
                 position = position.max(head);

@@ -679,15 +679,15 @@ impl Connection {
         let (store, context) = (Arc::clone(&self.store), self.context.clone());
         let following = Arc::clone(&self.following);
         let mut reading = pin!(async {
-            let batch = following
+            let page = following
                 .read_dcb_events_tagged(next, &[], READ_BATCH)
                 .await
                 .map_err(status)?;
-            let read = i64::try_from(batch.len()).unwrap_or(i64::MAX);
-            let events = load(store.reads(false), &context, batch).await?;
-            Ok::<_, Status>((read, events))
+            let read = i64::try_from(page.events.len()).unwrap_or(i64::MAX);
+            let events = load(store.reads(false), &context, page.events).await?;
+            Ok::<_, Status>((read, page.more, events))
         });
-        let (read, events) = match self.holding(reading.as_mut()).await {
+        let (read, more, events) = match self.holding(reading.as_mut()).await {
             Ok(outcome) => outcome?,
             Err(Unfinished::Over) => return Ok(None),
             // The others may have the segments now, if they are quicker.
@@ -754,7 +754,7 @@ impl Connection {
             }));
         }
         if let Some(held) = self.held.get_mut(&number) {
-            held.caught_up = read < READ_BATCH && !cut_short;
+            held.caught_up = !more && !cut_short;
         }
         Ok(Some(read))
     }

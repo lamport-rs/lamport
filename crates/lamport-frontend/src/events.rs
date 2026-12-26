@@ -392,15 +392,13 @@ async fn query_first(
     let (mut matches, mut last_match) = (0, None);
     let mut from = 0;
     while matches < limit {
-        let batch = reads
+        let page = reads
             .read_dcb_events_tagged(context, from, i64::MAX, &[], READ_BATCH)
             .await
             .map_err(status)?;
-        let Some(last) = batch.last() else { break };
+        let Some(last) = page.events.last() else { break };
         from = last.position + 1;
-        // A batch short of the limit is the last there is.
-        let complete = !is_full(&batch, READ_BATCH);
-        for loaded in load(reads, context, batch).await? {
+        for loaded in load(reads, context, page.events).await? {
             if matches < limit && rows.query.filter.matches(&loaded) {
                 matches += 1;
                 last_match = Some(loaded.sequence);
@@ -409,7 +407,7 @@ async fn query_first(
                 }
             }
         }
-        if complete {
+        if !page.more {
             break;
         }
     }
@@ -426,7 +424,8 @@ async fn query_first(
             let batch = reads
                 .read_dcb_newest(context, before, READ_BATCH)
                 .await
-                .map_err(status)?;
+                .map_err(status)?
+                .events;
             let Some(oldest) = batch.last() else { break };
             before = oldest.position;
             for loaded in load(reads, context, batch).await? {
@@ -440,7 +439,7 @@ async fn query_first(
     Ok(())
 }
 
-/// Returns whether `batch` has as many rows as were asked for, so that there may be more.
+/// Returns whether `batch` has as many snapshots as were asked for, so that there may be more.
 pub(crate) fn is_full(batch: &[Stored], limit: i64) -> bool {
     i64::try_from(batch.len()).unwrap_or(i64::MAX) >= limit
 }
@@ -477,7 +476,8 @@ async fn run_query(
         let batch = reads
             .read_dcb_newest(&context, before, READ_BATCH)
             .await
-            .map_err(status)?;
+            .map_err(status)?
+            .events;
         let Some(oldest) = batch.last() else { break };
         before = oldest.position;
         for loaded in load(reads, &context, batch).await? {
@@ -501,7 +501,8 @@ async fn run_query(
         let batch = following
             .read_dcb_events_tagged(position, &[], READ_BATCH)
             .await
-            .map_err(status)?;
+            .map_err(status)?
+            .events;
         let quiet = batch.is_empty();
         let matched_before = rows.matched;
         for loaded in load(reads, &context, batch).await? {
@@ -553,7 +554,8 @@ async fn run_event_stream(
             let batch = following
                 .read_dcb_events_tagged(position, &[], permits.min(READ_BATCH))
                 .await
-                .map_err(status)?;
+                .map_err(status)?
+                .events;
             if !batch.is_empty() {
                 for loaded in load(reads, &context, batch).await? {
                     let token = loaded.sequence;
@@ -702,11 +704,11 @@ impl EventStore for Events {
             let (store, context, criteria) = (Arc::clone(&store), context.clone(), criteria.clone());
             async move {
                 let store = store.store();
-                let (to, batch) = match to {
+                let (to, page) = match to {
                     Some(to) => store
                         .read_dcb_events_tagged(&context, from, to, &criteria, READ_BATCH)
                         .await
-                        .map(|batch| (to, batch)),
+                        .map(|page| (to, page)),
                     None => {
                         store
                             .read_dcb_head_and_events(&context, from, &criteria, READ_BATCH, true)
@@ -714,12 +716,12 @@ impl EventStore for Events {
                     }
                 }
                 .map_err(status)?;
-                // A batch short of the limit holds every event of the aggregate up to `to`.
-                let next = batch
+                let next = page
+                    .events
                     .last()
-                    .filter(|_| is_full(&batch, READ_BATCH))
+                    .filter(|_| page.more)
                     .map(|last| (last.position + 1, Some(to)));
-                let events = load(store, &context, batch).await?;
+                let events = load(store, &context, page.events).await?;
                 let events = events
                     .into_iter()
                     .map(|loaded| loaded.classic(Numbering::Sequence))

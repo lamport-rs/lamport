@@ -299,7 +299,7 @@ async fn events(
     // Reading the head first reports a context that does not exist as such.
     store.store().next_position(&context).await?;
 
-    let stored = store.store().read_dcb_newest(&context, before, limit).await?;
+    let stored = store.store().read_dcb_newest(&context, before, limit).await?.events;
     let next = stored.last().map(|last| last.position).filter(|position| *position > 0);
     let rows: Vec<Value> = load(store.store(), &context, stored)
         .await?

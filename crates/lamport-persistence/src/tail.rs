@@ -41,7 +41,7 @@ use crate::append::{Committed, Locked};
 use crate::dcb::{Criterion, NewDcbEvent, Tag};
 use crate::ring::Ring;
 use crate::shared::Shared;
-use crate::{Change, Stored};
+use crate::{Change, EventPage};
 
 /// The events this node appended last to one context.
 #[derive(Debug)]
@@ -410,7 +410,7 @@ impl Tail {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Option<Vec<Stored>> {
+    ) -> Option<EventPage> {
         let found = {
             let state = self.lock();
             let (ring, at_head) = state.readable(context)?.ring_from(from)?;
@@ -422,7 +422,7 @@ impl Tail {
             }
             found
         };
-        Some(found.stored(tags))
+        Some(found.page(tags))
     }
 
     /// Up to `limit` events below `before` that match `criteria`, newest first, with their
@@ -435,7 +435,7 @@ impl Tail {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Option<Vec<Stored>> {
+    ) -> Option<EventPage> {
         let found = {
             let state = self.lock();
             let context = state.readable(context)?;
@@ -453,7 +453,7 @@ impl Tail {
             }
             found
         };
-        Some(found.stored(tags))
+        Some(found.page(tags))
     }
 
     /// The head of `context` and up to `limit` events from `from` that match `criteria`, as
@@ -466,7 +466,7 @@ impl Tail {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Option<(i64, Vec<Stored>)> {
+    ) -> Option<(i64, EventPage)> {
         let (head, found) = {
             let state = self.lock();
             let (ring, at_head) = state.readable(context)?.ring_from(from)?;
@@ -475,7 +475,7 @@ impl Tail {
             }
             (ring.end(), ring.matching(from, ring.end(), criteria, limit)?)
         };
-        Some((head, found.stored(tags)))
+        Some((head, found.page(tags)))
     }
 
     /// The tags of the events at `sequences`, as `(sequence, tag)` pairs ordered by sequence,
@@ -514,7 +514,7 @@ mod tests {
     use crate::append::{Committed, Locked};
     use crate::dcb::{Criterion, NewDcbEvent, Tag};
     use crate::ring::{MAX_BYTES, MAX_EVENTS};
-    use crate::{Change, Stored};
+    use crate::{Change, EventPage};
 
     fn tag(key: &str, value: &str) -> Tag {
         Tag {
@@ -571,8 +571,8 @@ mod tests {
         writing.finish(&[committed], false);
     }
 
-    fn positions(read: Option<Vec<Stored>>) -> Option<Vec<i64>> {
-        read.map(|events| events.iter().map(|event| event.position).collect())
+    fn positions(read: Option<EventPage>) -> Option<Vec<i64>> {
+        read.map(|page| page.events.iter().map(|event| event.position).collect())
     }
 
     fn read(tail: &Tail, from: i64, before: i64) -> Option<Vec<i64>> {
@@ -598,10 +598,10 @@ mod tests {
         );
         assert_eq!(read(&tail, 12, 11), Some(Vec::new()));
 
-        let read = tail.read("c", 10, 11, &[], 1, true).unwrap();
+        let read = tail.read("c", 10, 11, &[], 1, true).unwrap().events;
         assert_eq!(read[0].body, b"a");
         assert_eq!(read[0].tags, Some(vec![tag("k", "1")]));
-        assert_eq!(tail.read("c", 10, 11, &[], 1, false).unwrap()[0].tags, None);
+        assert_eq!(tail.read("c", 10, 11, &[], 1, false).unwrap().events[0].tags, None);
     }
 
     #[test]
@@ -650,7 +650,7 @@ mod tests {
             ..at(1, 1)
         };
         commit_in(&tail, went_back, &[event("new", Vec::new())]);
-        let read = tail.read("c", 1, 2, &[], 1, false).unwrap();
+        let read = tail.read("c", 1, 2, &[], 1, false).unwrap().events;
         assert_eq!(read[0].body, b"new");
         assert!(tail.read("c", 0, 2, &[], 2, false).is_none());
     }
@@ -769,7 +769,7 @@ mod tests {
         let count = i64::try_from(MAX_EVENTS).unwrap();
         assert_eq!(read(&tail, 0, 2), None);
         assert_eq!(
-            tail.read("c", 1, i64::MAX, &[], i64::MAX, false).unwrap().len(),
+            tail.read("c", 1, i64::MAX, &[], i64::MAX, false).unwrap().events.len(),
             MAX_EVENTS
         );
 
@@ -830,7 +830,7 @@ mod tests {
         assert_eq!(select(&[criterion(&[], vec![tag("k", "1")])], 1, 1), Some(vec![1]));
         assert_eq!(select(&[], 0, 0), None);
         // A tag given twice is held once.
-        let read = tail.read("c", 0, 1, &[], 1, true).unwrap();
+        let read = tail.read("c", 0, 1, &[], 1, true).unwrap().events;
         assert_eq!(read[0].tags, Some(vec![tag("k", "1"), tag("j", "1")]));
         assert_eq!(
             tail.tags_of("c", &[1, 0, 1]),

@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::Stored;
+use crate::EventPage;
 use crate::dcb::{Criterion, NewDcbEvent};
 use crate::ring::{self, MAX_BYTES, Ring};
 
@@ -546,7 +546,7 @@ impl Shared {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Option<(i64, i64, Vec<Stored>)> {
+    ) -> Option<(i64, i64, EventPage)> {
         let (id, head, found) = {
             let state = self.lock();
             let Memory { of: (id, _), ring, .. } = state.contexts.get(context)?.memory.as_ref()?;
@@ -555,7 +555,7 @@ impl Shared {
             }
             (*id, ring.end(), ring.matching(from, ring.end(), criteria, limit)?)
         };
-        Some((id, head, found.stored(tags)))
+        Some((id, head, found.page(tags)))
     }
 }
 
@@ -660,8 +660,8 @@ mod tests {
 
         /// What a stream at `from` reads: the head, and the positions of the events.
         fn read(&self, from: i64) -> Option<(i64, Vec<i64>)> {
-            let (_, head, events) = self.shared.read("c", from, &[], 10_000, true)?;
-            Some((head, events.iter().map(|event| event.position).collect()))
+            let (_, head, page) = self.shared.read("c", from, &[], 10_000, true)?;
+            Some((head, page.events.iter().map(|event| event.position).collect()))
         }
     }
 
@@ -1234,17 +1234,18 @@ mod tests {
             names: vec!["odd".to_owned()],
             tags: Vec::new(),
         }];
-        let (id, head, events) = node.shared.read("c", 4, &odd, 10, true).unwrap();
+        let (id, head, page) = node.shared.read("c", 4, &odd, 10, true).unwrap();
         assert_eq!((id, head), (OF.0, 9));
-        for (found, position) in events.iter().zip([5, 7]) {
+        for (found, position) in page.events.iter().zip([5, 7]) {
             let expected = event(position);
             assert_eq!(found.position, position);
             assert_eq!(found.body, expected.body);
             assert_eq!(found.tags.as_ref(), Some(&expected.tags));
         }
-        assert_eq!(events.len(), 2);
-        let (.., events) = node.shared.read("c", 6, &odd, 1, false).unwrap();
-        assert_eq!((events[0].position, &events[0].tags), (7, &None));
+        assert_eq!((page.events.len(), page.more), (2, false));
+        let (.., page) = node.shared.read("c", 6, &odd, 1, false).unwrap();
+        assert_eq!((page.events[0].position, &page.events[0].tags), (7, &None));
+        assert!(page.more, "it has as many as were asked for");
         assert!(node.shared.read("other", 4, &odd, 1, false).is_none());
     }
 }

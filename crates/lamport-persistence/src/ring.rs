@@ -8,8 +8,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::Stored;
 use crate::dcb::{Criterion, NewDcbEvent, Tag, selects_everything};
+use crate::{EventPage, Stored};
 
 /// Most events the ring of one context holds; past it, the oldest are forgotten. A stream
 /// that follows the head reads what the last transaction or two appended, which is rarely
@@ -58,16 +58,21 @@ pub(crate) struct Matches {
 }
 
 impl Matches {
-    /// The events as the database returns them, with their tags if `tags` is set.
-    pub(crate) fn stored(self, tags: bool) -> Vec<Stored> {
-        self.events
+    /// The page the database would return, with the tags of its events if `tags` is set.
+    pub(crate) fn page(self, tags: bool) -> EventPage {
+        let events = self
+            .events
             .into_iter()
             .map(|(position, event)| Stored {
                 position,
                 body: event.body.clone(),
                 tags: tags.then(|| event.tags.clone()),
             })
-            .collect()
+            .collect();
+        EventPage {
+            events,
+            more: self.full,
+        }
     }
 }
 

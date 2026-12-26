@@ -188,6 +188,7 @@ impl Append {
             .read_dcb_head_and_events(&self.context, next, &self.merged_criteria(), 1, true)
             .await?;
         let event = found
+            .events
             .into_iter()
             .next()
             .and_then(|stored| shown_event(stored).ok())

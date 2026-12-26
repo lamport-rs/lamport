@@ -11,7 +11,7 @@ use crate::postgres::cluster::TAGGED_CHANNEL;
 use crate::postgres::connections::Session;
 use crate::postgres::{FENCED, Postgres, PushContext as _, check_term, stored, stored_with_tags, tags_of};
 use crate::shared::Page;
-use crate::{Criterion, NewDcbEvent, Result, Stored, Tag};
+use crate::{Criterion, EventPage, NewDcbEvent, Result, Stored, Tag};
 
 /// How a query refers to the context it reads.
 #[derive(Debug, Clone, Copy)]
@@ -259,7 +259,7 @@ impl Postgres {
         context: &str,
         range: Range,
         criteria: &[Criterion],
-    ) -> Result<(i64, Vec<Stored>)> {
+    ) -> Result<(i64, EventPage)> {
         let mut reading = self.histories.begin(context, criteria, range.from);
         let mut query = QueryBuilder::new("WITH head AS (SELECT id, next_token, revision FROM contexts WHERE name = ");
         query
@@ -310,15 +310,13 @@ impl Postgres {
         }
         // What the read covered: everything below the head, or, if it was cut off by its
         // limit, everything up to its last event.
-        let full = range
-            .limit
-            .is_some_and(|limit| i64::try_from(events.len()).unwrap_or(i64::MAX) >= limit);
-        let through = match events.last() {
-            Some(last) if full => last.position + 1,
+        let page = EventPage::of(events, range.limit.unwrap_or(i64::MAX));
+        let through = match page.events.last() {
+            Some(last) if page.more => last.position + 1,
             _ => head,
         };
         reading.finish(through);
-        Ok((head, events))
+        Ok((head, page))
     }
 }
 
@@ -340,7 +338,7 @@ impl Events for Postgres {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<Vec<Stored>> {
+    ) -> Result<EventPage> {
         let range = Range {
             from,
             before: Some(before),
@@ -351,7 +349,8 @@ impl Events for Postgres {
             .build()
             .fetch_all(&self.reads)
             .await?;
-        if tags { stored_with_tags(&rows) } else { stored(&rows) }
+        let events = if tags { stored_with_tags(&rows)? } else { stored(&rows)? };
+        Ok(EventPage::of(events, limit))
     }
 
     /// One query, so the events are exactly those below the position it returns: in one
@@ -364,7 +363,7 @@ impl Events for Postgres {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<(i64, Vec<Stored>)> {
+    ) -> Result<(i64, EventPage)> {
         let range = Range {
             from,
             before: None,
@@ -398,7 +397,7 @@ impl Events for Postgres {
         } else {
             stored(&events)?
         };
-        Ok((head, stored))
+        Ok((head, EventPage::of(stored, limit)))
     }
 
     /// In one statement, so that the context, its history, its head and the events are those of
@@ -447,7 +446,7 @@ impl Events for Postgres {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<Vec<Stored>> {
+    ) -> Result<EventPage> {
         let range = Range {
             from: 0,
             before: Some(before),
@@ -458,10 +457,11 @@ impl Events for Postgres {
             .build()
             .fetch_all(&self.reads)
             .await?;
-        if tags { stored_with_tags(&rows) } else { stored(&rows) }
+        let events = if tags { stored_with_tags(&rows)? } else { stored(&rows)? };
+        Ok(EventPage::of(events, limit))
     }
 
-    async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<Vec<Stored>> {
+    async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<EventPage> {
         let rows = sqlx::query(
             "SELECT sequence, body FROM dcb_events WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND sequence < $2 \
              ORDER BY sequence DESC LIMIT $3",
@@ -471,7 +471,7 @@ impl Events for Postgres {
         .bind(limit)
         .fetch_all(&self.reads)
         .await?;
-        stored(&rows)
+        Ok(EventPage::of(stored(&rows)?, limit))
     }
 
     async fn dcb_tags_of(&self, context: &str, sequences: &[i64]) -> Result<Vec<(i64, Tag)>> {
