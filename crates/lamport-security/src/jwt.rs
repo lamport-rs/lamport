@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::jwk::{AlgorithmParameters, Jwk};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use regex::Regex;
@@ -336,8 +337,8 @@ impl KeyProvider {
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| failed(error.to_string()))?;
-        let body = answer.bytes().await.map_err(|error| failed(error.to_string()))?;
+            .map_err(|error| failed(with_causes(&error)))?;
+        let body = answer.bytes().await.map_err(|error| failed(with_causes(&error)))?;
         Ok(body.to_vec())
     }
 
@@ -379,6 +380,10 @@ impl KeyProvider {
             .ok_or(Refusal::UnknownKey(id))?;
         let claims = jsonwebtoken::decode::<serde_json::Map<String, Value>>(token, key, &validation)?.claims;
         drop(keys);
+        // The library also takes a list of issuers that has the one asked for among them.
+        if issuer.is_some_and(|issuer| claims.get("iss").and_then(Value::as_str) != Some(issuer)) {
+            return Err(Refusal::Invalid(ErrorKind::InvalidIssuer.into()));
+        }
         if let Some(issued) = claims.get("iat").and_then(Value::as_f64) {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
             if issued > (now + LEEWAY).as_secs_f64() {
@@ -387,6 +392,21 @@ impl KeyProvider {
         }
         Ok(claims)
     }
+}
+
+/// Says what `error` says and what caused it, down to the first cause.
+///
+/// An error of the HTTP client says only that a request failed. Whether nobody answered or
+/// the certificate is of an authority that is not trusted is in its causes.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut said = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        said.push_str(": ");
+        said.push_str(&error.to_string());
+        cause = error.source();
+    }
+    said
 }
 
 /// Returns the client JWKS documents are read with over HTTP, which speaks TLS as `tls` says.
@@ -733,6 +753,9 @@ mod tests {
             json!({ "sub": "a", "exp": soon(), "iss": "https://idp.example/realms/other" }),
             json!({ "sub": "a", "exp": soon(), "iss": "https://idp.example/realms/lamport/" }),
             json!({ "sub": "a", "exp": soon() }),
+            // One issuer, not a list with it: the library would take either.
+            json!({ "sub": "a", "exp": soon(), "iss": ["https://idp.example/realms/other", "https://idp.example/realms/lamport"] }),
+            json!({ "sub": "a", "exp": soon(), "iss": ["https://idp.example/realms/lamport"] }),
         ] {
             let refused = mapper.claims(&issuer.sign("k1", &claims));
             assert!(matches!(refused, Err(Refusal::Invalid(_))), "{claims}: {refused:?}");
@@ -983,7 +1006,11 @@ mod tests {
             key_sources: vec![source.clone()],
             ..JwtSettings::default()
         };
-        ClaimMapper::load(&public).await.unwrap().claims(&token).unwrap_err();
+        let without = ClaimMapper::load(&public).await.unwrap();
+        without.claims(&token).unwrap_err();
+        // Why it could not be read is said, or it could not be told from a provider that is away.
+        let unread = without.keys().refresh().await.unwrap_err().to_string();
+        assert!(unread.contains("certificate"), "{unread}");
 
         let private = JwtSettings {
             key_sources: vec![source],

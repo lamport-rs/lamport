@@ -231,7 +231,6 @@ fn a_server_that_gives_queries_no_time_ends() {
     assert_eq!(server.ended().code(), Some(1));
 }
 
-/// An empty value is what a variable gets that stands for another one that is not set.
 /// A server that is meant to check who calls, and would not, does not start: each setting here
 /// says so by half.
 #[test]
@@ -287,6 +286,7 @@ fn a_server_that_checks_who_calls_does_not_warn_of_open_access() {
     assert!(!before.iter().any(|line| line.contains("access is open")), "{before:?}");
 }
 
+/// An empty value is what a variable gets that stands for another one that is not set.
 #[test]
 fn an_empty_setting_is_none() {
     let (grpc, http, metrics) = (free_port(), free_port(), free_port());

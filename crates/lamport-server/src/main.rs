@@ -26,12 +26,12 @@
 //! | `LAMPORT_AUTH_AUTHORIZER` | `default` to authorize every call by the caller's roles, as Temporal's default authorizer does; with `LAMPORT_AUTH_CLAIM_MAPPER=default` this turns access control by tokens of an OIDC identity provider on. The two are set together: with one of them, or with a `LAMPORT_JWT_*` setting and neither, the node does not start | empty: with nothing else set, every call is allowed, and the node warns of it when it starts |
 //! | `LAMPORT_AUTH_CLAIM_MAPPER` | `default` to read the caller's roles from the JSON Web Token it presents (bearer `Authorization` header, or the client protocol's token header). Set together with `LAMPORT_AUTH_AUTHORIZER` | empty |
 //! | `LAMPORT_JWT_KEY_SOURCE1`, `LAMPORT_JWT_KEY_SOURCE2` | Where the identity provider publishes its signing keys: the URI (`https://`, `http://`, `file://`) of a JWKS document. Tokens signed with `RS256` or `ES256` by one of these keys are accepted. One that cannot be read leaves the keys of the other, and its own as they were last read | none; one is required by the claim mapper |
-//! | `LAMPORT_JWT_KEY_SOURCE_CA_CERT` | PEM file of the certificate authorities the key sources' certificates must come from, for an identity provider with a certificate of a private authority | none: the public authorities |
+//! | `LAMPORT_JWT_KEY_SOURCE_CA_CERT` | PEM file of the certificate authorities the key sources' certificates must come from, for an identity provider with a certificate of a private authority. Both key sources are then held to them, and the public authorities are trusted no longer | none: the public authorities |
 //! | `LAMPORT_JWT_KEY_REFRESH_MS` | How often the keys are read again; 0 for never | 60000 |
 //! | `LAMPORT_JWT_PERMISSIONS_CLAIM` | Claim of the token that lists the caller's permissions, each `<context>:<role>` (`read`, `write`, `worker`, `admin`), or `lamport-system:<role>` for the whole system | `permissions` |
 //! | `LAMPORT_JWT_PERMISSIONS_REGEX` | Regular expression that reads a permission of another form, with the named groups `context` (or `namespace`) and `role` | none |
 //! | `LAMPORT_JWT_AUDIENCE` | Audience a token must name in its `aud` claim | none: not checked |
-//! | `LAMPORT_JWT_ISSUER` | Issuer a token must name in its `iss` claim, to the letter. Set it where the provider signs tokens of other realms or tenants with the same keys | none: not checked |
+//! | `LAMPORT_JWT_ISSUER` | The one issuer a token must name in its `iss` claim, to the letter. Set it where the provider signs tokens of other realms or tenants with the same keys | none: not checked |
 //! | `LAMPORT_TLS_FRONTEND_CERT`, `LAMPORT_TLS_FRONTEND_KEY` | PEM files of the certificate (with its chain) and the private key the node presents; setting them turns TLS on for the gRPC and HTTP listeners, and for the calls the node sends on to the other nodes, which must then speak TLS too. The metrics listener stays plain | none: no TLS |
 //! | `LAMPORT_TLS_CLIENT1_CA_CERT`, `LAMPORT_TLS_CLIENT2_CA_CERT` | PEM files of the certificate authorities whose certificates clients may present; two, so that one can replace the other | none |
 //! | `LAMPORT_TLS_REQUIRE_CLIENT_AUTH` | Whether a gRPC client must present a certificate of one of the client authorities or of the nodes' authority (mutual TLS): `true` or `false`. Without it, a certificate is verified if a client presents one | `false` |
@@ -409,8 +409,9 @@ fn identified(setting: impl Fn(&str) -> Option<String>) -> Result<Identified, St
     }
     if let Some(variable) = TOKEN_SETTINGS.into_iter().find(|variable| setting(variable).is_some()) {
         return Err(format!(
-            "{variable} is set, and tokens are not checked: \
-             set LAMPORT_AUTH_AUTHORIZER and LAMPORT_AUTH_CLAIM_MAPPER to default as well"
+            "{variable} is set, and tokens of an identity provider are not checked: set LAMPORT_AUTH_AUTHORIZER \
+             and LAMPORT_AUTH_CLAIM_MAPPER to default, in place of the shared tokens if those are set, or remove \
+             {variable}"
         ));
     }
     match (application, admin) {
@@ -881,6 +882,9 @@ mod tests {
                 assert!(message.starts_with(&format!("{variable} is set")), "{message}");
                 assert!(message.contains("LAMPORT_AUTH_AUTHORIZER"), "{message}");
                 assert!(message.contains("LAMPORT_AUTH_CLAIM_MAPPER"), "{message}");
+                // True beside shared tokens as well, which are checked, and with a way out.
+                assert!(message.contains("of an identity provider are not checked"), "{message}");
+                assert!(message.contains(&format!("or remove {variable}")), "{message}");
             }
         }
     }
