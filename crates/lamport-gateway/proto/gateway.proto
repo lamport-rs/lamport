@@ -114,6 +114,10 @@ message Subscription {
   string connection = 1;
   // The subscription query, in the form of the protocol both sides speak.
   bytes body = 2;
+  // What the calling node calls the subscription, unlike any other of any node. A call that
+  // names one the handler holds from an earlier call takes its place, and the handler is told
+  // nothing: the earlier call broke, and the node that is called has not noticed yet.
+  string subscription = 3;
 }
 
 message SubscriptionReply {

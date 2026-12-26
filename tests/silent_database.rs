@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use lamport_tests as common;
 
+use common::commands::{command, dispatch, handler_of};
+use common::queries::{Handler as QueryHandler, ask, query};
 use common::{EVENTUALLY, Fixture, Proxy, QUIET, native};
 use lamport_eventstore::{EventStore, Node, Watch};
 use lamport_frontend_native::proto::AppendRequest;
@@ -720,4 +722,72 @@ async fn every_read_is_answered_after_the_database_was_away() {
         assert!(read.unwrap().unwrap() >= 1);
     }
     node.listens().await;
+}
+
+/// PostgreSQL empties the tables it does not log when it crashes, and the replica that takes
+/// over has nothing in them either. Each node writes its handlers there again, up to 5 seconds
+/// later. Until then the others must not say that nobody handles what their clients send.
+#[tokio::test]
+async fn the_handlers_of_other_nodes_stay_known_until_a_database_that_crashed_has_them_again() {
+    let Some(fixture) = common::commands::nodes("emptied", 2).await else {
+        return;
+    };
+    let (sending, handling) = (
+        fixture.channel_to(0, "default").await,
+        fixture.channel_to(1, "default").await,
+    );
+    let mut commands = handler_of(&handling, "orders.place").await;
+    commands.permit(10_000).await;
+    let mut queries = QueryHandler::of(&handling, "handler-2", "app", "orders.find").await;
+    queries.permit(10_000).await;
+    tokio::spawn(async move {
+        loop {
+            let command = commands.command_or_wait().await;
+            commands.answer(&command).await;
+        }
+    });
+    tokio::spawn(async move {
+        loop {
+            if let Some(query) = queries.query_soon().await {
+                queries.answer(&query).await;
+            }
+        }
+    });
+    let answers = async |number: u32| {
+        let ordered = dispatch(&sending, command(&format!("c-{number}"), "orders.place")).await;
+        let found = ask(&sending, query(&format!("q-{number}"), "orders.find")).next().await;
+        (ordered.error_code, found.error_code)
+    };
+    let handled = (String::new(), String::new());
+    tokio::time::timeout(EVENTUALLY, async {
+        while answers(0).await != handled {
+            tokio::time::sleep(QUIET).await;
+        }
+    })
+    .await
+    .expect("the node hears of the handlers");
+
+    // What a crash leaves of the handlers, and of the connections nodes hear of changes on. In
+    // one transaction: no node reads the empty table while it still hears of changes.
+    fixture
+        .in_database(
+            "TRUNCATE request_handlers; \
+             SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'",
+        )
+        .await;
+
+    let crashed = tokio::time::Instant::now();
+    let mut number = 1;
+    while crashed.elapsed() < Duration::from_secs(7) {
+        assert_eq!(
+            answers(number).await,
+            handled,
+            "{:?} after the crash",
+            crashed.elapsed()
+        );
+        number += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let written = fixture.in_database("SELECT count(*) FROM request_handlers").await;
+    assert_eq!(written, "2", "the node of the handlers has written them again");
 }

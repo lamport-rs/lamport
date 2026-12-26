@@ -120,8 +120,11 @@ Every node picks the same handler for a routing key.
 - **Handler goes silent**, its connection still open: taken for one that left, 10 to 15 seconds after it
   went silent. Any client that does not answer the node's HTTP/2 pings within 10 seconds is
   disconnected, so a pause that long, for garbage collection or in a debugger, ends its commands too
-- **Subscription query**: goes on with the handlers that are left. Its sender is not told that a
-  handler or its node is gone
+- **Subscription query**: goes on with the handlers there are, on any node, those that connect or
+  come back later included. Its sender is not told that a handler or its node is gone. Updates sent
+  while the way between two nodes is broken, and up to 5 seconds after, are lost. If the sender's
+  token has expired, handlers that connect to its own node are still told, and those on other nodes
+  are not
 - **Ports**: nodes reach each other at `LAMPORT_INTERNAL_HOST_NAME` and `LAMPORT_INTERNAL_GRPC_PORT`
 
 ### Commands sent twice
@@ -212,8 +215,8 @@ back to the sender, as Axon Server's clients know it:
 - **Nobody handles it**: one response with `AXONIQ-5000`
 - **Streamed responses**: a handler is allowed 32 responses to a query, and more as the sender
   takes them
-- **Subscription queries**: told to every handler subscribed at that moment. Each update costs the
-  subscriber a permit, and without one the subscription ends with `CANCELLED`
+- **Subscription queries**: told to every handler, also to those that connect later. Each update
+  costs the subscriber a permit, and without one the subscription ends with `CANCELLED`
 
 Nothing about a query is stored. Lamport does not end a query when its time is up: it tells the
 handler how much time is left, and the sender decides how long to wait.
@@ -223,8 +226,7 @@ handler how much time is left, and the sender decides how long to wait.
 - **Upgrades**: none before the first beta
 - **Commands**: passed from node to node in memory. Answers are kept in the database, which every
   node reads, and so are the commands of a context that accepts them
-- **Queries**: passed from node to node in memory. A subscription query does not reach handlers
-  that subscribe after it
+- **Queries**: passed from node to node in memory
 - **Event scheduling**: not supported
 - **Contexts**: DCB only
 - **Access**: open to anyone who can reach the ports, until you configure tokens and TLS

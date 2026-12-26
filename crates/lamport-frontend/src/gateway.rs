@@ -6,9 +6,15 @@
 //! failover, another node that took this one for gone) is made good by the next write. It
 //! reads those of the others the same way: when they are announced to have changed, and
 //! every so often, which is how it notices a node that died without a word.
+//!
+//! A database that crashed has lost the table, and one that was away takes every node for
+//! gone, until each node has written again. So for a while after this node lost sight of
+//! the others, it keeps the handlers it knew of those that have none in the table ([`Others`]).
 
+use std::collections::HashSet;
+use std::mem;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lamport_eventstore::{EventStore, Leaders};
 use lamport_gateway::{Elsewhere, QuerySubscription, Subscription};
@@ -26,6 +32,13 @@ use crate::queries::Queries;
 
 /// How often the handlers are written and read when nothing is known to have changed.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long the handlers of a node that is missing in the registry stay known, from the first
+/// look at the registry after this node lost sight of its changes or hears of them again.
+///
+/// Every node writes its handlers within [`REFRESH_INTERVAL`], if its first try works. It is
+/// also what a node that died is given while the database is there.
+const KEPT_FOR: Duration = Duration::from_secs(10);
 
 /// Largest message of the protocol between nodes. A request or an answer a client may send
 /// is at most half of it, so one is never too large to be sent on.
@@ -101,6 +114,7 @@ impl Gateway {
         let mut elsewhere = self.events.handler_changes();
         let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut others = Others::default();
         tokio::pin!(shutdown);
         loop {
             // Changes that come while the database is asked are taken together the next time.
@@ -126,11 +140,13 @@ impl Gateway {
                 elsewhere.mark_unchanged();
                 match self.events.store().handlers_elsewhere(&self.node).await {
                     Ok(handlers) => {
-                        let (for_commands, for_queries) = sorted(handlers);
+                        others.take(handlers, self.events.listening_since(), Instant::now());
+                        let (for_commands, for_queries) = sorted(others.handlers.clone());
                         commands.know(for_commands);
                         queries.know(for_queries);
                     }
                     Err(error) => {
+                        others.unread = true;
                         tracing::warn!(name: "handlers.read.failed", error = %error, "cannot read the handlers connected to the other nodes");
                     }
                 }
@@ -215,6 +231,48 @@ fn query_record(subscription: QuerySubscription) -> HandlerRecord {
     }
 }
 
+/// The handlers of other nodes this node goes by.
+#[derive(Default)]
+struct Others {
+    handlers: Vec<HandlerElsewhere>,
+    /// Since when this node heard of changes when it last read the registry.
+    listening_since: Option<Instant>,
+    /// Whether the registry could not be read since.
+    unread: bool,
+    /// The nodes whose handlers were known before this node lost sight of the others, and that
+    /// have had none in the registry since.
+    awaited: HashSet<String>,
+    /// Until when they are awaited.
+    awaited_until: Option<Instant>,
+}
+
+impl Others {
+    /// Takes `read`, the handlers the registry has `now`, and keeps those it had before of the
+    /// nodes that are awaited. `listening_since` is since when this node hears of changes.
+    ///
+    /// A node writes all its handlers at once, so one that has some in the registry has all, and
+    /// its word counts from then on: when they are gone, they have left. A node that has had
+    /// none for [`KEPT_FOR`] has none, or is gone.
+    fn take(&mut self, read: Vec<HandlerElsewhere>, listening_since: Option<Instant>, now: Instant) {
+        // A database that crashes ends the way changes are heard of. While there is none, only
+        // looks that fail can tell that it crashed again.
+        let unread = mem::take(&mut self.unread) && listening_since.is_none();
+        if unread || listening_since != self.listening_since {
+            self.awaited = self.handlers.iter().map(|handler| handler.node.clone()).collect();
+            self.awaited_until = Some(now + KEPT_FOR);
+            self.listening_since = listening_since;
+        }
+        if self.awaited_until.is_some_and(|until| now >= until) {
+            self.awaited.clear();
+        }
+        for handler in &read {
+            self.awaited.remove(&handler.node);
+        }
+        self.handlers.retain(|handler| self.awaited.contains(&handler.node));
+        self.handlers.extend(read);
+    }
+}
+
 /// Returns the handlers of commands and those of queries among `handlers`, as each bus is
 /// told of them.
 fn sorted(handlers: Vec<HandlerElsewhere>) -> (Vec<Elsewhere>, Vec<Elsewhere<QuerySubscription>>) {
@@ -244,4 +302,99 @@ fn sorted(handlers: Vec<HandlerElsewhere>) -> (Vec<Elsewhere>, Vec<Elsewhere<Que
         }
     }
     (commands, queries)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use lamport_persistence::{HandlerElsewhere, HandlerKind, HandlerRecord};
+
+    use super::{KEPT_FOR, Others};
+
+    fn handler(node: &str, connection: &str) -> HandlerElsewhere {
+        HandlerElsewhere {
+            node: node.to_owned(),
+            endpoint: format!("http://{node}"),
+            handler: HandlerRecord {
+                connection: connection.to_owned(),
+                kind: HandlerKind::Query,
+                context: "default".to_owned(),
+                name: "orders.find".to_owned(),
+                client_id: String::new(),
+                component: String::new(),
+                load: 0,
+            },
+        }
+    }
+
+    /// The connections of the handlers `others` holds.
+    fn connections(others: &Others) -> Vec<&str> {
+        let handlers = others.handlers.iter();
+        let mut connections: Vec<_> = handlers.map(|known| known.handler.connection.as_str()).collect();
+        connections.sort_unstable();
+        connections
+    }
+
+    #[test]
+    fn handlers_that_a_crashed_database_lost_stay_known_until_their_node_had_time_to_write_them() {
+        let started = Instant::now();
+        let mut others = Others::default();
+        let all = || vec![handler("one", "one-1"), handler("two", "two-1")];
+        others.take(all(), Some(started), started);
+        assert_eq!(connections(&others), ["one-1", "two-1"]);
+
+        // The registry is empty, whether this node hears of changes by then or not.
+        let back = started + Duration::from_secs(60);
+        others.take(Vec::new(), None, back);
+        assert_eq!(connections(&others), ["one-1", "two-1"]);
+        others.take(Vec::new(), Some(back), back);
+        assert_eq!(connections(&others), ["one-1", "two-1"]);
+        // One node has written again. What it left out has gone.
+        others.take(vec![handler("one", "one-2")], Some(back), back + KEPT_FOR / 2);
+        assert_eq!(connections(&others), ["one-2", "two-1"]);
+        // From then on its word counts.
+        others.take(Vec::new(), Some(back), back + KEPT_FOR / 2);
+        assert_eq!(connections(&others), ["two-1"]);
+        // By now the other would have written as well.
+        others.take(Vec::new(), Some(back), back + KEPT_FOR);
+        assert_eq!(connections(&others), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn handlers_that_leave_are_forgotten_also_while_this_node_hears_of_no_changes() {
+        let started = Instant::now();
+        let mut others = Others::default();
+        others.take(
+            vec![handler("one", "one-1"), handler("two", "two-1")],
+            Some(started),
+            started,
+        );
+
+        // The database is back, and has no connection to spare for the changes.
+        let back = started + Duration::from_secs(60);
+        others.take(vec![handler("one", "one-1")], None, back);
+        assert_eq!(connections(&others), ["one-1", "two-1"]);
+        others.take(Vec::new(), None, back + KEPT_FOR / 2);
+        assert_eq!(connections(&others), ["two-1"]);
+        others.take(vec![handler("one", "one-2")], None, back + KEPT_FOR);
+        assert_eq!(connections(&others), ["one-2"]);
+
+        // It is away once more, and may have crashed.
+        others.unread = true;
+        others.take(Vec::new(), None, back + KEPT_FOR * 2);
+        assert_eq!(connections(&others), ["one-2"]);
+        others.take(Vec::new(), None, back + KEPT_FOR * 3);
+        assert_eq!(connections(&others), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn handlers_that_leave_are_forgotten_at_once_also_right_after_the_start() {
+        let started = Instant::now();
+        let mut others = Others::default();
+        others.take(Vec::new(), None, started);
+        others.take(vec![handler("one", "one-1")], Some(started), started);
+        others.take(Vec::new(), Some(started), started);
+        assert_eq!(connections(&others), Vec::<&str>::new());
+    }
 }

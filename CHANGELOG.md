@@ -66,7 +66,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   they are handled, kept until a handler connects, given to another handler or node when one dies,
   answered from their record when sent again
 - Query bus: queries to one handler per application, whose instances take turns for each query name,
-  streamed responses with permits, subscription queries
+  streamed responses with permits, subscription queries. A handler that connects later, to any node, is
+  told of the subscription queries that are open
 - Clients that go silent without closing their connection are given up after 15 seconds: the commands and
   queries they were sent are answered with `AXONIQ-4001`, and their segments go to others
 - Leaders spread over the nodes that can lead. One without a session for it is left no group. The groups of
@@ -96,4 +97,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   commits or a restore, and other events were stored in their place
 - Writes that find their leader through every node, also after a failover or a restore that lost the last
   changes of leader
-- Commands and queries across nodes: handlers reached whichever node they are connected to
+- Commands and queries across nodes: handlers reached whichever node they are connected to, also while a
+  database that crashed is told of them again
