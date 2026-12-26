@@ -5,7 +5,7 @@
 use std::io::ErrorKind;
 
 use async_trait::async_trait;
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPool, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPool, PgRow};
 use sqlx::{Acquire, Connection as _, PgExecutor, Row};
 
 use crate::cluster::{
@@ -14,7 +14,7 @@ use crate::cluster::{
 };
 use crate::engine::Cluster;
 use crate::postgres::connections::{ANSWER, Connections, QUIET, is_host_gone};
-use crate::postgres::{Postgres, alive, answered_within};
+use crate::postgres::{Postgres, Settings, alive, answered_within, pool_options};
 use crate::{Change, Result};
 
 /// Notification channel for appends. The payload is the position the appends left the
@@ -209,8 +209,7 @@ impl Cluster for Postgres {
         // On a pool of its own: a listener whose database went silent returns its connection only
         // when TCP gives it up, and would keep one of the main pool until then.
         let options = self.pool.options();
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
+        let pool = pool_options(1, Settings::of_every_session())
             .idle_timeout(None)
             .max_lifetime(None)
             .connect_lazy_with(options.clone());

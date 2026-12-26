@@ -12,13 +12,13 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::postgres::{PgAdvisoryLock, PgConnectOptions};
+use sqlx::postgres::PgAdvisoryLock;
 use sqlx::{ConnectOptions as _, Connection as _, Either, PgConnection, PgExecutor, Row};
 
 use crate::engine::Leadership;
 use crate::leadership::{ContextLeader, LeaderLocks, Term};
 use crate::postgres::cluster::{LEADER_CHANNEL, nodes};
-use crate::postgres::{NODE_CUT_OFF, Postgres, session_options};
+use crate::postgres::{NODE_CUT_OFF, Postgres, Settings};
 use crate::{NodeRecord, Result};
 
 /// Prefix of the text an advisory lock key is derived from, followed by the group name.
@@ -58,26 +58,23 @@ fn term_limit(timeout: Duration) -> i64 {
         .into()
 }
 
-/// Returns the options of the leader session of `node`, which may go unanswered for `timeout`.
-fn leader_options(options: PgConnectOptions, node: &str, timeout: Duration) -> PgConnectOptions {
+/// Returns the settings of a leader session, which may go unanswered for `timeout`.
+fn leader_settings(timeout: Duration) -> Settings {
     let cut_off = timeout.max(NODE_CUT_OFF).as_millis().to_string();
-    session_options(options)
-        .application_name(&format!("{LEADER_SESSION_PREFIX}{node}"))
-        .options([
-            // Of a setting that is given twice the last counts. The node may be cut off for as
-            // long as it may leave the session unused.
-            ("tcp_user_timeout", cut_off.as_str()),
-            // The server ends a session that nobody used for `timeout`, and with it the
-            // locks: the node vanished, or its process stands still, and its host may
-            // still answer for the connection. A node that runs uses its session more
-            // often than that. Any user may set this for a session.
-            ("idle_session_timeout", timeout.as_millis().max(1).to_string().as_str()),
-            // A change of term waits for the group's row and then for the rows of its
-            // contexts, which a write in flight may hold for longer than the session may
-            // go unanswered. Given up then, the session would hold the locks of all its
-            // groups until its wait is over.
-            ("lock_timeout", term_patience(timeout).to_string().as_str()),
-        ])
+    Settings::of_every_session().and([
+        // The node may be cut off for as long as it may leave the session unused.
+        ("tcp_user_timeout", cut_off.as_str()),
+        // The server ends a session that nobody used for `timeout`, and with it the
+        // locks: the node vanished, or its process stands still, and its host may
+        // still answer for the connection. A node that runs uses its session more
+        // often than that. Any user may set this for a session.
+        ("idle_session_timeout", timeout.as_millis().max(1).to_string().as_str()),
+        // A change of term waits for the group's row and then for the rows of its
+        // contexts, which a write in flight may hold for longer than the session may
+        // go unanswered. Given up then, the session would hold the locks of all its
+        // groups until its wait is over.
+        ("lock_timeout", term_patience(timeout).to_string().as_str()),
+    ])
 }
 
 /// Whether `error` says that a lock was not to be had within the session's `lock_timeout`, or
@@ -183,7 +180,10 @@ impl Leadership for Postgres {
             Some(options) => options.0.clone(),
             None => self.pool.options(),
         };
-        let mut connection = leader_options(options, node, timeout).connect().await?;
+        let options = options.application_name(&format!("{LEADER_SESSION_PREFIX}{node}"));
+        let mut connection = options.connect().await?;
+        // Before it takes a lock: without them nothing ends the session of a node that froze.
+        leader_settings(timeout).give(&mut connection).await?;
         // Shared, so that a node that starts again does not wait for what is left of its
         // last session. SQLx takes a lock by its name in exclusive mode only.
         sqlx::query("SELECT pg_advisory_lock_shared($1)")
@@ -354,20 +354,19 @@ impl LeaderLocks for Session {
 mod tests {
     use super::*;
 
-    /// Returns what the session made with `options` has for `setting`: the last value given.
-    fn setting(options: &PgConnectOptions, setting: &str) -> u128 {
-        let given = options.get_options().unwrap();
-        let last = given.rsplit_once(&format!("{setting}=")).unwrap().1;
-        last.split_whitespace().next().unwrap().parse().unwrap()
+    /// Returns what a session with `settings` has for `setting`: the last value given.
+    fn value(settings: &Settings, setting: &str) -> u128 {
+        let last = settings.0.rsplit_once(&format!("SET {setting} = '")).unwrap().1;
+        last.split('\'').next().unwrap().parse().unwrap()
     }
 
     #[test]
     fn the_database_keeps_a_leader_session_for_as_long_as_its_node_counts_on_it() {
         for seconds in [5, 30, 31, 90] {
             let timeout = Duration::from_secs(seconds);
-            let options = leader_options(PgConnectOptions::new_without_pgpass(), "node", timeout);
-            assert_eq!(setting(&options, "idle_session_timeout"), timeout.as_millis());
-            let cut_off = setting(&options, "tcp_user_timeout");
+            let settings = leader_settings(timeout);
+            assert_eq!(value(&settings, "idle_session_timeout"), timeout.as_millis());
+            let cut_off = value(&settings, "tcp_user_timeout");
             assert!(cut_off >= timeout.as_millis(), "{seconds} s: {cut_off} ms");
         }
     }

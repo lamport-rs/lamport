@@ -1096,6 +1096,33 @@ pub struct Proxy {
     relay: tokio::sync::watch::Sender<Relay>,
     upstream: tokio::sync::watch::Sender<String>,
     task: tokio::task::JoinHandle<()>,
+    /// Whether it stands in for a connection pooler; see [`Proxy::pooler`].
+    pools: bool,
+}
+
+/// Returns `message` of a client of PostgreSQL without the `options` it starts its session
+/// with, if it is the message that does.
+fn without_options(message: &[u8]) -> Vec<u8> {
+    /// Version 3.0 of the protocol, which follows the length of a message that starts a session.
+    const STARTS_SESSION: [u8; 4] = [0, 3, 0, 0];
+
+    let Some((head, parameters)) = message.split_at_checked(8) else {
+        return message.to_vec();
+    };
+    if head[4..] != STARTS_SESSION {
+        return message.to_vec();
+    }
+    // Names and values by turns, each with a zero at its end, and one more zero after the last.
+    let strings: Vec<&[u8]> = parameters.split(|byte| *byte == 0).collect();
+    let mut kept = STARTS_SESSION.to_vec();
+    for pair in strings.chunks_exact(2) {
+        if !pair[0].is_empty() && pair[0] != b"options" {
+            kept.extend_from_slice(&[pair[0], b"\0", pair[1], b"\0"].concat());
+        }
+    }
+    kept.push(0);
+    let length = u32::try_from(kept.len() + 4).expect("a short message");
+    [&length.to_be_bytes(), kept.as_slice()].concat()
 }
 
 /// Relays one connection until either end closes it or the relay is cut.
@@ -1103,6 +1130,7 @@ async fn relay_connection(
     client: tokio::net::TcpStream,
     upstream: String,
     mut relay: tokio::sync::watch::Receiver<Relay>,
+    pools: bool,
 ) {
     let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
         return;
@@ -1136,7 +1164,12 @@ async fn relay_connection(
                     read = from_client.read(&mut sent) => match read {
                         Ok(length) if length > 0 => {
                             listens |= sent[..length].windows(6).any(|word| word == b"LISTEN");
-                            if to_server.write_all(&sent[..length]).await.is_err() {
+                            let passed_on = if pools {
+                                to_server.write_all(&without_options(&sent[..length])).await
+                            } else {
+                                to_server.write_all(&sent[..length]).await
+                            };
+                            if passed_on.is_err() {
                                 return;
                             }
                             if now == Relay::Slow {
@@ -1166,6 +1199,7 @@ async fn accept(
     listener: tokio::net::TcpListener,
     state: tokio::sync::watch::Sender<Relay>,
     target: tokio::sync::watch::Sender<String>,
+    pools: bool,
 ) {
     loop {
         let Ok((client, _)) = listener.accept().await else {
@@ -1176,7 +1210,7 @@ async fn accept(
             continue;
         }
         let upstream = target.borrow().clone();
-        tokio::spawn(relay_connection(client, upstream, relay));
+        tokio::spawn(relay_connection(client, upstream, relay, pools));
     }
 }
 
@@ -1188,21 +1222,35 @@ impl Proxy {
         proxy
     }
 
+    /// Starts relaying to the PostgreSQL at `upstream`, given as `http://host:port`, as a
+    /// connection pooler in session mode does: what a client asks for as it connects does not
+    /// reach the database.
+    pub async fn pooler(upstream: &str) -> Self {
+        let proxy = Self::bind(true).await;
+        proxy.forward_to(upstream);
+        proxy
+    }
+
     /// Starts a relay that is told later where to relay to, for a server that has to know
     /// the relay's address before it starts.
     pub async fn unbound() -> Self {
+        Self::bind(false).await
+    }
+
+    async fn bind(pools: bool) -> Self {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("the relay binds");
         let address = listener.local_addr().expect("the relay has an address");
         let (relay, _) = tokio::sync::watch::channel(Relay::Open);
         let (upstream, _) = tokio::sync::watch::channel(String::new());
-        let task = tokio::spawn(accept(listener, relay.clone(), upstream.clone()));
+        let task = tokio::spawn(accept(listener, relay.clone(), upstream.clone(), pools));
         Self {
             address,
             relay,
             upstream,
             task,
+            pools,
         }
     }
 
@@ -1269,7 +1317,7 @@ impl Proxy {
         let listener = tokio::net::TcpListener::bind(self.address)
             .await
             .expect("the relay binds again");
-        self.task = tokio::spawn(accept(listener, self.relay.clone(), self.upstream.clone()));
+        self.task = tokio::spawn(accept(listener, self.relay.clone(), self.upstream.clone(), self.pools));
     }
 
     /// Accepts connections again. The connections that were stalled are closed.

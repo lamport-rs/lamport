@@ -3329,12 +3329,12 @@ async fn the_database_ends_the_session_of_a_node_that_vanished() {
 }
 
 /// The host of a process that froze still answers for its connections, so nothing but the
-/// silence of its session tells.
+/// silence of its session tells. A pooler in session mode answers for them too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_database_ends_the_session_of_a_node_that_froze() {
     let (fixture, store) = sessions("orders").await;
     let (user, address) = fixture.database_url().rsplit_once('@').unwrap();
-    let relay = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let relay = Proxy::pooler(&format!("http://{}", address.split('/').next().unwrap())).await;
     let node = Store::connect(&format!("{user}@127.0.0.1:{}/postgres", relay.port()))
         .await
         .unwrap();
@@ -3446,12 +3446,13 @@ async fn the_database_frees_what_a_node_that_vanished_had_locked() {
     }
 }
 
-/// The host of a process that froze still answers for its connections, so TCP never gives up.
+/// The host of a process that froze still answers for its connections, and so does a pooler in
+/// session mode, so TCP never gives up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_database_frees_what_a_node_that_froze_had_locked() {
     let (fixture, _) = sessions("orders").await;
     let (user, address) = fixture.database_url().rsplit_once('@').unwrap();
-    let relay = Proxy::start(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let relay = Proxy::pooler(&format!("http://{}", address.split('/').next().unwrap())).await;
     let node = Store::connect(&format!("{user}@127.0.0.1:{}/postgres", relay.port()))
         .await
         .unwrap();
