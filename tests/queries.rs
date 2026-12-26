@@ -1382,9 +1382,7 @@ async fn a_subscription_query_older_than_its_token_goes_on_without_the_handlers_
     introduce(&here, name, &mut [&mut before]).await;
 
     let lifetime = 6;
-    let brief = issuer.sign(&serde_json::json!({
-        "sub": "orders-service", "exp": common::identity::now() + lifetime, "permissions": ["orders:write"],
-    }));
+    let brief = issuer.taken_for("orders-service", &["orders:write"], lifetime);
     let subscribing = fixture.channel_presenting(0, "orders", &brief).await;
     let mut subscriber = Subscriber::subscribed(&subscribing, "s-1", name, 10).await;
     assert_eq!(begun(&before.said().await), Some("s-1"));

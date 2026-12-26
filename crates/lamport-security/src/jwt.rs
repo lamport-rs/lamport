@@ -1,15 +1,20 @@
 //! Claims from JSON Web Tokens issued by an identity provider (OIDC).
 //!
-//! This is Temporal's default claim mapper and its token key provider:
+//! This is Temporal's default claim mapper and its token key provider, but for what a token
+//! has to say: Temporal asks for no expiry and checks no issuer.
 //!
 //! - A caller presents a token signed by the identity provider, with `RS256` or `ES256`.
 //!   Its key is found by the token's key identifier (`kid`) among the keys of the JWKS
 //!   documents the server is configured with, which are read when the server starts and
 //!   again every refresh interval. Keys are not looked up on demand: a token signed with a
-//!   key the server has not read yet is refused until the next refresh.
-//! - The token must be valid now: not expired (`exp`), not before its time (`nbf`), and
-//!   not issued in the future (`iat`), each where the token has it, with no leeway. If an
-//!   audience is configured, the token's `aud` must name it.
+//!   key the server has not read yet is refused until the next refresh. A document that
+//!   cannot be read leaves the keys of the others as they are read, and its own as they were.
+//! - The token must say when it expires (`exp`), and be valid now: not expired, not before
+//!   its time (`nbf`), and not issued in the future (`iat`), the last two where the token has
+//!   them. Each time may be off by [`LEEWAY`], because the clocks of the provider and of a
+//!   node differ, and a token is used right after it is issued.
+//! - If an audience is configured, the token's `aud` must name it. If an issuer is, the
+//!   token's `iss` must be it, to the letter.
 //! - Its `sub` is the caller's identity, and is required.
 //! - Its permissions claim (`permissions` unless configured otherwise) is a list of
 //!   `<context>:<role>`, such as `orders:write`, or [`SYSTEM_SCOPE`] in place of the context
@@ -30,6 +35,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::authorization::{Claims, Role};
+use crate::tls::{ClientTls, TlsError};
 
 /// How a caller identified by a token is named in the audit log.
 pub const AUTH_TYPE: &str = "jwt";
@@ -39,6 +45,9 @@ pub const DEFAULT_PERMISSIONS_CLAIM: &str = "permissions";
 
 /// How often the keys are read again unless configured otherwise.
 pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How far a time of a token may be off.
+pub const LEEWAY: Duration = Duration::from_secs(5);
 
 /// How long reading a JWKS document over HTTP may take.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,6 +70,11 @@ pub struct JwtSettings {
     pub permissions_regex: Option<String>,
     /// The audience a token must name in its `aud`, if any.
     pub audience: Option<String>,
+    /// The issuer a token must name in its `iss`, if any.
+    pub issuer: Option<String>,
+    /// How the key sources are read over HTTPS: the authorities their certificates must come
+    /// from, if not the public ones.
+    pub key_source_tls: ClientTls,
 }
 
 impl Default for JwtSettings {
@@ -71,6 +85,8 @@ impl Default for JwtSettings {
             permissions_claim: DEFAULT_PERMISSIONS_CLAIM.to_owned(),
             permissions_regex: None,
             audience: None,
+            issuer: None,
+            key_source_tls: ClientTls::default(),
         }
     }
 }
@@ -87,6 +103,9 @@ pub enum SettingsError {
     /// The permissions expression lacks a named group it needs.
     #[error("the permissions expression has no group named `context` (or `namespace`) and `role`")]
     Groups,
+    /// The authorities of the key sources cannot be read or used.
+    #[error("the authorities of the key sources cannot be used: {0}")]
+    Tls(#[from] crate::tls::TlsError),
 }
 
 /// Why the keys could not be read.
@@ -132,7 +151,8 @@ pub enum Refusal {
     /// The token names a key that is not known.
     #[error("key not found for key ID {0}")]
     UnknownKey(String),
-    /// The token is malformed, its signature does not verify, or it is not valid now.
+    /// The token is malformed, its signature does not verify, it is not valid now, or it
+    /// lacks its expiry, or the audience or issuer it has to name.
     #[error("invalid token: {0}")]
     Invalid(#[from] jsonwebtoken::errors::Error),
     /// The token was issued in the future.
@@ -161,20 +181,28 @@ impl Family {
     }
 }
 
-/// The identity provider's keys, by family and key identifier.
+/// The keys of one JWKS document, by family and key identifier.
 type Keys = HashMap<(Family, String), DecodingKey>;
 
 /// The keys tokens are checked with, read from JWKS documents.
 pub struct KeyProvider {
     sources: Vec<String>,
     refresh_interval: Duration,
-    keys: RwLock<Keys>,
+    /// The keys of each source, as it was last read. Kept apart, so that a source that
+    /// cannot be read keeps its own and takes none from the others.
+    keys: RwLock<Vec<Keys>>,
     http: reqwest::Client,
 }
 
 impl std::fmt::Debug for KeyProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let keys = self.keys.read().unwrap_or_else(PoisonError::into_inner).len();
+        let keys: usize = self
+            .keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(HashMap::len)
+            .sum();
         f.debug_struct("KeyProvider")
             .field("sources", &self.sources)
             .field("keys", &keys)
@@ -185,19 +213,29 @@ impl std::fmt::Debug for KeyProvider {
 impl KeyProvider {
     /// Returns a provider of the keys in the documents at `sources`, read once already.
     ///
-    /// A document that cannot be read leaves the provider without keys until the next
-    /// refresh, which is logged; it does not keep the server from starting.
-    pub async fn load(sources: Vec<String>, refresh_interval: Duration) -> Self {
+    /// A document that cannot be read leaves the provider without its keys until the next
+    /// refresh, which is logged; it does not keep the server from starting. Documents are
+    /// read over HTTPS as `tls` says.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the authorities `tls` names cannot be read or used.
+    pub async fn load(sources: Vec<String>, refresh_interval: Duration, tls: &ClientTls) -> Result<Self, TlsError> {
+        let sources: Vec<String> = sources
+            .iter()
+            .map(|uri| uri.trim().to_owned())
+            .filter(|uri| !uri.is_empty())
+            .collect();
         let provider = Self {
+            keys: RwLock::new(vec![HashMap::new(); sources.len()]),
             sources,
             refresh_interval,
-            keys: RwLock::new(HashMap::new()),
-            http: http_client(),
+            http: http_client(tls.config()?),
         };
         if let Err(error) = provider.refresh().await {
             tracing::error!(name: "security.keys.unreadable", error = %error, "cannot read the token keys");
         }
-        provider
+        Ok(provider)
     }
 
     /// Returns a provider of `keys`, a JWKS document, that never reads anything.
@@ -211,29 +249,47 @@ impl KeyProvider {
         Ok(Self {
             sources: Vec::new(),
             refresh_interval: Duration::ZERO,
-            keys: RwLock::new(read),
-            http: http_client(),
+            keys: RwLock::new(vec![read]),
+            http: http_client(crate::tls::public_client_config()),
         })
     }
 
-    /// Reads every document again and, if all could be read, replaces the keys with theirs.
+    /// Reads every document again, and replaces the keys of each that could be read.
     ///
     /// # Errors
     ///
-    /// Returns the first document that could not be read; the keys are then left as they
-    /// were.
+    /// Returns the first document that could not be read. Its keys are left as they were, and
+    /// so are those of every other that could not; the rest are replaced all the same.
     pub async fn refresh(&self) -> Result<(), KeyError> {
-        let mut keys = HashMap::new();
-        for uri in self.sources.iter().map(|uri| uri.trim()).filter(|uri| !uri.is_empty()) {
-            let document = self.read(uri).await?;
-            let document: Value = serde_json::from_slice(&document).map_err(|error| KeyError::Document {
-                uri: uri.to_owned(),
-                reason: error.to_string(),
-            })?;
-            add_keys(uri, &document, &mut keys)?;
+        let mut failed = None;
+        for (index, uri) in self.sources.iter().enumerate() {
+            match self.keys_at(uri).await {
+                Ok(read) => {
+                    let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(kept) = keys.get_mut(index) {
+                        *kept = read;
+                    }
+                }
+                // Only the first is returned, and each source that fails is worth a line.
+                Err(error) if failed.is_some() => {
+                    tracing::error!(name: "security.keys.unreadable", error = %error, "cannot read the token keys");
+                }
+                Err(error) => failed = Some(error),
+            }
         }
-        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = keys;
-        Ok(())
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Reads the keys of the document at `uri`.
+    async fn keys_at(&self, uri: &str) -> Result<Keys, KeyError> {
+        let document = self.read(uri).await?;
+        let document: Value = serde_json::from_slice(&document).map_err(|error| KeyError::Document {
+            uri: uri.to_owned(),
+            reason: error.to_string(),
+        })?;
+        let mut keys = HashMap::new();
+        add_keys(uri, &document, &mut keys)?;
+        Ok(keys)
     }
 
     /// Reads the keys again every refresh interval until `stop` completes.
@@ -286,31 +342,46 @@ impl KeyProvider {
     }
 
     /// Checks `token` with the key it names and returns its claims.
-    fn decode(&self, token: &str, audience: Option<&str>) -> Result<serde_json::Map<String, Value>, Refusal> {
+    ///
+    /// The token must name `audience` and `issuer`, where there is one.
+    fn decode(
+        &self,
+        token: &str,
+        audience: Option<&str>,
+        issuer: Option<&str>,
+    ) -> Result<serde_json::Map<String, Value>, Refusal> {
         let header = jsonwebtoken::decode_header(token)?;
         let family = Family::of(header.alg).ok_or_else(|| Refusal::Algorithm(format!("{:?}", header.alg)))?;
         let id = header.kid.ok_or(Refusal::NoKeyId)?;
         let mut validation = Validation::new(header.alg);
-        // Each time claim is checked where it is present, none is required, and there is
-        // no leeway; the audience is checked if one is configured.
-        validation.required_spec_claims.clear();
-        validation.leeway = 0;
+        // The expiry is required, the time before which a token is not valid is checked where
+        // it is present, and both may be off by the leeway.
+        let mut required = vec!["exp"];
+        validation.leeway = LEEWAY.as_secs();
         validation.validate_exp = true;
         validation.validate_nbf = true;
         match audience {
             Some(audience) => {
                 validation.set_audience(&[audience]);
-                validation.set_required_spec_claims(&["aud"]);
+                required.push("aud");
             }
             None => validation.validate_aud = false,
         }
+        if let Some(issuer) = issuer {
+            validation.set_issuer(&[issuer]);
+            required.push("iss");
+        }
+        validation.set_required_spec_claims(&required);
         let keys = self.keys.read().unwrap_or_else(PoisonError::into_inner);
-        let key = keys.get(&(family, id.clone())).ok_or(Refusal::UnknownKey(id))?;
+        let key = keys
+            .iter()
+            .find_map(|keys| keys.get(&(family, id.clone())))
+            .ok_or(Refusal::UnknownKey(id))?;
         let claims = jsonwebtoken::decode::<serde_json::Map<String, Value>>(token, key, &validation)?.claims;
         drop(keys);
         if let Some(issued) = claims.get("iat").and_then(Value::as_f64) {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-            if issued > now.as_secs_f64() {
+            if issued > (now + LEEWAY).as_secs_f64() {
                 return Err(Refusal::IssuedLater);
             }
         }
@@ -318,10 +389,10 @@ impl KeyProvider {
     }
 }
 
-/// Returns the client JWKS documents are read with over HTTP.
-fn http_client() -> reqwest::Client {
+/// Returns the client JWKS documents are read with over HTTP, which speaks TLS as `tls` says.
+fn http_client(tls: rustls::ClientConfig) -> reqwest::Client {
     reqwest::Client::builder()
-        .use_preconfigured_tls(crate::tls::public_client_config())
+        .use_preconfigured_tls(tls)
         .timeout(FETCH_TIMEOUT)
         .build()
         .unwrap_or_else(|error| unreachable!("a client with a preconfigured TLS configuration builds: {error}"))
@@ -374,6 +445,7 @@ pub struct ClaimMapper {
     permissions_claim: String,
     pattern: Option<Pattern>,
     audience: Option<String>,
+    issuer: Option<String>,
 }
 
 impl ClaimMapper {
@@ -381,14 +453,19 @@ impl ClaimMapper {
     ///
     /// # Errors
     ///
-    /// Returns an error if no key source is configured or the permissions expression
-    /// cannot be used.
+    /// Returns an error if no key source is configured, or the permissions expression or the
+    /// authorities of the key sources cannot be used.
     pub async fn load(settings: &JwtSettings) -> Result<Self, SettingsError> {
         if settings.key_sources.iter().all(|source| source.trim().is_empty()) {
             return Err(SettingsError::NoKeySource);
         }
         let pattern = pattern(settings.permissions_regex.as_deref())?;
-        let keys = KeyProvider::load(settings.key_sources.clone(), settings.refresh_interval).await;
+        let keys = KeyProvider::load(
+            settings.key_sources.clone(),
+            settings.refresh_interval,
+            &settings.key_source_tls,
+        )
+        .await?;
         Ok(Self::with_keys(Arc::new(keys), settings, pattern))
     }
 
@@ -408,6 +485,7 @@ impl ClaimMapper {
             permissions_claim: settings.permissions_claim.clone(),
             pattern,
             audience: settings.audience.clone().filter(|audience| !audience.trim().is_empty()),
+            issuer: settings.issuer.clone().filter(|issuer| !issuer.trim().is_empty()),
         }
     }
 
@@ -437,7 +515,9 @@ impl ClaimMapper {
     ///
     /// Returns why the token gives no claims.
     pub fn claims(&self, token: &str) -> Result<Claims, Refusal> {
-        let token = self.keys.decode(token, self.audience.as_deref())?;
+        let token = self
+            .keys
+            .decode(token, self.audience.as_deref(), self.issuer.as_deref())?;
         let subject = token.get("sub").and_then(Value::as_str).ok_or(Refusal::Subject)?;
         let mut claims = Claims {
             subject: subject.to_owned(),
@@ -503,6 +583,8 @@ mod tests {
 
     use super::{ClaimMapper, JwtSettings, KeyProvider, Refusal, SettingsError};
     use crate::authorization::{Access, Role, SYSTEM_SCOPE, Scope};
+    use crate::tls::tests::Pki;
+    use crate::tls::{ClientTls, ServerTls, TlsListener};
 
     /// An identity provider's signing key, and the JWKS document that publishes it.
     struct Issuer {
@@ -534,6 +616,11 @@ mod tests {
 
     fn now() -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    /// When a token that is valid for a minute expires.
+    fn soon() -> u64 {
+        now() + 60
     }
 
     fn mapper(issuer: &Issuer, settings: &JwtSettings) -> ClaimMapper {
@@ -571,9 +658,9 @@ mod tests {
         let issuer = Issuer::new("k1");
         let mapper = mapper(&issuer, &JwtSettings::default());
         for claims in [
-            json!({ "sub": "alice", "exp": now() - 1 }),
-            json!({ "sub": "alice", "nbf": now() + 60 }),
-            json!({ "sub": "alice", "iat": now() + 60 }),
+            json!({ "sub": "alice", "exp": now() - 60 }),
+            json!({ "sub": "alice", "exp": soon(), "nbf": now() + 60 }),
+            json!({ "sub": "alice", "exp": soon(), "iat": now() + 60 }),
         ] {
             let refused = mapper.claims(&issuer.sign("k1", &claims)).unwrap_err();
             assert!(
@@ -581,15 +668,94 @@ mod tests {
                 "{claims}: {refused}"
             );
         }
-        // Without any time claims a token is valid.
-        mapper.claims(&issuer.sign("k1", &json!({ "sub": "alice" }))).unwrap();
+        // The expiry is the one time a token has to say.
+        mapper
+            .claims(&issuer.sign("k1", &json!({ "sub": "alice", "exp": soon() })))
+            .unwrap();
+    }
+
+    /// A token without an expiry would be good for as long as its key is published.
+    #[test]
+    fn a_token_without_an_expiry_gives_no_claims() {
+        let issuer = Issuer::new("k1");
+        let mapper = mapper(&issuer, &JwtSettings::default());
+        for claims in [
+            json!({ "sub": "alice" }),
+            json!({ "sub": "alice", "iat": now(), "nbf": now() }),
+        ] {
+            let refused = mapper.claims(&issuer.sign("k1", &claims)).unwrap_err();
+            assert!(matches!(refused, Refusal::Invalid(_)), "{claims}: {refused}");
+        }
+    }
+
+    /// The clocks of the provider and of a node differ by a little, and a token is used right
+    /// after it is issued.
+    #[test]
+    fn the_times_of_a_token_have_five_seconds_of_leeway() {
+        let issuer = Issuer::new("k1");
+        let mapper = mapper(&issuer, &JwtSettings::default());
+        // Two seconds on the wrong side of each time: taken.
+        for claims in [
+            json!({ "sub": "alice", "exp": now() - 2 }),
+            json!({ "sub": "alice", "exp": soon(), "nbf": now() + 2 }),
+            json!({ "sub": "alice", "exp": soon(), "iat": now() + 2 }),
+        ] {
+            let taken = mapper.claims(&issuer.sign("k1", &claims));
+            assert!(taken.is_ok(), "{claims}: {taken:?}");
+        }
+        // Nine seconds: refused. The second on either side of the limit is the test's own.
+        for claims in [
+            json!({ "sub": "alice", "exp": now() - 9 }),
+            json!({ "sub": "alice", "exp": soon(), "nbf": now() + 9 }),
+            json!({ "sub": "alice", "exp": soon(), "iat": now() + 9 }),
+        ] {
+            let refused = mapper.claims(&issuer.sign("k1", &claims));
+            assert!(refused.is_err(), "{claims}");
+        }
+    }
+
+    /// Two providers, or two tenants of one, may sign with the same keys.
+    #[test]
+    fn a_configured_issuer_must_be_named() {
+        let issuer = Issuer::new("k1");
+        let settings = JwtSettings {
+            issuer: Some("https://idp.example/realms/lamport".to_owned()),
+            ..JwtSettings::default()
+        };
+        let mapper = mapper(&issuer, &settings);
+        mapper
+            .claims(&issuer.sign(
+                "k1",
+                &json!({ "sub": "a", "exp": soon(), "iss": "https://idp.example/realms/lamport" }),
+            ))
+            .unwrap();
+        for claims in [
+            json!({ "sub": "a", "exp": soon(), "iss": "https://idp.example/realms/other" }),
+            json!({ "sub": "a", "exp": soon(), "iss": "https://idp.example/realms/lamport/" }),
+            json!({ "sub": "a", "exp": soon() }),
+        ] {
+            let refused = mapper.claims(&issuer.sign("k1", &claims));
+            assert!(matches!(refused, Err(Refusal::Invalid(_))), "{claims}: {refused:?}");
+        }
+
+        // Without the setting, a token of any issuer is taken, and an empty one is no setting.
+        for issuer_setting in [None, Some(" ".to_owned())] {
+            let settings = JwtSettings {
+                issuer: issuer_setting,
+                ..JwtSettings::default()
+            };
+            ClaimMapper::new(Arc::new(KeyProvider::fixed(&issuer.jwks).unwrap()), &settings)
+                .unwrap()
+                .claims(&issuer.sign("k1", &json!({ "sub": "a", "exp": soon(), "iss": "anyone" })))
+                .unwrap();
+        }
     }
 
     #[test]
     fn a_token_is_checked_with_the_key_it_names() {
         let issuer = Issuer::new("k1");
         let mapper = mapper(&issuer, &JwtSettings::default());
-        let claims = json!({ "sub": "alice" });
+        let claims = json!({ "sub": "alice", "exp": soon() });
 
         assert!(matches!(
             mapper.claims(&issuer.sign("k2", &claims)),
@@ -619,10 +785,10 @@ mod tests {
     fn a_token_needs_a_subject_and_the_header_needs_the_bearer_scheme() {
         let issuer = Issuer::new("k1");
         let mapper = mapper(&issuer, &JwtSettings::default());
-        let token = issuer.sign("k1", &json!({ "permissions": ["orders:read"] }));
+        let token = issuer.sign("k1", &json!({ "exp": soon(), "permissions": ["orders:read"] }));
         assert!(matches!(mapper.claims(&token), Err(Refusal::Subject)));
 
-        let token = issuer.sign("k1", &json!({ "sub": "alice" }));
+        let token = issuer.sign("k1", &json!({ "sub": "alice", "exp": soon() }));
         assert!(matches!(mapper.claims_of_header(&token), Err(Refusal::Format)));
         assert!(matches!(
             mapper.claims_of_header(&format!("Basic {token}")),
@@ -639,15 +805,17 @@ mod tests {
         };
         let mapper = mapper(&issuer, &settings);
         mapper
-            .claims(&issuer.sign("k1", &json!({ "sub": "a", "aud": "lamport" })))
+            .claims(&issuer.sign("k1", &json!({ "sub": "a", "exp": soon(), "aud": "lamport" })))
             .unwrap();
         mapper
-            .claims(&issuer.sign("k1", &json!({ "sub": "a", "aud": ["other", "lamport"] })))
+            .claims(&issuer.sign("k1", &json!({ "sub": "a", "exp": soon(), "aud": ["other", "lamport"] })))
             .unwrap();
         mapper
-            .claims(&issuer.sign("k1", &json!({ "sub": "a", "aud": "other" })))
+            .claims(&issuer.sign("k1", &json!({ "sub": "a", "exp": soon(), "aud": "other" })))
             .unwrap_err();
-        mapper.claims(&issuer.sign("k1", &json!({ "sub": "a" }))).unwrap_err();
+        mapper
+            .claims(&issuer.sign("k1", &json!({ "sub": "a", "exp": soon() })))
+            .unwrap_err();
     }
 
     #[test]
@@ -661,7 +829,7 @@ mod tests {
         let mapper = mapper(&issuer, &settings);
         let token = issuer.sign(
             "k1",
-            &json!({ "sub": "a", "roles": ["lamport-admin-orders", "unrelated"], "permissions": ["billing:admin"] }),
+            &json!({ "sub": "a", "exp": soon(), "roles": ["lamport-admin-orders", "unrelated"], "permissions": ["billing:admin"] }),
         );
 
         let claims = mapper.claims(&token).unwrap();
@@ -703,7 +871,7 @@ mod tests {
             ..JwtSettings::default()
         };
         let mapper = ClaimMapper::load(&settings).await.unwrap();
-        let token = issuer.sign("k1", &json!({ "sub": "a" }));
+        let token = issuer.sign("k1", &json!({ "sub": "a", "exp": soon() }));
         mapper.claims(&token).unwrap_err();
 
         std::fs::write(&file, issuer.jwks.to_string()).unwrap();
@@ -720,5 +888,125 @@ mod tests {
             ClaimMapper::load(&JwtSettings::default()).await,
             Err(SettingsError::NoKeySource)
         ));
+    }
+
+    /// A directory of JWKS documents that goes with the test.
+    struct Documents(std::path::PathBuf);
+
+    impl Documents {
+        fn new(name: &str) -> Self {
+            let directory = std::env::temp_dir().join(format!("lamport-keys-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            Self(directory)
+        }
+
+        fn write(&self, name: &str, document: &str) {
+            std::fs::write(self.0.join(name), document).unwrap();
+        }
+
+        fn uri(&self, name: &str) -> String {
+            format!("file://{}", self.0.join(name).display())
+        }
+    }
+
+    impl Drop for Documents {
+        fn drop(&mut self) {
+            let _ignored = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Two sources are for two providers, or for one that moves. Neither is to depend on the
+    /// other being there.
+    #[tokio::test]
+    async fn a_source_that_cannot_be_read_leaves_the_keys_of_the_other() {
+        let (first, second) = (Issuer::new("first"), Issuer::new("second"));
+        let documents = Documents::new("two-sources");
+        documents.write("first.json", &first.jwks.to_string());
+        let settings = JwtSettings {
+            key_sources: vec![documents.uri("first.json"), documents.uri("second.json")],
+            ..JwtSettings::default()
+        };
+        let of_first = first.sign("first", &json!({ "sub": "a", "exp": soon() }));
+        let of_second = second.sign("second", &json!({ "sub": "a", "exp": soon() }));
+
+        // The second is not there when the node starts.
+        let mapper = ClaimMapper::load(&settings).await.unwrap();
+        mapper.claims(&of_first).unwrap();
+        mapper.claims(&of_second).unwrap_err();
+
+        // It comes, and is read at the next refresh.
+        documents.write("second.json", &second.jwks.to_string());
+        mapper.keys().refresh().await.unwrap();
+        mapper.claims(&of_first).unwrap();
+        mapper.claims(&of_second).unwrap();
+
+        // The first breaks while the second changes its key: the first's keys stay as they
+        // were, and the second's are the new ones.
+        let renewed = Issuer::new("renewed");
+        documents.write("first.json", "not json");
+        documents.write("second.json", &renewed.jwks.to_string());
+        mapper.keys().refresh().await.unwrap_err();
+        mapper.claims(&of_first).unwrap();
+        mapper.claims(&of_second).unwrap_err();
+        mapper
+            .claims(&renewed.sign("renewed", &json!({ "sub": "a", "exp": soon() })))
+            .unwrap();
+    }
+
+    /// An identity provider inside a company has a certificate of the company's authority.
+    #[tokio::test]
+    async fn keys_are_read_over_https_from_a_source_with_a_certificate_of_a_private_authority() {
+        crate::tls::install_default_provider();
+        let issuer = Issuer::new("k1");
+        let pki = Pki::new("key-source");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tls = ServerTls {
+            identity: pki.pair("localhost"),
+            client_cas: Vec::new(),
+            require_client_auth: false,
+        };
+        let listener = TlsListener::new(listener, tls.config(&[b"http/1.1"]).unwrap()).unwrap();
+        let document = issuer.jwks.to_string();
+        let serving = tokio::spawn(async move {
+            let router = axum::Router::new().route(
+                "/jwks.json",
+                axum::routing::get(move || std::future::ready(document.clone())),
+            );
+            axum::serve(listener, router).await
+        });
+        let source = format!("https://localhost:{port}/jwks.json");
+        let token = issuer.sign("k1", &json!({ "sub": "a", "exp": soon() }));
+
+        // By the public authorities the certificate is nobody's.
+        let public = JwtSettings {
+            key_sources: vec![source.clone()],
+            ..JwtSettings::default()
+        };
+        ClaimMapper::load(&public).await.unwrap().claims(&token).unwrap_err();
+
+        let private = JwtSettings {
+            key_sources: vec![source],
+            key_source_tls: ClientTls {
+                root_cas: vec![pki.path("ca.pem")],
+                ..ClientTls::default()
+            },
+            ..JwtSettings::default()
+        };
+        ClaimMapper::load(&private).await.unwrap().claims(&token).unwrap();
+
+        // An authority that cannot be read is a setting that cannot be used.
+        let unreadable = JwtSettings {
+            key_source_tls: ClientTls {
+                root_cas: vec![pki.path("missing.pem")],
+                ..ClientTls::default()
+            },
+            ..private
+        };
+        assert!(matches!(
+            ClaimMapper::load(&unreadable).await,
+            Err(SettingsError::Tls(_))
+        ));
+        serving.abort();
     }
 }

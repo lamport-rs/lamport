@@ -9,7 +9,8 @@
 //!   contexts where Temporal has namespaces.
 //! - [`jwt`]: claims from a JSON Web Token signed by an identity provider (OIDC), whose
 //!   keys are read from a JWKS document and refreshed. This is Temporal's default claim
-//!   mapper and token key provider.
+//!   mapper and token key provider, but stricter on the token: it has to say when it expires,
+//!   and to name the issuer if one is configured.
 //! - [`tls`]: certificates and keys from PEM files, rustls configurations for listeners and
 //!   for calls to other servers, and a TLS listener for HTTP.
 //! - [`audit`]: the record of who did what to the system.

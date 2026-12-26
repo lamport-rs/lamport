@@ -34,6 +34,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Web UI
 - Development server without PostgreSQL (`start-dev`)
 - Access tokens, OIDC, and TLS, to PostgreSQL included
+- A token of an identity provider has to say when it expires (`exp`), and to name the issuer in
+  `LAMPORT_JWT_ISSUER` where that is set. Its times may be off by 5 seconds
+- A node whose access settings are set by half does not start, and names what is missing: the authorizer
+  without the claim mapper or the other way round, a `LAMPORT_JWT_*` setting without the two, or the admin
+  token without the access token. A node that anyone may call warns of it when it starts
+- The keys of an identity provider with a certificate of a private authority (`LAMPORT_JWT_KEY_SOURCE_CA_CERT`).
+  A key source that cannot be read leaves the keys of the other
 - Roles checked in the context a request names, also where its message names another than the call.
   Opening a persistent stream that does not exist needs the `write` role, as creating one does
 - Names of contexts and replication groups: 1 to 255 ASCII letters, digits, `-`, `_`, `.` and `@`, and

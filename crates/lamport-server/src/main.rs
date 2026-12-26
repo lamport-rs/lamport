@@ -22,14 +22,16 @@
 //! | `LAMPORT_HTTP_PORT` | Port of the HTTP endpoints: the web UI and its API, and health | 9024 |
 //! | `LAMPORT_METRICS_PORT` | Port of the metrics endpoint, `/metrics`, in the Prometheus text format, and of `/health` for probes: never over TLS | 9124 |
 //! | `LAMPORT_ACCESS_TOKEN` | Shared token client calls must carry; setting it turns access control by shared tokens on, which is meant for development and tests. An alternative to `LAMPORT_AUTH_AUTHORIZER` | none |
-//! | `LAMPORT_ADMIN_TOKEN` | Shared token management calls must carry | the access token |
-//! | `LAMPORT_AUTH_AUTHORIZER` | `default` to authorize every call by the caller's roles, as Temporal's default authorizer does; with `LAMPORT_AUTH_CLAIM_MAPPER=default` this turns access control by tokens of an OIDC identity provider on | empty: every call is allowed |
-//! | `LAMPORT_AUTH_CLAIM_MAPPER` | `default` to read the caller's roles from the JSON Web Token it presents (bearer `Authorization` header, or the client protocol's token header) | empty: every caller is an administrator |
-//! | `LAMPORT_JWT_KEY_SOURCE1`, `LAMPORT_JWT_KEY_SOURCE2` | Where the identity provider publishes its signing keys: the URI (`https://`, `http://`, `file://`) of a JWKS document. Tokens signed with `RS256` or `ES256` by one of these keys are accepted | none; one is required by the claim mapper |
+//! | `LAMPORT_ADMIN_TOKEN` | Shared token management calls must carry. Without `LAMPORT_ACCESS_TOKEN` the node does not start | the access token |
+//! | `LAMPORT_AUTH_AUTHORIZER` | `default` to authorize every call by the caller's roles, as Temporal's default authorizer does; with `LAMPORT_AUTH_CLAIM_MAPPER=default` this turns access control by tokens of an OIDC identity provider on. The two are set together: with one of them, or with a `LAMPORT_JWT_*` setting and neither, the node does not start | empty: with nothing else set, every call is allowed, and the node warns of it when it starts |
+//! | `LAMPORT_AUTH_CLAIM_MAPPER` | `default` to read the caller's roles from the JSON Web Token it presents (bearer `Authorization` header, or the client protocol's token header). Set together with `LAMPORT_AUTH_AUTHORIZER` | empty |
+//! | `LAMPORT_JWT_KEY_SOURCE1`, `LAMPORT_JWT_KEY_SOURCE2` | Where the identity provider publishes its signing keys: the URI (`https://`, `http://`, `file://`) of a JWKS document. Tokens signed with `RS256` or `ES256` by one of these keys are accepted. One that cannot be read leaves the keys of the other, and its own as they were last read | none; one is required by the claim mapper |
+//! | `LAMPORT_JWT_KEY_SOURCE_CA_CERT` | PEM file of the certificate authorities the key sources' certificates must come from, for an identity provider with a certificate of a private authority | none: the public authorities |
 //! | `LAMPORT_JWT_KEY_REFRESH_MS` | How often the keys are read again; 0 for never | 60000 |
 //! | `LAMPORT_JWT_PERMISSIONS_CLAIM` | Claim of the token that lists the caller's permissions, each `<context>:<role>` (`read`, `write`, `worker`, `admin`), or `lamport-system:<role>` for the whole system | `permissions` |
 //! | `LAMPORT_JWT_PERMISSIONS_REGEX` | Regular expression that reads a permission of another form, with the named groups `context` (or `namespace`) and `role` | none |
 //! | `LAMPORT_JWT_AUDIENCE` | Audience a token must name in its `aud` claim | none: not checked |
+//! | `LAMPORT_JWT_ISSUER` | Issuer a token must name in its `iss` claim, to the letter. Set it where the provider signs tokens of other realms or tenants with the same keys | none: not checked |
 //! | `LAMPORT_TLS_FRONTEND_CERT`, `LAMPORT_TLS_FRONTEND_KEY` | PEM files of the certificate (with its chain) and the private key the node presents; setting them turns TLS on for the gRPC and HTTP listeners, and for the calls the node sends on to the other nodes, which must then speak TLS too. The metrics listener stays plain | none: no TLS |
 //! | `LAMPORT_TLS_CLIENT1_CA_CERT`, `LAMPORT_TLS_CLIENT2_CA_CERT` | PEM files of the certificate authorities whose certificates clients may present; two, so that one can replace the other | none |
 //! | `LAMPORT_TLS_REQUIRE_CLIENT_AUTH` | Whether a gRPC client must present a certificate of one of the client authorities or of the nodes' authority (mutual TLS): `true` or `false`. Without it, a certificate is verified if a client presents one | `false` |
@@ -317,52 +319,127 @@ fn jwt() -> Result<JwtSettings, Box<dyn Error>> {
         permissions_claim: optional("LAMPORT_JWT_PERMISSIONS_CLAIM").unwrap_or(defaults.permissions_claim),
         permissions_regex: optional("LAMPORT_JWT_PERMISSIONS_REGEX"),
         audience: optional("LAMPORT_JWT_AUDIENCE"),
+        issuer: optional("LAMPORT_JWT_ISSUER"),
+        key_source_tls: ClientTls {
+            root_cas: optional("LAMPORT_JWT_KEY_SOURCE_CA_CERT")
+                .map(PathBuf::from)
+                .into_iter()
+                .collect(),
+            ..ClientTls::default()
+        },
     })
 }
 
-/// Reads whether `variable` names the default implementation (`default`) or none (unset or
-/// empty), as Temporal's authorizer and claim mapper settings do.
-fn chosen(variable: &str) -> Result<bool, Box<dyn Error>> {
-    match optional(variable).map(|value| value.to_ascii_lowercase()).as_deref() {
+/// Says whether the setting `variable` names the default implementation (`default`) or none
+/// (unset or empty), as Temporal's authorizer and claim mapper settings do.
+fn chosen(variable: &str, value: Option<String>) -> Result<bool, String> {
+    match value.map(|value| value.to_ascii_lowercase()).as_deref() {
         None => Ok(false),
         Some("default") => Ok(true),
-        Some(other) => Err(format!("{variable} is not empty or default: {other}").into()),
+        Some(other) => Err(format!("{variable} is not empty or default: {other}")),
     }
 }
 
-/// Reads who may call the server from the environment.
+/// How the settings say callers are identified.
+#[derive(Debug, PartialEq, Eq)]
+enum Identified {
+    /// Not at all: every call is allowed.
+    Open,
+    /// By the shared tokens, of client calls and of management calls.
+    BySharedTokens { application: String, admin: String },
+    /// By the tokens of an identity provider.
+    ByIdentityProvider,
+}
+
+/// The settings that say how tokens of an identity provider are checked.
+const TOKEN_SETTINGS: [&str; 8] = [
+    "LAMPORT_JWT_KEY_SOURCE1",
+    "LAMPORT_JWT_KEY_SOURCE2",
+    "LAMPORT_JWT_KEY_SOURCE_CA_CERT",
+    "LAMPORT_JWT_KEY_REFRESH_MS",
+    "LAMPORT_JWT_PERMISSIONS_CLAIM",
+    "LAMPORT_JWT_PERMISSIONS_REGEX",
+    "LAMPORT_JWT_AUDIENCE",
+    "LAMPORT_JWT_ISSUER",
+];
+
+/// Says how callers are identified, from what `setting` gives for a variable.
 ///
-/// Access is by the identity provider's tokens when both the authorizer and the claim
-/// mapper are `default`; by shared tokens when an access token is set; and open otherwise.
-/// The two are alternatives.
-async fn access() -> Result<Access, Box<dyn Error>> {
-    let authorizer = chosen("LAMPORT_AUTH_AUTHORIZER")?;
-    let claim_mapper = chosen("LAMPORT_AUTH_CLAIM_MAPPER")?;
-    let application = optional("LAMPORT_ACCESS_TOKEN");
-    if (authorizer || claim_mapper) && application.is_some() {
-        return Err(
-            "LAMPORT_ACCESS_TOKEN and LAMPORT_AUTH_AUTHORIZER or LAMPORT_AUTH_CLAIM_MAPPER are alternatives: \
-                    set one or the other"
-                .into(),
-        );
+/// By the identity provider's tokens when both the authorizer and the claim mapper are
+/// `default`; by shared tokens when an access token is set; and not at all when nothing of
+/// either is set. The two are alternatives.
+///
+/// # Errors
+///
+/// Returns what is missing if one of the two is set by half, because whoever set that half
+/// meant callers to be checked, and without the rest none would be. Also if both are set.
+fn identified(setting: impl Fn(&str) -> Option<String>) -> Result<Identified, String> {
+    let authorizer = chosen("LAMPORT_AUTH_AUTHORIZER", setting("LAMPORT_AUTH_AUTHORIZER"))?;
+    let claim_mapper = chosen("LAMPORT_AUTH_CLAIM_MAPPER", setting("LAMPORT_AUTH_CLAIM_MAPPER"))?;
+    let application = setting("LAMPORT_ACCESS_TOKEN");
+    let admin = setting("LAMPORT_ADMIN_TOKEN");
+    if authorizer || claim_mapper {
+        let token = [(&application, "LAMPORT_ACCESS_TOKEN"), (&admin, "LAMPORT_ADMIN_TOKEN")]
+            .into_iter()
+            .find_map(|(token, variable)| token.is_some().then_some(variable));
+        if let Some(token) = token {
+            return Err(format!(
+                "{token} and LAMPORT_AUTH_AUTHORIZER or LAMPORT_AUTH_CLAIM_MAPPER are alternatives: set the \
+                 shared tokens or those two"
+            ));
+        }
     }
     match (authorizer, claim_mapper) {
-        (true, true) => return Ok(Access::oidc(&jwt()?).await?),
-        (true, false) => tracing::warn!(
-            name: "server.access.everyone",
-            "LAMPORT_AUTH_AUTHORIZER is default without a claim mapper: every caller may do everything",
-        ),
-        (false, true) => tracing::warn!(
-            name: "server.access.unenforced",
-            "LAMPORT_AUTH_CLAIM_MAPPER is default without an authorizer: no call is refused",
-        ),
+        (true, true) => return Ok(Identified::ByIdentityProvider),
+        (true, false) => {
+            return Err(
+                "LAMPORT_AUTH_AUTHORIZER is default and LAMPORT_AUTH_CLAIM_MAPPER is not: \
+                 without a claim mapper every caller may do everything. Set both to default"
+                    .to_owned(),
+            );
+        }
+        (false, true) => {
+            return Err(
+                "LAMPORT_AUTH_CLAIM_MAPPER is default and LAMPORT_AUTH_AUTHORIZER is not: \
+                 without an authorizer no call is refused. Set both to default"
+                    .to_owned(),
+            );
+        }
         (false, false) => {}
     }
-    let Some(application) = application else {
-        return Ok(Access::open());
-    };
-    let admin = optional("LAMPORT_ADMIN_TOKEN").unwrap_or_else(|| application.clone());
-    Ok(Access::restricted(application, admin))
+    if let Some(variable) = TOKEN_SETTINGS.into_iter().find(|variable| setting(variable).is_some()) {
+        return Err(format!(
+            "{variable} is set, and tokens are not checked: \
+             set LAMPORT_AUTH_AUTHORIZER and LAMPORT_AUTH_CLAIM_MAPPER to default as well"
+        ));
+    }
+    match (application, admin) {
+        (Some(application), admin) => Ok(Identified::BySharedTokens {
+            admin: admin.unwrap_or_else(|| application.clone()),
+            application,
+        }),
+        (None, Some(_)) => Err("LAMPORT_ADMIN_TOKEN is set and LAMPORT_ACCESS_TOKEN is not: \
+             without the access token no caller is checked. Set both"
+            .to_owned()),
+        (None, None) => Ok(Identified::Open),
+    }
+}
+
+/// Reads who may call the server from the environment, and warns if that is anyone.
+async fn access() -> Result<Access, Box<dyn Error>> {
+    let identified = identified(optional)?;
+    if identified == Identified::Open {
+        tracing::warn!(
+            name: "server.access.open",
+            "access is open: every caller may do everything, in every context. To check callers, set \
+             LAMPORT_AUTH_AUTHORIZER and LAMPORT_AUTH_CLAIM_MAPPER to default, with the keys of an identity provider",
+        );
+    }
+    Ok(match identified {
+        Identified::Open => Access::open(),
+        Identified::BySharedTokens { application, admin } => Access::restricted(application, admin),
+        Identified::ByIdentityProvider => Access::oidc(&jwt()?).await?,
+    })
 }
 
 /// Reads a flag from `variable`: `true` or `false`, or `default` if it is not set.
@@ -729,7 +806,101 @@ async fn run() -> Result<(), Box<dyn Error>> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Mode, limit, machine_name, mode, name_of_node, port};
+    use super::{Identified, Mode, identified, limit, machine_name, mode, name_of_node, port};
+
+    /// How callers are identified with `settings`, each a variable and its value.
+    fn identified_with(settings: &[(&str, &str)]) -> Result<Identified, String> {
+        identified(|variable| {
+            let value = settings.iter().find(|(name, _)| *name == variable)?.1;
+            // As the environment is read: an empty value is none.
+            (!value.is_empty()).then(|| value.to_owned())
+        })
+    }
+
+    /// The message with which `settings` keep a server from starting.
+    fn refused(settings: &[(&str, &str)]) -> String {
+        identified_with(settings).expect_err("the server does not start")
+    }
+
+    const AUTHORIZER: (&str, &str) = ("LAMPORT_AUTH_AUTHORIZER", "default");
+    const CLAIM_MAPPER: (&str, &str) = ("LAMPORT_AUTH_CLAIM_MAPPER", "default");
+    const KEYS: (&str, &str) = ("LAMPORT_JWT_KEY_SOURCE1", "file:///keys.json");
+
+    #[test]
+    fn callers_are_identified_by_one_complete_set_of_settings() {
+        assert_eq!(identified_with(&[]), Ok(Identified::Open));
+        assert_eq!(
+            identified_with(&[("LAMPORT_AUTH_AUTHORIZER", ""), ("LAMPORT_ADMIN_TOKEN", "")]),
+            Ok(Identified::Open),
+            "an empty setting is none"
+        );
+        assert_eq!(
+            identified_with(&[("LAMPORT_ACCESS_TOKEN", "a")]),
+            Ok(Identified::BySharedTokens {
+                application: "a".to_owned(),
+                admin: "a".to_owned()
+            })
+        );
+        assert_eq!(
+            identified_with(&[("LAMPORT_ACCESS_TOKEN", "a"), ("LAMPORT_ADMIN_TOKEN", "b")]),
+            Ok(Identified::BySharedTokens {
+                application: "a".to_owned(),
+                admin: "b".to_owned()
+            })
+        );
+        assert_eq!(
+            identified_with(&[AUTHORIZER, CLAIM_MAPPER, KEYS, ("LAMPORT_JWT_ISSUER", "https://idp")]),
+            Ok(Identified::ByIdentityProvider)
+        );
+        assert_eq!(
+            identified_with(&[("LAMPORT_AUTH_AUTHORIZER", "Default"), CLAIM_MAPPER]),
+            Ok(Identified::ByIdentityProvider)
+        );
+        assert!(refused(&[("LAMPORT_AUTH_AUTHORIZER", "custom"), CLAIM_MAPPER]).contains("LAMPORT_AUTH_AUTHORIZER"));
+    }
+
+    #[test]
+    fn settings_of_an_identity_provider_set_by_half_name_what_is_missing() {
+        let message = refused(&[AUTHORIZER, KEYS]);
+        assert!(message.contains("LAMPORT_AUTH_CLAIM_MAPPER is not"), "{message}");
+        let message = refused(&[CLAIM_MAPPER, KEYS]);
+        assert!(message.contains("LAMPORT_AUTH_AUTHORIZER is not"), "{message}");
+        // What says how tokens are checked says nothing without the two that turn the check on.
+        for variable in [
+            "LAMPORT_JWT_KEY_SOURCE1",
+            "LAMPORT_JWT_KEY_SOURCE2",
+            "LAMPORT_JWT_KEY_SOURCE_CA_CERT",
+            "LAMPORT_JWT_KEY_REFRESH_MS",
+            "LAMPORT_JWT_PERMISSIONS_CLAIM",
+            "LAMPORT_JWT_PERMISSIONS_REGEX",
+            "LAMPORT_JWT_AUDIENCE",
+            "LAMPORT_JWT_ISSUER",
+        ] {
+            for others in [&[][..], &[("LAMPORT_ACCESS_TOKEN", "a")]] {
+                let message = refused(&[&[(variable, "set")], others].concat());
+                assert!(message.starts_with(&format!("{variable} is set")), "{message}");
+                assert!(message.contains("LAMPORT_AUTH_AUTHORIZER"), "{message}");
+                assert!(message.contains("LAMPORT_AUTH_CLAIM_MAPPER"), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_tokens_set_by_half_name_what_is_missing() {
+        let message = refused(&[("LAMPORT_ADMIN_TOKEN", "b")]);
+        assert!(message.contains("LAMPORT_ACCESS_TOKEN is not"), "{message}");
+    }
+
+    #[test]
+    fn shared_tokens_and_an_identity_provider_are_alternatives() {
+        for token in ["LAMPORT_ACCESS_TOKEN", "LAMPORT_ADMIN_TOKEN"] {
+            for provider in [&[AUTHORIZER, CLAIM_MAPPER][..], &[AUTHORIZER], &[CLAIM_MAPPER]] {
+                let message = refused(&[&[(token, "a")], provider].concat());
+                assert!(message.contains("alternatives"), "{message}");
+                assert!(message.contains(token), "{message}");
+            }
+        }
+    }
 
     fn parsed(arguments: &[&str]) -> Result<Mode, String> {
         mode(arguments.iter().map(|argument| (*argument).to_owned()))

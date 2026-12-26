@@ -529,9 +529,7 @@ async fn a_command_that_waited_past_its_senders_token_is_not_told_that_its_handl
 
     // Both wait for a permit on the first node until the token they were sent with expired.
     let lifetime = 6;
-    let brief = issuer.sign(&json!({
-        "sub": "orders-service", "exp": common::identity::now() + lifetime, "permissions": ["orders:write"],
-    }));
+    let brief = issuer.taken_for("orders-service", &["orders:write"], lifetime);
     let mut waiting = Vec::new();
     for name in both {
         let command = Command {

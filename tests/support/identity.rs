@@ -8,7 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use lamport_server::Access;
-use lamport_server::security::jwt::JwtSettings;
+use lamport_server::security::jwt::{JwtSettings, LEEWAY};
 use serde_json::{Value, json};
 
 /// Key identifier the provider signs with.
@@ -65,6 +65,17 @@ impl Issuer {
             "sub": subject,
             "iat": now(),
             "exp": now() + 60,
+            "permissions": permissions,
+        }))
+    }
+
+    /// Returns a token of `subject` with `permissions` that a server takes for `seconds` more.
+    ///
+    /// Its expiry is earlier than that by what a server lets the times of a token be off by.
+    pub fn taken_for(&self, subject: &str, permissions: &[&str], seconds: u64) -> String {
+        self.sign(&json!({
+            "sub": subject,
+            "exp": (now() + seconds).saturating_sub(LEEWAY.as_secs()),
             "permissions": permissions,
         }))
     }

@@ -395,7 +395,7 @@ impl axum::serve::Listener for TlsListener {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -408,12 +408,12 @@ mod tests {
 
     /// A certificate authority, a server certificate for `localhost`, and a client
     /// certificate, written to PEM files.
-    struct Pki {
+    pub(crate) struct Pki {
         directory: PathBuf,
     }
 
     impl Pki {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let directory = std::env::temp_dir().join(format!("lamport-tls-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&directory).unwrap();
             let key = rcgen::KeyPair::generate().unwrap();
@@ -434,11 +434,11 @@ mod tests {
             Self { directory }
         }
 
-        fn path(&self, name: &str) -> PathBuf {
+        pub(crate) fn path(&self, name: &str) -> PathBuf {
             self.directory.join(name)
         }
 
-        fn pair(&self, name: &str) -> KeyPairFiles {
+        pub(crate) fn pair(&self, name: &str) -> KeyPairFiles {
             KeyPairFiles {
                 cert: self.path(&format!("{name}.pem")),
                 key: self.path(&format!("{name}.key")),

@@ -67,13 +67,42 @@ impl Server {
 
     /// Waits until a line with `text` is logged.
     fn logs(&self, text: &str) {
+        self.logs_both(text, "");
+    }
+
+    /// Waits until a line with `text` and `other` is logged.
+    fn logs_both(&self, text: &str, other: &str) {
+        let wanted = |line: &String| line.contains(text) && line.contains(other);
+        let logged = self.logged_while(|line| !wanted(line));
+        assert!(
+            logged.last().is_some_and(wanted),
+            "the server never logged {text:?} with {other:?}: {logged:#?}"
+        );
+    }
+
+    /// Waits until a line with `text` is logged, and returns the lines up to it.
+    fn logged_until(&self, text: &str) -> Vec<String> {
+        let logged = self.logged_while(|line| !line.contains(text));
+        assert!(
+            logged.last().is_some_and(|line| line.contains(text)),
+            "the server never logged {text:?}: {logged:#?}"
+        );
+        logged
+    }
+
+    /// Returns the lines logged up to the first for which `goes_on` does not hold, that one
+    /// included, or up to where the log ends or the time is up.
+    fn logged_while(&self, goes_on: impl Fn(&String) -> bool) -> Vec<String> {
         let until = Instant::now() + PATIENCE;
+        let mut logged = Vec::new();
         while let Ok(line) = self.log.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            if line.contains(text) {
-                return;
+            let last = !goes_on(&line);
+            logged.push(line);
+            if last {
+                break;
             }
         }
-        panic!("the server never logged {text:?}");
+        logged
     }
 
     fn terminate(&self) {
@@ -203,6 +232,61 @@ fn a_server_that_gives_queries_no_time_ends() {
 }
 
 /// An empty value is what a variable gets that stands for another one that is not set.
+/// A server that is meant to check who calls, and would not, does not start: each setting here
+/// says so by half.
+#[test]
+fn a_server_whose_access_is_set_by_half_ends_and_names_what_is_missing() {
+    for (set, missing) in [
+        (("LAMPORT_AUTH_AUTHORIZER", "default"), "LAMPORT_AUTH_CLAIM_MAPPER"),
+        (("LAMPORT_AUTH_CLAIM_MAPPER", "default"), "LAMPORT_AUTH_AUTHORIZER"),
+        (("LAMPORT_ADMIN_TOKEN", "secret"), "LAMPORT_ACCESS_TOKEN"),
+        (
+            ("LAMPORT_JWT_KEY_SOURCE1", "file:///keys.json"),
+            "LAMPORT_AUTH_AUTHORIZER",
+        ),
+        (
+            ("LAMPORT_JWT_ISSUER", "https://idp.example"),
+            "LAMPORT_AUTH_CLAIM_MAPPER",
+        ),
+    ] {
+        let mut server = Server::start(
+            Command::new(env!("CARGO_BIN_EXE_lamport"))
+                .arg("start-dev")
+                .env(set.0, set.1),
+        );
+        server.logs_both("Error: ", missing);
+        assert_eq!(server.ended().code(), Some(1), "{}", set.0);
+    }
+}
+
+#[test]
+fn a_server_that_anyone_may_call_says_so_when_it_starts() {
+    let (grpc, http, metrics) = (free_port(), free_port(), free_port());
+    let server = Server::start(
+        Command::new(env!("CARGO_BIN_EXE_lamport"))
+            .arg("start-dev")
+            .env("LAMPORT_GRPC_PORT", grpc.to_string())
+            .env("LAMPORT_HTTP_PORT", http.to_string())
+            .env("LAMPORT_METRICS_PORT", metrics.to_string()),
+    );
+    server.logs_both("WARN", "access is open");
+}
+
+#[test]
+fn a_server_that_checks_who_calls_does_not_warn_of_open_access() {
+    let (grpc, http, metrics) = (free_port(), free_port(), free_port());
+    let server = Server::start(
+        Command::new(env!("CARGO_BIN_EXE_lamport"))
+            .arg("start-dev")
+            .env("LAMPORT_ACCESS_TOKEN", "secret")
+            .env("LAMPORT_GRPC_PORT", grpc.to_string())
+            .env("LAMPORT_HTTP_PORT", http.to_string())
+            .env("LAMPORT_METRICS_PORT", metrics.to_string()),
+    );
+    let before = server.logged_until("serving gRPC on");
+    assert!(!before.iter().any(|line| line.contains("access is open")), "{before:?}");
+}
+
 #[test]
 fn an_empty_setting_is_none() {
     let (grpc, http, metrics) = (free_port(), free_port(), free_port());
