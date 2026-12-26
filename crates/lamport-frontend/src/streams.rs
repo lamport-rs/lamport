@@ -417,8 +417,11 @@ struct Connection {
     renewed: Instant,
     /// What the client is still to be told of its segments, for which there was no room.
     untold: VecDeque<StreamSignal>,
-    /// Since when there is no room for what the client is sent, if there is none.
+    /// Since when there is no room for what the client is sent and it has taken nothing, if there is
+    /// no room.
     full_since: Option<Instant>,
+    /// How many replies it had taken then.
+    taken: u64,
     /// The size of what there is no room for then.
     lacking: usize,
     /// Whether the client was told that all its segments are closed, because the call is to end.
@@ -506,10 +509,31 @@ impl Connection {
         while let Some(signal) = self.untold.pop_front() {
             if let Err(signal) = self.replies.try_send(signal) {
                 self.untold.push_front(signal);
-                self.full_since.get_or_insert_with(Instant::now);
+                if self.full_since.is_none() {
+                    self.full(Instant::now(), 0);
+                }
                 return;
             }
         }
+    }
+
+    /// Notes that since `since` there is no room for a reply of `lacking` bytes.
+    fn full(&mut self, since: Instant, lacking: usize) {
+        self.full_since = Some(since);
+        self.lacking = lacking;
+        self.taken = self.replies.taken();
+    }
+
+    /// Tells whether a client without room for more has taken something since the last look, and
+    /// gives it its time anew if so. A large event waits until much is taken before it.
+    fn takes(&mut self) -> bool {
+        let taken = self.replies.taken();
+        if self.full_since.is_none() || taken == self.taken {
+            return false;
+        }
+        self.full_since = Some(Instant::now());
+        self.taken = taken;
+        true
     }
 
     /// Recomputes this connection's segments and tells the client what changed.
@@ -746,8 +770,7 @@ impl Connection {
                 Ok(Err(_)) => return Ok(None),
                 // What the client says is not heard meanwhile, so the rest is sent later.
                 Err(_) => {
-                    self.full_since = Some(asked);
-                    self.lacking = size;
+                    self.full(asked, size);
                     cut_short = true;
                     break;
                 }
@@ -770,7 +793,7 @@ impl Connection {
     /// what the client sent, what became of the stream, and the claim on the segments have
     /// theirs. Others take the segments of a connection that does not renew its claim.
     ///
-    /// The client is heard however little it reads. One that leaves no room for
+    /// The client is heard however little it reads. One that leaves no room and takes nothing for
     /// [`CLOSE_TIMEOUT`] loses its segments: they are of more use to the others, though its
     /// transport still answers for it.
     async fn serve(&mut self, mut inbound: Streaming<StreamRequest>) -> Result<End, Status> {
@@ -804,6 +827,9 @@ impl Connection {
                 }
             }
             deliver = true;
+            if self.takes() {
+                self.tell_rest();
+            }
             let full = self.full_since.is_some();
             let more = !full && self.held.values().any(Held::wants);
             let stuck = self.full_since.unwrap_or_else(Instant::now) + CLOSE_TIMEOUT;
@@ -822,6 +848,10 @@ impl Connection {
                 },
                 // Looks for room before the time, which may be up by the first look.
                 room = async { tokio::time::timeout_at(stuck, self.replies.reserve(self.lacking)).await.is_ok() }, if full => {
+                    if !room && self.takes() {
+                        self.tell_rest();
+                        continue;
+                    }
                     if !room {
                         tracing::warn!(
                             name: "streams.client.stuck",
@@ -1049,6 +1079,7 @@ async fn run_connection(
         renewed: Instant::now(),
         untold: VecDeque::new(),
         full_since: None,
+        taken: 0,
         lacking: 0,
         leaving: false,
         replies,

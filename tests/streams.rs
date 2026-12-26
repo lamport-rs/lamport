@@ -4,7 +4,7 @@ use lamport_tests as common;
 
 use common::{
     ContextChannel, DEATH_NOTICED, EVENTUALLY, Fixture, Proxy, QUIET, assert_ends, assert_quiet, domain_event, drain,
-    event, next,
+    event, event_of, next,
 };
 use lamport_frontend::proto::grpc::event::Event;
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
@@ -1015,6 +1015,39 @@ async fn a_client_that_takes_nothing_gives_up_its_segments() {
         .expect("the other client has the segments");
     let end = stuck.ended().await.expect("the stream is still there");
     assert_eq!(end.code(), Code::Unavailable);
+}
+
+/// It takes an event every few seconds. The large one waits until all before it are taken, which
+/// is longer than a client may take nothing.
+#[tokio::test]
+async fn a_client_that_takes_events_keeps_its_segments_while_a_large_one_waits() {
+    const SMALLER: usize = 6;
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel);
+    let sizes = (0..=SMALLER).map(|index| if index < SMALLER { 500_000 } else { 2_100_000 });
+    let events: Vec<_> = (0..)
+        .zip(sizes.clone())
+        .map(|(number, size)| event_of(size, number))
+        .collect();
+    store.append_event(tokio_stream::iter(events)).await.unwrap();
+
+    let mut client = PersistentStreamServiceClient::new(fixture.narrow_channel("orders").await);
+    let one = Some(properties(1, "SequentialPolicy", 0));
+    let mut slow = Connection::open(&mut client, "shared", "slow", one).await;
+    slow.opened(1, 1_000).await;
+    for (token, size) in (0..).zip(sizes) {
+        if size < 1_000_000 {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+        }
+        let signal = next(&mut slow.signals).await;
+        let Some(Signal::Event(delivered)) = signal.r#type else {
+            panic!("expected event {token}, got {:?}", signal.r#type)
+        };
+        let delivered = delivered.event.unwrap();
+        assert_eq!(delivered.token, token);
+        assert_eq!(common::payload(&delivered.event.unwrap()).len(), size);
+    }
 }
 
 /// Its connection waits for the database when the time is up, and its client has read everything

@@ -8,7 +8,7 @@ use lamport_server::Access;
 
 use common::commands::{self, answer_of, command, dispatch, start};
 use common::queries::{self, ask, query};
-use common::{EVENTUALLY, Fixture, assert_quiet, domain_event, drain, event, next, take};
+use common::{EVENTUALLY, Fixture, QUIET, assert_quiet, domain_event, drain, event, event_of, next, take};
 use lamport_frontend::metrics::{self as metric, Family};
 use lamport_frontend::proto::WRITE_ID_METADATA_KEY;
 use lamport_frontend::proto::grpc::command::CommandResponse;
@@ -107,6 +107,59 @@ fn assert_family(scrape: &str, node: &str, family: &Family, context: &str, reque
             "{duration} is a summary with quantiles"
         );
     }
+}
+
+/// What waits for a client is limited in bytes: few events of 1 MiB leave the node for a client of a
+/// persistent stream that takes none.
+#[tokio::test]
+async fn few_large_events_are_delivered_to_a_client_that_takes_none() {
+    const EVENTS: usize = 40;
+    let fixture = Fixture::start_as("large", Access::open()).await;
+    let mut store = EventStoreClient::new(fixture.context("orders").await);
+    let events: Vec<_> = (0..EVENTS).map(|number| event_of(1 << 20, number)).collect();
+    store.append_event(tokio_stream::iter(events)).await.unwrap();
+
+    let mut client = PersistentStreamServiceClient::new(fixture.narrow_channel("orders").await);
+    let (requests, inbound) = mpsc::channel(4);
+    let properties = InitializationProperties {
+        segments: 1,
+        initial_position: 0,
+        sequencing_policy: Some(SequencingPolicy {
+            policy_name: "SequentialPolicy".to_owned(),
+            parameter: Vec::new(),
+        }),
+        filter: String::new(),
+        stream_name: "projection".to_owned(),
+    };
+    let open = StreamAction::Open(Open {
+        stream_id: "projection".to_owned(),
+        client_id: "stuck".to_owned(),
+        initialization_properties: Some(properties),
+    });
+    let permits = StreamAction::Requests(Requests {
+        segment: 0,
+        requests: 1_000,
+    });
+    for request in [open, permits] {
+        let request = StreamRequest { request: Some(request) };
+        requests.send(request).await.unwrap();
+    }
+    let _signals = client.open_stream(ReceiverStream::new(inbound)).await.unwrap();
+
+    let node = of("large-0", "orders");
+    let labels = [node[0], node[1], ("kind", "persistent")];
+    let delivered = |scrape: &str| sample(scrape, "lamport_events_delivered_total", &labels).unwrap_or(0.0);
+    let mut before = 0.0;
+    let settled = loop {
+        // Far longer than the node takes for the next event while there is room.
+        tokio::time::sleep(QUIET * 4).await;
+        let now = delivered(&scrape(&fixture).await);
+        if now > 0.0 && now <= before {
+            break now;
+        }
+        before = now;
+    };
+    assert!(settled <= 5.0, "{settled} events of 1 MiB left the node for one client");
 }
 
 #[tokio::test]

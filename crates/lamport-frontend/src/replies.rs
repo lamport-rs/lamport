@@ -5,6 +5,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use prost::Message;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -44,6 +45,7 @@ struct Waiting<T> {
 pub(crate) struct Replies<T> {
     queue: mpsc::Sender<Waiting<T>>,
     room: Arc<Semaphore>,
+    taken: Arc<AtomicU64>,
 }
 
 impl<T> Clone for Replies<T> {
@@ -51,6 +53,7 @@ impl<T> Clone for Replies<T> {
         Self {
             queue: self.queue.clone(),
             room: Arc::clone(&self.room),
+            taken: Arc::clone(&self.taken),
         }
     }
 }
@@ -97,6 +100,12 @@ impl<T: Message> Replies<T> {
         Ok(Space { queue, room })
     }
 
+    /// How many replies the transport has taken so far. While it takes some, its client reads,
+    /// even if a large reply still finds no room.
+    pub(crate) fn taken(&self) -> u64 {
+        self.taken.load(Ordering::Relaxed)
+    }
+
     /// Waits until the client has gone away.
     pub(crate) async fn closed(&self) {
         self.queue.closed().await;
@@ -122,9 +131,12 @@ pub(crate) fn reply_queue<T: Send + 'static>() -> (Replies<T>, ReplyStream<T>) {
     let replies = Replies {
         queue,
         room: Arc::new(Semaphore::new(ROOM as usize)),
+        taken: Arc::default(),
     };
-    let stream = ReceiverStream::new(waiting).map(|Waiting { reply, room }| {
+    let taken = Arc::clone(&replies.taken);
+    let stream = ReceiverStream::new(waiting).map(move |Waiting { reply, room }| {
         drop(room);
+        taken.fetch_add(1, Ordering::Relaxed);
         reply
     });
     (replies, Box::pin(stream))
