@@ -113,10 +113,14 @@ Every node picks the same handler for a routing key.
 - **Handler leaves**: a command it was sent is answered with `AXONIQ-4001`, because it may have run.
   A command that still waited for its permit goes to another handler, on any node, or is answered
   with `AXONIQ-4000` if there is none
-- **Handler's node dies**: the commands and queries it had are answered with `AXONIQ-4001` within
-  about 10 seconds, those that waited included. So are new ones for its handlers, until the other
-  nodes forget them, about 15 seconds after the node died. Send such a command again: if its events
-  were stored, nothing runs twice
+- **Handler's node dies**: the commands and queries it had, and those sent to it before its end was
+  noticed, are answered with `AXONIQ-4001` within about 10 seconds. Send such a command again: if its
+  events were stored, nothing runs twice
+- **No way to the handler's node**, because it died or the network between the nodes is cut: new commands
+  go to another handler, and new queries to another instance of the application, on a node that can be
+  reached. `AXONIQ-4001` if there is none. A host that vanished costs each up to 2 seconds first, until
+  the other nodes forget its handlers after about 15. While two nodes are cut off from each other, commands
+  with the same routing key can reach different handlers, depending on the node they are sent to
 - **Handler goes silent**, its connection still open: taken for one that left, 10 to 15 seconds after it
   went silent. Any client that does not answer the node's HTTP/2 pings within 10 seconds is
   disconnected, so a pause that long, for garbage collection or in a debugger, ends its commands too

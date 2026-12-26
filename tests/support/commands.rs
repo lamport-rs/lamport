@@ -23,6 +23,9 @@ use tonic::{Request, Response, Status};
 
 use crate::{ContextChannel, EVENTUALLY, Fixture, Proxy, QUIET, Subscription, embedded, subscribe};
 
+/// How long the other nodes get to hear of a change that is in the database.
+const HEARD: Duration = Duration::from_millis(300);
+
 /// A command handler's stream as a test drives it.
 pub struct Handler {
     client: String,
@@ -317,4 +320,20 @@ pub async fn node_behind_a_relay(prefix: &str) -> Option<(Fixture, usize, Proxy)
         .await;
     relay.forward_to(&fixture.grpc(node));
     Some((fixture, node, relay))
+}
+
+/// Waits until `node` has told the others that it has a handler of `name`, and they have heard.
+pub async fn until_known(fixture: &Fixture, node: usize, name: &str) {
+    let known = format!(
+        "SELECT count(*) FROM request_handlers WHERE node = '{}' AND name = '{name}'",
+        fixture.node(node)
+    );
+    tokio::time::timeout(EVENTUALLY, async {
+        while fixture.in_database(&known).await.trim() != "1" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the node says which handlers it has");
+    tokio::time::sleep(HEARD).await;
 }

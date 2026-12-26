@@ -10,6 +10,7 @@ use lamport_tests as common;
 
 use std::time::Duration;
 
+use common::commands::until_known;
 use common::identity::Issuer;
 use common::log::Log;
 use common::queries::{Handler, ask, asking_for, carried, instruction, query, text_of};
@@ -1182,6 +1183,81 @@ async fn node_behind_a_relay(prefix: &str) -> Option<(Fixture, [ContextChannel; 
         fixture.channel_to(node, "default").await,
     ];
     Some((fixture, channels, relay))
+}
+
+/// Has `handler` answer every query it is sent from here on.
+fn answering(mut handler: Handler) {
+    tokio::spawn(async move {
+        loop {
+            if let Some(message) = handler.inbound.next_within(Duration::from_secs(60)).await
+                && let Some(Inbound::Query(query)) = message.request
+            {
+                handler.answer(&query).await;
+            }
+        }
+    });
+}
+
+/// Nobody there was given the query, so another instance may have it. That is how it is for some
+/// 15 seconds after a node is gone, and for as long as two nodes are cut off from each other.
+#[tokio::test]
+async fn a_query_goes_to_another_instance_when_the_node_of_its_own_cannot_be_reached() {
+    let Some((fixture, node, mut relay)) = common::commands::node_behind_a_relay("unreached").await else {
+        return;
+    };
+    // Before any query goes there: there is no connection that could break under one.
+    relay.refuse().await;
+    let asking = fixture.channel_to(0, "default").await;
+    let cut_off = fixture.channel_to(node, "default").await;
+    let (name, only_there) = ("queries.unreached", "queries.only-there");
+    let mut there = Handler::of(&cut_off, "there", "app", name).await;
+    there.subscribe(only_there).await;
+    until_known(&fixture, node, name).await;
+    until_known(&fixture, node, only_there).await;
+    answering(Handler::of(&asking, "here", "app", name).await);
+
+    for number in 0..6 {
+        // Of each application, and of one handler in all.
+        for results in [-1, 1] {
+            let mut responses = ask(&asking, asking_for(&format!("q-{number}-{results}"), name, results));
+            assert_eq!(responses_of(&mut responses).await, ["here (1)"]);
+        }
+    }
+    // There is a handler, only no way to it.
+    let mut responses = ask(&asking, query("q-only-there", only_there));
+    let response = responses.next().await;
+    assert_eq!(response.error_code, HANDLER_LOST, "{response:?}");
+    assert_ended(&mut responses).await;
+}
+
+#[tokio::test]
+async fn a_query_goes_to_another_instance_when_its_own_has_left_the_node_it_was_on() {
+    let Some((fixture, channels)) = nodes("stale", 2).await else {
+        return;
+    };
+    // A handler that has left and still counts as there: the node it was on is asked for it.
+    let stale = format!(
+        "INSERT INTO request_handlers (connection, kind, name, context, client_id, component, load, node, endpoint) \
+           SELECT 'stale-0', 'query', name, 'default', 'gone', 'app', 0, '{}', '{}' \
+             FROM unnest(ARRAY['queries.stale', 'queries.gone']) AS name",
+        fixture.node(1),
+        fixture.grpc(1)
+    );
+    answering(Handler::of(&channels[0], "here", "app", "queries.stale").await);
+
+    let mut lost = false;
+    for number in 0..10 {
+        // The node takes the row away when it next says which handlers it has.
+        fixture.in_database(&format!("{stale} ON CONFLICT DO NOTHING")).await;
+        fixture.in_database("NOTIFY lamport_handlers").await;
+        tokio::time::sleep(SETTLE).await;
+        let mut responses = ask(&channels[0], query(&format!("q-{number}"), "queries.stale"));
+        assert_eq!(responses_of(&mut responses).await, ["here (1)"]);
+        // One that nobody else handles is lost with it, as long as it counts as there.
+        let mut responses = ask(&channels[0], query(&format!("gone-{number}"), "queries.gone"));
+        lost |= responses.next().await.error_code == HANDLER_LOST;
+    }
+    assert!(lost, "the first node never knew of the handler that left");
 }
 
 #[tokio::test]

@@ -290,6 +290,15 @@ impl Turns {
         Self([first; 3])
     }
 
+    const fn now(&self, choice: Choice) -> usize {
+        let Self([each, one, initial]) = self;
+        match choice {
+            Choice::Each => *each,
+            Choice::One => *one,
+            Choice::Initial => *initial,
+        }
+    }
+
     /// Moves the turn of `choice` on and returns it.
     const fn next(&mut self, choice: Choice) -> usize {
         let Self([each, one, initial]) = self;
@@ -581,6 +590,13 @@ impl<Q, R, S, U> State<Q, R, S, U> {
             .entry(name.to_owned())
             .or_insert_with(|| Turns::starting_at(first));
         Some(turns.next(choice))
+    }
+
+    /// Returns whose turn it is for the queries named `name` in `context` that are asked by
+    /// `choice`, without moving it on.
+    fn turn_now(&self, context: &str, name: &str, choice: Choice) -> usize {
+        let turns = self.turns.get(context).and_then(|names| names.get(name));
+        turns.map_or(0, |turns| turns.now(choice))
     }
 
     /// Forgets the turns of the name `name` in `context` if nobody is subscribed to it any
@@ -1497,6 +1513,69 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
 }
 
 impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
+    /// Hands `query` on to another handler that its sender may as well be answered by, since the
+    /// one this relay stands for was never given it: another instance of the application, or any
+    /// handler if the query is for one result. Those on other nodes that `left_out` names are not
+    /// chosen. The query was asked at `since`.
+    ///
+    /// Returns the relay of that handler if it is connected to another node. The query is off this
+    /// relay's hands then, as it is once a handler of this bus has it. If there is no other handler,
+    /// or nobody waits for the query any more, nothing changes: the relay still holds it, and
+    /// dropping it says that its handler is gone.
+    #[must_use]
+    pub fn hand_on(
+        &self,
+        query: &Query<Q>,
+        since: Instant,
+        left_out: impl Fn(&Elsewhere<QuerySubscription>) -> bool,
+    ) -> Option<Relay<Q, R, S, U>>
+    where
+        Q: Clone,
+    {
+        let mut state = self.bus.state();
+        let relay = state.handlers.get(&self.connection)?;
+        let number = relay.open.get(&query.id).and_then(|open| open.front().copied())?;
+        let asked = state.queries.get(&number)?;
+        let mut others = state.subscribed(&relay.context, &query.name);
+        others.retain(|(component, other)| {
+            let suits = query.single || *component == relay.component;
+            suits
+                && match other {
+                    Candidate::Here(connection) => !asked.pending.contains_key(connection),
+                    Candidate::There(other) => {
+                        relay.relay.as_ref() != Some(&other.subscription.connection) && !left_out(other)
+                    }
+                }
+        });
+        if others.is_empty() {
+            return None;
+        }
+        // The turn stays where it is. Moved on, it would come to the same handler with each query
+        // while there is no way to it, and to the others never.
+        let context = relay.context.clone();
+        let choice = if query.single { Choice::One } else { Choice::Each };
+        let turn = state.turn_now(&context, &query.name, choice);
+        let (_, next) = others.swap_remove(turn % others.len());
+        let next = own(vec![next]);
+        // From here on nothing returns early: a relay that is dropped takes the lock.
+        let (connections, mut relays) = self.bus.connect_chosen(&mut state, &context, next);
+        for connection in connections {
+            if let Some(open) = state.queries.get_mut(&number) {
+                open.pending.insert(connection, 0);
+            }
+            state.give(number, connection, query, since);
+        }
+        // This relay is done with it last, or the query would have ended in between.
+        if let Some(relay) = state.handlers.get_mut(&self.connection) {
+            relay.open.remove(&query.id);
+        }
+        if let Some(open) = state.queries.get_mut(&number) {
+            open.sent.retain(|connection| *connection != self.connection);
+        }
+        state.done(number, self.connection, None);
+        relays.pop()
+    }
+
     /// Ends the subscription query `id`, as the handler's own node holds more of what the
     /// handler sent for it than it may.
     pub fn overrun(&self, id: &str)
@@ -1790,7 +1869,7 @@ impl<Q, R, S: Clone, U> Drop for Watch<Q, R, S, U> {
 mod tests {
     use std::sync::{Arc, mpsc};
     use std::task::{Context, Poll, Waker};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -2625,6 +2704,119 @@ mod tests {
         drop(relay);
         assert!(here.state().handlers.is_empty());
         assert!(here.state().queries.is_empty());
+    }
+
+    /// Asks `query` on `bus` until the turn is that of the handler named `client` on another node,
+    /// and returns the sender with that handler's relay. Those of other handlers are dropped.
+    fn ask_until_it_is(client: &str, bus: &Arc<Bus>, query: &Query<&'static str>) -> (Sender, Relayed) {
+        for _ in 0..10 {
+            let (sender, relays) = ask_everywhere(bus, query);
+            let mut relays = relays.into_iter();
+            if let Some(relay) = relays.find(|relay| relay.elsewhere.subscription.client == client) {
+                return (sender, relay);
+            }
+        }
+        panic!("it is never the turn of {client}");
+    }
+
+    #[test]
+    fn a_query_its_handler_was_never_given_goes_to_another_instance_of_the_application() {
+        let (here, there) = (Arc::new(Bus::new()), Arc::new(Bus::new()));
+        let (a1, mut a1_sent) = handler(&here, "a-1", "a", "name", 5);
+        let (_a2, _) = handler(&there, "a-2", "a", "name", 5);
+        let (_b1, mut b1_sent) = handler(&here, "b-1", "b", "other", 5);
+        here.know(at("there", &there));
+        let (mut sender, relay) = ask_until_it_is("a-2", &here, &query("q", "name"));
+        sent(&mut a1_sent);
+
+        let next = relay.handler.hand_on(&query("q", "name"), Instant::now(), |_| false);
+        assert!(next.is_none(), "it went to the instance that is connected here");
+        assert_eq!(
+            sent(&mut a1_sent),
+            ["query body".to_owned(), format!("{FIRST_RESPONSES} responses to q")]
+        );
+        drop(relay);
+        assert_eq!(polled(&mut sender), None, "nobody was lost");
+        // It answers with nothing, and that is all the sender is told.
+        a1.complete("q");
+        assert_eq!(replies(&mut sender), (Vec::new(), true));
+        assert_eq!(sent(&mut b1_sent), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_query_its_handler_was_never_given_goes_to_an_instance_on_a_third_node_with_its_age() {
+        let (here, second, third) = (Arc::new(Bus::new()), Arc::new(Bus::new()), Arc::new(Bus::new()));
+        let (_a1, _) = handler(&second, "a-1", "a", "name", 5);
+        let (_a2, _) = handler(&third, "a-2", "a", "name", 5);
+        here.know([at("second", &second), at("third", &third)].concat());
+        let (mut sender, relay) = ask_until_it_is("a-1", &here, &query("q", "name"));
+
+        let since = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .expect("it runs that long");
+        let next = relay
+            .handler
+            .hand_on(&query("q", "name"), since, |other| other.endpoint == "second");
+        let mut next = next.expect("the relay of the instance on the third node");
+        assert_eq!(next.elsewhere.endpoint, "third");
+        let Some(Delivery::Query { waited, .. }) = next.deliveries.try_recv().ok() else {
+            panic!("it is given the query");
+        };
+        assert!(waited >= Duration::from_secs(2), "{waited:?}");
+        drop(relay);
+        next.handler.respond("q", "answer", false);
+        next.handler.complete("q");
+        assert_eq!(replies(&mut sender), (vec![Reply::Response("answer")], true));
+    }
+
+    #[test]
+    fn a_query_no_other_instance_can_take_fails_with_the_handler_it_was_for() {
+        let (here, there) = (Arc::new(Bus::new()), Arc::new(Bus::new()));
+        let (_a1, _) = handler(&there, "a-1", "a", "name", 5);
+        let (_a2, _) = handler(&there, "a-2", "a", "name", 5);
+        let (b1, mut b1_sent) = handler(&here, "b-1", "b", "name", 5);
+        here.know(at("there", &there));
+        let (mut sender, relay) = ask_until_it_is("a-1", &here, &query("q", "name"));
+        assert!(!sent(&mut b1_sent).is_empty(), "its own part of the query");
+        b1.complete("q");
+
+        // Another application was asked already, or is none that this one's answer replaces.
+        let next = relay.handler.hand_on(&query("q", "name"), Instant::now(), |_| true);
+        assert!(next.is_none());
+        assert_eq!(sent(&mut b1_sent), Vec::<String>::new());
+        drop(relay);
+        let lost = Reply::HandlerLost {
+            client: "a-1".to_owned(),
+        };
+        assert_eq!(replies(&mut sender), (vec![lost], true));
+
+        // For one result, any handler will do.
+        let (_sender, relay) = ask_until_it_is("a-1", &here, &single("q", "name"));
+        sent(&mut b1_sent);
+        let next = relay.handler.hand_on(&single("q", "name"), Instant::now(), |_| true);
+        assert!(next.is_none());
+        assert_eq!(sent(&mut b1_sent).first().map(String::as_str), Some("query body"));
+    }
+
+    #[test]
+    fn a_query_whose_sender_is_gone_is_handed_on_to_nobody() {
+        let (here, there) = (Arc::new(Bus::new()), Arc::new(Bus::new()));
+        let (_a1, mut a1_sent) = handler(&here, "a-1", "a", "name", 5);
+        let (_a2, _) = handler(&there, "a-2", "a", "name", 5);
+        here.know(at("there", &there));
+        let (sender, relay) = ask_until_it_is("a-2", &here, &query("q", "name"));
+        sent(&mut a1_sent);
+        drop(sender);
+        assert!(
+            relay
+                .handler
+                .hand_on(&query("q", "name"), Instant::now(), |_| false)
+                .is_none()
+        );
+        assert_eq!(sent(&mut a1_sent), Vec::<String>::new());
+        drop(relay);
+        assert!(here.state().queries.is_empty());
+        assert_eq!(here.state().handlers.len(), 1);
     }
 
     /// Polls `sender` once: the reply that is there, if there is one.

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lamport_eventstore::Leaders;
 use lamport_gateway::proto::query_handlers_client::QueryHandlersClient;
@@ -139,6 +139,17 @@ fn number(query: &QueryRequest, key: ProcessingKey) -> Option<i64> {
 /// asked for one result.
 fn single(query: &QueryRequest) -> bool {
     number(query, ProcessingKey::NrOfResults) == Some(1)
+}
+
+/// Returns `query` as the bus passes it to its handlers.
+fn routed(query: QueryRequest) -> Query<QueryRequest> {
+    Query {
+        id: query.message_identifier.clone(),
+        name: query.query.clone(),
+        priority: number(&query, ProcessingKey::Priority).unwrap_or(0),
+        single: single(&query),
+        body: query,
+    }
 }
 
 /// Returns `query` as a handler receives it after it waited `waited` for the handler.
@@ -278,22 +289,13 @@ impl QueryService for Queries {
             // Handlers name the query they answer by its identifier.
             query.message_identifier = Uuid::new_v4().to_string();
         }
-        let (id, name) = (query.message_identifier.clone(), query.query.clone());
+        let query = routed(query);
+        let (id, name) = (query.id.clone(), query.name.clone());
         let measured = Operation::start(&QUERY, Arc::<Leaders>::clone(&self.leaders), &context);
-        let asked = self.bus.ask(
-            &context,
-            &Query {
-                id: id.clone(),
-                name: name.clone(),
-                priority: number(&query, ProcessingKey::Priority).unwrap_or(0),
-                single: single(&query),
-                body: query,
-            },
-            |relay| {
-                // The task ends with the query: when its handler is done, or its sender gone.
-                tokio::spawn(line.clone().query(relay).in_current_span());
-            },
-        );
+        let asked = self.bus.ask(&context, &query, |relay| {
+            // The task ends with the query: when its handler is done, or its sender gone.
+            tokio::spawn(line.clone().query(relay).in_current_span());
+        });
         let Some(asked) = asked else {
             measured.unhandled(NO_HANDLER_FOR_QUERY_CODE);
             let nobody = failed(
@@ -403,6 +405,30 @@ struct Line {
     metadata: MetadataMap,
 }
 
+/// Why a call to another node brought no replies.
+enum Unanswered {
+    /// There was no connection to the node, so nothing of the call was sent.
+    Unreached,
+    /// The node refused the call, or the call broke.
+    Failed(Status),
+}
+
+/// Who was to have one query and was never given it.
+#[derive(Default)]
+struct Missed {
+    /// The endpoints of the nodes there was no way to. A node is tried once for a query, however
+    /// many handlers it has: one whose host is gone costs some seconds each time.
+    nodes: Vec<String>,
+    /// The connections of the handlers that had left their node.
+    handlers: Vec<String>,
+}
+
+impl Missed {
+    fn has(&self, handler: &Elsewhere<lamport_gateway::QuerySubscription>) -> bool {
+        self.nodes.contains(&handler.endpoint) || self.handlers.contains(&handler.subscription.connection)
+    }
+}
+
 impl Line {
     /// Makes a call on a connection to the node at `endpoint`, and returns the replies with
     /// the connection they come on.
@@ -410,19 +436,25 @@ impl Line {
     /// # Errors
     ///
     /// Returns an error if the node cannot be reached, does not answer, or refuses the call.
+    /// That it cannot be reached is logged where the connections are made.
     async fn replies<T>(
         &self,
         endpoint: &str,
         make: impl AsyncFnOnce(QueryHandlersClient<Channel>) -> Result<Response<Streaming<T>>, Status>,
-    ) -> Result<(Streaming<T>, route::Connection), Status> {
-        let connection = self.nodes.connection(endpoint).await;
-        let connection = connection.map_err(|error| Status::from_error(Box::new(error)))?;
+    ) -> Result<(Streaming<T>, route::Connection), Unanswered> {
+        let Ok(connection) = self.nodes.connection(endpoint).await else {
+            return Err(Unanswered::Unreached);
+        };
         let call = |channel| make(QueryHandlersClient::new(channel).max_decoding_message_size(MAX_BETWEEN_NODES));
         match connection.call(call).await {
             Ok(replies) => Ok((replies.into_inner(), connection)),
             Err(error) => {
                 self.nodes.disconnect(&connection, &error);
-                Err(error)
+                Err(if route::never_sent(&error) {
+                    Unanswered::Unreached
+                } else {
+                    Unanswered::Failed(error)
+                })
             }
         }
     }
@@ -448,64 +480,95 @@ impl Line {
     /// Carries a query between `relay` and the handler it stands for, until the handler is
     /// done with it or its sender is gone.
     ///
-    /// When the call to the handler's node fails, the relay goes, which is a handler that
-    /// left.
+    /// If the handler was never given the query, it goes to another one that its sender may as
+    /// well be answered by, and is carried there if that is on another node too.
     async fn query(self, relay: Relay) {
+        let mut missed = Missed::default();
+        let mut next = Some(relay);
+        while let Some(relay) = next {
+            next = self.carried(relay, &mut missed).await;
+        }
+    }
+
+    /// Carries a query between `relay` and the handler it stands for, and returns the relay it
+    /// goes on with if the handler was never given it, which `missed` keeps.
+    ///
+    /// When the call to the handler's node fails under way, the relay goes, which is a handler
+    /// that left. Nobody else is given the query, because the handler may have answered it.
+    async fn carried(&self, relay: Relay, missed: &mut Missed) -> Option<Relay> {
         let Relay {
             elsewhere: Elsewhere { endpoint, subscription },
             handler,
             mut deliveries,
         } = relay;
         // The relay has a permit, so the query is there.
-        let Some(Delivery::Query { body, .. }) = deliveries.recv().await else {
-            return;
+        let Some(Delivery::Query { body, waited }) = deliveries.recv().await else {
+            return None;
         };
-        let (id, name) = (body.message_identifier.clone(), body.query.clone());
+        // It says how much time is left from here on, to whoever is given it in the end.
+        let (query, since) = (routed(as_handled(body, waited)), Instant::now());
         let (calls, outbound) = mpsc::unbounded_channel();
         let call = |call| {
             // A call that is over takes nothing more.
             let _over = calls.send(QueryCall { call: Some(call) });
         };
         call(query_call::Call::Query(between::Query {
-            connection: subscription.connection,
-            id: id.clone(),
-            priority: number(&body, ProcessingKey::Priority).unwrap_or(0),
-            body: body.encode_to_vec(),
+            connection: subscription.connection.clone(),
+            id: query.id.clone(),
+            priority: query.priority,
+            body: query.body.encode_to_vec(),
         }));
+        // Whether the handler was given the query, as far as this node can tell.
         let answered = async {
-            let (mut replies, connection) = self
+            let replies = self
                 .replies(&endpoint, async |mut handlers| {
                     handlers.handle_query(self.call(outbound)).await
                 })
-                .await
-                .inspect_err(|error| Self::unanswered(&endpoint, error))
-                .ok()?;
+                .await;
+            let (mut replies, connection) = match replies {
+                Ok(replies) => replies,
+                Err(Unanswered::Unreached) => {
+                    missed.nodes.push(endpoint.clone());
+                    return false;
+                }
+                Err(Unanswered::Failed(error)) => {
+                    Self::unanswered(&endpoint, &error);
+                    return true;
+                }
+            };
             loop {
                 let reply = match replies.message().await {
-                    Ok(Some(reply)) => reply.reply?,
+                    Ok(Some(QueryReply { reply: Some(reply) })) => reply,
+                    Ok(Some(QueryReply { reply: None })) => return true,
                     Ok(None) => break,
                     Err(error) => {
                         self.nodes.disconnect(&connection, &error);
                         Self::unanswered(&endpoint, &error);
-                        return None;
+                        return true;
                     }
                 };
                 match reply {
                     query_reply::Reply::Response(response) => {
-                        let response = QueryResponse::decode(response.as_slice()).ok()?;
+                        let Ok(response) = QueryResponse::decode(response.as_slice()) else {
+                            return true;
+                        };
                         let failed = !response.error_code.is_empty();
-                        handler.respond(&id, response, failed);
+                        handler.respond(&query.id, response, failed);
                     }
                     query_reply::Reply::Overloaded(between::Handler { client }) => {
-                        let refused = response(Reply::Overloaded { client }, &id, &name, &self.node);
-                        handler.respond(&id, refused, true);
+                        let refused = response(Reply::Overloaded { client }, &query.id, &query.name, &self.node);
+                        handler.respond(&query.id, refused, true);
                     }
-                    query_reply::Reply::Unread(between::Handler { client }) => handler.cut_off(&id, client),
-                    query_reply::Reply::Lost(_) => return None,
+                    query_reply::Reply::Unread(between::Handler { client }) => handler.cut_off(&query.id, client),
+                    query_reply::Reply::Lost(_) => return true,
+                    query_reply::Reply::Returned(between::Returned {}) => {
+                        missed.handlers.push(subscription.connection.clone());
+                        return false;
+                    }
                 }
             }
-            handler.complete(&id);
-            Some(())
+            handler.complete(&query.id);
+            true
         };
         let sent = async {
             while let Some(delivery) = deliveries.recv().await {
@@ -517,10 +580,14 @@ impl Line {
             }
         };
         // Whichever ends first ends the call, and with it the query at the handler's node.
-        tokio::select! {
-            _ = answered => {}
-            () = sent => {}
+        let given = tokio::select! {
+            given = answered => given,
+            () = sent => true,
+        };
+        if given {
+            return None;
         }
+        handler.hand_on(&query, since, |other| missed.has(other))
     }
 
     /// Carries a subscription query between `relay` and the handler it stands for, until
@@ -557,8 +624,11 @@ impl Line {
                     handlers.handle_subscription(self.call(outbound)).await
                 })
                 .await
-                .inspect_err(|error| {
-                    if !route::broke(error) && handler.refused(&subscribed.subscription_identifier, &endpoint) {
+                .inspect_err(|unanswered| {
+                    if let Unanswered::Failed(error) = unanswered
+                        && !route::broke(error)
+                        && handler.refused(&subscribed.subscription_identifier, &endpoint)
+                    {
                         Self::unanswered(&endpoint, error);
                     }
                 })
@@ -724,8 +794,10 @@ impl QueryHandlers for Queries {
             },
         );
         let Some(asked) = asked else {
-            let gone = Reply::HandlerLost { client: String::new() };
-            return Ok(Response::new(reply_all(vec![replied(gone)])));
+            let returned = QueryReply {
+                reply: Some(query_reply::Reply::Returned(between::Returned {})),
+            };
+            return Ok(Response::new(reply_all(vec![returned])));
         };
         let calls = Calls { calls, over: false };
         Ok(Response::new(Box::pin(Delivered { asked, calls })))
@@ -1037,12 +1109,17 @@ async fn next(watch: &mut Option<Watch>) -> Option<Told<SubscriptionQueryRespons
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{as_handled, held_response, held_update, single};
+    use lamport_gateway::{Delivery, Elsewhere, Query, QuerySubscription, Reply};
+    use tonic::metadata::MetadataMap;
+
+    use super::{Asked, Bus, Line, as_handled, held_response, held_update, single};
     use crate::proto::grpc::meta_data_value::Data;
     use crate::proto::grpc::query::{QueryRequest, QueryResponse, SubscriptionQueryResponse};
     use crate::proto::grpc::{ErrorMessage, MetaDataValue, ProcessingInstruction, ProcessingKey};
+    use crate::route::Nodes;
 
     fn with(instructions: Vec<(ProcessingKey, Data)>) -> QueryRequest {
         QueryRequest {
@@ -1055,6 +1132,81 @@ mod tests {
                 .collect(),
             ..QueryRequest::default()
         }
+    }
+
+    /// Asks the query `id` of `bus`, whose handlers on other nodes are at nodes that are gone.
+    fn ask(bus: &Arc<Bus>, id: &str) -> Asked {
+        let line = Line {
+            nodes: Arc::new(Nodes::new(None, None)),
+            node: "node".into(),
+            metadata: MetadataMap::new(),
+        };
+        let query = Query {
+            id: id.to_owned(),
+            name: "find".to_owned(),
+            priority: 0,
+            single: false,
+            body: QueryRequest {
+                message_identifier: id.to_owned(),
+                query: "find".to_owned(),
+                ..QueryRequest::default()
+            },
+        };
+        let asked = bus.ask("orders", &query, |relay| {
+            tokio::spawn(line.clone().query(relay));
+        });
+        asked.expect("there are handlers")
+    }
+
+    /// A bus that knows two handlers on one node that is gone and one on another, all of them
+    /// instances of the application `app`.
+    fn beside_nodes_that_are_gone() -> Arc<Bus> {
+        let bus = Arc::new(Bus::new());
+        let gone = |client: &str, port: u16| Elsewhere {
+            // Nobody listens there, and the system says so at once.
+            endpoint: format!("http://127.0.0.1:{port}"),
+            subscription: QuerySubscription {
+                connection: format!("gone-{client}"),
+                context: "orders".to_owned(),
+                name: "find".to_owned(),
+                client: client.to_owned(),
+                component: "app".to_owned(),
+            },
+        };
+        bus.know(vec![gone("handler-1", 1), gone("handler-2", 1), gone("handler-3", 2)]);
+        bus
+    }
+
+    #[tokio::test]
+    async fn a_query_goes_to_another_instance_when_the_node_of_its_own_cannot_be_reached() {
+        let bus = beside_nodes_that_are_gone();
+        let (handler, mut deliveries) = bus.connect("orders");
+        handler.name("handler-4", "app");
+        handler.subscribe("find");
+        handler.permit(10);
+
+        for id in ["q-1", "q-2", "q-3", "q-4"] {
+            let mut asked = ask(&bus, id);
+            let given = tokio::time::timeout(Duration::from_secs(5), deliveries.recv()).await;
+            let Ok(Some(Delivery::Query { body, .. })) = given else {
+                panic!("the query {id} is given to the handler that is there: {given:?}");
+            };
+            assert_eq!(body.message_identifier, id);
+            handler.complete(id);
+            assert_eq!(asked.next().await, None);
+            drop(asked);
+            // How many responses it may send, and that the query is over.
+            while deliveries.try_recv().is_ok() {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_no_other_instance_can_take_is_answered_as_lost() {
+        let bus = beside_nodes_that_are_gone();
+        let mut asked = ask(&bus, "q-1");
+        let reply = asked.next().await;
+        assert!(matches!(reply, Some(Reply::HandlerLost { .. })), "{reply:?}");
+        assert_eq!(asked.next().await, None);
     }
 
     #[test]

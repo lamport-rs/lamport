@@ -107,4 +107,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Writes that find their leader through every node, also after a failover or a restore that lost the last
   changes of leader
 - Commands and queries across nodes: handlers reached whichever node they are connected to, also while a
-  database that crashed is told of them again
+  database that crashed is told of them again. One that never got to its handler, because there is no way
+  to its node or the handler had left, goes to another

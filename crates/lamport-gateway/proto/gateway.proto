@@ -90,13 +90,16 @@ message QueryReply {
   oneof reply {
     // A response of the handler, in the form of the protocol the query came in.
     bytes response = 1;
-    // The handler left before it was done with the query, or had left already.
+    // The handler left before it was done with the query.
     Handler lost = 2;
     // Too many queries wait for the handler. The query was not given to it.
     Handler overloaded = 3;
     // The handler sent more than its node holds for a caller that does not read it. The
     // handler was told that the query is over.
     Handler unread = 4;
+    // The handler had left before the query came. The caller can give the query to another.
+    // This is the only reply then.
+    Returned returned = 5;
   }
 }
 

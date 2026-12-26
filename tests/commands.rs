@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::commands::{
     Handler, answer_of, append, assert_done_without_result, command, dispatch, events_stored, handler_of,
-    node_behind_a_relay, nodes, payload, start, start_once_known, text_of,
+    node_behind_a_relay, nodes, payload, start, start_once_known, text_of, until_known,
 };
 use common::{ContextChannel, DEATH_NOTICED, Fixture, Target};
 use lamport_frontend::proto::grpc::command::command_provider_inbound::Request as Inbound;
@@ -933,22 +933,6 @@ async fn a_command_whose_handler_leaves_another_node_is_answered_as_lost() {
     let message = &answer.error_message.as_ref().expect("an error message").message;
     assert!(message.contains("handler-1"), "{message}");
     until_nobody_handles(&sending, "commands.leaving").await;
-}
-
-/// Waits until `node` has told the others that it has a handler of `name`, and they have heard.
-async fn until_known(fixture: &Fixture, node: usize, name: &str) {
-    let known = format!(
-        "SELECT count(*) FROM request_handlers WHERE node = '{}' AND name = '{name}'",
-        fixture.node(node)
-    );
-    tokio::time::timeout(common::EVENTUALLY, async {
-        while fixture.in_database(&known).await.trim() != "1" {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the node says which handlers it has");
-    tokio::time::sleep(SETTLE).await;
 }
 
 #[tokio::test]
