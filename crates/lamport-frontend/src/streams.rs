@@ -389,8 +389,8 @@ enum Unfinished {
 enum End {
     /// Its client is done with it, or gone.
     Left,
-    /// It lost its claim on the segments, or its client took nothing any more, or the stream
-    /// is gone.
+    /// It lost its claim on the segments, its client took nothing any more, the node stops, or
+    /// the stream is gone.
     Cut,
 }
 
@@ -414,6 +414,8 @@ struct Connection {
     untold: VecDeque<StreamSignal>,
     /// Since when there is no room for what the client is sent, if there is none.
     full_since: Option<Instant>,
+    /// Whether the client was told that all its segments are closed, because the node stops.
+    leaving: bool,
     replies: mpsc::Sender<Result<StreamSignal, Status>>,
 }
 
@@ -556,7 +558,7 @@ impl Connection {
             epoch,
         } in assignment.held
         {
-            if self.held.contains_key(&segment) {
+            if self.leaving || self.held.contains_key(&segment) {
                 continue;
             }
             if let Some(closing) = self.closing.get(&segment) {
@@ -581,6 +583,26 @@ impl Connection {
             self.tell(segment, Signal::Open(OpenSegment {}));
         }
         Ok(true)
+    }
+
+    /// Tells the client that its segments are closed, because the node stops, and gives it until
+    /// `until` to be done with what it was sent.
+    ///
+    /// All of them stay this connection's for that long, also those the client has nothing of:
+    /// the database would give a free one to this connection again.
+    fn leave(&mut self, until: Instant) {
+        self.leaving = true;
+        let now = Instant::now();
+        for (segment, held) in std::mem::take(&mut self.held) {
+            if held.is_unconfirmed() {
+                self.closing.insert(segment, Closing::since(now, &held, true));
+            }
+            self.tell(segment, Signal::Closed(true));
+        }
+        for closing in self.closing.values_mut() {
+            closing.given_up = true;
+            closing.until = closing.until.min(until);
+        }
     }
 
     /// Returns the segment to read for next: the segments that want events take turns.
@@ -714,7 +736,7 @@ impl Connection {
         Ok(Some(read))
     }
 
-    /// Serves the connection until the client leaves or the stream is deleted.
+    /// Serves the connection until the client leaves, the stream is deleted or the node stops.
     ///
     /// However far behind its segments are, a turn reads about a batch of events, and then
     /// what the client sent, what became of the stream, and the claim on the segments have
@@ -727,11 +749,31 @@ impl Connection {
         let stream_id = self.definition.stream_id.clone();
         let mut events = self.store.watch_reads(&self.context, false);
         let mut stream = self.store.watch_stream(&self.context, &stream_id);
+        let mut stopping = self.store.stopping();
         let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
         let mut deliver = true;
         loop {
-            if deliver && self.full_since.is_none() && !self.deliver().await? {
+            let stop = *stopping.borrow_and_update();
+            if let Some(until) = stop
+                && !self.leaving
+            {
+                self.leave(until);
+            }
+            let awaited = self.closing.values().map(|closing| closing.until).max();
+            let awaited = awaited.unwrap_or_else(Instant::now);
+            if self.leaving && awaited <= Instant::now() {
                 return Ok(End::Cut);
+            }
+            if deliver && self.full_since.is_none() {
+                let delivered = tokio::select! {
+                    biased;
+                    // The time that the client has is running, and what is read is not for it.
+                    _ = stopping.changed() => continue,
+                    delivered = self.deliver() => delivered?,
+                };
+                if !delivered {
+                    return Ok(End::Cut);
+                }
             }
             deliver = true;
             let full = self.full_since.is_some();
@@ -743,7 +785,7 @@ impl Connection {
                     if heard.left {
                         return Ok(End::Left);
                     }
-                    if heard.done && !self.rebalance().await? {
+                    if heard.done && !self.leaving && !self.rebalance().await? {
                         return Ok(End::Cut);
                     }
                     // What gives nothing to send is not followed by a read, or a client's
@@ -774,6 +816,8 @@ impl Connection {
                 _ = stream.changed() => if !self.rebalance().await? { return Ok(End::Cut) },
                 _ = refresh.tick() => if !self.rebalance().await? { return Ok(End::Cut) },
                 () = self.replies.closed() => return Ok(End::Left),
+                _ = stopping.changed() => {}
+                () = tokio::time::sleep_until(awaited), if self.leaving => {}
                 // Is not ready at once, so whatever else is goes first.
                 () = tokio::task::yield_now(), if more => {}
             }
@@ -964,6 +1008,7 @@ async fn run_connection(
         renewed: Instant::now(),
         untold: VecDeque::new(),
         full_since: None,
+        leaving: false,
         replies,
     };
 

@@ -21,7 +21,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   counts meanwhile, and is stored once for many events. After a failover
   that lost the last commits, a stream goes on with the events there are. A stream that an interruption of
   the database ended goes on as soon as its client opens it again. A call whose stream is still there
-  never ends without an error, because clients would take that for the end of the stream
+  never ends without an error, because clients would take that for the end of the stream. A node that
+  stops gives its clients time to finish the events they have, and the other nodes go on with the stream
+  right after
 - Open streams hear of every append on every node, also after a failure of the database or of the leader
 - Event processor administration. Rebalancing by a stored strategy is made again until it is done
 - Web UI

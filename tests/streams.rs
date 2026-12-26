@@ -741,6 +741,84 @@ async fn a_segment_does_not_wait_for_a_client_that_never_answers() {
     assert_eq!(second.opened(2, 0).await, released.map(|(segment, _)| segment));
 }
 
+/// A stream of one segment whose three events a client of a second node was sent and did not
+/// confirm. The node waits for its clients for `drain` when it stops.
+///
+/// Returns the client of the first node, the number of the second, and that connection.
+async fn a_client_at_work_on_a_second_node(drain: Duration) -> (Fixture, Client, usize, Connection) {
+    let mut fixture = Fixture::start().await;
+    let client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 1).await;
+    fixture.drain_for(drain);
+    let server = fixture.add_server().await;
+    let mut second = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let sequential = properties(1, "SequentialPolicy", 0);
+    let mut leaving = Connection::open(&mut second, "s", "leaving", Some(sequential)).await;
+    leaving.opened(1, 100).await;
+    leaving.events(3).await;
+    (fixture, client, server, leaving)
+}
+
+/// Its client gets the time that the node waits for its clients. Nobody else has its events
+/// meanwhile, and what it finishes does not come again.
+#[tokio::test]
+async fn a_node_that_stops_lets_a_client_finish_before_its_segment_moves() {
+    let (mut fixture, mut client, server, mut leaving) =
+        a_client_at_work_on_a_second_node(Duration::from_secs(12)).await;
+    let finished = async {
+        assert_eq!(leaving.closed(1).await, [0]);
+        let mut staying = Connection::open(&mut client, "s", "staying", None).await;
+        assert_quiet(&mut staying.signals).await;
+        leaving.confirm(0, 2).await;
+        let end = leaving.ended().await.expect("the stream is still there");
+        assert_eq!(end.code(), Code::Unavailable);
+        staying
+    };
+    let ((), mut staying) = tokio::join!(fixture.stop(server), finished);
+    assert_eq!(staying.opened(1, 100).await, [0]);
+    assert_quiet(&mut staying.signals).await;
+}
+
+/// The others need not wait until they take the connections of the node for gone, which is after
+/// 10 seconds.
+#[tokio::test]
+async fn a_node_that_stops_frees_the_segments_of_a_client_that_never_answers() {
+    let (mut fixture, mut client, server, mut leaving) =
+        a_client_at_work_on_a_second_node(Duration::from_secs(4)).await;
+    let freed = async {
+        assert_eq!(leaving.closed(1).await, [0]);
+        let mut staying = Connection::open(&mut client, "s", "staying", None).await;
+        let opened = tokio::time::timeout(Duration::from_secs(6), staying.opened(1, 100)).await;
+        assert_eq!(opened.expect("the segment is free"), [0]);
+        assert_eq!(staying.events(3).await[0].1, 0);
+        let end = leaving.ended().await.expect("the stream is still there");
+        assert_eq!(end.code(), Code::Unavailable);
+    };
+    tokio::join!(fixture.stop(server), freed);
+}
+
+/// The time that its clients have runs already.
+#[tokio::test]
+async fn a_node_that_stops_tells_its_clients_so_while_it_reads() {
+    let (mut fixture, server) = one_event_far_from_the_start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel("orders").await);
+    let mut second = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let mut locked = Locked::events(&fixture).await;
+    let mut leaving = Connection::open(&mut second, "s", "leaving", Some(wanted(1))).await;
+    leaving.opened(1, 100).await;
+    locked.until_waited_for().await;
+    let told = async {
+        assert_eq!(leaving.closed(1).await, [0]);
+        let end = leaving.ended().await.expect("the stream is still there");
+        assert_eq!(end.code(), Code::Unavailable);
+        let mut staying = Connection::open(&mut client, "s", "staying", None).await;
+        let opened = tokio::time::timeout(Duration::from_secs(2), staying.opened(1, 0)).await;
+        assert_eq!(opened.expect("the segment is free"), [0]);
+    };
+    tokio::join!(fixture.stop(server), told);
+    locked.release().await;
+}
+
 /// A connection is taken for gone when its node does not renew it, not when its client is slow.
 #[tokio::test]
 async fn a_client_that_reads_slowly_keeps_its_segments() {
