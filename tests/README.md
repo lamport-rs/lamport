@@ -158,9 +158,10 @@ administration (`processors.rs`).
 event processors and answers the server's instructions as the test tells it to. The
 connector has tests for this too (its control channel and admin channel tests); they are
 not among the scenarios above, and the instructions and statuses `processors.rs` asserts
-were checked against Axon Server. Which segments
-the `threadNumber` strategy moves, which segment a split or a merge picks, and the wording
-of error messages are Lamport's own, and are not checked against it. The fixture's servers wait two
+were checked against Axon Server. So was which of an instance's equal segments a split or a merge
+picks, over gRPC and over Axon Server's HTTP paths alike. Which instance goes first when several
+have equal ones, which segments the `threadNumber` strategy moves, and the wording of error
+messages are Lamport's own, and are not checked against it. The fixture's servers wait two
 seconds for an instruction to be answered and rebalance one second after a change, so that
 no test waits the ten and fifteen seconds a server waits by default.
 

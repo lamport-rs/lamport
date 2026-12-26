@@ -40,7 +40,7 @@ use crate::proto::grpc::query::query_service_server::SERVICE_NAME as QUERIES;
 use crate::proto::grpc::streams::persistent_stream_service_server::SERVICE_NAME as PERSISTENT_STREAMS;
 use axum::extract::{Request, State};
 use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use lamport_gateway::proto::command_handlers_server::SERVICE_NAME as COMMAND_HANDLERS;
@@ -52,6 +52,7 @@ use lamport_security::{Access as Level, Claims, Role, Scope};
 use tonic::Status;
 
 use crate::http::LONGEST_NAME;
+use crate::processor_paths::queried_context;
 use crate::{DEFAULT_CONTEXT, coded};
 
 /// Who made a call, as access control found it. Every call that access control let through
@@ -277,14 +278,18 @@ pub(crate) enum HttpNeed {
 ///
 /// Creating a context needs the administration of the cluster, as the new context has no
 /// roles yet; deleting one, the administration of that context. A call this does not know
-/// needs the administration of the cluster.
-pub(crate) fn http_need(method: &Method, path: &str) -> HttpNeed {
-    let segments: Vec<String> = path.trim_start_matches('/').split('/').map(percent_decoded).collect();
+/// needs the administration of the cluster. One that has to name its context in the query and
+/// does not is refused by its handler, whoever makes it.
+pub(crate) fn http_need(method: &Method, uri: &Uri) -> HttpNeed {
+    let path = uri.path().trim_start_matches('/');
+    let segments: Vec<String> = path.split('/').map(percent_decoded).collect();
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     let on = |need: Need, context: &str| HttpNeed::Level(need, Some(context.to_owned()));
     let cluster = |need: Need| HttpNeed::Level(need, None);
+    let queried =
+        |need: Need| queried_context(uri).map_or(HttpNeed::Known, |context| HttpNeed::Level(need, Some(context)));
     let (get, post) = (method == Method::GET, method == Method::POST);
-    let delete = method == Method::DELETE;
+    let (delete, patch) = (method == Method::DELETE, method == Method::PATCH);
     match segments.as_slice() {
         ["internal", "raft", "contexts"] | ["api", "v1", "contexts"] if get => HttpNeed::Known,
         ["v1", "public"] | ["api", "v1", "cluster"] if get => cluster(CLUSTER_READ),
@@ -302,6 +307,14 @@ pub(crate) fn http_need(method: &Method, path: &str) -> HttpNeed {
         ["api", "v1", "contexts", context, "streams", _, "reset"] if post => on(CHANGE, context),
         ["api", "v1", "contexts", context, "commands"] | ["api", "v1", "contexts", context, "processors", _, ..] => {
             on(ADMINISTER, context)
+        }
+        ["v1", "components", _, "processors"] if get => queried(READ),
+        ["v1", "components", _, "processors", _, "pause" | "start"]
+        | ["v1", "components", _, "processors", _, "segments", "split" | "merge"]
+        | ["v1", "components", _, "processors", _, "segments", _, "move"]
+            if patch =>
+        {
+            queried(ADMINISTER)
         }
         _ => cluster(CLUSTER_ADMIN),
     }
@@ -409,7 +422,7 @@ fn audit(need: Need, action: &str, scope: Scope<'_>, caller: Option<&Claims>, ou
 
 /// Lets a management HTTP call through if its caller may make it.
 pub(crate) async fn check_http(State(access): State<Access>, mut request: Request, next: Next) -> Response {
-    let need = http_need(request.method(), request.uri().path());
+    let need = http_need(request.method(), request.uri());
     let action = format!("{} {}", request.method(), request.uri().path());
     let (level_need, context) = match &need {
         HttpNeed::Known => (None, None),
@@ -496,6 +509,7 @@ mod tests {
 
     #[test]
     fn http_calls_need_what_they_do_in_the_context_they_name() {
+        let http_need = |method: &Method, uri: &str| super::http_need(method, &uri.parse().unwrap());
         let on = |need, context: &str| HttpNeed::Level(need, Some(context.to_owned()));
         assert_eq!(http_need(&Method::GET, "/api/v1/contexts"), HttpNeed::Known);
         assert_eq!(
@@ -543,6 +557,37 @@ mod tests {
         );
         assert_eq!(
             http_need(&Method::PUT, "/api/v1/somewhere"),
+            HttpNeed::Level(CLUSTER_ADMIN, None)
+        );
+    }
+
+    #[test]
+    fn axon_servers_paths_for_processors_need_what_they_do_in_the_context_of_their_query() {
+        let need = |method: Method, call: &str| {
+            let uri = format!("/v1/components/billing/processors{call}").parse().unwrap();
+            http_need(&method, &uri)
+        };
+        let on = |need, context: &str| HttpNeed::Level(need, Some(context.to_owned()));
+        assert_eq!(need(Method::GET, "?context=orders"), on(READ, "orders"));
+        assert_eq!(need(Method::GET, "?context="), on(READ, "default"));
+        assert_eq!(need(Method::GET, ""), HttpNeed::Known, "refused by its handler");
+        for call in [
+            "/p/pause",
+            "/p/start",
+            "/p/segments/split",
+            "/p/segments/merge",
+            "/p/segments/0/move",
+        ] {
+            let named = format!("{call}?target=a&context=orders");
+            assert_eq!(need(Method::PATCH, &named), on(super::ADMINISTER, "orders"), "{call}");
+            assert_eq!(
+                need(Method::POST, &named),
+                HttpNeed::Level(CLUSTER_ADMIN, None),
+                "there is no such call"
+            );
+        }
+        assert_eq!(
+            need(Method::PATCH, "/p/reset?context=orders"),
             HttpNeed::Level(CLUSTER_ADMIN, None)
         );
     }

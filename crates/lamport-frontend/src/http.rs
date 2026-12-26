@@ -65,6 +65,7 @@ pub fn http_router(store: Arc<EventStore>, control: &Arc<Control>, leaders: &Arc
             "/api/v1",
             crate::api::router().merge(crate::processor_api::router(Arc::clone(control))),
         )
+        .merge(crate::processor_paths::router(Arc::clone(control)))
         .layer(axum::middleware::from_fn_with_state(access, crate::access::check_http));
     managed.with_state(store)
 }

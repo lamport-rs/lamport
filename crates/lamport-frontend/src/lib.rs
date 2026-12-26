@@ -29,6 +29,7 @@ pub mod metrics;
 mod observe;
 mod platform;
 mod processor_api;
+mod processor_paths;
 mod processors;
 mod queries;
 mod reach;

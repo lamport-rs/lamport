@@ -25,7 +25,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   that stops gives its clients time to finish the events they have, and the other nodes go on with the
   stream right after
 - Open streams hear of every append on every node, also after a failure of the database or of the leader
-- Event processor administration. Rebalancing by a stored strategy is made again until it is done
+- Event processor administration, over gRPC and over Axon Server's HTTP paths
+  (`/v1/components/{component}/processors`). Rebalancing by a stored strategy is made again until it is
+  done. Of an instance's equal segments, the one it reported last is split or merged, as on Axon Server
 - Web UI
 - Development server without PostgreSQL (`start-dev`)
 - Access tokens, OIDC, and TLS, to PostgreSQL included

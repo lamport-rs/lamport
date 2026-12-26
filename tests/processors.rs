@@ -830,7 +830,7 @@ async fn merging_releases_the_counterpart_elsewhere_and_merges_on_the_holder() {
 
     let merge: Operation = operating!(admin, merge_event_processor);
 
-    // Of the two segments of one size, the lowest-numbered is merged.
+    // Of two segments of one size, that of the instance whose identifier comes first is merged.
     let merging = first.next_instruction().await;
     let release = second.next_instruction().await;
     let Some(Outbound::ReleaseSegment(released)) = &release.request else {
@@ -1433,7 +1433,8 @@ async fn the_api_operates_on_a_processor_as_the_service_does() {
         assert_eq!(posted(call).await, (204, String::new()), "{action}");
     }
 
-    // Of two segments of one size the lowest-numbered is split, and merged.
+    // Of two segments of one size, that of the instance whose identifier comes first is split, and
+    // merged.
     for action in ["split", "merge"] {
         let call = posting(on(action), Value::Null);
         if action == "merge" {
@@ -1529,4 +1530,300 @@ async fn the_api_says_why_an_operation_did_not_work() {
         202,
         "a client that only acknowledges is taken at its word"
     );
+}
+
+// ---- Axon Server's own HTTP paths ----------------------------------------------------------
+
+/// Returns the URL of the first server's processors of the application `billing`, on Axon
+/// Server's own path.
+fn component_path(fixture: &Fixture) -> String {
+    format!("{}/v1/components/billing/processors", fixture.http(0))
+}
+
+/// The parameters that name the test processors' context and token store.
+const NAMED: &str = "context=orders&tokenStoreIdentifier=store";
+
+/// Makes an operation's call in the background and returns the status and the reply.
+fn patching(url: String) -> JoinHandle<(u16, Value)> {
+    tokio::spawn(async move {
+        let reply = reqwest::Client::new().patch(url).send().await.unwrap();
+        (reply.status().as_u16(), reply.json().await.unwrap_or(Value::Null))
+    })
+}
+
+/// Waits for the call of an operation, and returns its status and whether it says that it
+/// succeeded.
+async fn patched(call: JoinHandle<(u16, Value)>) -> (u16, Option<bool>, String) {
+    let (status, body) = tokio::time::timeout(EVENTUALLY, call)
+        .await
+        .expect("the call ends in time")
+        .unwrap();
+    let message = body["message"].as_str().unwrap_or_default().to_owned();
+    (status, body["success"].as_bool(), message)
+}
+
+#[tokio::test]
+async fn axon_servers_path_lists_the_processors_of_an_application() {
+    let fixture = Fixture::start().await;
+    let mut admin = Admin::new(fixture.context("orders").await);
+    let first = Client::connect(fixture.channel("orders").await, "billing-1", "billing").await;
+    let second = Client::connect(fixture.channel("orders").await, "billing-2", "billing").await;
+    let other = Client::connect(fixture.channel("orders").await, "reports-1", "reports").await;
+    let mut failing = processor("invoices", &[(3, 4), (0, 4)]);
+    failing.segment_status[0].error_state = "handler failed".to_owned();
+    first.report(failing).await;
+    let mut paused = processor("invoices", &[(1, 4)]);
+    paused.running = false;
+    paused.available_threads = 0;
+    second.report(paused).await;
+    other.report(processor("invoices", &[(2, 4)])).await;
+    listed_until(&mut admin, |processors| {
+        processors.len() == 1 && processors[0].client_instance.len() == 3
+    })
+    .await;
+    let listing = async |component: &str, query: &str| -> (u16, Value) {
+        let url = format!("{}/v1/components/{component}/processors{query}", fixture.http(0));
+        let reply = reqwest::get(url).await.unwrap();
+        (reply.status().as_u16(), reply.json().await.unwrap())
+    };
+
+    let (status, listed) = listing("billing", "?context=orders").await;
+
+    assert_eq!(status, 200);
+    let segment = |client: &str, segment: i32, error: &str| {
+        json!({
+            "clientId": client, "segmentId": segment, "onePartOf": 4, "caughtUp": true, "replaying": false,
+            "tokenPosition": 10, "errorState": error,
+        })
+    };
+    assert_eq!(
+        listed,
+        json!([{
+            "name": "invoices",
+            "context": "orders",
+            "tokenStoreIdentifier": "store",
+            "fullName": "invoices@store",
+            "mode": "Tracking",
+            "isStreaming": true,
+            "activeThreads": 3,
+            "freeThreadInstances": ["billing-1"],
+            "warnings": [{ "message": "some segments are not claimed" }],
+            "canPause": true,
+            "canPlay": true,
+            "canSplit": true,
+            "canMerge": true,
+            "trackers": [
+                segment("billing-1", 0, ""), segment("billing-2", 1, ""), segment("billing-1", 3, "handler failed"),
+            ],
+        }]),
+        "what another application runs of the processor is not shown"
+    );
+    assert_eq!(listing("shipping", "?context=orders").await, (200, json!([])));
+    assert_eq!(listing("billing", "?context=nowhere").await, (200, json!([])));
+    let of_default = Client::connect(fixture.channel("default").await, "billing-3", "billing").await;
+    of_default.report(processor("reminders", &[(0, 1)])).await;
+    listed_until(&mut admin, |processors| processors.len() == 2).await;
+    let (status, of_no_name) = listing("billing", "?context=").await;
+    assert_eq!(
+        (status, &of_no_name[0]["name"], &of_no_name[0]["context"]),
+        (200, &json!("reminders"), &json!("default")),
+        "an empty name is the default context's: {of_no_name}"
+    );
+    let (status, refused) = listing("billing", "").await;
+    assert_eq!((status, &refused["success"]), (400, &json!(false)), "{refused}");
+}
+
+#[tokio::test]
+async fn axon_servers_paths_steer_a_processor_and_answer_once_its_clients_did() {
+    let mut fixture = Fixture::start().await;
+    let other = fixture.add_server().await;
+    let mut admin = Admin::new(fixture.context("orders").await);
+    let (mut first, mut second) = two_instances(&fixture, &mut admin, other).await;
+    let path = component_path(&fixture);
+    let on = |action: &str| format!("{path}/invoices/{action}?{NAMED}");
+
+    for action in ["pause", "start"] {
+        let call = patching(on(action));
+        for client in [&mut first, &mut second] {
+            assert!(!call.is_finished(), "an instance that did not answer yet is waited for");
+            let instruction = client.next_instruction().await;
+            match (action, &instruction.request) {
+                ("pause", Some(Outbound::PauseEventProcessor(_)))
+                | ("start", Some(Outbound::StartEventProcessor(_))) => {}
+                other => panic!("unexpected {other:?}"),
+            }
+            client.succeed(&instruction.instruction_id).await;
+        }
+        let (status, success, message) = patched(call).await;
+        assert_eq!((status, success), (200, Some(true)), "{message}");
+    }
+
+    let call = patching(on("segments/split"));
+    let split = first.next_instruction().await;
+    assert!(
+        matches!(&split.request, Some(Outbound::SplitEventProcessorSegment(segment)) if segment.segment_identifier == 0),
+        "{split:?}"
+    );
+    first.succeed(&split.instruction_id).await;
+    assert_eq!(patched(call).await.0, 200);
+    for client in [&mut first, &mut second] {
+        let status = client.next_instruction().await;
+        assert!(
+            matches!(status.request, Some(Outbound::RequestEventProcessorInfo(_))),
+            "{status:?}"
+        );
+    }
+
+    let call = patching(on("segments/merge"));
+    let merge = first.next_instruction().await;
+    assert!(
+        matches!(&merge.request, Some(Outbound::MergeEventProcessorSegment(segment)) if segment.segment_identifier == 0),
+        "{merge:?}"
+    );
+    first.succeed(&merge.instruction_id).await;
+    assert_eq!(
+        patched(call).await.0,
+        200,
+        "the instance that releases is not waited for"
+    );
+    let release = second.next_instruction().await;
+    assert!(
+        matches!(&release.request, Some(Outbound::ReleaseSegment(segment)) if segment.segment_identifier == 1),
+        "{release:?}"
+    );
+    for client in [&mut first, &mut second] {
+        client.next_instruction().await;
+    }
+
+    // The application in the path narrows the listing only.
+    let elsewhere = format!("{}/v1/components/shipping/processors", fixture.http(0));
+    let call = patching(format!("{elsewhere}/invoices/segments/0/move?{NAMED}&target=billing-2"));
+    let release = first.next_instruction().await;
+    assert!(
+        matches!(&release.request, Some(Outbound::ReleaseSegment(segment)) if segment.segment_identifier == 0),
+        "{release:?}"
+    );
+    first.succeed(&release.instruction_id).await;
+    assert_eq!(patched(call).await.0, 200);
+
+    let there = patching(format!("{path}/invoices/segments/1/move?{NAMED}&target=billing-2"));
+    assert_eq!(patched(there).await.0, 200, "the target holds the segment");
+    second.assert_no_instruction().await;
+}
+
+#[tokio::test]
+async fn axon_servers_paths_say_why_an_operation_did_not_work() {
+    let fixture = Fixture::start().await;
+    let mut admin = Admin::new(fixture.context("orders").await);
+    let mut client = Client::connect(fixture.channel("orders").await, "billing-1", "billing").await;
+    client.report(processor("invoices", &[])).await;
+    listed_until(&mut admin, |processors| !processors.is_empty()).await;
+    let path = component_path(&fixture);
+    let refused = async |call: &str| {
+        let (status, success, message) = patched(patching(format!("{path}/{call}"))).await;
+        assert_eq!(success, Some(false), "{call}: {status} {message}");
+        (status, message)
+    };
+
+    for incomplete in [
+        "invoices/pause?tokenStoreIdentifier=store",
+        "invoices/segments/split?context=orders",
+        "invoices/segments/0/move?context=orders&tokenStoreIdentifier=store",
+    ] {
+        assert_eq!(refused(incomplete).await.0, 400, "{incomplete}");
+    }
+    let not_found = coded(NOT_FOUND.0, NOT_FOUND.1);
+    for unknown in [
+        format!("reminders/pause?{NAMED}"),
+        "invoices/start?context=nowhere&tokenStoreIdentifier=store".to_owned(),
+        "invoices/pause?context=&tokenStoreIdentifier=store".to_owned(),
+        "invoices/segments/split?context=orders&tokenStoreIdentifier=other".to_owned(),
+    ] {
+        assert_eq!(refused(&unknown).await, (404, not_found.clone()), "{unknown}");
+    }
+    // A merge does not tell a processor nobody runs from one without segments.
+    for (without, name) in [
+        (format!("invoices/segments/merge?{NAMED}"), "invoices"),
+        (format!("reminders/segments/merge?{NAMED}"), "reminders"),
+        (
+            "invoices/segments/merge?context=orders&tokenStoreIdentifier=other".to_owned(),
+            "invoices",
+        ),
+    ] {
+        let message = format!("the processor {name} has no segments to merge");
+        assert_eq!(refused(&without).await, (500, message), "{without}");
+    }
+    assert_eq!(
+        refused(&format!("invoices/segments/0/move?{NAMED}&target=billing-9")).await,
+        (404, coded(MOVE_UNKNOWN_TARGET.0, MOVE_UNKNOWN_TARGET.1))
+    );
+
+    let call = patching(format!("{path}/invoices/pause?{NAMED}"));
+    let instruction = client.next_instruction().await;
+    // A code that clients are not known to send, which the service answers with `CANCELLED`.
+    client
+        .fail(&instruction.instruction_id, "", "the handler refused")
+        .await;
+    assert_eq!(
+        patched(call).await,
+        (500, Some(false), coded(OTHER_ERROR_CODE, "the handler refused"))
+    );
+
+    let call = patching(format!("{path}/invoices/pause?{NAMED}"));
+    client.next_instruction().await;
+    let (status, success, message) = patched(call).await;
+    assert_eq!((status, success), (504, Some(false)));
+    assert!(
+        message.starts_with(&format!("[{INSTRUCTION_TIMEOUT_CODE}] ")),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn of_equal_segments_the_one_an_instance_reported_last_is_split_and_merged() {
+    let fixture = Fixture::start().await;
+    let mut admin = Admin::new(fixture.context("orders").await);
+    let mut client = Client::connect(fixture.channel("orders").await, "billing-1", "billing").await;
+    let path = component_path(&fixture);
+
+    for (reported, last) in [([(1, 2), (0, 2)], 0), ([(0, 2), (1, 2)], 1)] {
+        client.report(processor("invoices", &reported)).await;
+        listed_until(&mut admin, |processors| {
+            let segments = processors
+                .first()
+                .map(|processor| &processor.client_instance[0].claimed_segment);
+            segments.is_some_and(|segments| segments.last().is_some_and(|segment| segment.id == last))
+        })
+        .await;
+
+        for action in ["split", "merge"] {
+            let call = patching(format!("{path}/invoices/segments/{action}?{NAMED}"));
+            let instruction = client.next_instruction().await;
+            let picked = match &instruction.request {
+                Some(Outbound::SplitEventProcessorSegment(segment)) if action == "split" => segment,
+                Some(Outbound::MergeEventProcessorSegment(segment)) if action == "merge" => segment,
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(picked.segment_identifier, last, "{action} of {reported:?}");
+            client.succeed(&instruction.instruction_id).await;
+            assert_eq!(patched(call).await.0, 200);
+            client.next_instruction().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn axon_servers_paths_take_a_client_from_before_results_at_its_acknowledgement() {
+    let fixture = Fixture::start().await;
+    let mut admin = Admin::new(fixture.context("orders").await);
+    let mut old = Client::connect_as(fixture.channel("orders").await, "billing-1", "billing", "4.5.3").await;
+    old.report(processor("invoices", &[(0, 1)])).await;
+    listed_until(&mut admin, |processors| !processors.is_empty()).await;
+
+    let call = patching(format!("{}/invoices/pause?{NAMED}", component_path(&fixture)));
+    let instruction = old.next_instruction().await;
+    old.acknowledge(&instruction.instruction_id).await;
+
+    let (status, success, message) = patched(call).await;
+    assert_eq!((status, success), (202, Some(true)), "{message}");
 }
