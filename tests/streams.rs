@@ -168,6 +168,21 @@ impl Connection {
         segments
     }
 
+    /// Reads on until the call ends, and returns its error if it ends with one.
+    async fn ended(&mut self) -> Option<tonic::Status> {
+        tokio::time::timeout(EVENTUALLY, async {
+            loop {
+                match self.signals.message().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return None,
+                    Err(error) => return Some(error),
+                }
+            }
+        })
+        .await
+        .expect("the call ends")
+    }
+
     async fn confirm(&self, segment: i32, position: i64) {
         self.send(Action::AcknowledgeProgress(ProgressAcknowledgement {
             segment,
@@ -615,6 +630,94 @@ async fn a_late_confirmation_does_not_undo_a_reset() {
     );
 }
 
+/// What a client confirms names a segment and a position only. If the segment opened again on the
+/// call where the client may still be at the events from before the reset, what it confirms of
+/// those would undo the reset, and the events after it would never come.
+#[tokio::test]
+async fn a_client_that_is_late_after_a_reset_has_to_open_its_stream_again() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 2).await;
+    let sequential = properties(1, "SequentialPolicy", 0);
+    let mut connection = Connection::open(&mut client, "replayed", "worker", Some(sequential)).await;
+    connection.opened(1, 100).await;
+    connection.events(6).await;
+    reset_to_tail(&mut client, "replayed").await;
+    assert_eq!(connection.closed(1).await, [0]);
+
+    // 30 seconds for the client, and the time to look.
+    let end = tokio::time::timeout(Duration::from_secs(40), connection.signals.message()).await;
+    let end = end.expect("the client is not waited for any longer");
+    assert_eq!(end.expect_err("the call ends").code(), Code::Unavailable);
+    let mut again = Connection::open(&mut client, "replayed", "worker", None).await;
+    again.opened(1, 100).await;
+    let tokens: Vec<i64> = again.events(6).await.iter().map(|(_, token, ..)| *token).collect();
+    assert_eq!(tokens, [0, 1, 2, 3, 4, 5]);
+}
+
+/// A stream of two segments that was reset while the client `late` of the server `server` was at
+/// their events. It said that it is done with the second and is at the events after the reset,
+/// and it was silent about the first for too long, which costs it the call. The connection was told so.
+///
+/// Returns it with the last event that it was sent of the second segment.
+async fn a_client_late_with_one_of_two_segments(fixture: &Fixture, server: usize) -> (Connection, i64) {
+    append_orders(fixture, "orders", 10).await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let concurrent = properties(2, "FullConcurrencyPolicy", 0);
+    let mut late = Connection::open(&mut client, "s", "late", Some(concurrent)).await;
+    late.opened(2, 100).await;
+    let sent = late.events(30).await;
+    reset_to_tail(&mut client, "s").await;
+    assert_eq!(late.closed(2).await, [0, 1]);
+    late.confirm(1, DONE).await;
+    assert_eq!(late.opened(1, 100).await, [1]);
+    let of_second = sent.iter().filter(|(segment, ..)| *segment == 1).count();
+    let last = late.events(of_second).await.pop().expect("it has events").1;
+
+    // 30 seconds for the client, and the time to look.
+    let told = tokio::time::timeout(Duration::from_secs(40), late.signals.message()).await;
+    let told = told.expect("the first segment is not waited for any longer");
+    let told = told.expect("the call goes on").expect("the call goes on");
+    assert_eq!((told.segment, told.r#type), (1, Some(Signal::Closed(true))));
+    (late, last)
+}
+
+/// Its call has to end, but it is still at the events of its other segments, which nobody else is
+/// to have meanwhile.
+#[tokio::test]
+async fn a_client_that_is_late_with_one_segment_finishes_the_others_first() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let (mut late, last) = a_client_late_with_one_of_two_segments(&fixture, 0).await;
+    let mut other = Connection::open(&mut client, "s", "other", None).await;
+    assert_quiet(&mut other.signals).await;
+
+    late.confirm(1, last).await;
+    let end = late.ended().await.expect("the stream is still there");
+    assert_eq!(end.code(), Code::Unavailable);
+    assert_eq!(other.opened(2, 100).await, [0, 1]);
+    let listed = status(&mut client, "s").await;
+    assert_eq!((listed.segments[0].position, listed.segments[1].position), (-1, last));
+}
+
+/// The others wait no longer for the node than its clients have to finish.
+#[tokio::test]
+async fn a_node_that_stops_waits_no_longer_for_a_client_that_was_late() {
+    let mut fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    fixture.drain_for(Duration::from_secs(4));
+    let server = fixture.add_server().await;
+    let (mut late, _) = a_client_late_with_one_of_two_segments(&fixture, server).await;
+    let freed = async {
+        let mut other = Connection::open(&mut client, "s", "other", None).await;
+        let opened = tokio::time::timeout(Duration::from_secs(6), other.opened(2, 0)).await;
+        assert_eq!(opened.expect("the segments are free"), [0, 1]);
+        let end = late.ended().await.expect("the stream is still there");
+        assert_eq!(end.code(), Code::Unavailable);
+    };
+    tokio::join!(fixture.stop(server), freed);
+}
+
 /// The segments of a stream that was divided anew hold other events than those of the same
 /// numbers before, so what is confirmed of the old ones says nothing of them.
 #[tokio::test]
@@ -699,6 +802,84 @@ async fn a_segment_does_not_wait_for_a_client_that_never_answers() {
         .in_database("UPDATE persistent_stream_segments SET closing_since = closing_since - interval '31 s'")
         .await;
     assert_eq!(second.opened(2, 0).await, released.map(|(segment, _)| segment));
+}
+
+/// A stream of one segment whose three events a client of a second node was sent and did not
+/// confirm. The node waits for its clients for `drain` when it stops.
+///
+/// Returns the client of the first node, the number of the second, and that connection.
+async fn a_client_at_work_on_a_second_node(drain: Duration) -> (Fixture, Client, usize, Connection) {
+    let mut fixture = Fixture::start().await;
+    let client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 1).await;
+    fixture.drain_for(drain);
+    let server = fixture.add_server().await;
+    let mut second = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let sequential = properties(1, "SequentialPolicy", 0);
+    let mut leaving = Connection::open(&mut second, "s", "leaving", Some(sequential)).await;
+    leaving.opened(1, 100).await;
+    leaving.events(3).await;
+    (fixture, client, server, leaving)
+}
+
+/// Its client gets the time that the node waits for its clients. Nobody else has its events
+/// meanwhile, and what it finishes does not come again.
+#[tokio::test]
+async fn a_node_that_stops_lets_a_client_finish_before_its_segment_moves() {
+    let (mut fixture, mut client, server, mut leaving) =
+        a_client_at_work_on_a_second_node(Duration::from_secs(12)).await;
+    let finished = async {
+        assert_eq!(leaving.closed(1).await, [0]);
+        let mut staying = Connection::open(&mut client, "s", "staying", None).await;
+        assert_quiet(&mut staying.signals).await;
+        leaving.confirm(0, 2).await;
+        let end = leaving.ended().await.expect("the stream is still there");
+        assert_eq!(end.code(), Code::Unavailable);
+        staying
+    };
+    let ((), mut staying) = tokio::join!(fixture.stop(server), finished);
+    assert_eq!(staying.opened(1, 100).await, [0]);
+    assert_quiet(&mut staying.signals).await;
+}
+
+/// The others need not wait until they take the connections of the node for gone, which is after
+/// 10 seconds.
+#[tokio::test]
+async fn a_node_that_stops_frees_the_segments_of_a_client_that_never_answers() {
+    let (mut fixture, mut client, server, mut leaving) =
+        a_client_at_work_on_a_second_node(Duration::from_secs(4)).await;
+    let freed = async {
+        assert_eq!(leaving.closed(1).await, [0]);
+        let mut staying = Connection::open(&mut client, "s", "staying", None).await;
+        let opened = tokio::time::timeout(Duration::from_secs(6), staying.opened(1, 100)).await;
+        assert_eq!(opened.expect("the segment is free"), [0]);
+        assert_eq!(staying.events(3).await[0].1, 0);
+        let end = leaving.ended().await.expect("the stream is still there");
+        assert_eq!(end.code(), Code::Unavailable);
+    };
+    tokio::join!(fixture.stop(server), freed);
+}
+
+/// The time that its clients have runs already.
+#[tokio::test]
+async fn a_node_that_stops_tells_its_clients_so_while_it_reads() {
+    let (mut fixture, server) = one_event_far_from_the_start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.channel("orders").await);
+    let mut second = PersistentStreamServiceClient::new(fixture.channel_to(server, "orders").await);
+    let mut locked = Locked::events(&fixture).await;
+    let mut leaving = Connection::open(&mut second, "s", "leaving", Some(wanted(1))).await;
+    leaving.opened(1, 100).await;
+    locked.until_waited_for().await;
+    let told = async {
+        assert_eq!(leaving.closed(1).await, [0]);
+        let end = leaving.ended().await.expect("the stream is still there");
+        assert_eq!(end.code(), Code::Unavailable);
+        let mut staying = Connection::open(&mut client, "s", "staying", None).await;
+        let opened = tokio::time::timeout(Duration::from_secs(2), staying.opened(1, 0)).await;
+        assert_eq!(opened.expect("the segment is free"), [0]);
+    };
+    tokio::join!(fixture.stop(server), told);
+    locked.release().await;
 }
 
 /// A connection is taken for gone when its node does not renew it, not when its client is slow.
@@ -793,6 +974,271 @@ async fn a_client_that_takes_nothing_gives_up_its_segments() {
     tokio::time::timeout(Duration::from_secs(40), taken_over)
         .await
         .expect("the other client has the segments");
+    let end = stuck.ended().await.expect("the stream is still there");
+    assert_eq!(end.code(), Code::Unavailable);
+}
+
+/// Its connection waits for the database when the time is up, and its client has read everything
+/// long before.
+#[tokio::test]
+async fn a_client_that_reads_again_in_time_is_not_given_up() {
+    // One alone could be kept by chance.
+    const STREAMS: usize = 8;
+    const EVENTS: usize = 128;
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel);
+    let body = "x".repeat(64 * 1_024);
+    for _ in 0..EVENTS / 32 {
+        let events = (0..32).map(|number| event(&format!("{number} {body}"), 0));
+        store
+            .append_event(tokio_stream::iter(events.collect::<Vec<_>>()))
+            .await
+            .unwrap();
+    }
+    let mut connections = Vec::new();
+    for number in 0..STREAMS {
+        let mut client = PersistentStreamServiceClient::new(fixture.narrow_channel("orders").await);
+        let sequential = properties(1, "SequentialPolicy", 0);
+        let mut connection = Connection::open(&mut client, &format!("s{number}"), "slow", Some(sequential)).await;
+        connection.opened(1, 1_000).await;
+        connections.push(connection);
+    }
+    // Until there is no room for more, and each has noticed.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let mut holder = streams_held(&fixture).await;
+    let read = connections.into_iter().map(|mut connection| {
+        tokio::spawn(async move {
+            for _ in 0..EVENTS {
+                let signal = connection.signals.message().await?;
+                assert!(matches!(
+                    signal,
+                    Some(StreamSignal {
+                        r#type: Some(Signal::Event(_)),
+                        ..
+                    })
+                ));
+            }
+            Ok::<_, tonic::Status>(connection)
+        })
+    });
+    let read: Vec<_> = read.collect();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+    for read in read {
+        let read = tokio::time::timeout(EVENTUALLY, read).await.expect("the rest comes");
+        read.unwrap().expect("the call goes on");
+    }
+}
+
+/// A client that asked for more events than it reads still says what it is done with, and still
+/// has to hand segments over.
+#[tokio::test]
+async fn a_client_is_heard_while_it_reads_nothing() {
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel.clone());
+    let mut client = PersistentStreamServiceClient::new(channel);
+    let mut busy_client = PersistentStreamServiceClient::new(fixture.narrow_channel("orders").await);
+    let concurrent = properties(2, "FullConcurrencyPolicy", 0);
+    let mut busy = Connection::open(&mut busy_client, "shared", "busy", Some(concurrent)).await;
+    busy.opened(2, 1_000).await;
+    // Far more than there is room for on the way to the client.
+    let body = "x".repeat(64 * 1_024);
+    for _ in 0..4 {
+        let events = (0..32).map(|number| event(&format!("{number} {body}"), 0));
+        store
+            .append_event(tokio_stream::iter(events.collect::<Vec<_>>()))
+            .await
+            .unwrap();
+    }
+    let (segment, token, ..) = busy.events(1).await.remove(0);
+    tokio::time::sleep(QUIET).await;
+
+    busy.confirm(segment, token).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let number = usize::try_from(segment).unwrap();
+        while status(&mut client, "shared").await.segments[number].position != token {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("what it confirms is stored");
+    let mut other = Connection::open(&mut client, "shared", "other", None).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let closing = "SELECT count(*) FROM persistent_stream_segments WHERE closing_since IS NOT NULL";
+        while fixture.in_database(closing).await != "1" {}
+    })
+    .await
+    .expect("a segment is to go to the client that joined");
+
+    // It is told in turn, after the events that it was sent before.
+    let closed = loop {
+        let signal = next(&mut busy.signals).await;
+        match signal.r#type {
+            Some(Signal::Event(_)) => {}
+            Some(Signal::Closed(true)) => break signal.segment,
+            other => panic!("expected an event or a segment to close, got {other:?}"),
+        }
+    };
+    busy.confirm(closed, DONE).await;
+    assert_eq!(other.opened(1, 0).await, [closed]);
+}
+
+/// Holds the row of every stream, for which each connection waits when it looks at its
+/// segments, and with it all that its client says meanwhile.
+async fn streams_held(fixture: &Fixture) -> sqlx::PgConnection {
+    let mut holder = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+    sqlx::raw_sql("BEGIN; SELECT FROM persistent_streams FOR UPDATE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    tokio::time::timeout(EVENTUALLY, async {
+        let waiting = "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE wait_event_type = 'Lock')";
+        while !sqlx::query_scalar::<_, bool>(waiting)
+            .fetch_one(&mut holder)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the connection looks at its segments");
+    holder
+}
+
+/// Stored one by one, the confirmations of a quick client would be behind for good.
+#[tokio::test]
+async fn confirmations_that_arrived_together_are_stored_once() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 100).await;
+    let sequential = properties(1, "SequentialPolicy", 0);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(sequential)).await;
+    connection.opened(1, 1_000).await;
+    connection.events(300).await;
+    fixture
+        .in_database(
+            "CREATE TABLE stored (position bigint); \
+             CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS \
+               $$ BEGIN INSERT INTO stored VALUES (NEW.position); RETURN NULL; END $$; \
+             CREATE TRIGGER note AFTER UPDATE OF position ON persistent_stream_segments \
+               FOR EACH ROW EXECUTE FUNCTION note()",
+        )
+        .await;
+
+    let mut holder = streams_held(&fixture).await;
+    for position in 0..300 {
+        connection.confirm(0, position).await;
+    }
+    tokio::time::sleep(QUIET).await;
+    sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+    tokio::time::timeout(EVENTUALLY, async {
+        while status(&mut client, "s").await.segments[0].position != 299 {}
+    })
+    .await
+    .expect("the last one is stored");
+    assert_eq!(fixture.in_database("SELECT * FROM stored").await, "299");
+}
+
+/// Others take a connection for gone that does not renew its claim, however busy it is with what
+/// its client said.
+#[tokio::test]
+async fn a_connection_keeps_its_claim_while_it_stores_what_its_client_said() {
+    const SEGMENTS: i32 = 160;
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let mut open = async |id: &str, segments: i32| {
+        let created = Some(properties(segments * 2, PER_AGGREGATE, 0));
+        let count = usize::try_from(segments).unwrap();
+        let mut worker = Connection::open(&mut client, id, "worker", created).await;
+        worker.opened(count * 2, 0).await;
+        let mut other = Connection::open(&mut client, id, "other", None).await;
+        let closed = worker.closed(count).await;
+        other.opened(count, 0).await;
+        let held = (0..segments * 2)
+            .filter(|segment| !closed.contains(segment))
+            .collect::<Vec<_>>();
+        (worker, other, held)
+    };
+    let (mut confirming, _other, segments) = open("confirming", SEGMENTS).await;
+    let (mut failing, _another, failed) = open("failing", 1).await;
+    fixture
+        .in_database(
+            "CREATE FUNCTION take_long() RETURNS trigger LANGUAGE plpgsql AS \
+               $$ BEGIN PERFORM pg_sleep(0.1); RETURN NULL; END $$; \
+             CREATE TRIGGER take_long BEFORE UPDATE OF position, error ON persistent_stream_segments \
+               FOR EACH STATEMENT EXECUTE FUNCTION take_long()",
+        )
+        .await;
+    for number in 0..SEGMENTS {
+        confirming.confirm(segments[usize::try_from(number).unwrap()], 0).await;
+        let error = format!("error {number}");
+        failing
+            .send(Action::Error(SegmentError {
+                segment: failed[0],
+                error,
+            }))
+            .await;
+    }
+    // As long as the statements take, and longer than a connection counts for that is not renewed.
+    tokio::time::sleep(Duration::from_millis(100) * SEGMENTS.unsigned_abs() + Duration::from_secs(2)).await;
+    assert_quiet(&mut confirming.signals).await;
+    assert_quiet(&mut failing.signals).await;
+}
+
+/// The client is still there, so it must not take the end for the end of its stream.
+#[tokio::test]
+async fn a_message_that_cannot_be_read_ends_the_call_with_an_error() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    append_orders(&fixture, "orders", 1).await;
+    let sequential = properties(1, "SequentialPolicy", 0);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(sequential)).await;
+    connection.opened(1, 100).await;
+    connection.events(3).await;
+    connection.confirm(0, 1).await;
+    // More than the server takes in one message.
+    let error = "x".repeat(5 * 1_024 * 1_024);
+    connection.send(Action::Error(SegmentError { segment: 0, error })).await;
+    let end = connection.ended().await.expect("the stream is still there");
+    assert_eq!(end.code(), Code::OutOfRange);
+    assert_eq!(status(&mut client, "s").await.segments[0].position, 1);
+}
+
+/// The transport closes a connection on which too many small messages wait to be read, and with
+/// it the calls for the commands and queries of the application.
+#[tokio::test]
+async fn confirmations_that_wait_to_be_read_do_not_end_the_connection() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(properties(1, PER_AGGREGATE, 0))).await;
+    connection.opened(1, 0).await;
+    let _holder = streams_held(&fixture).await;
+    for position in 0..3_000 {
+        connection.confirm(0, position).await;
+        // Sent at once, many of them would travel as one.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_quiet(&mut connection.signals).await;
+}
+
+/// A client takes a call that ends without an error for the end of its stream, and never opens
+/// it again.
+#[tokio::test]
+async fn a_connection_that_was_taken_for_gone_ends_with_an_error() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(properties(1, PER_AGGREGATE, 0))).await;
+    connection.opened(1, 0).await;
+
+    fixture.in_database("DELETE FROM persistent_stream_connections").await;
+    let end = connection.ended().await.expect("the stream is still there");
+    assert_eq!(end.code(), Code::Unavailable);
+
+    let mut again = Connection::open(&mut client, "s", "worker", None).await;
+    assert_eq!(again.opened(1, 0).await, [0]);
 }
 
 /// While the database is away, no connection can say that it is there.
@@ -1181,7 +1627,7 @@ async fn a_connection_that_was_taken_for_gone_while_it_read_sends_nothing() {
 
     assert_eq!(first.closed(1).await, [0]);
     let end = tokio::time::timeout(EVENTUALLY, first.signals.message()).await.unwrap();
-    assert_eq!(end.unwrap(), None);
+    assert_eq!(end.unwrap_err().code(), Code::Unavailable);
 }
 
 /// The segment is not the one it read for any more, and may be another client's.

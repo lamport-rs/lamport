@@ -14,11 +14,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   resets, deletes and lists subscriptions. The consumers of a subscription, on any node, share its
   segments; an event comes at least once, in order within its segment
   (`crates/lamport-frontend-native/README.md`)
-- Persistent streams. A segment whose client still has events it did not confirm goes to another client,
-  or starts again after a reset, once its client is done with them, or after 30 seconds. A client that
-  reads slowly keeps its segments, and one that takes nothing for 30 seconds loses them. After a failover
-  that lost the last commits, a stream goes on with the events there are. A stream that an interruption of
-  the database ended goes on as soon as its client opens it again
+- Persistent streams. A segment whose client still has events it did not confirm goes to another client, or
+  starts again after a reset, once its client is done with them, or after 30 seconds. A client that has
+  still not said so when it is to get that segment back has to open the stream again, and can finish its
+  other segments first. A client that reads slowly keeps its segments, and one that takes nothing for 30
+  seconds loses them. What it confirms counts meanwhile, and is stored once for many events. After a
+  failover that lost the last commits, a stream goes on with the events there are. A stream that an
+  interruption of the database ended goes on as soon as its client opens it again. A call whose stream is
+  still there never ends without an error, because clients would take that for the end of the stream. A node
+  that stops gives its clients time to finish the events they have, and the other nodes go on with the
+  stream right after
 - Open streams hear of every append on every node, also after a failure of the database or of the leader
 - Event processor administration. Rebalancing by a stored strategy is made again until it is done
 - Web UI

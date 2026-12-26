@@ -132,8 +132,8 @@ pub struct EventStore {
     name: watch::Sender<Name>,
     /// When the first part of this node that has to know heard that the node stops.
     stopped_at: OnceLock<tokio::time::Instant>,
-    /// Set as soon as this node stops: until when the consumers of subscriptions have time to
-    /// finish what they are at.
+    /// Set as soon as this node stops: until when the clients of streams and subscriptions have
+    /// time to finish what they are at.
     stopping: watch::Sender<Option<tokio::time::Instant>>,
 }
 
@@ -232,6 +232,12 @@ impl EventStore {
         let reads = self.read_changes.subscribe(context.to_owned());
         self.await_replica([context.to_owned()]);
         reads
+    }
+
+    /// Returns what is set as soon as this node stops: until when a client that is at work on
+    /// events has time to finish.
+    pub fn stopping(&self) -> watch::Receiver<Option<tokio::time::Instant>> {
+        self.stopping.subscribe()
     }
 
     /// Returns a receiver that changes whenever a persistent stream is redefined, reset, or
@@ -473,8 +479,8 @@ impl EventStore {
     ///
     /// All of it runs side by side, so that none waits while another waits for the database.
     ///
-    /// `drain` is how long the node goes on after `shutdown` for its clients to leave. The
-    /// consumers of subscriptions have most of it to finish what they are at.
+    /// `drain` is how long the node goes on after `shutdown` for its clients to leave. Those of
+    /// streams and subscriptions have most of it to finish what they are at.
     pub async fn run(&self, node: &Node, shutdown: impl Future<Output = ()>, drain: Duration) {
         let mut told = self.stopping.subscribe();
         // Beside the registration, which may wait for the database: the time is counted from now.
