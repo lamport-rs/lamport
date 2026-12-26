@@ -8,7 +8,7 @@
 use std::net::Ipv6Addr;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lamport_persistence::{
     Accepted, AcceptedCommand, AcceptedCount, AcceptedState, Assignment, Change, Changes, CommandLookup, CommandRecord,
@@ -2979,6 +2979,77 @@ async fn postgres_streams_on_a_replica_do_not_read_shared_events() {
         let (head, read) = what_a_stream_reads(&reader.following("c"), 1).await;
         assert_eq!((head, read), (2, vec![expected.to_owned()]));
     }
+}
+
+/// Every stream of a context waits for the one read, so it does not wait for clients, whose reads
+/// can hold every connection the node reads with.
+#[tokio::test]
+async fn postgres_events_are_read_for_all_while_clients_hold_every_connection() {
+    let mut subject = Subject::postgres().await;
+    if let Database::Postgres { connections, .. } = &mut subject.database {
+        *connections = Some(1);
+    }
+    let (store, mut changes, other) = sharing(&subject, vec![event("a", &[tag("k", "1")])]).await;
+    append(&other, vec![event("b", &[])]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+
+    let mut root = connection(&subject).await;
+    for statement in ["BEGIN", "LOCK TABLE dcb_tags"] {
+        root.execute(statement).await.unwrap();
+    }
+    let selected = [Criterion {
+        names: Vec::new(),
+        tags: vec![tag("k", "1")],
+    }];
+    let client = {
+        let store = store.clone();
+        tokio::spawn(async move { store.read_dcb_events("c", 0, 10, &selected, 10).await })
+    };
+    let waiting = "SELECT count(*) FROM pg_locks WHERE NOT granted";
+    while sqlx::query_scalar::<_, i64>(waiting)
+        .fetch_one(&mut root)
+        .await
+        .unwrap()
+        == 0
+    {}
+    let filled = tokio::time::timeout(Duration::from_secs(10), filled(&store)).await;
+    assert_eq!(filled, Ok(1), "it waits for a client");
+    assert_eq!(store.in_shared_memory("c"), Some(1..2));
+
+    root.close().await.unwrap();
+    assert_eq!(client.await.unwrap().unwrap().len(), 1);
+}
+
+/// The database walks over the events once, whatever the number of pages, also when it made the plan
+/// that it keeps while there were none, when reading all of them for each page looked as cheap.
+#[tokio::test]
+async fn postgres_events_are_read_for_all_by_key_however_empty_the_tables_were() {
+    let subject = Subject::postgres().await;
+    let mut root = connection(&subject).await;
+    let (store, mut changes, other) = sharing(&subject, vec![event("a", &[])]).await;
+    for table in ["dcb_events", "dcb_tags"] {
+        let kept = format!("ALTER TABLE {table} SET (autovacuum_enabled = off)");
+        root.execute(kept.as_str()).await.unwrap();
+    }
+    append(&other, vec![event("a", &[]); usize::try_from(MANY).unwrap()]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    let pages = filled(&store).await;
+    assert!(pages > 50, "{pages} pages");
+    assert_eq!(store.in_shared_memory("c").map(|held| held.end), Some(MANY + 1));
+
+    drop((store, changes, other));
+    let read = "SELECT (COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0))::bigint \
+                FROM pg_stat_user_tables WHERE relname = 'dcb_events'";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let rows = loop {
+        // A connection reports what it read when it closes, at the latest.
+        let rows: i64 = sqlx::query_scalar(read).fetch_one(&mut root).await.unwrap();
+        if rows >= MANY || Instant::now() > deadline {
+            break rows;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!((MANY..MANY * 2).contains(&rows), "{rows} rows read for {MANY} events");
 }
 
 /// The head a stream finds at `from`, and the bodies of the events from there on.
