@@ -1,6 +1,6 @@
 # lamport-eventstore
 
-The event store service: every write goes through it so open streams learn that their context changed. Where many streams on a node follow one context, it reads what other nodes stored once for all of them (`sharing`).
+The event store service: every write goes through it so open streams learn that their context changed. Where two or more streams on a node follow one context, it reads what other nodes stored once for all of them (`sharing`).
 
 It also says what a stored body holds (`record`, generated from `proto/record.proto`): the record of a tagged event and of a keyed snapshot, which every frontend writes and reads whatever protocol its clients speak.
 

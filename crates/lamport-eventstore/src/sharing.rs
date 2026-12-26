@@ -8,7 +8,7 @@
 //! [`Followed`] knows which contexts have that many streams, and [`Readers`] keeps a task for
 //! each that reads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -22,9 +22,12 @@ use crate::watches::Watches;
 
 /// Reads that an append to a context has to cost before the node makes one for all of them.
 ///
-/// The one read fetches every event whole, also those no stream here wants. So for a few streams
-/// that wait for rare events their own reads are cheaper.
-const SHARED_FROM: usize = 8;
+/// The one read fetches every event whole, also those no stream here wants. That costs the
+/// database no more than two streams that read for themselves, however rare the events are that
+/// they wait for: measured with events of 512 bytes and of 20 KB. It costs the node the traffic, and
+/// one of the places there are for contexts with a memory. A stream that is alone would have to pay
+/// for both, and get nothing for it when the events are large.
+const SHARED_FROM: usize = 2;
 
 /// How often events are forgotten that were in memory the last time already. Streams that
 /// follow the head read them long before.
@@ -94,14 +97,14 @@ pub(crate) struct Followed {
 }
 
 impl Followed {
-    /// Counts a stream that follows `context`, with one read for each append.
-    pub(crate) fn follower(self: &Arc<Self>, context: &str) -> Follower {
+    /// Counts a stream that follows `context`, with so many `reads` for each append.
+    pub(crate) fn follower(self: &Arc<Self>, context: &str, reads: usize) -> Follower {
         let mut follower = Follower {
             followed: Arc::clone(self),
             context: context.to_owned(),
             reads: 0,
         };
-        follower.costs(1);
+        follower.costs(reads);
         follower
     }
 
@@ -207,8 +210,9 @@ struct Readers<'a> {
 impl Readers<'_> {
     /// Shares the contexts `enough` and no others.
     fn share_only(&mut self, enough: Vec<String>) {
+        let enough: HashSet<String> = enough.into_iter().collect();
         let ended: Vec<String> = {
-            let ended = self.running.keys().filter(|context| !enough.contains(context));
+            let ended = self.running.keys().filter(|context| !enough.contains(*context));
             ended.cloned().collect()
         };
         for context in ended {
@@ -271,15 +275,15 @@ mod tests {
     #[tokio::test]
     async fn a_context_is_shared_from_so_many_reads_on() {
         let followed = Arc::new(Followed::default());
-        let mut streams: Vec<_> = (1..SHARED_FROM).map(|_| followed.follower("c")).collect();
-        let _other = followed.follower("d");
+        let mut streams: Vec<_> = (1..SHARED_FROM).map(|_| followed.follower("c", 1)).collect();
+        let _other = followed.follower("d", 1);
         assert_eq!(followed.enough(), Vec::<String>::new());
         assert!(!is_told(&followed).await);
 
-        streams.push(followed.follower("c"));
+        streams.push(followed.follower("c", 1));
         assert_eq!(followed.enough(), ["c"]);
         assert!(is_told(&followed).await);
-        streams.push(followed.follower("c"));
+        streams.push(followed.follower("c", 1));
         assert!(!is_told(&followed).await, "it is shared already");
 
         streams.truncate(SHARED_FROM);
@@ -332,7 +336,7 @@ mod tests {
     async fn a_stream_counts_as_often_as_it_reads() {
         let followed = Arc::new(Followed::default());
         let (_changes, receiver) = watch::channel(0);
-        let mut stream = Watch::new(receiver, followed.follower("c"));
+        let mut stream = Watch::new(receiver, followed.follower("c", 1));
         stream.costs(SHARED_FROM);
         assert_eq!(followed.enough(), ["c"]);
         assert!(is_told(&followed).await);

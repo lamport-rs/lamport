@@ -8,7 +8,7 @@
 //! append a moment after the database does, so a stream that reads from it is woken only
 //! once the replica shows the append ([`EventStore::watch_reads`]).
 //!
-//! A node reads the new events of a context once for all its streams, if there are many of
+//! A node reads the new events of a context once for all its streams, if there are two or more of
 //! them (`sharing`). They are woken once the events are in memory, and take them from there with
 //! [`Store::following`].
 //!
@@ -94,7 +94,7 @@ pub struct EventStore {
     reader: Store,
     /// One change counter per context a stream watches.
     changes: Arc<Watches>,
-    /// How many streams follow each context, for which its new events are read once.
+    /// How much the streams of each context read, which decides whether its new events are read once.
     followed: Arc<Followed>,
     /// Tells those that read the contexts for all their streams of news.
     news: News,
@@ -207,12 +207,18 @@ impl EventStore {
     /// that reads the database itself.
     ///
     /// The watch reports an error once the context is deleted. The stream reads with
-    /// [`Store::following`]: if many follow the context, what is new is in memory by the time they
-    /// are woken.
+    /// [`Store::following`]: if others follow the context too, what is new is in memory by the time
+    /// they are woken.
     #[must_use]
     pub fn watch(&self, context: &str) -> Watch {
+        self.watch_costing(context, 1)
+    }
+
+    /// Returns what [`EventStore::watch`] does, for a stream that makes so many `reads` for each
+    /// append until it says otherwise ([`Watch::costs`]).
+    pub(crate) fn watch_costing(&self, context: &str, reads: usize) -> Watch {
         let changes = self.changes.subscribe(context.to_owned());
-        Watch::new(changes, self.followed.follower(context))
+        Watch::new(changes, self.followed.follower(context, reads))
     }
 
     /// Returns a watch that changes whenever [`EventStore::reads`] shows something newly
@@ -434,7 +440,7 @@ impl EventStore {
 
     /// Runs this node's background work until `shutdown` completes.
     ///
-    /// Relays changes made on other nodes to this node's streams, reads for them what many of them
+    /// Relays changes made on other nodes to this node's streams, reads for them what several of them
     /// follow, wakes the streams that read from the replica as it catches up, and refreshes the
     /// registration of `node`, which is removed on the way out.
     ///

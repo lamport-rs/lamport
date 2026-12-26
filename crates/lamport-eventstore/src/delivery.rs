@@ -280,8 +280,9 @@ pub async fn consume<E>(
         return End::Stopping;
     }
     let (context, name) = (consumer.context.clone(), consumer.subscription.clone());
-    // Heard before the first look, or what happens in between would go unnoticed.
-    let appended = store.watch(&context);
+    // Heard before the first look, or what happens in between would go unnoticed. Until it has a
+    // segment it reads nothing.
+    let appended = store.watch_costing(&context, 0);
     let changed = store.watch_stream(&context, &name);
     let connection = Uuid::new_v4().to_string();
     let connected = store

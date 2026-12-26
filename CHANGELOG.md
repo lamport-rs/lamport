@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   that stops gives its clients time to finish the events they have, and the other nodes go on with the
   stream right after
 - Open streams hear of every append on every node, also after a failure of the database or of the leader
-- Events that another node stored read once for all streams of a context on a node, from 8 streams on, instead of
+- Events that another node stored read once for all streams of a context on a node, from two streams on, instead of
   once by each. Counted by `lamport_follower_reads_total` and `lamport_shared_reads_total`
 - A stream that opens on a context made anew under its name gets nothing of the one before, on any node
 - Event processor administration. Rebalancing by a stored strategy is made again until it is done

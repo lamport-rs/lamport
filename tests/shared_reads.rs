@@ -570,6 +570,13 @@ fn note(got: &Log, position: i64, name: &str) {
 /// until it is there.
 struct Withheld(sqlx::PgConnection);
 
+/// The sessions that wait to read events, with what each sent.
+const WAITING: &str = "FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                       WHERE NOT l.granted AND l.relation = 'dcb_events'::regclass";
+
+/// The read for all, which alone takes every column of the events themselves.
+const FOR_ALL: &str = "%e.timestamp, e.name, e.body%";
+
 impl Withheld {
     async fn store(orders: &mut Orders) -> Self {
         let mut connection = sqlx::PgConnection::connect(orders.fixture.database_url())
@@ -599,6 +606,21 @@ impl Withheld {
         }
     }
 
+    /// Waits until a stream waits to read it for itself.
+    async fn is_awaited_by_a_stream(&mut self) {
+        let deadline = Instant::now() + EVENTUALLY;
+        let waiting = format!("SELECT count(*) {WAITING} AND a.query NOT LIKE '{FOR_ALL}'");
+        while sqlx::query_scalar::<_, i64>(&waiting)
+            .fetch_one(&mut self.0)
+            .await
+            .unwrap()
+            == 0
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// The sessions that wait to read it.
     async fn readers(&mut self) -> Vec<i32> {
         let waiting = "SELECT pid FROM pg_locks WHERE NOT granted AND relation = 'dcb_events'::regclass";
@@ -616,12 +638,11 @@ impl Withheld {
     async fn cut_until_it_is_awaited_by(&mut self, count: usize) {
         let deadline = Instant::now() + EVENTUALLY;
         loop {
-            // The events themselves with every column are read for all only.
-            let cut = "SELECT count(*) FILTER (WHERE CASE WHEN a.query LIKE '%e.timestamp, e.name, e.body%' \
-                                               THEN pg_terminate_backend(a.pid) ELSE false END), count(*) \
-                       FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
-                       WHERE NOT l.granted AND l.relation = 'dcb_events'::regclass";
-            let (cut, waiting): (i64, i64) = sqlx::query_as(cut).fetch_one(&mut self.0).await.unwrap();
+            let cut = format!(
+                "SELECT count(*) FILTER (WHERE CASE WHEN a.query LIKE '{FOR_ALL}' \
+                                         THEN pg_terminate_backend(a.pid) ELSE false END), count(*) {WAITING}"
+            );
+            let (cut, waiting): (i64, i64) = sqlx::query_as(&cut).fetch_one(&mut self.0).await.unwrap();
             if cut == 0 && usize::try_from(waiting).unwrap() >= count {
                 return;
             }
@@ -662,7 +683,7 @@ async fn what_another_node_stored_is_read_once_for_twenty_streams() {
 async fn every_kind_of_stream_takes_its_events_from_memory() {
     let mut orders = Orders::start("shared-kinds").await;
     for kind in ["read", "live query", "consumer", "tagged stream", "tracking stream"] {
-        for name in ["1", "2", "3", "4", "5", "6", "7", "8"] {
+        for name in ["1", "2"] {
             match kind {
                 "read" => orders.read(false).await,
                 "live query" => orders.query().await,
@@ -672,7 +693,7 @@ async fn every_kind_of_stream_takes_its_events_from_memory() {
             }
         }
         orders.until_shared().await;
-        orders.spares_reads(8, kind).await;
+        orders.spares_reads(2, kind).await;
         orders.leave_all_but(0);
         orders.until_nothing_is_read().await;
     }
@@ -681,9 +702,9 @@ async fn every_kind_of_stream_takes_its_events_from_memory() {
 #[tokio::test]
 async fn a_persistent_stream_counts_for_each_segment_it_has_here() {
     let mut orders = Orders::start("shared-segments").await;
-    orders.persist(8).await;
+    orders.persist(2).await;
     orders.until_shared().await;
-    orders.spares_reads(8, "persistent stream").await;
+    orders.spares_reads(2, "persistent stream").await;
     orders.everyone_has_all_and_no_more().await;
 }
 
@@ -700,19 +721,17 @@ async fn a_consumer_counts_only_while_it_has_a_segment() {
     }
     orders.append(&[RARE]).await;
     orders.everyone_has_all().await;
-    let before = orders.reads().await;
     for _ in 0..10 {
         orders.append(&["Placed"]).await;
         orders.everyone_has_all().await;
     }
-    let after = orders.reads().await;
-    assert_eq!(after.once, before.once, "one of the nine reads");
-    assert!(after.themselves > before.themselves, "{before:?}, {after:?}");
+    // Not while they opened either.
+    let reads = orders.reads().await;
+    assert_eq!(reads.once, 0, "one of the nine reads: {reads:?}");
+    assert!(reads.themselves > 0, "{reads:?}");
 
-    // With seven more that have one, there are eight.
-    for name in ["1", "2", "3", "4", "5", "6", "7"] {
-        orders.consume(name).await;
-    }
+    // With one more that has one, there are two.
+    orders.consume("1").await;
     orders.until_shared().await;
     orders.everyone_has_all_and_no_more().await;
 }
@@ -810,12 +829,12 @@ async fn a_context_made_anew_shows_nothing_of_the_one_before() {
 #[tokio::test]
 async fn the_streams_that_are_left_read_for_themselves_once_they_are_few() {
     let mut orders = Orders::start("shared-few").await;
-    for _ in 0..8 {
+    for _ in 0..2 {
         orders.read(false).await;
     }
     orders.until_shared().await;
     // While nothing is read.
-    orders.leave_all_but(7);
+    orders.leave_all_but(1);
     tokio::time::sleep(QUIET).await;
     orders.append(&["Placed"]).await;
     orders.everyone_has_all().await;
@@ -827,8 +846,8 @@ async fn the_streams_that_are_left_read_for_themselves_once_they_are_few() {
     orders.announce(orders.head()).await;
     withheld.is_awaited_by_one().await;
     // The read for all is given up, and nothing is announced again.
-    orders.leave_all_but(7);
-    withheld.is_awaited_by(7).await;
+    orders.leave_all_but(1);
+    withheld.is_awaited_by_a_stream().await;
     withheld.show().await;
     orders.everyone_has_all().await;
 
@@ -842,9 +861,6 @@ async fn the_streams_that_are_left_read_for_themselves_once_they_are_few() {
 #[tokio::test]
 async fn no_stream_is_left_behind_while_others_come_and_go() {
     let mut orders = Orders::start("shared-flapping").await;
-    for narrow in [true, true, true, true, false, false, false] {
-        orders.read(narrow).await;
-    }
     let mut others = client(&orders.fixture, HERE, "orders").await;
     let flapping = AbortOnDrop(tokio::spawn(async move {
         loop {
@@ -860,16 +876,23 @@ async fn no_stream_is_left_behind_while_others_come_and_go() {
                 replies.next().await.unwrap().unwrap();
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(open);
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }));
-    let before = orders.reads().await;
-    for _ in 0..20 {
-        orders.append_one_by_one(50).await;
-        orders.everyone_has_all().await;
+    // One alone, so that each time the others come and go its events are read for all, and then not.
+    for narrow in [true, false] {
+        orders.leave_all_but(0);
+        orders.read(narrow).await;
+        let before = orders.reads().await;
+        for _ in 0..20 {
+            orders.append_one_by_one(50).await;
+            orders.everyone_has_all().await;
+        }
+        let after = orders.reads().await;
+        assert!(after.from_memory > before.from_memory, "some are read for all");
+        assert!(!flapping.0.is_finished());
     }
-    let after = orders.reads().await;
-    assert!(after.once > before.once, "some are read for all");
-    assert!(!flapping.0.is_finished());
     drop(flapping);
     orders.everyone_has_all_and_no_more().await;
 }
@@ -888,14 +911,14 @@ async fn streams_on_a_replica_take_no_part_beside_those_that_do() {
         orders.stream().await;
         orders.track().await;
     }
+    // One that would share, if there were another.
+    orders.consume("1").await;
     orders.append_one_by_one(20).await;
     orders.everyone_has_all().await;
     let reads = orders.reads().await;
     assert_eq!((reads.once, reads.from_memory), (0, 0), "nobody asks for it: {reads:?}");
 
-    for name in ["1", "2", "3", "4", "5", "6", "7", "8"] {
-        orders.consume(name).await;
-    }
+    orders.consume("2").await;
     orders.everyone_has_all().await;
     orders.append_one_by_one(20).await;
     orders.everyone_has_all().await;
@@ -926,7 +949,7 @@ async fn events_do_not_stay_in_memory_for_long() {
     writer.create_context("orders").await.unwrap();
     let store = Store::connect(fixture.database_url()).await.unwrap();
     let events = Arc::new(EventStore::new(store.clone()));
-    let _streams: Vec<_> = (0..8).map(|_| events.watch("orders")).collect();
+    let _streams = [events.watch("orders"), events.watch("orders")];
     let running = Arc::clone(&events);
     let _running = AbortOnDrop(tokio::spawn(async move {
         let node = Node {
