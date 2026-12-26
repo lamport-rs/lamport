@@ -164,6 +164,15 @@ impl Orders {
         self.compete(name, 1).await;
     }
 
+    /// Waits until the database answers the `question` with yes.
+    async fn until_database_says(&self, question: &str) {
+        let deadline = Instant::now() + EVENTUALLY;
+        while self.fixture.in_database(question).await != "t" {
+            assert!(Instant::now() < deadline, "not so: {question}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Follows as so many `consumers` of one subscription, which has one segment. One of them has
     /// it at a time.
     async fn compete(&mut self, name: &'static str, consumers: usize) {
@@ -712,23 +721,36 @@ async fn a_persistent_stream_counts_for_each_segment_it_has_here() {
 #[tokio::test]
 async fn a_consumer_counts_only_while_it_has_a_segment() {
     let mut orders = Orders::start("shared-waiting").await;
+    // While they open: none is among those that share the segment yet.
+    let mut held_up = sqlx::PgConnection::connect(orders.fixture.database_url())
+        .await
+        .unwrap();
+    let lock = "BEGIN; LOCK TABLE persistent_stream_connections IN SHARE MODE";
+    sqlx::raw_sql(lock).execute(&mut held_up).await.unwrap();
     orders.compete("mails", 9).await;
-    let deadline = Instant::now() + EVENTUALLY;
-    let consumers = "SELECT count(*) FROM persistent_stream_connections";
-    while orders.fixture.in_database(consumers).await != "9" {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let waiting = "SELECT count(*) >= 9 FROM pg_locks WHERE NOT granted";
+    orders.until_database_says(waiting).await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(orders.reads().await.once, 0, "none has a segment");
+    held_up.close().await.unwrap();
+
+    // While one has the segment, which goes to the one with the lowest identifier in the end.
+    orders
+        .until_database_says(
+            "SELECT count(*) = 9 AND (SELECT owner = min(c.id) AND closing_since IS NULL FROM persistent_stream_segments) \
+             FROM persistent_stream_connections c",
+        )
+        .await;
     orders.append(&[RARE]).await;
     orders.everyone_has_all().await;
+    let before = orders.reads().await;
     for _ in 0..10 {
         orders.append(&["Placed"]).await;
         orders.everyone_has_all().await;
     }
-    // Not while they opened either.
-    let reads = orders.reads().await;
-    assert_eq!(reads.once, 0, "one of the nine reads: {reads:?}");
-    assert!(reads.themselves > 0, "{reads:?}");
+    let after = orders.reads().await;
+    assert_eq!(after.once, before.once, "one of the nine reads");
+    assert!(after.themselves > before.themselves, "{before:?}, {after:?}");
 
     // With one more that has one, there are two.
     orders.consume("1").await;

@@ -378,7 +378,8 @@ pub enum Database {
         /// through a pooler that keeps one server session per client session.
         session_url: Option<String>,
         /// Most connections the node reads and writes through at once, besides those of the
-        /// appends; `None` for [`Database::DEFAULT_CONNECTIONS`].
+        /// appends and of the read of new events for all streams; `None` for
+        /// [`Database::DEFAULT_CONNECTIONS`].
         connections: Option<u32>,
         /// Bytes of memory for the bodies of events the node has read, which it answers
         /// later reads of the same tagged events with; `None` for
@@ -396,7 +397,7 @@ pub enum Database {
 
 impl Database {
     /// Most connections a node reads and writes through at once, besides those of the
-    /// appends, unless configured otherwise.
+    /// appends and of the read of new events for all streams, unless configured otherwise.
     ///
     /// Few: a statement that waits for a connection waits in this process, while one more
     /// statement running in the database shares the database's cores with the others. With

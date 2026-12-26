@@ -134,7 +134,8 @@ struct Memory {
     /// The context and the history its events are of, as [`Page::of`] says.
     of: (i64, i64),
     ring: Ring,
-    /// Where the ring ended when old events were last forgotten ([`Shared::age`]).
+    /// Where the ring ended when old events were last forgotten ([`Shared::age`]); before that, a
+    /// position it never ended at, as the time before the first is not a whole one.
     aged: i64,
     /// Nothing had come by then since the time before, and nothing has since.
     idle: bool,
@@ -198,7 +199,7 @@ impl Context {
                 self.memory = Some(Memory {
                     of: page.of,
                     ring: Ring::at(page.head),
-                    aged: page.head,
+                    aged: page.head - 1,
                     idle: false,
                 });
                 self.missing = beyond(page.head, reading.announced, now);
@@ -1041,7 +1042,9 @@ mod tests {
             matches!(node.shared.step("busy"), Step::Read(_))
         };
         assert!(!is_let_in(), "every place is taken");
-        // One that got something since the last look, is missing something, or is reading it.
+        // One that began since the last look, or got something, is missing something or is reading it.
+        node.shared.age("c");
+        assert!(!is_let_in());
         assert!(node.announced(6));
         assert!(node.finish(&node.reads(), page(5..6, 6)));
         node.shared.age("c");

@@ -140,7 +140,11 @@ async fn allow_transfer(connection: &mut Session, bytes: usize) -> sqlx::Result<
 
 /// Most connections the appends of a node use at once: one per context being appended to,
 /// and one that announces appends.
-const APPEND_CONNECTIONS: u32 = 16;
+///
+/// With [`FOLLOW_CONNECTIONS`], those of the main pool, the subscription to the changes and the
+/// leader session, a node takes 30 unless it is configured otherwise. Three nodes fit into the 100
+/// that PostgreSQL allows by default, and with one more for each kind they would not.
+const APPEND_CONNECTIONS: u32 = 12;
 
 /// Most connections on which a node reads new events for all streams of a context at once. The
 /// contexts share them, each for a moment: a read brings what was stored since the one before.

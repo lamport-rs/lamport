@@ -3037,8 +3037,8 @@ async fn postgres_events_are_read_for_all_while_clients_hold_every_connection() 
     assert_eq!(client.await.unwrap().unwrap().len(), 1);
 }
 
-/// A node has as many contexts that are read for all as connections for its appends. Reads that get
-/// no answer leave those to what a node must not go without: it would count as gone.
+/// A node may read more contexts for all of their streams than it has connections for its appends.
+/// Reads that get no answer leave those to what a node must not go without: it would count as gone.
 #[tokio::test]
 async fn postgres_reads_for_all_that_stand_still_hold_up_nothing_else() {
     let subject = Subject::postgres().await;
