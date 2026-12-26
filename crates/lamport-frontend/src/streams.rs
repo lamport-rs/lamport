@@ -510,16 +510,17 @@ impl Connection {
             if let Err(signal) = self.replies.try_send(signal) {
                 self.untold.push_front(signal);
                 if self.full_since.is_none() {
-                    self.full(Instant::now(), 0);
+                    self.full(0);
                 }
                 return;
             }
         }
     }
 
-    /// Notes that since `since` there is no room for a reply of `lacking` bytes.
-    fn full(&mut self, since: Instant, lacking: usize) {
-        self.full_since = Some(since);
+    /// Notes that there is no room for a reply of `lacking` bytes, and what the client has taken by
+    /// now: its time runs from the same moment, or it would lose what it took just before.
+    fn full(&mut self, lacking: usize) {
+        self.full_since = Some(Instant::now());
         self.lacking = lacking;
         self.taken = self.replies.taken();
     }
@@ -763,14 +764,13 @@ impl Connection {
                 segment: number,
                 r#type: Some(event),
             };
-            let asked = Instant::now();
             let size = signal.encoded_len();
             let room = match tokio::time::timeout_at(until, replies.reserve(size)).await {
                 Ok(Ok(room)) => room,
                 Ok(Err(_)) => return Ok(None),
                 // What the client says is not heard meanwhile, so the rest is sent later.
                 Err(_) => {
-                    self.full(asked, size);
+                    self.full(size);
                     cut_short = true;
                     break;
                 }

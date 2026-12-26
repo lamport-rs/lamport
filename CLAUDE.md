@@ -331,7 +331,7 @@ docker compose -f docker/cluster/compose.yaml up                         # three
   - Do not add metrics for what PostgreSQL measures about itself (size, WAL, flushes, replication); that belongs to database monitoring.
   - A read of a stream that follows the head is counted by where its events came from (`lamport_follower_reads_total`: `appended` here, `shared`, or the `database`), and a read made for all of them apart (`lamport_shared_reads_total`). The last two together are what following costs the database, and the replica for the streams that read from one.
   - Transactions of appends are counted by how they were written (`lamport_append_transactions_total`: one `statement`, or `locked`). A node that leads a context writes nearly all in one statement; a change of the append path that sends more of them under the lock shows there, and in the store's tests.
-  - The memory for bodies reports at scrape time how many bodies reads took from it (`held`), got from the database with the positions (`read`), and had to read after all (`missed`), and the bytes it holds.
+  - The memory for bodies reports at scrape time how many bodies reads took from it (`held`), got from the database without expecting them in memory (`read`), and expected there but had to read after all (`missed`), and the bytes it holds.
   - Every gRPC call gets a span and call metrics in `crates/lamport-frontend/src/observe.rs`; storage writes have spans in `lamport-persistence`.
   - Metrics are process-wide and labelled by node, so a test that reads them starts its fixture with `Fixture::start_as` and a node prefix of its own.
 - **The UI talks only to `/api/v1`** (`crates/lamport-frontend/src/api.rs`). Keep it free of a build step and of third-party scripts.
