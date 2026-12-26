@@ -113,14 +113,14 @@ Every node picks the same handler for a routing key.
 - **Handler leaves**: a command it was sent is answered with `AXONIQ-4001`, because it may have run.
   A command that still waited for its permit goes to another handler, on any node, or is answered
   with `AXONIQ-4000` if there is none
-- **Handler's node dies**: the commands and queries it had, and those sent to it before its end was
-  noticed, are answered with `AXONIQ-4001` within about 10 seconds. Send such a command again: if its
-  events were stored, nothing runs twice
-- **No way to the handler's node**, because it died or the network between the nodes is cut: new commands
-  go to another handler, and new queries to another instance of the application, on a node that can be
-  reached. `AXONIQ-4001` if there is none. A host that vanished costs each up to 2 seconds first, until
-  the other nodes forget its handlers after about 15. While two nodes are cut off from each other, commands
-  with the same routing key can reach different handlers, depending on the node they are sent to
+- **Handler's node dies, or the network to it is cut**: the commands and queries it had, and those sent to
+  it before that was noticed, are answered with `AXONIQ-4001` within about 10 seconds. Send such a command
+  again: if its events were stored, nothing runs twice
+- **Once that is noticed**, new commands go to another handler, and new queries to another instance of the
+  application, on a node that can be reached. `AXONIQ-4001` if there is none. A host that vanished costs
+  each up to 2 seconds first, until the other nodes forget its handlers after about 15. While two nodes are
+  cut off from each other, commands with the same routing key can reach different handlers, depending on the
+  node they are sent to. [Durable commands](#durable-commands) wait for the same handler instead
 - **Handler goes silent**, its connection still open: taken for one that left, 10 to 15 seconds after it
   went silent. Any client that does not answer the node's HTTP/2 pings within 10 seconds is
   disconnected, so a pause that long, for garbage collection or in a debugger, ends its commands too
@@ -182,6 +182,7 @@ curl -X PUT http://localhost:9024/api/v1/contexts/default/commands \
 | Handler dies with the command | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
 | Handler dies before it was sent the command | Another handler gets it at once. `AXONIQ-4000` if there is none | Another handler gets it at once, or the next to subscribe |
 | Handler's node dies | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
+| No way to the handler's node | Another handler gets it at once. `AXONIQ-4001` if there is none | Same handler tried again, after 1 second, then 2, up to 60, until the way is back or its node is forgotten |
 | Sender's node dies | Command sent again by the sender | Another node with a handler finishes it, about 15 seconds later |
 | Sender's node stops | Command sent again by the sender | Another node with a handler finishes it, within 5 seconds. `AXONIQ-4003` to the sender of a command that waits |
 | Sender leaves | Runs if a handler has it | Runs |

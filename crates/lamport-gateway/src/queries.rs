@@ -3,8 +3,7 @@
 //! A handler connects, says which application it is an instance of, subscribes to query
 //! names, and gives permits: the number of queries it will take. A query is given to one
 //! instance of each application that handles its name, or to one handler in all when its
-//! sender wants one answer, at once and for good. It waits at each of them, by priority,
-//! for a permit. An answer is passed on as it comes, and the query ends when each handler
+//! sender wants one answer, at once. It waits at each of them, by priority, for a permit. An answer is passed on as it comes, and the query ends when each handler
 //! it was given to has completed it or has left. A failure is kept back until then, and
 //! dropped when a handler answers after it.
 //!
@@ -21,7 +20,10 @@
 //! part in the one query or subscription query as any handler does, and hands it to the
 //! caller to pass what it is sent on to that node. There, [`Queries::deliver`] and
 //! [`Queries::deliver_subscription`] take it to the handler. What a query's sender and a
-//! subscriber allow is counted by their own node's bus alone. A subscription query gets a
+//! subscriber allow is counted by their own node's bus alone. A query that never got to its
+//! handler there is handed on to another that may answer it as well
+//! ([`QueryHandler::hand_on`]), and so is what a subscriber asked of such a handler
+//! ([`QueryHandler::hand_on_initial`]). Nothing else moves a query. A subscription query gets a
 //! relay for every handler elsewhere it goes on without, each time the bus is told of them:
 //! for those that are new, and for those whose relay went.
 //!

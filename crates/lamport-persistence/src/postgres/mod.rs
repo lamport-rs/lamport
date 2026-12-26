@@ -173,7 +173,8 @@ async fn allow_transfer(connection: &mut Session, bytes: usize) -> sqlx::Result<
 }
 
 /// Most connections the appends of a node use at once: one per context being appended to,
-/// and one that announces appends. What tells the other nodes of this one takes one at a time.
+/// and one that announces appends. What tells the other nodes of this one takes two at most, for
+/// a moment every few seconds: its registration, and the registry of handlers.
 const APPEND_CONNECTIONS: u32 = 16;
 
 /// Returns the settings of the sessions that store appends: those of every session, with every
