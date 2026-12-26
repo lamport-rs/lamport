@@ -9,7 +9,6 @@
 
   const ICONS = {
     events: "M4 6h16M4 12h16M4 18h10",
-    aggregates: "M12 3v18M12 7h6M12 12h8M12 17h5M6 7a1 1 0 1 0 0 .01M6 12a1 1 0 1 0 0 .01M6 17a1 1 0 1 0 0 .01",
     streams: "M3 7c4 0 4 4 8 4s4-4 8-4M3 13c4 0 4 4 8 4s4-4 8-4",
     processors: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4",
     messaging: "M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4",
@@ -19,7 +18,6 @@
 
   const PAGES = [
     ["events", "Events"],
-    ["aggregates", "Aggregates"],
     ["streams", "Streams"],
     ["processors", "Processors"],
     ["messaging", "Messaging"],
@@ -231,31 +229,6 @@
         null,
         h("h3", { text: "Event" }),
         facts([
-          ["Token", event.token],
-          ["Identifier", event.eventIdentifier],
-          ["Aggregate", event.aggregateIdentifier],
-          ["Sequence", event.aggregateIdentifier ? event.aggregateSequenceNumber : ""],
-          ["Aggregate type", event.aggregateType],
-          ["Payload type", event.payloadType],
-          ["Revision", event.payloadRevision],
-          ["Timestamp", time(event.timestamp)],
-        ]),
-        h("h3", { text: "Metadata", style: "margin-top:14px" }),
-        h("pre", { class: "code", text: pretty(event.metaData) }),
-      ),
-      h("div", null, h("h3", { text: "Payload" }), h("pre", { class: "code", text: pretty(event.payload) || "(empty)" })),
-    );
-  }
-
-  function taggedDetail(event) {
-    return h(
-      "div",
-      { class: "detail-grid" },
-      h(
-        "div",
-        null,
-        h("h3", { text: "Event" }),
-        facts([
           ["Sequence", event.sequence],
           ["Identifier", event.identifier],
           ["Name", event.name],
@@ -276,34 +249,20 @@
   function eventsPage() {
     const context = currentContext();
     if (!context) return noContext();
-    const query = h("input", { type: "text", class: "mono grow", placeholder: 'Filter, for example  aggregateType = "Order" and token > 100', "aria-label": "Filter", value: sessionStorage.getItem("lamport.query") || "" });
-    const snapshots = h("input", { type: "checkbox" });
     const live = h("input", { type: "checkbox" });
     const problem = h("div");
     const body = h("tbody");
     const footer = h("div", { class: "footer-row" });
-    const columns = context.dcb ? ["Sequence", "Name", "Tags", "Identifier", "Timestamp"] : ["Token", "Payload type", "Aggregate", "Seq", "Identifier", "Timestamp"];
+    const columns = ["Sequence", "Name", "Tags", "Identifier", "Timestamp"];
     let next = null;
 
     function row(event) {
-      if (context.dcb) {
-        const tags = event.tags.slice(0, 3).map((tag) => pill(`${tag.key}=${tag.value}`, "indigo"));
-        const cells = [
-          h("td", { class: "num mono", text: fmt(event.sequence) }),
-          h("td", null, pill(event.name || "(unnamed)", "blue")),
-          h("td", null, h("div", { class: "segments" }, tags, event.tags.length > 3 && pill(`+${event.tags.length - 3}`))),
-          h("td", { class: "mono truncate", text: event.identifier }),
-          h("td", { class: "mono muted", text: time(event.timestamp) }),
-        ];
-        return expandable(h("tr", null, cells), columns.length, () => taggedDetail(event));
-      }
-      const aggregate = event.aggregateIdentifier ? h("a", { class: "link mono", href: `#/aggregates/${encodeURIComponent(event.aggregateIdentifier)}`, text: event.aggregateIdentifier }) : h("span", { class: "muted", text: "–" });
+      const tags = event.tags.slice(0, 3).map((tag) => pill(`${tag.key}=${tag.value}`, "indigo"));
       const cells = [
-        h("td", { class: "num mono", text: fmt(event.token) }),
-        h("td", null, pill(event.payloadType || "(untyped)", event.payloadType === "empty" ? "amber" : "blue")),
-        h("td", { class: "truncate" }, aggregate),
-        h("td", { class: "num mono", text: event.aggregateIdentifier ? event.aggregateSequenceNumber : "" }),
-        h("td", { class: "mono truncate", text: event.eventIdentifier }),
+        h("td", { class: "num mono", text: fmt(event.sequence) }),
+        h("td", null, pill(event.name || "(unnamed)", "blue")),
+        h("td", null, h("div", { class: "segments" }, tags, event.tags.length > 3 && pill(`+${event.tags.length - 3}`))),
+        h("td", { class: "mono truncate", text: event.identifier }),
         h("td", { class: "mono muted", text: time(event.timestamp) }),
       ];
       return expandable(h("tr", null, cells), columns.length, () => eventDetail(event));
@@ -312,8 +271,6 @@
     async function load(more) {
       problem.replaceChildren();
       const parameters = new URLSearchParams({ limit: "50" });
-      if (query.value.trim()) parameters.set("query", query.value.trim());
-      if (snapshots.checked) parameters.set("snapshots", "true");
       if (more && next !== null) parameters.set("before", String(next));
       try {
         const page = await api(`${contextPath()}/events?${parameters}`);
@@ -321,7 +278,7 @@
         body.append(...page.rows.map(row));
         next = page.next;
         if (!body.children.length) {
-          body.append(h("tr", null, h("td", { colspan: columns.length }, empty("No events", query.value.trim() ? "Nothing matches this filter." : "Nothing has been appended to this context yet."))));
+          body.append(h("tr", null, h("td", { colspan: columns.length }, empty("No events", "Nothing has been appended to this context yet."))));
         }
         const shown = body.querySelectorAll("tr.row").length;
         footer.replaceChildren(h("span", { class: "grow", text: `${fmt(shown)} shown, newest first` }));
@@ -331,90 +288,21 @@
       }
     }
 
-    const run = () => {
-      sessionStorage.setItem("lamport.query", query.value);
-      load(false);
-    };
-    query.addEventListener("keydown", (event) => event.key === "Enter" && run());
-    snapshots.addEventListener("change", run);
     live.addEventListener("change", () => {
       clearInterval(state.timer);
       if (live.checked) state.timer = setInterval(() => document.querySelector("tr[aria-expanded='true']") || load(false), 2000);
     });
 
-    const toolbar = context.dcb
-      ? h("div", { class: "toolbar" }, h("span", { class: "muted grow", text: "Tagged events of a DCB context, newest first." }), h("label", { class: "check" }, live, "Live"), h("button", { class: "button", type: "button", text: "Refresh", onclick: run }))
-      : h("div", { class: "toolbar" }, query, h("label", { class: "check" }, snapshots, "Snapshots"), h("label", { class: "check" }, live, "Live"), h("button", { class: "button primary", type: "button", text: "Search", onclick: run }));
+    const refresh = h("button", { class: "button", type: "button", text: "Refresh", onclick: () => load(false) });
+    const toolbar = h("div", { class: "toolbar" }, h("span", { class: "muted grow", text: "Newest first, with their tags." }), h("label", { class: "check" }, live, "Live"), refresh);
 
     load(false);
     return [
       pageHead("Events", `${fmt(context.events)} events in ${context.name}`),
       toolbar,
       problem,
-      h("div", { class: "card" }, h("table", null, h("thead", null, h("tr", null, columns.map((column) => h("th", { class: ["Token", "Sequence", "Seq"].includes(column) ? "num" : "", text: column })))), body), footer),
+      h("div", { class: "card" }, h("table", null, h("thead", null, h("tr", null, columns.map((column) => h("th", { class: column === "Sequence" ? "num" : "", text: column })))), body), footer),
     ];
-  }
-
-  // ---- Aggregates -------------------------------------------------------------------
-
-  function aggregatesPage(identifier) {
-    const context = currentContext();
-    if (!context) return noContext();
-    if (context.dcb) {
-      return [pageHead("Aggregates", context.name), h("div", { class: "card" }, empty("This is a DCB context", "Its events are grouped by tags instead of aggregates. Browse them under Events."))];
-    }
-    const input = h("input", { type: "text", class: "mono grow", placeholder: "Aggregate identifier", "aria-label": "Aggregate identifier", value: identifier || "" });
-    const result = h("div");
-    const open = () => input.value.trim() && (location.hash = `#/aggregates/${encodeURIComponent(input.value.trim())}`);
-    input.addEventListener("keydown", (event) => event.key === "Enter" && open());
-
-    async function load() {
-      if (!identifier) {
-        result.replaceChildren(h("div", { class: "card" }, empty("Look up an aggregate", "Enter its identifier to see its event history.")));
-        return;
-      }
-      try {
-        const history = await api(`${contextPath()}/aggregates/${encodeURIComponent(identifier)}`);
-        if (!history.events.length && !history.snapshots.length) {
-          result.replaceChildren(h("div", { class: "card" }, empty("No such aggregate", `No events are stored for ${identifier} in ${context.name}.`)));
-          return;
-        }
-        const first = history.events[0];
-        const last = history.events[history.events.length - 1];
-        const entry = (event, snapshot) => {
-          const detail = h("div", { hidden: true }, eventDetail(event));
-          const item = h(
-            "div",
-            { class: "entry", tabindex: "0", onclick: () => (detail.hidden = !detail.hidden), onkeydown: (key) => key.key === "Enter" && (detail.hidden = !detail.hidden) },
-            h("div", { class: "entry-head" }, h("span", { class: "grow truncate", text: event.payloadType || "(untyped)" }), snapshot && pill("Snapshot", "amber"), h("span", { class: "mono muted", text: time(event.timestamp) })),
-            detail,
-          );
-          return h("li", { class: snapshot ? "snapshot" : "" }, h("span", { class: "seq", text: event.aggregateSequenceNumber }), item);
-        };
-        const snapshotsAt = new Map(history.snapshots.map((snapshot) => [snapshot.aggregateSequenceNumber, snapshot]));
-        const entries = [];
-        for (const event of history.events) {
-          entries.push(entry(event, false));
-          if (snapshotsAt.has(event.aggregateSequenceNumber)) entries.push(entry(snapshotsAt.get(event.aggregateSequenceNumber), true));
-        }
-        result.replaceChildren(
-          h(
-            "div",
-            { class: "stats" },
-            h("div", { class: "stat" }, h("div", { class: "label", text: "Type" }), h("div", { class: "value", style: "font-size:18px", text: (first && first.aggregateType) || "–" })),
-            h("div", { class: "stat" }, h("div", { class: "label", text: "Events" }), h("div", { class: "value", text: fmt(history.events.length) })),
-            h("div", { class: "stat" }, h("div", { class: "label", text: "Snapshots" }), h("div", { class: "value", text: fmt(history.snapshots.length) })),
-            h("div", { class: "stat" }, h("div", { class: "label", text: "Last event" }), h("div", { class: "value", style: "font-size:14px;font-family:var(--mono)", text: last ? time(last.timestamp) : "–" })),
-          ),
-          h("div", { class: "card" }, h("div", { class: "card-head" }, h("h2", { text: "Event history" }), h("span", { class: "mono muted", text: identifier })), h("ol", { class: "timeline" }, entries)),
-        );
-      } catch (error) {
-        result.replaceChildren(h("div", { class: "error-box", text: error.message }));
-      }
-    }
-
-    load();
-    return [pageHead("Aggregates", `Event history of one aggregate in ${context.name}`), h("div", { class: "toolbar" }, input, h("button", { class: "button primary", type: "button", text: "Open", onclick: open })), result];
   }
 
   // ---- Streams ----------------------------------------------------------------------
@@ -756,10 +644,9 @@
         "tr",
         null,
         h("td", null, h("a", { class: "link mono", href: "#/events", text: context.name, onclick: () => selectContext(context.name) })),
-        h("td", null, context.dcb ? pill("DCB", "indigo") : pill("Aggregates", "blue")),
         h("td", { class: "mono", text: context.replicationGroup }),
         h("td", { class: "num mono", text: fmt(context.events) }),
-        h("td", { class: "num mono", text: context.dcb ? "–" : fmt(context.snapshots) }),
+        h("td", { class: "num mono", text: fmt(context.snapshots) }),
         h("td", { title: context.leader ? `${context.leaderEndpoint}, term ${context.leaderEpoch}` : "No node leads this replication group at the moment" }, context.leader ? h("span", { class: "mono", text: context.leader }) : pill("No leader", "amber")),
         h("td", { class: "num" }, h("button", { class: "button small danger", type: "button", text: "Delete", onclick: () => remove(context) })),
       ),
@@ -771,7 +658,7 @@
         "div",
         { class: "card" },
         rows.length
-          ? h("table", null, h("thead", null, h("tr", null, h("th", { text: "Name" }), h("th", { text: "Kind" }), h("th", { text: "Replication group" }), h("th", { class: "num", text: "Events" }), h("th", { class: "num", text: "Snapshots" }), h("th", { text: "Leader" }), h("th"))), h("tbody", null, rows))
+          ? h("table", null, h("thead", null, h("tr", null, h("th", { text: "Name" }), h("th", { text: "Replication group" }), h("th", { class: "num", text: "Events" }), h("th", { class: "num", text: "Snapshots" }), h("th", { text: "Leader" }), h("th"))), h("tbody", null, rows))
           : empty("No contexts yet", "Create one above to start storing events."),
       ),
     ];
@@ -837,10 +724,6 @@
     state.context = name;
     localStorage.setItem("lamport.context", name);
     contextSelect.value = name;
-    const context = currentContext();
-    const kind = document.getElementById("context-kind");
-    kind.textContent = context ? (context.dcb ? "DCB" : "Aggregates") : "";
-    kind.className = `pill ${context && context.dcb ? "indigo" : "blue"}`;
   }
 
   async function refreshContexts() {
@@ -864,10 +747,10 @@
   function render() {
     clearInterval(state.timer);
     state.timer = null;
-    const [page, argument] = location.hash.replace(/^#\/?/, "").split("/");
+    const [page] = location.hash.replace(/^#\/?/, "").split("/");
     const name = PAGES.some(([id]) => id === page) ? page : "events";
     for (const link of document.querySelectorAll("#nav a")) link.setAttribute("aria-current", link.dataset.page === name ? "page" : "false");
-    const pages = { events: eventsPage, aggregates: () => aggregatesPage(argument ? decodeURIComponent(argument) : ""), streams: streamsPage, processors: processorsPage, messaging: messagingPage, contexts: contextsPage, cluster: clusterPage };
+    const pages = { events: eventsPage, streams: streamsPage, processors: processorsPage, messaging: messagingPage, contexts: contextsPage, cluster: clusterPage };
     view.replaceChildren(...pages[name]());
     document.title = `${PAGES.find(([id]) => id === name)[1]} · lamport`;
   }

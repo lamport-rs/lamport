@@ -1,4 +1,4 @@
-//! What the classic scenarios share: a stream of events read the way the connector reads it.
+//! A stream of events read the way the connector reads it.
 
 use std::time::Duration;
 

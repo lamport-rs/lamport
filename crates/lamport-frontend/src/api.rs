@@ -1,9 +1,6 @@
-//! JSON API behind the web UI: contexts, events, aggregates, streams, the handlers of commands
-//! and queries, accepted commands, and nodes. The event
-//! processors are in [`crate::processor_api`].
-//!
-//! Every context is a DCB context; the `dcb` field of the replies is always `true` and is
-//! kept for the UI.
+//! JSON API behind the web UI: contexts, events, streams, the handlers of commands and
+//! queries, accepted commands, and nodes. The event processors are in
+//! [`crate::processor_api`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,9 +18,7 @@ use lamport_persistence::{Error, HandlerElsewhere, HandlerKind};
 use serde_json::{Value, json};
 
 use crate::access::Caller;
-use crate::aggregate;
-use crate::decode;
-use crate::events::{is_full, load};
+use crate::events::load;
 use crate::http::{NAME_RULE, is_name};
 use crate::streams::check_own;
 
@@ -53,7 +48,6 @@ pub(crate) fn router() -> Router<Arc<EventStore>> {
         .route("/contexts/{context}/commands", get(open_commands).put(accept_commands))
         .route("/contexts/{context}/handlers", get(handlers))
         .route("/contexts/{context}/events", get(events))
-        .route("/contexts/{context}/aggregates/{aggregate}", get(aggregate))
         .route("/contexts/{context}/streams", get(streams))
         .route("/contexts/{context}/streams/{stream}", delete(delete_stream))
         .route("/contexts/{context}/streams/{stream}/reset", post(reset_stream))
@@ -140,7 +134,6 @@ async fn contexts(State(store): Store, Extension(caller): Extension<Caller>) -> 
             json!({
                 "name": context.name,
                 "replicationGroup": context.group,
-                "dcb": true,
                 "events": context.events,
                 "snapshots": context.snapshots,
                 "commandDeadlineMs": context.command_deadline.map(millis),
@@ -313,58 +306,7 @@ async fn events(
         .iter()
         .map(|loaded| event_json(loaded.sequence, &loaded.event, &loaded.tags))
         .collect();
-    Ok(Json(json!({ "dcb": true, "rows": rows, "next": next })))
-}
-
-/// Returns a page of the history of one aggregate: the events tagged with it, in order, and
-/// the snapshots stored under its snapshot key, newest first.
-///
-/// Parameters: `from` (only events from this sequence on) and `limit`, the most events, and the
-/// most snapshots, in the reply. The reply carries `next`, the `from` of the following page, or
-/// `null` at the end; the snapshots are the newest on every page.
-async fn aggregate(
-    State(store): Store,
-    Path((context, aggregate)): Path<(String, String)>,
-    Parameters(parameters): Parameters<HashMap<String, String>>,
-) -> Result<Json<Value>, Failure> {
-    let number = |name: &str| parameters.get(name).and_then(|text| text.parse::<i64>().ok());
-    let limit = number("limit").unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let from = number("from").unwrap_or(0).max(0);
-    let head = store.store().next_position(&context).await?;
-    let criteria = [aggregate::of(&aggregate)];
-    // One more than the page holds says whether another follows.
-    let mut stored = store
-        .store()
-        .read_dcb_events_tagged(&context, from, head, &criteria, limit + 1)
-        .await?;
-    let next = if is_full(&stored, limit + 1) {
-        stored.pop().map(|following| following.position)
-    } else {
-        None
-    };
-    let events: Vec<Value> = load(store.store(), &context, stored)
-        .await?
-        .iter()
-        .map(|loaded| event_json(loaded.sequence, &loaded.event, &loaded.tags))
-        .collect();
-    let mut snapshots = Vec::new();
-    for stored in store
-        .store()
-        .dcb_snapshots(&context, &aggregate::snapshot_key(&aggregate), 0, i64::MAX, limit)
-        .await?
-    {
-        let snapshot: record::Snapshot = decode(&stored.body)?;
-        snapshots.push(json!({
-            "sequence": stored.position,
-            "name": snapshot.name,
-            "version": snapshot.version,
-            "timestamp": snapshot.timestamp,
-            "payload": payload_text(&snapshot.payload),
-        }));
-    }
-    Ok(Json(
-        json!({ "aggregateIdentifier": aggregate, "events": events, "next": next, "snapshots": snapshots }),
-    ))
+    Ok(Json(json!({ "rows": rows, "next": next })))
 }
 
 async fn streams(State(store): Store, Path(context): Path<String>) -> Result<Json<Value>, Failure> {

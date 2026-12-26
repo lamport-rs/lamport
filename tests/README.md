@@ -12,8 +12,7 @@ cargo test -p lamport-tests            # needs Docker, for PostgreSQL
 Four files stand for the event integration tests of the client connector, scenario for
 scenario. Each test names the scenario it stands for in its documentation, as
 ``Connector scenario: `Class#method` ``, and `scenarios.rs` fails if a scenario has no test, has
-two, or does not exist. Two more files hold 18 of the scenarios a second time, on a classic
-context: see "On a classic context" below.
+two, or does not exist.
 
 | File | Connector test class | Scenarios |
 | --- | --- | ---: |
@@ -55,31 +54,6 @@ The value is the gRPC URL and the HTTP URL. The tests then take turns on that se
 `default` context, purging it before each scenario as the connector's tests do. This is how
 the expectations above were established: the same tests pass against Axon Server
 with a DCB context. The scheduling tests do nothing in this mode.
-
-### On a classic context
-
-The connector runs `EventHandlingIntegrationTest` and `ETChannelTest` on a classic context, one
-that stores aggregate events. Two files hold those 18 scenarios as Axon Server answers them
-there, which is what the connector's own tests assert:
-
-| File | Connector test class | Scenarios |
-| --- | --- | ---: |
-| `classic_event_handling.rs` | `EventHandlingIntegrationTest` | 14 |
-| `classic_event_transformation.rs` | `ETChannelTest` | 4 |
-
-Lamport has no classic context yet. Asked for one, it makes a DCB context, and 12 of the 18
-fail. So every test in the two files is marked `#[ignore]` with what it waits for, and
-`cargo test` skips it. They pass against Axon Server:
-
-```bash
-LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 \
-  cargo test -p lamport-tests --test classic_event_handling \
-  --test classic_event_transformation -- --ignored
-```
-
-`Target::start_classic` gives a scenario its classic context. `support/connector.rs` reads a
-stream of events with the permits the connector asks for. `scenarios.rs` holds the two files to
-the rule of the four above: one test for each scenario of the two classes, and no other.
 
 ### On the Turso engine
 

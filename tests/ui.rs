@@ -111,7 +111,7 @@ async fn the_api_lists_handlers_and_accepted_commands() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines, reason = "one walk through the API reads best in one place")]
-async fn the_api_lists_events_aggregates_streams_and_nodes() {
+async fn the_api_lists_events_streams_and_nodes() {
     let fixture = Fixture::start().await;
     let api = format!("{}/api/v1", fixture.http(0));
     let client = reqwest::Client::new();
@@ -163,7 +163,6 @@ async fn the_api_lists_events_aggregates_streams_and_nodes() {
         json!([{
             "name": "orders",
             "replicationGroup": "orders",
-            "dcb": true,
             "events": 5,
             "snapshots": 1,
             "commandDeadlineMs": null,
@@ -193,36 +192,8 @@ async fn the_api_lists_events_aggregates_streams_and_nodes() {
         "an aggregate event is a tagged event"
     );
 
-    let history = get(format!("{api}/contexts/orders/aggregates/order-1")).await;
-    assert_eq!(
-        (
-            history["events"].as_array().unwrap().len(),
-            history["snapshots"].as_array().unwrap().len()
-        ),
-        (4, 1)
-    );
-    let sequences = |page: &Value, of: &str| -> Vec<i64> {
-        let rows = page[of].as_array().unwrap().iter();
-        rows.map(|row| row["sequence"].as_i64().unwrap()).collect()
-    };
-    assert_eq!(history["next"], Value::Null);
-    store
-        .append_snapshot(domain_event("state", "order-1", 4))
-        .await
-        .unwrap();
-    let oldest = get(format!("{api}/contexts/orders/aggregates/order-1?limit=3")).await;
-    assert_eq!(
-        (sequences(&oldest, "events"), &oldest["next"]),
-        (vec![1, 2, 3], &json!(4))
-    );
-    assert_eq!(sequences(&oldest, "snapshots"), [4, 2], "newest first");
-    let rest = get(format!("{api}/contexts/orders/aggregates/order-1?limit=1&from=4")).await;
-    assert_eq!(sequences(&rest, "events"), [4]);
-    assert_eq!(
-        sequences(&rest, "snapshots"),
-        [4],
-        "as many as the page's limit, the newest"
-    );
+    let by_aggregate = reqwest::get(format!("{api}/contexts/orders/aggregates/order-1")).await;
+    assert_eq!(by_aggregate.unwrap().status(), 404, "events are browsed by tags only");
 
     assert_eq!(
         client
@@ -331,7 +302,7 @@ async fn the_api_lists_tagged_events_with_their_tags() {
     store.append(tokio_stream::iter(vec![request])).await.unwrap();
 
     let page = get(format!("{}/api/v1/contexts/courses/events", fixture.http(0))).await;
-    assert_eq!(page["dcb"], true);
+    assert_eq!(page.get("dcb"), None, "there is one kind of context");
     assert_eq!(page["rows"][0]["identifier"], "e1");
     assert_eq!(page["rows"][1]["tags"], json!([{ "key": "course", "value": "rust" }]));
 }
