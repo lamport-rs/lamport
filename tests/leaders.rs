@@ -3523,6 +3523,51 @@ async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_kept_under_
     append(channel, "after").await.unwrap();
 }
 
+/// A node learns that another took its name when it next uses its leader session. Until then it
+/// takes what the other accepted for commands of its own that nobody sees through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_name_another_has_taken_does_not_give_back_the_commands_of_that_one() {
+    let mut fixture = Fixture::without_servers("unaware", Access::open()).await;
+    // It uses its session every 40 seconds, and looks for commands to give back every 30.
+    let unaware = LeaderSettings {
+        election_interval: Duration::from_secs(120),
+        session_timeout: Duration::from_secs(120),
+        ..Fixture::leader_settings()
+    };
+    let started = tokio::time::Instant::now();
+    fixture.add_server_with(unaware, None).await;
+    fixture.context("orders").await;
+    let store = store(&fixture).await;
+    any_leader(&store, "orders").await;
+
+    // Another has the name, and says nothing that the node would hear.
+    let ended = format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '{LEADER_SESSION_PREFIX}unaware-0'"
+    );
+    assert_eq!(fixture.in_database(&ended).await, "t");
+    let _name = tokio::time::timeout(EVENTUALLY, async {
+        loop {
+            if let Ok(session) = store.leader_session("unaware-0", Duration::from_secs(120)).await {
+                return session;
+            }
+        }
+    })
+    .await
+    .expect("the name is free");
+    fixture
+        .in_database(
+            "INSERT INTO accepted_commands (context_id, id, name, body, node, hold, deadline_at) \
+             SELECT id, 'c-1', 'unaware.runs', '', 'unaware-0', nextval('accepted_command_holds'), \
+               now() + interval '1 hour' FROM contexts WHERE name = 'orders'",
+        )
+        .await;
+
+    // It has looked for such commands by then, and after that at its session.
+    tokio::time::sleep_until(started + Duration::from_secs(43)).await;
+    let held = "SELECT node FROM accepted_commands WHERE id = 'c-1'";
+    assert_eq!(fixture.in_database(held).await, "unaware-0");
+}
+
 /// The database may keep a session for a while that its node has given up. That one is no
 /// other node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3569,7 +3614,7 @@ async fn a_node_waits_for_its_own_last_session_to_end() {
 async fn a_node_that_stops_has_its_name_until_it_has_cleaned_up() {
     let mut fixture = Fixture::without_servers("stopping", Access::open()).await;
     fixture.drain_for(Duration::from_secs(4));
-    let server = fixture.add_server().await;
+    let server = fixture.add_server_with(soon_noticed(), None).await;
     let channel = fixture.context("orders").await;
     let _handler = handler_of(&channel, "stopping.handled").await;
     any_leader(&store(&fixture).await, "orders").await;
@@ -3589,7 +3634,8 @@ async fn a_node_that_stops_has_its_name_until_it_has_cleaned_up() {
     assert_eq!(sessions().await, 1);
 
     let ((), ()) = tokio::join!(fixture.stop(server), async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // For longer than the database keeps a session that is not used.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
         assert_eq!(sessions().await, 1, "the name is the node's while it cleans up");
         sqlx::raw_sql("COMMIT").execute(&mut lock).await.unwrap();
     });

@@ -192,6 +192,8 @@ CREATE TABLE accepted_commands (
 CREATE INDEX accepted_commands_deadline_at ON accepted_commands (deadline_at);
 -- What a node claims: the commands of the names its handlers subscribe to, oldest first.
 CREATE INDEX accepted_commands_name ON accepted_commands (context_id, name, accepted_at);
+-- What a node has, which it looks for and gives back by its name.
+CREATE INDEX accepted_commands_node ON accepted_commands (node) WHERE node IS NOT NULL;
 
 -- ---- The cluster ------------------------------------------------------------------------
 

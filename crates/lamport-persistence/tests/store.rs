@@ -2542,8 +2542,12 @@ async fn postgres_a_name_is_taken_for_as_long_as_the_leader_session_of_its_node(
     let (node, other) = (subject.store().await, subject.open().await);
     let timeout = Duration::from_secs(5);
     let held = node.leader_session("one", timeout).await.unwrap();
-    for _ in 0..2 {
-        let taken = other.leader_session("one", timeout).await.unwrap_err();
+    // One try after the other: what is left of the last is not in the way of the next.
+    for _ in 0..30 {
+        let taken = other
+            .leader_session("one", Duration::from_millis(150))
+            .await
+            .unwrap_err();
         assert!(matches!(&taken, Error::NameTaken(name) if name == "one"), "{taken}");
     }
     let lingers = node.leader_session("one", timeout).await.unwrap_err();

@@ -569,7 +569,6 @@ impl Leaders {
         let Some(mut inbox) = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).take() else {
             return Ok(());
         };
-        self.events.name.send_replace(Name::Held);
         let mut elector = Elector {
             leaders: self,
             session: Some(session),
@@ -581,6 +580,7 @@ impl Leaders {
             shed_at: None,
             pruned_at: Instant::now(),
         };
+        elector.check().await;
         let mut announcements = self.events.context_changes();
         let mut tick = tokio::time::interval(self.settings.election_interval);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -615,7 +615,15 @@ impl Leaders {
             }
         }
         elector.resign_all().await;
-        cleaned.await;
+        tokio::pin!(cleaned);
+        // The session is used as before, or the database would end it, and the name be free.
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut cleaned => break,
+                _ = using.tick() => elector.check().await,
+            }
+        }
         elector.close().await;
         Ok(())
     }
@@ -740,12 +748,24 @@ impl Elector<'_> {
     /// Uses the session, if there is one, so that the database does not take the node for
     /// gone. If it turns out to have ended, the node looks at everything at once.
     async fn use_session(&mut self) {
+        if self.session.is_some() {
+            self.check().await;
+            if self.session.is_none() {
+                self.reconcile().await;
+            }
+        }
+    }
+
+    /// Has the session, if there is one, answer that it is there, or gives it up.
+    async fn check(&mut self) {
         let limit = self.limit();
-        if let Some(session) = self.session.as_mut()
-            && let Err(error) = bounded(limit, session.check()).await
-        {
-            self.lost(&error);
-            self.reconcile().await;
+        let Some(session) = self.session.as_mut() else { return };
+        let asked = Instant::now();
+        match bounded(limit, session.check()).await {
+            Ok(()) => {
+                self.leaders.events.name.send_replace(Name::Held(asked));
+            }
+            Err(error) => self.lost(&error),
         }
     }
 
@@ -808,19 +828,15 @@ impl Elector<'_> {
 
     /// Makes sure there is a session, and that it answers. Returns whether there is one.
     async fn connected(&mut self) -> bool {
-        let limit = self.limit();
-        if let Some(session) = self.session.as_mut()
-            && let Err(error) = bounded(limit, session.check()).await
-        {
-            self.lost(&error);
-        }
+        self.check().await;
         if self.session.is_none() {
-            let leaders = self.leaders;
+            let (leaders, limit) = (self.leaders, self.limit());
+            let asked = Instant::now();
             let opened = bounded(limit, leaders.events.store().leader_session(&leaders.node, limit)).await;
             match opened {
                 Ok(session) => {
                     self.session = Some(session);
-                    leaders.events.name.send_replace(Name::Held);
+                    leaders.events.name.send_replace(Name::Held(asked));
                 }
                 Err(SessionFailure::Storage(taken @ Error::NameTaken(_))) => {
                     leaders.events.name.send_replace(Name::Taken);

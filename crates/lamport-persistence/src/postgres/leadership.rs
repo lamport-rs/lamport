@@ -207,7 +207,12 @@ impl Leadership for Postgres {
         // The lock is to outlive the guard.
         match taken.map(PgAdvisoryLockGuard::leak) {
             Ok(_) => Ok(Box::new(session)),
-            Err(error) if waited_in_vain(&error) => Err(Error::NameTaken(node.to_owned())),
+            Err(error) if waited_in_vain(&error) => {
+                // Not left to the end of the session, which comes a moment later: this process
+                // may have asked again by then, and would take what is left of this for its own.
+                process.force_release(&mut session.connection).await?;
+                Err(Error::NameTaken(node.to_owned()))
+            }
             Err(error) => Err(error.into()),
         }
     }

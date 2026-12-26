@@ -84,8 +84,8 @@ pub struct Node {
 enum Name {
     /// Nobody can say: this node has no leader session.
     Unsure,
-    /// Its own.
-    Held,
+    /// Its own: the leader session answered a question asked at this instant.
+    Held(tokio::time::Instant),
     /// Another node's.
     Taken,
 }
@@ -428,7 +428,20 @@ impl EventStore {
     /// removes it only if it has the name.
     #[must_use]
     pub fn has_name(&self) -> bool {
-        *self.name.borrow() == Name::Held
+        matches!(*self.name.borrow(), Name::Held(_))
+    }
+
+    /// Returns whether this node had its name at `instant`, as soon as that is certain.
+    ///
+    /// [`EventStore::has_name`] says what the node last heard. It goes on saying so for a moment
+    /// when another node took the name, of a process that stood still for one. This waits until
+    /// the leader session answers a question asked later than `instant`: it had the name all the
+    /// while then.
+    pub async fn had_name_at(&self, instant: tokio::time::Instant) -> bool {
+        let mut name = self.name.subscribe();
+        // The sender lives as long as this does.
+        let known = name.wait_for(|name| !matches!(name, Name::Held(asked) if *asked <= instant));
+        matches!(known.await.as_deref(), Ok(Name::Held(_)))
     }
 
     /// Completes once another node has the name of this one. There is no place for this one then.

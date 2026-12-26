@@ -118,6 +118,14 @@ impl Wait {
     }
 }
 
+/// Accepted commands that this node has by their rows, and that nobody sees through.
+struct Strays {
+    /// When their rows had been read.
+    read: Instant,
+    /// Each with the hold it is under.
+    held: Vec<(Key, i64)>,
+}
+
 /// Returns whether a node looks for more commands to claim at once, after it asked for at
 /// most `most`, was given `claimed`, and has `taken` of those seen through.
 ///
@@ -521,20 +529,24 @@ impl Commands {
         look.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut strays = tokio::time::interval(STRAYS_INTERVAL);
         strays.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // What is given back once it is certain that they are this node's.
+        let mut found: Option<Strays> = None;
         // Whether the last claim says that there is more to claim at once.
         let mut more = false;
         tokio::pin!(shutdown);
         loop {
+            let read = found.as_ref().map(|strays| strays.read);
             tokio::select! {
                 biased;
                 () = &mut shutdown => break,
+                own = self.own_at(read) => self.give_back(found.take().filter(|_| own)).await,
                 () = std::future::ready(()), if more => {}
                 _ = strays.tick() => self.memory.seek_strays(Instant::now()),
                 _ = look.tick() => {}
                 Ok(()) = handlers.changed() => {}
             }
             handlers.mark_unchanged();
-            more = match self.claim_some().await {
+            more = match self.claim_some(&mut found).await {
                 Ok(more) => more,
                 Err(error) => {
                     tracing::warn!(name: "commands.unclaimed", error = %error, "cannot look for commands to claim");
@@ -553,46 +565,80 @@ impl Commands {
         }
     }
 
-    /// Gives back the commands this node has by their rows and does not see through, while
-    /// there may be some (`Memory::strays`).
+    /// Finds the commands this node has by their rows and does not see through, while there
+    /// may be some (`Memory::strays`).
     ///
     /// A claim that failed may have been made all the same, when its answer was lost on the
-    /// way, and so may an accept, after the one that followed it. Its commands would be this node's for as long as it lives, with nobody at them.
+    /// way, and so may an accept, after the one that followed it. Its commands would be this
+    /// node's for as long as it lives, with nobody at them.
     ///
     /// The rows are read first, and compared with what is under way after. A command is under
     /// way from before this node accepts it, so one that was read and is not under way now
-    /// either ended meanwhile or has nobody at it. It is given back under the hold that was
-    /// read, so one that was accepted anew since stays with who accepted it. Claims are made
-    /// by the task that runs this, between two of these.
-    async fn give_back_strays(&self) -> lamport_persistence::Result<()> {
+    /// either ended meanwhile or has nobody at it. Claims are made by the task that runs this,
+    /// between two of these.
+    ///
+    /// Or else another node has the name since, and sees them through. So they are given back
+    /// only once it is certain that this node had the name when they were read.
+    async fn strays(&self) -> lamport_persistence::Result<Option<Strays>> {
         let memory = &self.memory;
         let sought = || memory.strays.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(until) = *sought() else {
-            return Ok(());
+            return Ok(None);
         };
+        // They would not be given back.
+        if !memory.events.has_name() {
+            return Ok(None);
+        }
         let last = Instant::now() >= until;
         let store = memory.events.store();
-        let mut held = store.held_commands(&memory.node).await?;
+        let held = store.held_commands(&memory.node).await?;
+        let read = Instant::now();
+        let mut held: Vec<(Key, i64)> = held
+            .into_iter()
+            .map(|HeldCommand { context, id, hold }| ((context, id), hold))
+            .collect();
         {
             let running = memory.running.lock().unwrap_or_else(PoisonError::into_inner);
-            held.retain(|held| !running.contains_key(&(held.context.clone(), held.id.clone())));
+            held.retain(|(key, _)| !running.contains_key(key));
         };
-        for HeldCommand { context, id, hold } in held {
-            store.release_command(&context, &id, hold).await?;
-        }
         // Unless something failed again meanwhile.
         let mut strays = sought();
         if last && *strays == Some(until) {
             *strays = None;
         }
-        Ok(())
+        Ok((!held.is_empty()).then_some(Strays { read, held }))
+    }
+
+    /// Returns whether this node had its name at `read`, once that is certain. Never completes
+    /// without an instant to tell it of.
+    async fn own_at(&self, read: Option<Instant>) -> bool {
+        match read {
+            Some(read) => self.memory.events.had_name_at(read).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Gives `strays` back, each under the hold that was read: one that was accepted anew since
+    /// stays with who accepted it.
+    async fn give_back(&self, strays: Option<Strays>) {
+        let store = self.memory.events.store();
+        for ((context, id), hold) in strays.into_iter().flat_map(|strays| strays.held) {
+            if let Err(error) = store.release_command(&context, &id, hold).await {
+                tracing::warn!(name: "commands.stray", context, error = %error, "cannot give back a command nobody sees through, and looks for it again");
+                return self.memory.suspect_strays();
+            }
+        }
     }
 
     /// Claims some commands and has them seen through. Returns whether there may be more.
-    async fn claim_some(&self) -> lamport_persistence::Result<bool> {
+    ///
+    /// Before that it looks for strays, unless there are some `found` to be given back.
+    async fn claim_some(&self, found: &mut Option<Strays>) -> lamport_persistence::Result<bool> {
         // Also without a handler here: other nodes may have one for what this one had.
         self.memory.free_earlier().await?;
-        self.give_back_strays().await?;
+        if found.is_none() {
+            *found = self.strays().await?;
+        }
         let most = self.claimed.available_permits().min(CLAIM_BATCH);
         let handlers: BTreeSet<Key> = self
             .bus()
