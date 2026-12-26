@@ -12,9 +12,9 @@
 //! allowance comes with the query, and more as the sender takes what was sent. So a slow
 //! sender slows its own query and no other.
 //!
-//! A subscription query is told to every handler of its name. What they send for it is
-//! passed on in the order it comes, one permit of the subscriber's each, until the
-//! subscriber ends it.
+//! A subscription query is told to every handler of its name, and to those that subscribe to
+//! the name while it goes on. What they send for it is passed on in the order it comes, one
+//! permit of the subscriber's each, until the subscriber ends it.
 //!
 //! The bus also knows the handlers connected to other nodes, once it is told of them, and
 //! chooses among all of them. For a handler elsewhere it connects a [`Relay`], which takes
@@ -418,6 +418,8 @@ struct Watching<S, U> {
     permits: u64,
     /// Where the subscriber reads. `None` once it was told why the subscription ended.
     updates: Option<mpsc::UnboundedSender<Told<U>>>,
+    /// What tells a handler of the subscription.
+    subscribe: S,
     /// What tells a handler that the subscription has ended. `None` once they were told,
     /// after which nothing is passed on.
     unsubscribe: Option<S>,
@@ -632,13 +634,6 @@ impl<Q, R, S, U> State<Q, R, S, U> {
         S: Clone,
     {
         let number = self.number();
-        for connection in &connections {
-            if let Some(handler) = self.handlers.get_mut(connection) {
-                // The handler means the latest subscription of an identifier by it.
-                handler.watched.insert(id.to_owned(), number);
-                let _gone = handler.deliveries.send(Delivery::Subscription(subscribe.clone()));
-            }
-        }
         let (updates, read) = mpsc::unbounded_channel();
         let held = Held::default();
         self.watches.insert(
@@ -646,14 +641,58 @@ impl<Q, R, S, U> State<Q, R, S, U> {
             Watching {
                 id: id.to_owned(),
                 held: held.clone(),
-                handlers: connections,
+                handlers: Vec::new(),
                 permits: if asked.is_none() { u64::MAX } else { 0 },
                 updates: Some(updates),
+                subscribe: subscribe.clone(),
                 unsubscribe: Some(unsubscribe),
                 asked: asked.map(|(context, name)| (context.to_owned(), name.to_owned())),
             },
         );
+        for connection in connections {
+            self.tell(connection, number);
+        }
         (number, Updates { read, held })
+    }
+
+    /// Tells the handler `connection` of the subscription query `watch`.
+    fn tell(&mut self, connection: u64, watch: u64)
+    where
+        S: Clone,
+    {
+        let (Some(handler), Some(watching)) = (self.handlers.get_mut(&connection), self.watches.get_mut(&watch)) else {
+            return;
+        };
+        // The handler means the latest subscription of an identifier by it.
+        handler.watched.insert(watching.id.clone(), watch);
+        watching.handlers.push(connection);
+        let _gone = handler
+            .deliveries
+            .send(Delivery::Subscription(watching.subscribe.clone()));
+    }
+
+    /// Tells the handler `connection` of the subscription queries of the queries named `name`
+    /// in `context` that go on and that it was not told of, in the order they began.
+    fn catch_up(&mut self, connection: u64, context: &str, name: &str)
+    where
+        S: Clone,
+    {
+        let goes_on = |watching: &Watching<S, U>| {
+            let asked = watching.asked.as_ref();
+            watching.unsubscribe.is_some()
+                && asked.is_some_and(|(its_context, its_name)| its_context == context && its_name == name)
+                && !watching.handlers.contains(&connection)
+        };
+        let mut missed: Vec<_> = self
+            .watches
+            .iter()
+            .filter(|(_, watching)| goes_on(watching))
+            .map(|(watch, _)| *watch)
+            .collect();
+        missed.sort_unstable();
+        for watch in missed {
+            self.tell(connection, watch);
+        }
     }
 
     /// Returns the subscription query that the handler `connection` holds and means by `id`.
@@ -900,8 +939,8 @@ impl<Q, R, S, U> Queries<Q, R, S, U> {
     ///
     /// Handlers name the subscription by `id` in what they send. `unsubscribe` is what they
     /// are told when it ends: when the subscriber says so, has no permit for something a
-    /// handler sent, or drops what is returned. A handler that subscribes to the name
-    /// later is not told of it.
+    /// handler sent, or drops what is returned. A handler that subscribes to the name while it
+    /// goes on is told of it then, also after every handler it began with has left.
     #[must_use]
     pub fn watch(
         self: &Arc<Self>,
@@ -1115,9 +1154,12 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
         }
     }
 
-    /// Subscribes the handler to the queries named `name`. Subscribing again changes
-    /// nothing.
-    pub fn subscribe(&self, name: &str) {
+    /// Subscribes the handler to the queries named `name`, and tells it of the subscription
+    /// queries that go on. Subscribing again changes nothing.
+    pub fn subscribe(&self, name: &str)
+    where
+        S: Clone,
+    {
         let mut state = self.bus.state();
         let Some(context) = state
             .handlers
@@ -1128,12 +1170,13 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
         };
         let subscribed = state
             .subscribers
-            .entry(context)
+            .entry(context.clone())
             .or_default()
             .entry(name.to_owned())
             .or_default();
         if !subscribed.contains(&self.connection) {
             subscribed.push(self.connection);
+            state.catch_up(self.connection, &context, name);
             self.bus.subscriptions.send_replace(());
         }
     }
@@ -2187,6 +2230,63 @@ mod tests {
         // Handlers are told once.
         assert_eq!(sent(&mut first_sent), Vec::<String>::new());
         assert!(bus.state().watches.is_empty());
+        assert!(bus.state().handlers.values().all(|handler| handler.watched.is_empty()));
+    }
+
+    #[test]
+    fn a_handler_that_subscribes_later_is_told_of_the_subscription_queries_that_are_open() {
+        let bus = Arc::new(Bus::new());
+        let begin = |id: &'static str| {
+            let subscriber = bus.watch("context", "name", id, (&id, "unsubscribe"), |relay| {
+                panic!("told to {relay:?}")
+            });
+            let subscriber = subscriber.expect("handlers");
+            subscriber.permit(5);
+            subscriber
+        };
+        let (first, mut first_sent) = handler(&bus, "a-1", "a", "name", 0);
+        let mut subscribers = ["s-1", "s-2", "s-3", "s-4", "s-5", "s-6", "s-7", "s-8", "s-9"].map(begin);
+        // One that its subscriber ended is over, though the subscriber is still there.
+        subscribers[4].unsubscribe();
+        sent(&mut first_sent);
+
+        // In the order they began, so that the latest of an identifier is told last.
+        let (later, mut later_sent) = handler(&bus, "a-2", "a", "name", 0);
+        let told = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| format!("subscription {id}")).collect() };
+        let open = ["s-1", "s-2", "s-3", "s-4", "s-6", "s-7", "s-8", "s-9"];
+        assert_eq!(sent(&mut later_sent), told(&open));
+        assert!(later.update("s-1", "change"));
+        assert_eq!(updated(&mut subscribers[0]), Some(Told::Update("change")));
+        assert!(!later.update("s-5", "of one that is over"));
+
+        // Nobody is told twice, and a handler that is subscribed to the name no longer keeps what
+        // it was told of.
+        later.subscribe("name");
+        later.unsubscribe("name");
+        assert!(later.update("s-2", "change"));
+        later.subscribe("name");
+        assert_eq!(sent(&mut later_sent), Vec::<String>::new());
+        assert_eq!(sent(&mut first_sent), Vec::<String>::new());
+
+        // Other names and other contexts have subscription queries of their own.
+        let (_other, mut other_sent) = handler(&bus, "a-3", "a", "other", 0);
+        let (elsewhere, mut elsewhere_sent) = bus.connect("elsewhere");
+        elsewhere.subscribe("name");
+        assert_eq!(sent(&mut other_sent), Vec::<String>::new());
+        assert_eq!(sent(&mut elsewhere_sent), Vec::<String>::new());
+
+        // One without any handler left goes on, and is told to the next.
+        drop((first, later));
+        let (next, mut next_sent) = handler(&bus, "b-1", "b", "name", 0);
+        assert_eq!(sent(&mut next_sent), told(&open));
+        subscribers[0].initial(&"initial");
+        assert_eq!(sent(&mut next_sent), told(&["initial"]));
+        drop(subscribers);
+        assert_eq!(
+            sent(&mut next_sent),
+            vec!["subscription unsubscribe".to_owned(); open.len()]
+        );
+        assert!(!next.update("s-1", "dropped"));
         assert!(bus.state().handlers.values().all(|handler| handler.watched.is_empty()));
     }
 

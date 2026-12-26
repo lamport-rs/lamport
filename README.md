@@ -212,8 +212,9 @@ back to the sender, as Axon Server's clients know it:
 - **Nobody handles it**: one response with `AXONIQ-5000`
 - **Streamed responses**: a handler is allowed 32 responses to a query, and more as the sender
   takes them
-- **Subscription queries**: told to every handler subscribed at that moment. Each update costs the
-  subscriber a permit, and without one the subscription ends with `CANCELLED`
+- **Subscription queries**: told to every handler, also to those that connect to the subscriber's
+  node later. Each update costs the subscriber a permit, and without one the subscription ends with
+  `CANCELLED`
 
 Nothing about a query is stored. Lamport does not end a query when its time is up: it tells the
 handler how much time is left, and the sender decides how long to wait.
@@ -224,7 +225,7 @@ handler how much time is left, and the sender decides how long to wait.
 - **Commands**: passed from node to node in memory. Answers are kept in the database, which every
   node reads, and so are the commands of a context that accepts them
 - **Queries**: passed from node to node in memory. A subscription query does not reach handlers
-  that subscribe after it
+  that connect to another node after it began
 - **Event scheduling**: not supported
 - **Contexts**: DCB only
 - **Access**: open to anyone who can reach the ports, until you configure tokens and TLS

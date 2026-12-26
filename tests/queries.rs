@@ -642,6 +642,70 @@ async fn an_initial_result_is_asked_of_one_handler_of_each_application() {
 }
 
 #[tokio::test]
+async fn a_handler_that_connects_later_is_told_of_the_subscription_queries_that_are_open() {
+    let target = Target::start().await;
+    let channel = target.channel().await;
+    let name = "queries.joined";
+    let mut first = Handler::of(&channel, "handler-a1", "app-a", name).await;
+    let mut subscriber = Subscriber::subscribed(&channel, "s-1", name, 100).await;
+    assert_eq!(begun(&first.said().await), Some("s-1"));
+    let over = Subscriber::subscribed(&channel, "s-2", name, 100).await;
+    assert_eq!(begun(&first.said().await), Some("s-2"));
+    over.unsubscribe().await;
+    assert_eq!(ended(&first.said().await), Some("s-2"));
+
+    // Another instance, and another application, once each. Not of one that is over, though its
+    // subscriber is still there.
+    let mut second = Handler::of(&channel, "handler-a2", "app-a", name).await;
+    let mut other = Handler::of(&channel, "handler-b1", "app-b", name).await;
+    for handler in [&mut second, &mut other] {
+        assert_eq!(handler.said().await, Said::Subscribe(subscriber.subscription(0)));
+        assert_eq!(handler.said_soon().await, None);
+        handler.publish(handler.update("s-1", 1)).await;
+        assert_eq!(subscriber.updates.next().await, handler.update("s-1", 1));
+    }
+    assert_eq!(first.said_soon().await, None);
+
+    // One that comes back to the name still has the subscription, and is not told twice.
+    second.unsubscribe(name).await;
+    second.publish(second.update("s-1", 2)).await;
+    assert_eq!(subscriber.updates.next().await, second.update("s-1", 2));
+    second.subscribe(name).await;
+    assert_eq!(second.said_soon().await, None);
+    second.publish(second.update("s-1", 3)).await;
+    assert_eq!(subscriber.updates.next().await, second.update("s-1", 3));
+
+    // An initial result is asked of the later ones as well.
+    subscriber.ask_initial_result().await;
+    #[expect(deprecated, reason = "clients still ask for an initial result this way")]
+    let expected = Said::GetInitialResult(subscriber.subscription(0));
+    assert_eq!(other.said().await, expected);
+
+    // And they are told that it has ended.
+    drop(subscriber);
+    assert_eq!(ended(&other.said().await), Some("s-1"));
+}
+
+#[tokio::test]
+async fn a_subscription_query_outlives_its_handlers_and_goes_on_with_the_next() {
+    let target = Target::start().await;
+    let channel = target.channel().await;
+    let name = "queries.restarted";
+    let mut handler = Handler::of(&channel, "handler-1", "app", name).await;
+    let mut subscriber = Subscriber::subscribed(&channel, "s-1", name, 100).await;
+    assert_eq!(begun(&handler.said().await), Some("s-1"));
+
+    // As when its only handler is deployed anew.
+    handler.hang_up();
+    subscriber.updates.assert_quiet().await;
+    let mut restarted = Handler::of(&channel, "handler-1", "app", name).await;
+
+    assert_eq!(restarted.said().await, Said::Subscribe(subscriber.subscription(0)));
+    restarted.publish(restarted.update("s-1", 1)).await;
+    assert_eq!(subscriber.updates.next().await, restarted.update("s-1", 1));
+}
+
+#[tokio::test]
 async fn a_subscription_query_fails_at_the_first_update_its_subscriber_gave_no_permit_for() {
     let target = Target::start().await;
     let channel = target.channel().await;
