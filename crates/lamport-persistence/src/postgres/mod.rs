@@ -139,28 +139,38 @@ async fn allow_transfer(connection: &mut Session, bytes: usize) -> sqlx::Result<
 }
 
 /// Most connections the appends of a node use at once: one per context being appended to,
-/// and one that announces appends. The contexts whose new events are read once for all streams
-/// share them, each for a moment.
+/// and one that announces appends.
 const APPEND_CONNECTIONS: u32 = 16;
 
-/// Returns how the pool of the appends connects: as the main pool does, with every
-/// statement planned once for all its executions, by key.
+/// Most connections on which a node reads new events for all streams of a context at once. The
+/// contexts share them, each for a moment: a read brings what was stored since the one before.
+const FOLLOW_CONNECTIONS: u32 = 4;
+
+/// Returns how the pools connect that run few statements often, for the appends and for the read
+/// of new events for all streams: as the main pool does, with every statement planned once for all
+/// its executions, by key.
 ///
 /// The statement that stores appends takes arrays of the events' fields. Planned for each
 /// execution, which PostgreSQL does when a plan for the lengths of the arrays at hand looks
 /// cheaper than one for any, it spends more on planning than on storing. A plan made once is
 /// made when the session first runs the statement, possibly while the tables are still
-/// empty, when reading a whole table looks as cheap as looking a row up; the appends'
-/// statements, and the read of new events for all streams, find their rows by key, so the
-/// session plans nothing else. Each setting is one the session may make for itself, as every
-/// user may, on Amazon RDS too.
-fn append_options(main: &PgConnectOptions) -> PgConnectOptions {
+/// empty, when reading a whole table looks as cheap as looking a row up; these statements find
+/// their rows by key, so the session plans nothing else.
+///
+/// Such a plan knows neither where a read begins nor how many rows it may return, and expects a
+/// share of all there are. So a read of a few events looks the dearer the larger the table is, until
+/// PostgreSQL compiles the plan each time it runs it: some milliseconds, for a read that takes a
+/// hundredth of one. So nothing is compiled.
+///
+/// Each setting is one the session may make for itself, as every user may, on Amazon RDS too.
+fn planned_once(main: &PgConnectOptions) -> PgConnectOptions {
     main.clone().options([
         ("plan_cache_mode", "force_generic_plan"),
         ("enable_seqscan", "off"),
         ("enable_bitmapscan", "off"),
         ("enable_hashjoin", "off"),
         ("enable_mergejoin", "off"),
+        ("jit", "off"),
     ])
 }
 
@@ -177,11 +187,14 @@ pub(crate) struct Postgres {
     replica: Option<Connections>,
     /// Where the leader session connects, if not where the pool does.
     session: Option<SessionOptions>,
-    /// The pool that appends are written on, new events are read on for all streams of a context,
-    /// and what tells that this node is there. Clients that read can hold every connection of the
-    /// main pool; the node must not look gone then. It still does if appends stand still in as many
-    /// contexts as this pool has connections.
+    /// The pool that appends are written on, and what tells that this node is there. Clients that
+    /// read can hold every connection of the main pool; the node must not look gone then. It still
+    /// does if appends stand still in as many contexts as this pool has connections.
     append_pool: Connections,
+    /// The pool that new events are read on for all streams of a context. Those streams all wait for
+    /// that read, so it does not wait for clients; and one that stands still, which nobody ends, takes
+    /// no connection from the appends.
+    follow_pool: Connections,
     appends: Appends<append::Writer>,
     /// What this node knows of the contexts it appends to, whatever handle appends.
     known: Arc<Known>,
@@ -222,8 +235,11 @@ impl Postgres {
         let pool = pool_options(connections).connect_with(options.clone()).await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         let pool = Connections::new(pool);
-        let append_pool =
-            Connections::new(pool_options(APPEND_CONNECTIONS).connect_lazy_with(append_options(&options)));
+        let often = |connections| {
+            let pool = pool_options(connections).connect_lazy_with(planned_once(&options));
+            Connections::new(pool)
+        };
+        let (append_pool, follow_pool) = (often(APPEND_CONNECTIONS), often(FOLLOW_CONNECTIONS));
         let replica = match replica_url {
             Some(replica_url) => {
                 let options = session_options(replica_url.parse()?);
@@ -249,10 +265,16 @@ impl Postgres {
             tail,
             room,
             append_pool,
+            follow_pool,
             pool,
             replica,
             session,
         })
+    }
+
+    /// Every pool of connections to the database itself: what is lost with its host.
+    fn pools(&self) -> [Connections; 3] {
+        [&self.pool, &self.append_pool, &self.follow_pool].map(Connections::clone)
     }
 }
 
@@ -296,10 +318,10 @@ impl Engine for Postgres {
         self.histories.usage()
     }
 
-    /// Both pools of the database together: the main one and the appends'.
+    /// Those to the database, without the replica's.
     fn pool_usage(&self) -> (u32, u32) {
-        [&self.pool, &self.append_pool]
-            .into_iter()
+        self.pools()
+            .iter()
             .map(Connections::usage)
             .fold((0, 0), |(in_use, idle), (more_in_use, more_idle)| {
                 (in_use + more_in_use, idle + more_idle)

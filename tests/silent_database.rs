@@ -301,18 +301,22 @@ async fn a_statement_ends_when_the_node_cannot_subscribe() {
     let fixture = Fixture::without_servers("node", Access::open()).await;
     let (relay, relayed) = relay_to(&fixture).await;
     let store = Store::connect(&relayed).await.unwrap();
-    let mut lock = Lock::on(&fixture, "persistent_streams").await;
-    let reading = store.clone();
+    store.create_context("orders").await.unwrap();
+    let _heard = store.changes().await.unwrap();
+    store.share("orders");
+    let mut lock = Lock::on(&fixture, "persistent_streams, dcb_events").await;
+    let (reading, following) = (store.clone(), store.clone());
     let waiting = tokio::spawn(async move { reading.streams("orders").await });
-    lock.holds_up(1).await;
+    let for_all = tokio::spawn(async move { following.fill("orders", || {}).await });
+    lock.holds_up(2).await;
 
     relay.stall();
     store.changes().await.map(|_feed| ()).unwrap_err();
-    tokio::time::timeout(Duration::from_secs(1), waiting)
-        .await
-        .expect("the statement is given up with the subscription")
-        .unwrap()
-        .unwrap_err();
+    let ended = tokio::time::timeout(Duration::from_secs(1), waiting).await;
+    let ended = ended.expect("the statement is given up with the subscription");
+    ended.unwrap().unwrap_err();
+    let ended = tokio::time::timeout(Duration::from_secs(1), for_all).await;
+    ended.expect("the read for all streams is, too").unwrap();
 }
 
 /// The database closes a connection by itself only where it still runs.

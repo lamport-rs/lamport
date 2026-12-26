@@ -2751,6 +2751,23 @@ async fn connection(subject: &Subject) -> sqlx::PgConnection {
     sqlx::PgConnection::connect(url).await.unwrap()
 }
 
+/// Ends every other session of the database of `connection`, whose stores are gone. A session reports
+/// what it read when it ends, at the latest.
+async fn end_others(connection: &mut sqlx::PgConnection) {
+    let others = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity \
+                  WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sqlx::query_scalar::<_, i64>(others)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap()
+        > 0
+    {
+        assert!(Instant::now() < deadline, "others stay connected");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Locks what the contexts hold away from everybody, until the connection is closed.
 async fn locked(subject: &Subject) -> sqlx::PgConnection {
     let mut connection = connection(subject).await;
@@ -3020,17 +3037,99 @@ async fn postgres_events_are_read_for_all_while_clients_hold_every_connection() 
     assert_eq!(client.await.unwrap().unwrap().len(), 1);
 }
 
+/// A node has as many contexts that are read for all as connections for its appends. Reads that get
+/// no answer leave those to what a node must not go without: it would count as gone.
+#[tokio::test]
+async fn postgres_reads_for_all_that_stand_still_hold_up_nothing_else() {
+    let subject = Subject::postgres().await;
+    let (store, other) = (subject.open().await, subject.open().await);
+    let mut changes = store.changes().await.unwrap();
+    let contexts: Vec<String> = (0..16).map(|number| format!("c{number}")).collect();
+    let append = async |context: &str| {
+        let appended = other.append_dcb_events(context, None, None, None, vec![event("a", &[])]);
+        appended.await.unwrap();
+    };
+    for context in &contexts {
+        assert!(other.create_context(context).await.unwrap());
+        append(context).await;
+        while next_change(&mut changes).await != Change::Appended(context.clone()) {}
+        store.share(context);
+        store.fill(context, || {}).await;
+        assert_eq!(store.in_shared_memory(context), Some(1..1));
+        append(context).await;
+        assert_eq!(next_change(&mut changes).await, Change::Shared(context.clone()));
+    }
+
+    let lock = locked(&subject).await;
+    let (woken, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+    let mut reads = tokio::task::JoinSet::new();
+    for context in contexts {
+        let (store, woken) = (store.clone(), woken.clone());
+        reads.spawn(async move { store.fill(&context, || woken.send(()).unwrap()).await });
+    }
+    // Each has waited for as long as its streams do.
+    for _ in 0..reads.len() {
+        wakes.recv().await.unwrap();
+    }
+    let needed = async {
+        store.ping().await.unwrap();
+        store.register_node("one", "localhost", 8124, 9024).await.unwrap();
+    };
+    let answered = tokio::time::timeout(Duration::from_secs(5), needed).await;
+    answered.expect("the node has a connection for itself");
+    lock.close().await.unwrap();
+    reads.join_all().await;
+}
+
+/// PostgreSQL compiles a plan that looks dear, each time it runs it, and the plan of the read for all
+/// looks the dearer the more events there are, however few a page has.
+#[tokio::test]
+async fn postgres_the_read_for_all_is_not_compiled() {
+    let subject = Subject::postgres().await;
+    let mut root = connection(&subject).await;
+    // So any plan looks dear enough.
+    root.execute("ALTER DATABASE postgres SET jit_above_cost = 0")
+        .await
+        .unwrap();
+    let (store, mut changes, other) = sharing(&subject, vec![event("a", &[])]).await;
+    append(&other, vec![event("b", &[])]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    assert_eq!(filled(&store).await, 1);
+
+    // A session loads the compiler when it first needs it.
+    let compiles = "SELECT pg_read_file('/proc/' || pid || '/maps') LIKE '%llvmjit.so%' \
+                    FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND query LIKE ";
+    let mut client = connection(&subject).await;
+    client.execute("SELECT count(*) FROM dcb_events").await.unwrap();
+    for (query, expected) in [
+        ("'SELECT count(*) FROM dcb_events'", true),
+        ("'%e.timestamp, e.name, e.body%'", false),
+    ] {
+        let sessions: Vec<bool> = sqlx::query_scalar(&format!("{compiles}{query}"))
+            .fetch_all(&mut root)
+            .await
+            .unwrap();
+        assert!(!sessions.is_empty(), "{query}");
+        assert!(
+            sessions.iter().all(|compiled| *compiled == expected),
+            "{query}: {sessions:?}"
+        );
+    }
+}
+
 /// The database walks over the events once, whatever the number of pages, also when it made the plan
 /// that it keeps while there were none, when reading all of them for each page looked as cheap.
 #[tokio::test]
 async fn postgres_events_are_read_for_all_by_key_however_empty_the_tables_were() {
     let subject = Subject::postgres().await;
+    // Makes the tables. What changes them later has the plan made anew.
+    drop(subject.open().await);
     let mut root = connection(&subject).await;
-    let (store, mut changes, other) = sharing(&subject, vec![event("a", &[])]).await;
     for table in ["dcb_events", "dcb_tags"] {
-        let kept = format!("ALTER TABLE {table} SET (autovacuum_enabled = off)");
-        root.execute(kept.as_str()).await.unwrap();
+        let kept = format!("ALTER TABLE {table} SET (autovacuum_enabled = off); ANALYZE {table}");
+        sqlx::raw_sql(&kept).execute(&mut root).await.unwrap();
     }
+    let (store, mut changes, other) = sharing(&subject, vec![event("a", &[])]).await;
     append(&other, vec![event("a", &[]); usize::try_from(MANY).unwrap()]).await;
     assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
     let pages = filled(&store).await;
@@ -3038,17 +3137,10 @@ async fn postgres_events_are_read_for_all_by_key_however_empty_the_tables_were()
     assert_eq!(store.in_shared_memory("c").map(|held| held.end), Some(MANY + 1));
 
     drop((store, changes, other));
+    end_others(&mut root).await;
     let read = "SELECT (COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0))::bigint \
                 FROM pg_stat_user_tables WHERE relname = 'dcb_events'";
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let rows = loop {
-        // A connection reports what it read when it closes, at the latest.
-        let rows: i64 = sqlx::query_scalar(read).fetch_one(&mut root).await.unwrap();
-        if rows >= MANY || Instant::now() > deadline {
-            break rows;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let rows: i64 = sqlx::query_scalar(read).fetch_one(&mut root).await.unwrap();
     assert!((MANY..MANY * 2).contains(&rows), "{rows} rows read for {MANY} events");
 }
 
@@ -3226,10 +3318,10 @@ async fn rows_read_under_a_plan_made_on_empty_tables(
     .await
     .unwrap();
     assert!(store.create_context("c").await.unwrap());
-    let database = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut database = sqlx::PgConnection::connect(&url).await.unwrap();
     for table in ["dcb_events", "dcb_tags"] {
         sqlx::raw_sql(&format!("ALTER TABLE {table} SET (autovacuum_enabled = off)"))
-            .execute(&database)
+            .execute(&mut database)
             .await
             .unwrap();
     }
@@ -3264,27 +3356,20 @@ async fn rows_read_under_a_plan_made_on_empty_tables(
          SELECT 1, g, 'kind', 'all' FROM generate_series(0, {MANY} - 1) g; \
          UPDATE contexts SET next_token = {MANY} WHERE id = 1"
     ))
-    .execute(&database)
+    .execute(&mut database)
     .await
     .unwrap();
     assert_eq!(i64::try_from(read().await.len()).unwrap(), MATCHES);
 
-    // A connection reports what it read when it closes, at the latest.
     drop(store);
-    for _ in 0..100 {
-        let rows: i64 = sqlx::query_scalar(
-            "SELECT SUM(COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0))::bigint \
-             FROM pg_stat_user_tables WHERE relname IN ('dcb_events', 'dcb_tags')",
-        )
-        .fetch_one(&database)
-        .await
-        .unwrap();
-        if rows >= MATCHES {
-            return rows;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("the connection never reported what it read");
+    end_others(&mut database).await;
+    sqlx::query_scalar(
+        "SELECT SUM(COALESCE(seq_tup_read, 0) + COALESCE(idx_tup_fetch, 0))::bigint \
+         FROM pg_stat_user_tables WHERE relname IN ('dcb_events', 'dcb_tags')",
+    )
+    .fetch_one(&mut database)
+    .await
+    .unwrap()
 }
 
 /// A read by criteria looks up the events it returns by their keys, and never reads the

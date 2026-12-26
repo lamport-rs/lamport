@@ -404,9 +404,8 @@ impl Events for Postgres {
     /// In one statement, so that the context, its history, its head and the events are those of
     /// one moment.
     ///
-    /// On the pool of the appends: every stream of the context waits for this read, so it must not
-    /// wait for clients that hold every connection of the main pool. And it is made for each append,
-    /// where planning it anew costs several times what running it does.
+    /// Planned once, as it is made for each append, where planning it anew costs several times what
+    /// running it does.
     async fn read_dcb_page(&self, context: &str, from: Option<i64>, limit: i64) -> Result<Page> {
         let rows = sqlx::query(
             "WITH head AS (SELECT id, revision, next_token FROM contexts WHERE name = $1) \
@@ -419,7 +418,7 @@ impl Events for Postgres {
         .bind(context)
         .bind(from.unwrap_or(i64::MAX))
         .bind(if from.is_some() { limit } else { 0 })
-        .fetch_all(&self.append_pool)
+        .fetch_all(&self.follow_pool)
         .await?;
         let Some(first) = rows.first() else {
             return Err(crate::Error::UnknownContext(context.to_owned()));

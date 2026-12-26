@@ -59,7 +59,7 @@ pub(crate) const HANDLERS_CHANNEL: &str = "lamport_handlers";
 struct Listener {
     notifications: PgListener,
     /// The other connections to the same host.
-    host: [Connections; 2],
+    host: [Connections; 3],
 }
 
 impl Listener {
@@ -229,7 +229,7 @@ impl Cluster for Postgres {
             .idle_timeout(None)
             .max_lifetime(None)
             .connect_lazy_with(options.clone());
-        let host = [self.pool.clone(), self.append_pool.clone()];
+        let host = self.pools();
         let subscribed = match answered_within(ANSWER, admitted(&options)).await {
             // A host that took a connection a moment ago is there, whatever comes of the next.
             Ok(()) => answered_within(ANSWER, listen(&pool)).await,
