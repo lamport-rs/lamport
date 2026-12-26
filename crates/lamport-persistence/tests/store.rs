@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use lamport_persistence::{
     Accepted, AcceptedCommand, AcceptedCount, AcceptedState, Assignment, Change, Changes, CommandLookup, CommandRecord,
-    Criterion, Database, Durability, Error, EventCacheUsage, Following, HandlerElsewhere, HandlerKind, HandlerRecord,
-    HeldCommand, NewDcbEvent, NewInstruction, NodeLoad, OpenCommand, Outcome, PlatformClient, ProcessorReport, ReadTo,
-    Reclaimed, SelectionChange, Store, Stored, StreamDefinition, Tag,
+    Criterion, Database, Durability, Error, EventCacheUsage, EventPage, Following, HandlerElsewhere, HandlerKind,
+    HandlerRecord, HeldCommand, NewDcbEvent, NewInstruction, NodeLoad, OpenCommand, Outcome, PlatformClient,
+    ProcessorReport, ReadTo, Reclaimed, SelectionChange, Store, Stored, StreamDefinition, Tag,
 };
 use sqlx::{Connection as _, Executor as _};
 use testcontainers_modules::postgres::Postgres;
@@ -1149,6 +1149,105 @@ async fn events_matching_criteria_are_read_newest_first(subject: Subject) {
         .events;
     assert_eq!(positions(&everything), [3, 2]);
     assert_eq!(everything[1].tags, Some(vec![tag("k", "1")]));
+}
+
+/// The sizes of the events of `c` that [`pages_end_by_their_size`] reads: large ones after small
+/// ones, more of them than fit into a page, and one that is larger than a page.
+fn sizes() -> Vec<usize> {
+    const MIB: usize = 1 << 20;
+    let mut sizes = vec![10; 3];
+    sizes.extend([MIB; 9]);
+    sizes.extend([10, 5 * MIB, 10]);
+    sizes.extend([20_000; 5]);
+    sizes
+}
+
+/// Reads page after page with `read`, which is given the position to go on from, and checks each:
+/// no more than 4 MiB or one event, and `more` until the end. Returns the positions read.
+async fn paged(newest_first: bool, tags: bool, read: impl AsyncFn(i64) -> EventPage) -> Vec<i64> {
+    let sizes = sizes();
+    let head = i64::try_from(sizes.len()).unwrap();
+    let mut at = if newest_first { head } else { 0 };
+    let mut found = Vec::new();
+    loop {
+        let page = read(at).await;
+        let bytes: usize = page.events.iter().map(|event| event.body.len()).sum();
+        assert!(
+            bytes <= 4 << 20 || page.events.len() == 1,
+            "{} events of {bytes} bytes in one page from {at}",
+            page.events.len()
+        );
+        for event in &page.events {
+            let index = usize::try_from(event.position).unwrap();
+            let expected = u8::try_from(index).unwrap();
+            assert_eq!(event.body.len(), sizes[index], "the event at {index}");
+            assert!(event.body.iter().all(|byte| *byte == expected), "the event at {index}");
+            assert_eq!(event.tags, tags.then(|| vec![tag("k", "1")]), "the event at {index}");
+            found.push(event.position);
+        }
+        let Some(last) = page.events.last().filter(|_| page.more) else {
+            return found;
+        };
+        at = if newest_first { last.position } else { last.position + 1 };
+    }
+}
+
+/// However large the events are, a page of them stays small, and says that there may be more.
+/// Every kind of read returns each event once, in order, over its pages.
+async fn pages_end_by_their_size(subject: Subject) {
+    let store = subject.store().await;
+    let sizes = sizes();
+    let events: Vec<NewDcbEvent> = (0..)
+        .zip(&sizes)
+        .map(|(index, size)| NewDcbEvent {
+            body: vec![index; *size],
+            ..event("a", &[tag("k", "1")])
+        })
+        .collect();
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    let head = i64::try_from(sizes.len()).unwrap();
+    let forward: Vec<i64> = (0..head).collect();
+    let backward: Vec<i64> = (0..head).rev().collect();
+
+    let store = &store;
+    // The second time, the node has the bodies of the reads that keep them.
+    for round in 0..2 {
+        for (criteria, limit) in [(vec![], 256), (by_tag(tag("k", "1")), 256), (by_tag(tag("k", "1")), 2)] {
+            let criteria = &criteria;
+            for tags in [false, true] {
+                let described = format!("round {round}, {criteria:?}, at most {limit}, tags {tags}");
+                let read = paged(false, tags, async |from| {
+                    let (at, page) = store
+                        .read_dcb_head_and_events("c", from, criteria, limit, tags)
+                        .await
+                        .unwrap();
+                    assert_eq!(at, head);
+                    page
+                });
+                assert_eq!(read.await, forward, "with the head: {described}");
+                let read = paged(true, tags, async |before| {
+                    store
+                        .read_dcb_events_backward("c", before, criteria, limit, tags)
+                        .await
+                        .unwrap()
+                });
+                assert_eq!(read.await, backward, "backward: {described}");
+            }
+            let read = paged(false, false, async |from| {
+                store.read_dcb_events("c", from, head, criteria, limit).await.unwrap()
+            });
+            assert_eq!(
+                read.await,
+                forward,
+                "in a range: round {round}, {criteria:?}, at most {limit}"
+            );
+        }
+    }
+    let usage = store.event_cache_usage();
+    if matches!(subject.database, Database::Postgres { .. }) {
+        assert!(usage.held > 0, "the bodies read again were in memory: {usage:?}");
+        assert_eq!(usage.missed, 0, "{usage:?}");
+    }
 }
 
 async fn an_event_holds_each_of_its_tags_once_in_the_order_given(subject: Subject) {
@@ -2550,6 +2649,7 @@ on_every_engine!(
     an_append_of_a_recorded_command_is_refused_whatever_shares_its_transaction,
     the_events_of_a_command_are_appended_once_and_recorded_with_it,
     events_are_found_by_name_and_tags_and_read_with_their_tags,
+    pages_end_by_their_size,
     an_event_holds_each_of_its_tags_once_in_the_order_given,
     tags_are_added_and_removed_and_listed_newest_first,
     the_sequence_at_a_time_is_the_last_event_not_after_it,
@@ -3674,7 +3774,7 @@ enum Reading {
 
 /// Reads the events that match `criteria` on a connection that first did so often enough,
 /// while the tables were empty, to have kept its plan, and returns how many rows of events
-/// and tags the database read for it.
+/// and tags the database read for it. Each event has a body of `size` bytes.
 ///
 /// Uses a database of its own, `name`, on the server at `server`, whose statistics of the
 /// tables are never refreshed: refreshing them has PostgreSQL plan the statement anew.
@@ -3684,6 +3784,7 @@ async fn rows_read_under_a_plan_made_on_empty_tables(
     reading: Reading,
     criteria: &[Criterion],
     event_cache: Option<usize>,
+    size: usize,
 ) -> i64 {
     let admin = sqlx::PgPool::connect(&format!("{server}/postgres")).await.unwrap();
     sqlx::raw_sql(&format!("CREATE DATABASE {name}"))
@@ -3735,7 +3836,7 @@ async fn rows_read_under_a_plan_made_on_empty_tables(
     let every = MANY / MATCHES;
     sqlx::raw_sql(&format!(
         "INSERT INTO dcb_events (context_id, sequence, timestamp, name, body) \
-         SELECT 1, g, g, CASE g % {every} WHEN 7 THEN 'wanted' ELSE 'other' END, 'body' \
+         SELECT 1, g, g, CASE g % {every} WHEN 7 THEN 'wanted' ELSE 'other' END, convert_to(repeat('x', {size}), 'UTF8') \
          FROM generate_series(0, {MANY} - 1) g; \
          INSERT INTO dcb_tags (context_id, sequence, key, value) \
          SELECT 1, g, 'entity', convert_to((g % {every})::text, 'UTF8') FROM generate_series(0, {MANY} - 1) g; \
@@ -3746,7 +3847,9 @@ async fn rows_read_under_a_plan_made_on_empty_tables(
     .execute(&mut database)
     .await
     .unwrap();
-    assert_eq!(i64::try_from(read().await.len()).unwrap(), MATCHES);
+    let read = read().await;
+    assert_eq!(i64::try_from(read.len()).unwrap(), MATCHES);
+    assert!(read.iter().all(|event| event.body.len() == size));
 
     drop(store);
     end_others(&mut database).await;
@@ -3801,15 +3904,25 @@ async fn postgres_reads_by_criteria_look_events_up_by_key_however_empty_the_tabl
     let uncached = shapes
         .iter()
         .filter(|(_, reading, _)| matches!(reading, Reading::WithHead))
-        .map(|(name, reading, criteria)| (format!("{name}_uncached"), *reading, criteria.clone(), Some(0)));
+        .map(|(name, reading, criteria)| (format!("{name}_uncached"), *reading, criteria.clone(), Some(0), 4));
+    // Large bodies are read by a statement of their own.
+    let large = [
+        ("large_with_head", Reading::WithHead, None),
+        ("large_with_head_uncached", Reading::WithHead, Some(0)),
+        ("large_in_a_range", Reading::Range, None),
+    ];
+    let large =
+        large.map(|(name, reading, event_cache)| (name.to_owned(), reading, one_tag.clone(), event_cache, 17_000));
     let shapes: Vec<_> = shapes
         .iter()
-        .map(|(name, reading, criteria)| ((*name).to_owned(), *reading, criteria.clone(), None))
+        .map(|(name, reading, criteria)| ((*name).to_owned(), *reading, criteria.clone(), None, 4))
         .chain(uncached)
+        .chain(large)
         .collect();
     let mut scans = Vec::new();
-    for (name, reading, criteria, event_cache) in shapes {
-        let rows = rows_read_under_a_plan_made_on_empty_tables(server, &name, reading, &criteria, event_cache).await;
+    for (name, reading, criteria, event_cache, size) in shapes {
+        let rows =
+            rows_read_under_a_plan_made_on_empty_tables(server, &name, reading, &criteria, event_cache, size).await;
         // Each match is looked up a few times at most: in the tags, by name, and as an event.
         // The matches of names alone may be found by walking the context, but only once.
         let walked = if criteria.iter().any(|one| one.tags.is_empty()) {

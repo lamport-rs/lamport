@@ -2,14 +2,16 @@
 //! criteria, and the fenced writes of tags and snapshots.
 
 use async_trait::async_trait;
+use sqlx::postgres::PgRow;
 use sqlx::{Postgres as Pg, QueryBuilder, Row};
 
 use crate::append::{Appended, Write};
 use crate::dcb::{Range, selects_everything};
 use crate::engine::{Contexts as _, Events, Snapshots};
+use crate::page::{Body, Draft, Found, SENT_ALONG};
 use crate::postgres::cluster::TAGGED_CHANNEL;
 use crate::postgres::connections::Session;
-use crate::postgres::{FENCED, Postgres, PushContext as _, check_term, stored, stored_with_tags, tags_of};
+use crate::postgres::{FENCED, Postgres, PushContext as _, check_term, stored, tags_of};
 use crate::shared::Page;
 use crate::{Criterion, EventPage, NewDcbEvent, Result, Stored, Tag};
 
@@ -159,8 +161,30 @@ pub(crate) async fn conditions_violated(
 /// tags were given or added.
 const TAGS: &str = "e.tag_keys, e.tag_values";
 
-/// Builds the query for the events in `range` that match `criteria`, in order, with their
-/// tags if `tags` is set.
+/// The body of the event `e` if it is small enough to come with its event, and how large it is.
+fn body() -> String {
+    format!("CASE WHEN octet_length(e.body) <= {SENT_ALONG} THEN e.body END AS body, octet_length(e.body) AS size")
+}
+
+/// Reads the event in the first columns of `row`: its position, what [`body`] says of its body,
+/// and with `tags` its tags, from the column `tags` on. A row may hold none.
+fn found(row: &PgRow, tags: Option<usize>) -> Result<Option<Found>> {
+    let Some(position) = row.try_get::<Option<i64>, _>(0)? else {
+        return Ok(None);
+    };
+    let size: Option<i32> = row.try_get(2)?;
+    Ok(Some(Found {
+        position,
+        body: Body::sent(row.try_get(1)?, size.map(i64::from)),
+        tags: tags.map(|column| tags_of(row, column)).transpose()?,
+    }))
+}
+
+/// Where the tags are in a row of [`push_read`].
+const TAGS_AT: usize = 4;
+
+/// Builds the query for the events in `range` that match `criteria`, in order, with the
+/// identifier of their context, and their tags if `tags` is set.
 fn read_query<'a>(context: &'a str, range: Range, criteria: &[Criterion], tags: bool) -> QueryBuilder<'a, Pg> {
     let mut query = QueryBuilder::new("");
     push_read(&mut query, ContextRef::Named(context), range, criteria, tags);
@@ -175,11 +199,10 @@ fn push_read<'a>(
     criteria: &[Criterion],
     tags: bool,
 ) {
-    let columns = if tags {
-        format!("e.sequence, e.body, {TAGS}")
-    } else {
-        "e.sequence, e.body".to_owned()
-    };
+    let mut columns = format!("e.sequence, {}, e.context_id", body());
+    if tags {
+        columns = format!("{columns}, {TAGS}");
+    }
     let limit = range.limit.unwrap_or(i64::MAX);
     if selects_everything(criteria) {
         query.push(format!("SELECT {columns} FROM dcb_events e WHERE e.context_id = "));
@@ -217,9 +240,9 @@ fn push_read<'a>(
 }
 
 /// Appends a query for the positions in `range` that match `criteria`, in order, each with
-/// its body if it lies at or after `bodies_from` and with null otherwise.
+/// what [`body`] says of its body if it lies at or after `bodies_from` and with nulls otherwise.
 ///
-/// The body is looked up per position in a subquery of its own, as [`push_read`] does and for
+/// The event is looked up per position in a subquery of its own, as [`push_read`] does and for
 /// the same reason.
 fn push_positions<'a>(
     query: &mut QueryBuilder<'a, Pg>,
@@ -238,14 +261,66 @@ fn push_positions<'a>(
     query
         .push(format!(") u ORDER BY u.sequence{} LIMIT ", order(range)))
         .push_bind(range.limit.unwrap_or(i64::MAX))
-        .push(") SELECT m.sequence, CASE WHEN m.sequence >= ")
+        .push(format!(
+            ") SELECT m.sequence, b.body, b.size FROM matches m LEFT JOIN LATERAL \
+             (SELECT {} FROM dcb_events e WHERE m.sequence >= ",
+            body()
+        ))
         .push_bind(bodies_from)
-        .push(" THEN (SELECT e.body FROM dcb_events e WHERE e.context_id = ");
+        .push(" AND e.context_id = ");
     push_id(query, context);
-    query.push(" AND e.sequence = m.sequence LIMIT 1) END AS body FROM matches m");
+    query.push(" AND e.sequence = m.sequence LIMIT 1) b ON true");
 }
 
 impl Postgres {
+    /// Makes a page of `rows`, which a query of [`push_read`] for up to `limit` events of
+    /// `context` returned.
+    async fn page(&self, context: &str, rows: Vec<PgRow>, limit: i64, tags: bool) -> Result<EventPage> {
+        let of: Option<i64> = rows.first().map(|row| row.try_get(3)).transpose()?.flatten();
+        let events = rows.iter().map(|row| found(row, tags.then_some(TAGS_AT)));
+        let events = events.filter_map(Result::transpose).collect::<Result<_>>()?;
+        drop(rows);
+        let mut draft = Draft::of(events, limit);
+        if let Some(of) = of {
+            self.complete(of, &mut draft).await?;
+        }
+        whole(context, draft)
+    }
+
+    /// Ends `draft` by its size, and reads the bodies it is still without. Its events are of the
+    /// context with the identifier `of`, never of one that was made anew under its name since.
+    async fn complete(&self, of: i64, draft: &mut Draft) -> Result<()> {
+        let missing = draft.missing();
+        if !missing.is_empty() {
+            draft.fill(self.bodies(of, &missing, SENT_ALONG).await?);
+        }
+        draft.cut();
+        let left_out = draft.left_out();
+        if !left_out.is_empty() {
+            draft.fill(self.bodies(of, &left_out, usize::MAX).await?);
+        }
+        Ok(())
+    }
+
+    /// Reads the bodies of up to `size` bytes of the events at `positions`, and the sizes of
+    /// larger ones. Each is looked up by itself, as [`push_read`] does and for the same reason.
+    async fn bodies(&self, of: i64, positions: &[i64], size: usize) -> Result<Vec<(i64, Body)>> {
+        let rows = sqlx::query(
+            "SELECT p.sequence, CASE WHEN e.size <= $3 THEN e.body END, e.size FROM UNNEST($2) p (sequence) \
+             CROSS JOIN LATERAL (SELECT e.body, octet_length(e.body) AS size FROM dcb_events e \
+                                 WHERE e.context_id = $1 AND e.sequence = p.sequence LIMIT 1) e",
+        )
+        .bind(of)
+        .bind(positions)
+        .bind(i32::try_from(size).unwrap_or(i32::MAX))
+        .fetch_all(&self.reads)
+        .await?;
+        let events = rows.iter().map(|row| found(row, None)).filter_map(Result::transpose);
+        events
+            .map(|event| event.map(|event| (event.position, event.body)))
+            .collect()
+    }
+
     /// What [`Events::read_dcb_head_and_events`] returns without tags, with the bodies this
     /// node holds left out of the database's answer.
     ///
@@ -271,53 +346,26 @@ impl Postgres {
         let Some(first) = answer.first() else {
             return Err(crate::Error::UnknownContext(context.to_owned()));
         };
-        let (head, id, revision): (i64, i64, i64) = (first.try_get(2)?, first.try_get(3)?, first.try_get(4)?);
+        let (head, id, revision): (i64, i64, i64) = (first.try_get(3)?, first.try_get(4)?, first.try_get(5)?);
 
-        let mut rows = Vec::with_capacity(answer.len());
-        for row in &answer {
-            // A context without a match answers with one row that holds its head alone.
-            if let Some(position) = row.try_get::<Option<i64>, _>(0)? {
-                rows.push((position, row.try_get::<Option<Vec<u8>>, _>(1)?));
-            }
-        }
+        // A context without a match answers with one row that holds its head alone.
+        let events = answer.iter().map(|row| found(row, None)).filter_map(Result::transpose);
+        let events = events.collect::<Result<_>>()?;
         drop(answer);
-        let missing = reading.resolve((id, revision), &mut rows);
-        if !missing.is_empty() {
-            let found = sqlx::query(
-                "SELECT sequence, body FROM dcb_events WHERE context_id = $1 AND sequence = ANY($2) ORDER BY sequence",
-            )
-            .bind(id)
-            .bind(&missing)
-            .fetch_all(&self.reads)
-            .await?;
-            let mut fetched = Vec::with_capacity(found.len());
-            for row in &found {
-                fetched.push((row.try_get(0)?, row.try_get(1)?));
-            }
-            reading.fill(&mut rows, fetched);
-        }
-
-        let mut events = Vec::with_capacity(rows.len());
-        for (position, body) in rows {
-            // An event that matched a moment ago and is gone went with its context, which
-            // was deleted in between.
-            let body = body.ok_or_else(|| crate::Error::UnknownContext(context.to_owned()))?;
-            events.push(Stored {
-                position,
-                body,
-                tags: None,
-            });
-        }
-        // What the read covered: everything below the head, or, if it was cut off by its
-        // limit, everything up to its last event.
-        let page = EventPage::of(events, range.limit.unwrap_or(i64::MAX));
-        let through = match page.events.last() {
-            Some(last) if page.more => last.position + 1,
-            _ => head,
-        };
-        reading.finish(through);
+        let mut draft = Draft::of(events, range.limit.unwrap_or(i64::MAX));
+        reading.resolve((id, revision), &mut draft.found);
+        self.complete(id, &mut draft).await?;
+        let page = whole(context, draft)?;
+        reading.finish(head, &page);
         Ok((head, page))
     }
+}
+
+/// The page `draft` came to, whose bodies are all read. An event that matched a moment ago and is
+/// gone went with `context`, which was deleted in between.
+fn whole(context: &str, draft: Draft) -> Result<EventPage> {
+    let page = draft.page();
+    page.ok_or_else(|| crate::Error::UnknownContext(context.to_owned()))
 }
 
 #[async_trait]
@@ -349,8 +397,7 @@ impl Events for Postgres {
             .build()
             .fetch_all(&self.reads)
             .await?;
-        let events = if tags { stored_with_tags(&rows)? } else { stored(&rows)? };
-        Ok(EventPage::of(events, limit))
+        self.page(context, rows, limit, tags).await
     }
 
     /// One query, so the events are exactly those below the position it returns: in one
@@ -385,19 +432,10 @@ impl Events for Postgres {
         query.push(") r ON true ORDER BY r.sequence");
         let rows = query.build().fetch_all(&self.reads).await?;
         let head = match rows.first() {
-            Some(row) => row.try_get(if tags { 4 } else { 2 })?,
+            Some(row) => row.try_get("next_token")?,
             None => return Err(crate::Error::UnknownContext(context.to_owned())),
         };
-        let events: Vec<_> = rows
-            .into_iter()
-            .filter(|row| row.try_get::<Option<i64>, _>(0).ok().flatten().is_some())
-            .collect();
-        let stored = if tags {
-            stored_with_tags(&events)?
-        } else {
-            stored(&events)?
-        };
-        Ok((head, EventPage::of(stored, limit)))
+        Ok((head, self.page(context, rows, limit, tags).await?))
     }
 
     /// In one statement, so that the context, its history, its head and the events are those of
@@ -457,8 +495,7 @@ impl Events for Postgres {
             .build()
             .fetch_all(&self.reads)
             .await?;
-        let events = if tags { stored_with_tags(&rows)? } else { stored(&rows)? };
-        Ok(EventPage::of(events, limit))
+        self.page(context, rows, limit, tags).await
     }
 
     async fn dcb_tags_of(&self, context: &str, sequences: &[i64]) -> Result<Vec<(i64, Tag)>> {

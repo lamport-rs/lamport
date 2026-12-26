@@ -728,20 +728,6 @@ fn stored(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<Stored>> {
         .collect()
 }
 
-/// Reads stored events whose rows also hold the keys and the values of their tags, in the
-/// third and fourth column.
-fn stored_with_tags(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<Stored>> {
-    rows.iter()
-        .map(|row| {
-            Ok(Stored {
-                position: row.try_get(0)?,
-                body: row.try_get(1)?,
-                tags: Some(tags_of(row, 2)?),
-            })
-        })
-        .collect()
-}
-
 /// Reads the tags of an event from the keys in column `keys` of `row` and the values in the
 /// column after it.
 fn tags_of(row: &sqlx::postgres::PgRow, keys: usize) -> Result<Vec<Tag>> {

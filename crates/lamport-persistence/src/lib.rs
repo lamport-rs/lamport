@@ -24,6 +24,7 @@ mod following;
 mod histories;
 mod known;
 mod leadership;
+mod page;
 mod postgres;
 mod processors;
 mod ring;
@@ -344,19 +345,12 @@ pub struct Stored {
 /// The events one read returned, in the order it reads them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventPage {
-    /// The events, up to as many as were asked for.
+    /// The events, up to as many as were asked for. Their bodies and tags have 4 MiB at the most
+    /// together, unless there is one event only.
     pub events: Vec<Stored>,
     /// Whether there may be more behind the last of [`EventPage::events`]. Without it, there was
     /// nothing else to read.
     pub more: bool,
-}
-
-impl EventPage {
-    /// The page of `events` that a read of up to `limit` found.
-    pub(crate) fn of(events: Vec<Stored>, limit: i64) -> Self {
-        let more = i64::try_from(events.len()).unwrap_or(i64::MAX) >= limit;
-        Self { events, more }
-    }
 }
 
 /// How a node's cache of event bodies was used since the node started, and what it holds.

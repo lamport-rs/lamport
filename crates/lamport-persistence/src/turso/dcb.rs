@@ -23,6 +23,7 @@ use crate::engine::{Contexts as _, Events, Snapshots};
 use crate::shared::Page;
 use ::turso::Connection;
 
+use crate::page::{Body, Draft, Found, SENT_ALONG};
 use crate::turso::sql::{self, Rows, Sql};
 use crate::turso::{Db, Turso, Tx, now};
 use crate::{Change, Criterion, DatabaseError, Error, EventPage, NewDcbEvent, Result, Stored, Tag};
@@ -64,8 +65,9 @@ fn matching_query(context: &str, criterion: &Criterion, range: Range, events: bo
     let alias = if let Some((first, others)) = criterion.tags.split_first() {
         if events {
             sql.push(&format!(
-                "SELECT e.sequence, e.body FROM dcb_tags t JOIN dcb_events e INDEXED BY {EVENTS_BY_SEQUENCE} \
-                 ON e.context = t.context AND e.sequence = t.sequence WHERE t.context = "
+                "SELECT e.sequence, {} FROM dcb_tags t JOIN dcb_events e INDEXED BY {EVENTS_BY_SEQUENCE} \
+                 ON e.context = t.context AND e.sequence = t.sequence WHERE t.context = ",
+                body("e")
             ));
         } else {
             sql.push("SELECT t.sequence FROM dcb_tags t WHERE t.context = ");
@@ -96,15 +98,16 @@ fn matching_query(context: &str, criterion: &Criterion, range: Range, events: bo
         }
         "t"
     } else {
-        sql.push(if events {
-            "SELECT n.sequence, n.body FROM dcb_events n WHERE n.context = "
+        let columns = if events {
+            format!("n.sequence, {}", body("n"))
         } else {
-            "SELECT n.sequence FROM dcb_events n WHERE n.context = "
-        })
-        .bind(context)
-        .push(" AND n.name IN (")
-        .bind_all(criterion.names.iter().map(String::as_str))
-        .push(")");
+            "n.sequence".to_owned()
+        };
+        sql.push(&format!("SELECT {columns} FROM dcb_events n WHERE n.context = "))
+            .bind(context)
+            .push(" AND n.name IN (")
+            .bind_all(criterion.names.iter().map(String::as_str))
+            .push(")");
         push_bounds(&mut sql, "n", range);
         "n"
     };
@@ -150,6 +153,24 @@ fn stored(rows: &Rows) -> Result<Vec<Stored>> {
             })
         })
         .collect()
+}
+
+/// The body of the event `alias` if it is small enough to come with its event, and how large it
+/// is.
+fn body(alias: &str) -> String {
+    format!("CASE WHEN length({alias}.body) <= {SENT_ALONG} THEN {alias}.body END, length({alias}.body)")
+}
+
+/// Reads the events in rows of a position and what [`body`] says of a body.
+fn found(rows: &Rows) -> Result<Vec<Found>> {
+    let event = |row: &sql::Row| -> Result<Found> {
+        Ok(Found {
+            position: row.int(0)?,
+            body: Body::sent(row.opt_blob(1)?, Some(row.int(2)?)),
+            tags: None,
+        })
+    };
+    rows.iter().map(event).collect()
 }
 
 /// Reads the tags of the events at `sequences`, which must be sorted and distinct, in the
@@ -211,7 +232,10 @@ async fn tags_of(connection: &Connection, context: &str, sequences: &[i64]) -> R
 async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion], tags: bool) -> Result<EventPage> {
     let connection = db.connection().await?;
     let mut events = if selects_everything(criteria) {
-        let mut sql = Sql::new("SELECT e.sequence, e.body FROM dcb_events e WHERE e.context = ");
+        let mut sql = Sql::new(&format!(
+            "SELECT e.sequence, {} FROM dcb_events e WHERE e.context = ",
+            body("e")
+        ));
         sql.bind(context);
         push_bounds(&mut sql, "e", range);
         sql.push(if range.newest_first {
@@ -220,24 +244,24 @@ async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion
             " ORDER BY e.sequence LIMIT "
         })
         .bind(range.limit.unwrap_or(i64::MAX));
-        stored(&sql::query(&connection, &sql).await?)?
+        found(&sql::query(&connection, &sql).await?)?
     } else {
         // Each criterion's matches are found from its index and joined to their events, so
         // that the events are looked up by the few sequences found and never walked in
         // order in search of them; the criteria's matches are united here.
-        let mut found = std::collections::BTreeMap::new();
+        let mut matched = std::collections::BTreeMap::new();
         for criterion in criteria {
-            for event in stored(&sql::query(&connection, &matched_events(context, criterion, range)).await?)? {
-                found.entry(event.position).or_insert(event);
+            for event in found(&sql::query(&connection, &matched_events(context, criterion, range)).await?)? {
+                matched.entry(event.position).or_insert(event);
             }
         }
         let limit = range
             .limit
             .map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(0));
         if range.newest_first {
-            found.into_values().rev().take(limit).collect()
+            matched.into_values().rev().take(limit).collect()
         } else {
-            found.into_values().take(limit).collect()
+            matched.into_values().take(limit).collect()
         }
     };
     if tags {
@@ -250,7 +274,18 @@ async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion
             event.tags = Some(tags.remove(&event.position).unwrap_or_default());
         }
     }
-    Ok(EventPage::of(events, range.limit.unwrap_or(i64::MAX)))
+    let mut draft = Draft::of(events, range.limit.unwrap_or(i64::MAX));
+    draft.cut();
+    let mut bodies = Vec::new();
+    for position in draft.left_out() {
+        let mut sql = Sql::new("SELECT body FROM dcb_events WHERE context = ");
+        sql.bind(context).push(" AND sequence = ").bind(position);
+        if let Some(row) = sql::query(&connection, &sql).await?.first() {
+            bodies.push((position, Body::Read(row.blob(0)?)));
+        }
+    }
+    draft.fill(bodies);
+    draft.page().ok_or_else(|| Error::UnknownContext(context.to_owned()))
 }
 
 /// Tells for each `(marker, criteria)` of `conditions` whether an event at or after the

@@ -453,6 +453,54 @@ async fn a_read_of_large_events_comes_in_replies_a_client_takes() {
     assert_eq!(replies.last().unwrap().next, Some(8));
 }
 
+/// Together they are several pages, and the node reads the large ones apart from the small ones.
+#[tokio::test]
+async fn large_events_between_small_ones_are_read_once_and_in_order_in_every_direction() {
+    const COUNT: usize = 40;
+    let fixture = Fixture::start().await;
+    let mut tagged = DcbEventStoreClient::new(fixture.context("orders").await);
+    let payload =
+        |index: usize| vec![u8::try_from(index).unwrap(); if index.is_multiple_of(2) { 3 } else { 1024 * 1024 }];
+    store(&mut tagged, (0..COUNT).map(|index| ("Placed", payload(index), "1"))).await;
+    let mut client = client(&fixture, 0, "orders").await;
+
+    let head = i64::try_from(COUNT).unwrap();
+    let by_order = ReadRequest {
+        criteria: vec![criterion(&[], Some("1"))],
+        tags: true,
+        ..ReadRequest::default()
+    };
+    for request in [ReadRequest::default(), by_order] {
+        for (backward, follow) in [(false, false), (true, false), (false, true)] {
+            let request = ReadRequest {
+                backward,
+                follow,
+                ..request.clone()
+            };
+            let described = format!("backward {backward}, following {follow}, tags {}", request.tags);
+            let mut answers = client.read(request).await.unwrap().into_inner();
+            let mut replies: Vec<ReadReply> = Vec::new();
+            // One that follows has no end.
+            while !follow || events(&replies).count() < COUNT {
+                let Some(reply) = answers.message().await.unwrap() else {
+                    break;
+                };
+                replies.push(reply);
+            }
+            let read: Vec<_> = events(&replies)
+                .map(|stored| (stored.position, stored.event.as_ref().unwrap().payload.clone()))
+                .collect();
+            let mut expected: Vec<_> = (0..).zip((0..COUNT).map(payload)).collect();
+            if backward {
+                expected.reverse();
+            }
+            assert!(read == expected, "{described}: {} events", read.len());
+            let next = if backward { replies.first() } else { replies.last() };
+            assert_eq!(next.unwrap().next, Some(head), "{described}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_read_whose_context_is_deleted_under_it_fails_and_says_no_position() {
     let fixture = Fixture::start().await;

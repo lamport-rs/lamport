@@ -24,7 +24,8 @@ use std::hash::{BuildHasher as _, Hash as _, Hasher as _, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::{Criterion, EventCacheUsage};
+use crate::page::{Body, Found};
+use crate::{Criterion, EventCacheUsage, EventPage};
 
 /// Parts the histories are divided over, so that reads on different threads seldom wait
 /// for each other.
@@ -35,9 +36,6 @@ const HISTORY: usize = 160;
 
 /// What a kept body costs besides its bytes: its position and the count of its holders.
 const BODY: usize = 40;
-
-/// A row of a read: a position, and its body if it is known.
-pub(crate) type Row = (i64, Option<Vec<u8>>);
 
 /// Where bodies come from: the identifier of the context, and which history of its events was
 /// read. Under one origin a position has one body.
@@ -185,8 +183,8 @@ impl Histories {
             histories: self,
             key,
             from,
+            bodies_from: known.as_ref().map_or(from, |history| history.through),
             known,
-            fresh: Vec::new(),
             origin: None,
         }
     }
@@ -228,10 +226,10 @@ pub(crate) struct Reading<'a> {
     histories: &'a Histories,
     key: u64,
     from: i64,
+    /// The position from which the database sends the bodies with the positions.
+    bodies_from: i64,
     /// The history this read continues, if there is one.
     known: Option<Arc<History>>,
-    /// The bodies this read got from the database, in the order they came.
-    fresh: Vec<(i64, Arc<[u8]>)>,
     /// Where the database's answer came from.
     origin: Option<Origin>,
 }
@@ -240,89 +238,77 @@ impl Reading<'_> {
     /// Returns the position from which the database has to send the bodies with the
     /// positions; the bodies of earlier matches are expected in memory.
     pub(crate) fn bodies_from(&self) -> i64 {
-        self.known.as_ref().map_or(self.from, |history| history.through)
+        self.bodies_from
     }
 
-    /// Takes the database's answer: the matching positions of the context of `origin`, in order,
-    /// each with its body or without. Gives the rows without one the body held for them
-    /// and returns the positions that are still without, in order.
-    pub(crate) fn resolve(&mut self, origin: Origin, rows: &mut [Row]) -> Vec<i64> {
+    /// Takes the database's answer: the events of the context of `origin` that match, in order,
+    /// each with what the database says of its body. Those it says nothing of get the body held
+    /// for them, if there is one.
+    pub(crate) fn resolve(&mut self, origin: Origin, found: &mut [Found]) {
         self.origin = Some(origin);
         // Another identifier under the name: the context was made anew, and what was kept is
         // another context's. Another revision: other events may have come to its positions.
         if self.known.as_ref().is_some_and(|history| history.origin != origin) {
             self.known = None;
         }
-        let mut held = self
-            .known
-            .as_ref()
-            .map_or(&[][..], |history| history.bodies.as_slice())
-            .iter();
-        let mut next = held.next();
-        let mut missing = Vec::new();
-        let (mut hits, mut came) = (0_u64, 0_u64);
-        for (position, body) in rows.iter_mut() {
-            let position = *position;
-            if let Some(sent) = body.as_deref() {
-                self.fresh.push((position, Arc::from(sent)));
-                came += 1;
-                continue;
-            }
-            while next.is_some_and(|(at, _)| *at < position) {
-                next = held.next();
-            }
-            match next {
-                Some((at, kept)) if *at == position => {
-                    *body = Some(kept.to_vec());
-                    hits += 1;
-                }
-                _ => missing.push(position),
+        let mut held = self.held();
+        for event in found.iter_mut().filter(|event| event.body == Body::Missing) {
+            if let Some(body) = held(event.position) {
+                event.body = Body::Held(Arc::clone(body));
             }
         }
-        self.histories.held.fetch_add(hits, Ordering::Relaxed);
-        self.histories.read.fetch_add(came, Ordering::Relaxed);
-        missing
     }
 
-    /// Gives the rows still without a body the one in `fetched`, which the database was
-    /// asked for by position. Both are in order of position.
-    pub(crate) fn fill(&mut self, rows: &mut [Row], fetched: Vec<(i64, Vec<u8>)>) {
-        let mut fetched = fetched.into_iter().peekable();
-        let mut filled = 0_u64;
-        for (position, body) in rows.iter_mut() {
-            let position = *position;
-            if body.is_some() {
-                continue;
-            }
-            while fetched.next_if(|(at, _)| *at < position).is_some() {}
-            if let Some((_, found)) = fetched.next_if(|(at, _)| *at == position) {
-                self.fresh.push((position, Arc::from(found.as_slice())));
-                *body = Some(found);
-                filled += 1;
-            }
+    /// Looks the bodies of the known history up, by positions that are asked for in order.
+    fn held<'a>(&'a self) -> impl FnMut(i64) -> Option<&'a Arc<[u8]>> {
+        let known = self.known.as_ref().map_or(&[][..], |history| history.bodies.as_slice());
+        let mut held = known.iter().peekable();
+        move |position| {
+            while held.next_if(|(at, _)| *at < position).is_some() {}
+            held.next_if(|(at, _)| *at == position).map(|(_, body)| body)
         }
-        self.histories.missed.fetch_add(filled, Ordering::Relaxed);
     }
 
-    /// Keeps what the read returned, for the reads that continue it. `through` is the
-    /// position the read covered the matches up to: every row has its body by now.
-    pub(crate) fn finish(mut self, through: i64) {
+    /// Counts where the bodies of `page` came from, which is what the read returns, and keeps
+    /// them for the reads that continue it. It covers the matches up to `head`, or up to its last
+    /// event if there may be more.
+    pub(crate) fn finish(mut self, head: i64, page: &EventPage) {
         let Some(origin) = self.origin else { return };
+        let mut held = self.held();
+        let mut fresh = Vec::new();
+        for event in &page.events {
+            if held(event.position).is_none() {
+                fresh.push((event.position, Arc::from(event.body.as_slice())));
+            }
+        }
+        drop(held);
+        let missed = fresh
+            .iter()
+            .filter(|(position, _)| *position < self.bodies_from)
+            .count();
+        let count = |counter: &AtomicU64, bodies: usize| {
+            counter.fetch_add(u64::try_from(bodies).unwrap_or(u64::MAX), Ordering::Relaxed);
+        };
+        count(&self.histories.held, page.events.len() - fresh.len());
+        count(&self.histories.read, fresh.len() - missed);
+        count(&self.histories.missed, missed);
         // Nothing new: what is kept already says all of it. That the head moved on is not
         // worth a new history, as a later read asks for bodies from the old end and gets none.
-        if self.fresh.is_empty() {
+        if fresh.is_empty() {
             return;
         }
-        // The rows without a body came first in the answer, and their bodies last.
-        self.fresh.sort_unstable_by_key(|(position, _)| *position);
+        let through = match page.events.last() {
+            Some(last) if page.more => last.position + 1,
+            _ => head,
+        };
         let history = match self.known.take() {
             Some(known) => History::new(
                 origin,
                 known.from,
                 known.through.max(through),
-                merged(&known.bodies, self.fresh),
+                merged(&known.bodies, fresh),
             ),
-            None => History::new(origin, self.from, through, self.fresh),
+            None => History::new(origin, self.from, through, fresh),
         };
         self.histories.keep(self.key, history);
     }
@@ -347,8 +333,9 @@ fn merged(kept: &[(i64, Arc<[u8]>)], fresh: Vec<(i64, Arc<[u8]>)>) -> Vec<(i64, 
 
 #[cfg(test)]
 mod tests {
-    use super::{BODY, HISTORY, Histories, Origin, Row};
-    use crate::{Criterion, Tag};
+    use super::{BODY, HISTORY, Histories, Origin};
+    use crate::page::{Body, Draft, Found};
+    use crate::{Criterion, EventPage, Tag};
 
     /// Where the bodies the tests read come from: the context they call `c`.
     const ID: Origin = (1, 1);
@@ -363,22 +350,36 @@ mod tests {
         }]
     }
 
-    fn with(position: i64, body: &[u8]) -> Row {
-        (position, Some(body.to_vec()))
+    /// An event whose body the database sent.
+    fn with(position: i64, body: &[u8]) -> Found {
+        Found {
+            position,
+            body: Body::Read(body.to_vec()),
+            tags: None,
+        }
     }
 
-    fn without(position: i64) -> Row {
-        (position, None)
+    /// An event whose body the database was not asked for.
+    fn without(position: i64) -> Found {
+        Found {
+            body: Body::Missing,
+            ..with(position, b"")
+        }
     }
 
-    /// Reads `rows` of the criteria `value` of the context `c` from the start, as the
-    /// database answered them, up to `through`, and returns the rows as the read has them.
-    fn read(histories: &Histories, value: &str, mut rows: Vec<Row>, through: i64) -> Vec<Row> {
+    /// The page of the events `found`, whose bodies are all there, with none behind them.
+    fn page<const N: usize>(found: [Found; N]) -> EventPage {
+        Draft::of(found.into(), i64::MAX).page().expect("every body is there")
+    }
+
+    /// Reads the events `found` of the criteria `value` of the context `c` from the start, as the
+    /// database answered them, up to `through`, and returns what the read returns.
+    fn read<const N: usize>(histories: &Histories, value: &str, mut found: [Found; N], through: i64) -> EventPage {
         let mut reading = histories.begin("c", &tagged(value), 0);
-        let missing = reading.resolve(ID, &mut rows);
-        assert_eq!(missing, Vec::<i64>::new(), "no body of {value} is missing");
-        reading.finish(through);
-        rows
+        reading.resolve(ID, &mut found);
+        let page = page(found);
+        reading.finish(through, &page);
+        page
     }
 
     /// Where a read of the criteria `value` of the context `c` from `from` asks for bodies.
@@ -399,17 +400,17 @@ mod tests {
     fn a_read_asks_for_the_bodies_after_the_last_read_of_its_criteria_and_has_the_others() {
         let histories = Histories::new(1 << 20);
         assert_eq!(bodies_from(&histories, "a", 0), 0);
-        read(&histories, "a", vec![with(3, b"three"), with(9, b"nine")], 12);
+        read(&histories, "a", [with(3, b"three"), with(9, b"nine")], 12);
 
         assert_eq!(bodies_from(&histories, "a", 0), 12);
-        let again = read(&histories, "a", vec![without(3), without(9)], 15);
-        assert_eq!(again, [with(3, b"three"), with(9, b"nine")]);
+        let again = read(&histories, "a", [without(3), without(9)], 15);
+        assert_eq!(again, page([with(3, b"three"), with(9, b"nine")]));
     }
 
     #[test]
     fn what_was_read_is_kept_per_context_and_criteria() {
         let histories = Histories::new(1 << 20);
-        read(&histories, "a", vec![with(3, b"three")], 12);
+        read(&histories, "a", [with(3, b"three")], 12);
 
         assert_eq!(bodies_from(&histories, "b", 0), 0, "other criteria");
         assert_eq!(
@@ -425,20 +426,20 @@ mod tests {
     fn a_read_from_before_the_database_went_back_leaves_nothing_for_the_reads_after() {
         let after: Origin = (ID.0, ID.1 + 1);
         let histories = Histories::new(1 << 20);
-        read(&histories, "a", vec![with(3, b"lost")], 12);
+        read(&histories, "a", [with(3, b"lost")], 12);
 
         let mut late = histories.begin("c", &tagged("a"), 0);
-        late.resolve(ID, &mut [without(3), with(13, b"later")]);
-        let mut rows = [without(3)];
+        let mut found = [without(3), with(13, b"later")];
+        late.resolve(ID, &mut found);
         let mut first = histories.begin("c", &tagged("a"), 0);
-        assert_eq!(first.resolve(after, &mut rows), [3]);
-        first.fill(&mut rows, vec![(3, b"new".to_vec())]);
-        first.finish(4);
-        late.finish(14);
+        let mut again = [without(3)];
+        first.resolve(after, &mut again);
+        assert_eq!(again, [without(3)]);
+        first.finish(4, &page([with(3, b"new")]));
+        late.finish(14, &page(found));
 
-        let mut rows = [without(3)];
-        let missing = histories.begin("c", &tagged("a"), 0).resolve(after, &mut rows);
-        assert_eq!((missing, rows), (vec![3], [without(3)]));
+        histories.begin("c", &tagged("a"), 0).resolve(after, &mut again);
+        assert_eq!(again, [without(3)]);
     }
 
     #[test]
@@ -446,7 +447,7 @@ mod tests {
         let histories = Histories::new(1 << 20);
         let mut reading = histories.begin("c", &tagged("a"), 10);
         reading.resolve(ID, &mut [with(11, b"eleven")]);
-        reading.finish(20);
+        reading.finish(20, &page([with(11, b"eleven")]));
 
         assert_eq!(bodies_from(&histories, "a", 10), 20);
         assert_eq!(bodies_from(&histories, "a", 15), 20);
@@ -458,63 +459,65 @@ mod tests {
     #[test]
     fn events_stored_since_are_kept_with_the_ones_read_before() {
         let histories = Histories::new(1 << 20);
-        read(&histories, "a", vec![with(3, b"three")], 5);
-        read(&histories, "a", vec![without(3), with(7, b"seven")], 8);
+        read(&histories, "a", [with(3, b"three")], 5);
+        read(&histories, "a", [without(3), with(7, b"seven")], 8);
 
         assert_eq!(bodies_from(&histories, "a", 0), 8);
-        let third = read(&histories, "a", vec![without(3), without(7)], 8);
-        assert_eq!(third, [with(3, b"three"), with(7, b"seven")]);
+        let third = read(&histories, "a", [without(3), without(7)], 8);
+        assert_eq!(third, page([with(3, b"three"), with(7, b"seven")]));
     }
 
     #[test]
-    fn a_body_that_is_not_held_after_all_is_reported_and_kept_once_it_is_read() {
+    fn a_page_that_was_cut_is_continued_from_its_last_event() {
         let histories = Histories::new(1 << 20);
-        read(&histories, "a", vec![with(3, b"three"), with(9, b"nine")], 12);
+        let mut reading = histories.begin("c", &tagged("a"), 0);
+        reading.resolve(ID, &mut [with(3, b"three"), with(9, b"nine")]);
+        let cut = EventPage {
+            more: true,
+            ..page([with(3, b"three")])
+        };
+        reading.finish(12, &cut);
+        assert_eq!(bodies_from(&histories, "a", 0), 4);
+    }
+
+    #[test]
+    fn a_body_that_is_not_held_after_all_stays_missing_and_is_kept_once_it_is_read() {
+        let histories = Histories::new(1 << 20);
+        read(&histories, "a", [with(3, b"three"), with(9, b"nine")], 12);
 
         // The event at 5 was given the tag since.
-        let mut rows = vec![without(3), without(5), without(9)];
+        let mut found = [without(3), without(5), without(9)];
         let mut reading = histories.begin("c", &tagged("a"), 0);
-        assert_eq!(reading.resolve(ID, &mut rows), [5]);
-        reading.fill(&mut rows, vec![(5, b"five".to_vec())]);
-        reading.finish(12);
-        assert_eq!(rows, [with(3, b"three"), with(5, b"five"), with(9, b"nine")]);
+        reading.resolve(ID, &mut found);
+        assert_eq!(found[1], without(5));
+        let whole = page([with(3, b"three"), with(5, b"five"), with(9, b"nine")]);
+        reading.finish(12, &whole);
 
-        let again = read(&histories, "a", vec![without(3), without(5), without(9)], 12);
-        assert_eq!(again, rows);
-    }
-
-    #[test]
-    fn a_body_the_database_no_longer_has_stays_missing() {
-        let histories = Histories::new(1 << 20);
-        let mut rows = vec![without(3), without(5)];
-        let mut reading = histories.begin("c", &tagged("a"), 0);
-        assert_eq!(reading.resolve(ID, &mut rows), [3, 5]);
-        reading.fill(&mut rows, vec![(5, b"five".to_vec())]);
-        assert_eq!(rows, [without(3), with(5, b"five")]);
+        let again = read(&histories, "a", [without(3), without(5), without(9)], 12);
+        assert_eq!(again, whole);
     }
 
     #[test]
     fn a_context_made_anew_under_its_name_is_given_none_of_the_bodies_kept() {
         let histories = Histories::new(1 << 20);
-        read(&histories, "a", vec![with(3, b"three")], 12);
+        read(&histories, "a", [with(3, b"three")], 12);
 
-        let mut rows = vec![without(3)];
+        let anew = (ID.0 + 1, ID.1);
+        let mut found = [without(3)];
         let mut reading = histories.begin("c", &tagged("a"), 0);
-        assert_eq!(reading.resolve((ID.0 + 1, ID.1), &mut rows), [3]);
-        reading.fill(&mut rows, vec![(3, b"another".to_vec())]);
-        reading.finish(4);
+        reading.resolve(anew, &mut found);
+        assert_eq!(found, [without(3)]);
+        reading.finish(4, &page([with(3, b"another")]));
 
-        let mut again = vec![without(3)];
-        let mut reading = histories.begin("c", &tagged("a"), 0);
-        assert_eq!(reading.resolve((ID.0 + 1, ID.1), &mut again), Vec::<i64>::new());
-        assert_eq!(again, [with(3, b"another")]);
+        histories.begin("c", &tagged("a"), 0).resolve(anew, &mut found);
+        assert_eq!(page(found), page([with(3, b"another")]));
     }
 
     #[test]
     fn the_history_that_went_longest_unread_is_forgotten_once_the_budget_is_spent() {
         let histories = holding(3, 100);
         for value in ["a", "b", "c", "d"] {
-            read(&histories, value, vec![with(1, &[0; 100])], 2);
+            read(&histories, value, [with(1, &[0; 100])], 2);
         }
         let kept: Vec<_> = ["a", "b", "c", "d"]
             .into_iter()
@@ -528,11 +531,11 @@ mod tests {
     fn a_history_read_since_outlasts_one_that_was_not() {
         let histories = holding(3, 100);
         for value in ["a", "b", "c", "d"] {
-            read(&histories, value, vec![with(1, &[0; 100])], 2);
+            read(&histories, value, [with(1, &[0; 100])], 2);
         }
         // Forgetting `a` passed over the others once. Since then only `b` is read.
-        read(&histories, "b", vec![without(1)], 2);
-        read(&histories, "e", vec![with(1, &[0; 100])], 2);
+        read(&histories, "b", [without(1)], 2);
+        read(&histories, "e", [with(1, &[0; 100])], 2);
 
         let kept: Vec<_> = ["b", "c", "d", "e"]
             .into_iter()
@@ -544,10 +547,10 @@ mod tests {
     #[test]
     fn a_history_that_outgrows_the_budget_is_forgotten_whole() {
         let histories = holding(1, 100);
-        read(&histories, "a", vec![with(1, &[0; 100])], 2);
+        read(&histories, "a", [with(1, &[0; 100])], 2);
         assert_eq!(bodies_from(&histories, "a", 0), 2);
 
-        read(&histories, "a", vec![without(1), with(2, &[0; 100])], 3);
+        read(&histories, "a", [without(1), with(2, &[0; 100])], 3);
         assert_eq!(bodies_from(&histories, "a", 0), 0);
         assert_eq!(histories.usage().bytes, 0);
     }
@@ -556,20 +559,26 @@ mod tests {
     fn nothing_is_kept_without_a_budget() {
         let histories = Histories::new(0);
         assert!(!histories.enabled());
-        read(&histories, "a", vec![with(3, b"three")], 12);
+        read(&histories, "a", [with(3, b"three")], 12);
         assert_eq!(bodies_from(&histories, "a", 0), 0);
     }
 
     #[test]
     fn the_bodies_are_counted_by_where_they_came_from() {
         let histories = Histories::new(1 << 20);
-        read(&histories, "a", vec![with(3, b"three"), with(9, b"nine")], 12);
+        read(&histories, "a", [with(3, b"three"), with(9, b"nine")], 12);
 
-        let mut rows = vec![without(3), without(5), without(9), with(12, b"twelve")];
         let mut reading = histories.begin("c", &tagged("a"), 0);
-        reading.resolve(ID, &mut rows);
-        reading.fill(&mut rows, vec![(5, b"five".to_vec())]);
-        reading.finish(13);
+        reading.resolve(ID, &mut [without(3), without(5), without(9), with(12, b"twelve")]);
+        reading.finish(
+            13,
+            &page([
+                with(3, b"three"),
+                with(5, b"five"),
+                with(9, b"nine"),
+                with(12, b"twelve"),
+            ]),
+        );
 
         let usage = histories.usage();
         assert_eq!((usage.held, usage.read, usage.missed), (2, 3, 1));
