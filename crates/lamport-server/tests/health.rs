@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use lamport_server::{
     Access, ClientSettings, CommandSettings, Config, Database, Durability, LeaderSettings, Limits, ProcessorSettings,
-    Tls,
+    QuerySettings, Tls,
 };
 use lamport_tests::pki::Pki;
 use serde_json::Value;
@@ -42,6 +42,7 @@ fn config() -> Config {
         leaders: LeaderSettings::default(),
         clients: ClientSettings::default(),
         commands: CommandSettings::default(),
+        queries: QuerySettings::default(),
         limits: Limits::default(),
         append_durability: Durability::Flushed,
         reclaim: lamport_server::ReclaimSettings::default(),

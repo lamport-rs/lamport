@@ -1739,6 +1739,39 @@ impl<Q, R, S, U> Asked<Q, R, S, U> {
         }))
     }
 
+    /// Ends the query, and returns whether a handler was not done with it.
+    ///
+    /// The handlers it was sent to are told, and it is taken back from those it still waits
+    /// for. What was sent for it before can still be read. After that the replies end, without
+    /// a failure that was kept back.
+    pub fn end(&mut self) -> bool {
+        let mut state = self.bus.state();
+        let Some(open) = state.queries.remove(&self.query) else {
+            return false;
+        };
+        for connection in open.pending.keys().chain(&open.sent) {
+            let Some(handler) = state.handlers.get_mut(connection) else {
+                continue;
+            };
+            if !open.sent.contains(connection) {
+                handler.waiting.retain(|waiting| waiting.query != self.query);
+                continue;
+            }
+            if let Some(queries) = handler.open.get_mut(&open.id) {
+                queries.retain(|query| *query != self.query);
+                if queries.is_empty() {
+                    handler.open.remove(&open.id);
+                }
+            }
+        }
+        for connection in &open.sent {
+            if let Some(handler) = state.handlers.get(connection) {
+                let _gone = handler.deliveries.send(Delivery::Cancel { query: open.id.clone() });
+            }
+        }
+        !open.pending.is_empty()
+    }
+
     /// Allows the handler of a query of another node `permits` more responses, as that
     /// node's bus said.
     pub fn allow(&self, permits: u64) {
@@ -1784,30 +1817,7 @@ impl<Q, R, S, U> Asked<Q, R, S, U> {
 
 impl<Q, R, S, U> Drop for Asked<Q, R, S, U> {
     fn drop(&mut self) {
-        let mut state = self.bus.state();
-        let Some(open) = state.queries.remove(&self.query) else {
-            return;
-        };
-        for connection in open.pending.keys().chain(&open.sent) {
-            let Some(handler) = state.handlers.get_mut(connection) else {
-                continue;
-            };
-            if !open.sent.contains(connection) {
-                handler.waiting.retain(|waiting| waiting.query != self.query);
-                continue;
-            }
-            if let Some(queries) = handler.open.get_mut(&open.id) {
-                queries.retain(|query| *query != self.query);
-                if queries.is_empty() {
-                    handler.open.remove(&open.id);
-                }
-            }
-        }
-        for connection in &open.sent {
-            if let Some(handler) = state.handlers.get(connection) {
-                let _gone = handler.deliveries.send(Delivery::Cancel { query: open.id.clone() });
-            }
-        }
+        self.end();
     }
 }
 
@@ -2449,6 +2459,45 @@ mod tests {
         // A response that comes after all is dropped.
         done.respond("q-1", "late", false);
         assert!(bus.state().queries.is_empty());
+    }
+
+    #[test]
+    fn a_query_that_is_ended_is_over_for_its_handlers_and_its_sender_reads_what_there_was() {
+        let bus = Arc::new(Bus::new());
+        let (slow, mut slow_sent) = handler(&bus, "a-1", "a", "name", 5);
+        let (refusing, mut refusing_sent) = handler(&bus, "b-1", "b", "name", 5);
+        let (waiting, mut waiting_sent) = handler(&bus, "c-1", "c", "name", 0);
+        let mut sender = ask(&bus, "context", &query("q-1", "name")).expect("handlers");
+        slow.respond("q-1", "first", false);
+        refusing.respond("q-1", "failure", true);
+        assert_eq!(sent(&mut slow_sent), asked("q-1"));
+        assert_eq!(sent(&mut refusing_sent), asked("q-1"));
+
+        assert!(sender.end(), "no handler was done with it");
+        assert_eq!(sent(&mut slow_sent), ["cancel q-1"]);
+        assert_eq!(sent(&mut refusing_sent), ["cancel q-1"]);
+        slow.respond("q-1", "late", false);
+        waiting.permit(1);
+        assert_eq!(sent(&mut waiting_sent), Vec::<String>::new(), "it was taken back");
+        assert_eq!(replies(&mut sender), (vec![Reply::Response("first")], true));
+        assert!(!sender.end(), "it had ended");
+        drop(sender);
+        assert_eq!(sent(&mut slow_sent), Vec::<String>::new(), "it was told already");
+        assert!(bus.state().queries.is_empty());
+    }
+
+    #[test]
+    fn a_query_every_handler_is_done_with_is_not_ended_and_keeps_its_failure() {
+        let bus = Arc::new(Bus::new());
+        let (handler, _sent) = handler(&bus, "a-1", "a", "name", 5);
+        let mut sender = ask(&bus, "context", &query("q-1", "name")).expect("handlers");
+        handler.respond("q-1", "answer", false);
+        handler.respond("q-1", "failure", true);
+        handler.complete("q-1");
+
+        assert!(!sender.end());
+        let read = vec![Reply::Response("answer"), Reply::Response("failure")];
+        assert_eq!(replies(&mut sender), (read, true));
     }
 
     #[tokio::test]

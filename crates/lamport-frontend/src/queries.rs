@@ -28,6 +28,7 @@ use lamport_gateway::proto::{
 use lamport_gateway::{Deliveries, Delivery, Elsewhere, Query, Reply, Told, Unread};
 use prost::Message as _;
 use tokio::sync::mpsc;
+use tokio::time::Sleep;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::metadata::MetadataMap;
@@ -41,7 +42,7 @@ use crate::limits::{Limits, Names};
 use crate::metrics::{Open, Operation, QUERY};
 use crate::proto::compat::{
     DEFAULT_QUERY_TIMEOUT_MS, NO_HANDLER_FOR_QUERY_CODE, OTHER_ERROR_CODE, QUERY_DISPATCH_ERROR_CODE,
-    QUERY_HANDLER_LOST_CODE,
+    QUERY_HANDLER_LOST_CODE, QUERY_TIMED_OUT_CODE,
 };
 use crate::proto::grpc::meta_data_value::Data;
 use crate::proto::grpc::query::query_provider_inbound::Request as ToHandler;
@@ -75,6 +76,23 @@ type QueryHandler =
 /// A handler on another node, as it takes part in one query or subscription query.
 type Relay = lamport_gateway::Relay<QueryRequest, QueryResponse, SubscriptionQueryRequest, SubscriptionQueryResponse>;
 
+/// How long queries may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuerySettings {
+    /// How long a query may take from when a node receives it. One without a response by then
+    /// ends. So does one that has responses and is not completed, unless its sender takes them
+    /// as a stream. Subscription queries go on.
+    pub timeout: Duration,
+}
+
+impl Default for QuerySettings {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_mins(5),
+        }
+    }
+}
+
 /// The query service of a node.
 #[derive(Debug)]
 pub(crate) struct Queries {
@@ -82,16 +100,22 @@ pub(crate) struct Queries {
     node: Arc<str>,
     /// Which contexts there are, for the metrics.
     leaders: Arc<Leaders>,
-    /// Connections to the other nodes. A query takes as long as its handlers do, so calls
-    /// on them are not limited; a connection that broke ends them.
+    /// Connections to the other nodes. Calls on them are not limited: a query that ends here
+    /// ends its calls, and so does a connection that broke.
     nodes: Arc<Nodes>,
+    settings: QuerySettings,
     limits: Limits,
 }
 
 impl Queries {
     /// Creates the query service of the node of `leaders`, with nobody connected. It speaks
     /// TLS to the other nodes with `internode`, if given.
-    pub(crate) fn new(leaders: Arc<Leaders>, internode: Option<ClientTlsConfig>, limits: Limits) -> Self {
+    pub(crate) fn new(
+        leaders: Arc<Leaders>,
+        internode: Option<ClientTlsConfig>,
+        settings: QuerySettings,
+        limits: Limits,
+    ) -> Self {
         Self {
             bus: Arc::new(Bus::bounded(Unread {
                 bytes: limits.unread_bytes,
@@ -101,6 +125,7 @@ impl Queries {
             node: Arc::from(leaders.node()),
             leaders,
             nodes: Arc::new(Nodes::new(internode, None)),
+            settings,
             limits,
         }
     }
@@ -141,6 +166,14 @@ fn single(query: &QueryRequest) -> bool {
     number(query, ProcessingKey::NrOfResults) == Some(1)
 }
 
+/// Returns whether the sender of `query` takes its responses one by one, as a stream.
+fn streams(query: &QueryRequest) -> bool {
+    matches!(
+        instruction(query, ProcessingKey::ClientSupportsStreaming),
+        Some(Data::BooleanValue(true))
+    )
+}
+
 /// Returns `query` as the bus passes it to its handlers.
 fn routed(query: QueryRequest) -> Query<QueryRequest> {
     Query {
@@ -160,10 +193,7 @@ fn routed(query: QueryRequest) -> Query<QueryRequest> {
 fn as_handled(mut query: QueryRequest, waited: Duration) -> QueryRequest {
     let given = number(&query, ProcessingKey::Timeout).unwrap_or(DEFAULT_QUERY_TIMEOUT_MS);
     let waited = i64::try_from(waited.as_millis()).unwrap_or(i64::MAX);
-    let streams = matches!(
-        instruction(&query, ProcessingKey::ClientSupportsStreaming),
-        Some(Data::BooleanValue(true))
-    );
+    let streams = streams(&query);
     query.processing_instructions.retain(|instruction| {
         instruction.key != i32::from(ProcessingKey::Timeout)
             && instruction.key != i32::from(ProcessingKey::ServerSupportsStreaming)
@@ -282,6 +312,7 @@ impl QueryService for Queries {
     }
 
     async fn query(&self, request: Request<QueryRequest>) -> Result<Response<Self::QueryStream>, Status> {
+        let limit = Limit::of(self.settings.timeout);
         let context = context_of(&request);
         let line = self.line(request.metadata());
         let mut query = request.into_inner();
@@ -289,6 +320,7 @@ impl QueryService for Queries {
             // Handlers name the query they answer by its identifier.
             query.message_identifier = Uuid::new_v4().to_string();
         }
+        let streams = streams(&query);
         let query = routed(query);
         let (id, name) = (query.id.clone(), query.name.clone());
         let measured = Operation::start(&QUERY, Arc::<Leaders>::clone(&self.leaders), &context);
@@ -308,6 +340,9 @@ impl QueryService for Queries {
         };
         let mut responses = Responses {
             asked,
+            limit: Some(limit),
+            streams,
+            timed_out: None,
             id,
             name,
             node: Arc::clone(&self.node),
@@ -345,12 +380,35 @@ impl QueryService for Queries {
     }
 }
 
+/// The time a query may take.
+struct Limit {
+    timeout: Duration,
+    over: Pin<Box<Sleep>>,
+}
+
+impl Limit {
+    /// Returns a limit of `timeout` from now on.
+    fn of(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            over: Box::pin(tokio::time::sleep(timeout)),
+        }
+    }
+}
+
 /// The responses to a query as its sender reads them.
 ///
-/// It ends when the handlers of the query are done with it. Dropped earlier, by a sender
-/// that no longer reads, it ends the query at the bus.
+/// It ends when the handlers of the query are done with it, or at its limit. Dropped earlier, by
+/// a sender that no longer reads, it ends the query at the bus.
 struct Responses {
     asked: Asked,
+    /// When the query ends though a handler is not done with it. `None` once it was reached, and
+    /// once a sender that takes a stream has a response.
+    limit: Option<Limit>,
+    /// Whether the sender takes the responses as a stream.
+    streams: bool,
+    /// The limit that ended the query, until its sender is told.
+    timed_out: Option<Duration>,
     id: String,
     name: String,
     node: Arc<str>,
@@ -361,6 +419,28 @@ struct Responses {
 }
 
 impl Responses {
+    /// Polls for what the bus has for the sender next, and ends the query if its limit is over.
+    /// What handlers sent before that comes first.
+    fn poll_reply(&mut self, cx: &mut Context<'_>) -> Poll<Option<Reply<QueryResponse>>> {
+        let reply = self.asked.poll_next(cx);
+        if self.streams && matches!(reply, Poll::Ready(Some(_))) {
+            self.limit = None;
+        }
+        let Some(limit) = &mut self.limit else {
+            return reply;
+        };
+        if limit.over.as_mut().poll(cx).is_pending() {
+            return reply;
+        }
+        let timeout = limit.timeout;
+        self.limit = None;
+        self.timed_out = self.asked.end().then_some(timeout);
+        if reply.is_ready() {
+            return reply;
+        }
+        self.asked.poll_next(cx)
+    }
+
     /// Measures the query as ended by what was passed on last.
     fn ended(&mut self) {
         if let Some(measured) = self.measured.take() {
@@ -384,12 +464,24 @@ impl Stream for Responses {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        this.asked.poll_next(cx).map(|reply| {
-            let Some(reply) = reply else {
+        this.poll_reply(cx).map(|reply| {
+            let response = if let Some(reply) = reply {
+                response(reply, &this.id, &this.name, &this.node)
+            } else if let Some(timeout) = this.timed_out.take() {
+                failed(
+                    &this.id,
+                    QUERY_TIMED_OUT_CODE,
+                    format!(
+                        "the query {} was not answered within {} ms",
+                        this.name,
+                        timeout.as_millis()
+                    ),
+                    &this.node,
+                )
+            } else {
                 this.ended();
                 return None;
             };
-            let response = response(reply, &this.id, &this.name, &this.node);
             this.code = Some(response.error_code.clone());
             Some(Ok(response))
         })
@@ -1143,13 +1235,73 @@ mod tests {
     use lamport_gateway::{Delivery, Elsewhere, Query, QuerySubscription, Reply};
     use tonic::metadata::MetadataMap;
 
-    use super::{Asked, Bus, FromSubscriber, Line, as_handled, held_response, held_update, single, told};
+    use tokio_stream::StreamExt as _;
+
+    use super::{
+        Asked, Bus, FromSubscriber, Limit, Line, Responses, as_handled, held_response, held_update, routed, single,
+        told,
+    };
+    use crate::proto::compat::QUERY_TIMED_OUT_CODE;
     use crate::proto::grpc::meta_data_value::Data;
     use crate::proto::grpc::query::{
         QueryRequest, QueryResponse, SubscriptionQuery, SubscriptionQueryRequest, SubscriptionQueryResponse,
     };
     use crate::proto::grpc::{ErrorMessage, MetaDataValue, ProcessingInstruction, ProcessingKey};
     use crate::route::Nodes;
+
+    /// Asks the query `q-1` of a handler that sends one response, and completes it if `done`.
+    /// Returns what its sender reads when its limit is over before it reads anything.
+    async fn read_past_the_limit(streams: bool, done: bool) -> Vec<QueryResponse> {
+        let bus = Arc::new(Bus::new());
+        let (handler, _deliveries) = bus.connect("context");
+        handler.subscribe("name");
+        handler.permit(1);
+        let asked = bus.ask("context", &routed(named("q-1")), |_| {}).expect("a handler");
+        handler.respond("q-1", QueryResponse::default(), false);
+        if done {
+            handler.complete("q-1");
+        }
+        let responses = Responses {
+            asked,
+            limit: Some(Limit::of(Duration::ZERO)),
+            streams,
+            timed_out: None,
+            id: "q-1".to_owned(),
+            name: "name".to_owned(),
+            node: "node".into(),
+            measured: None,
+            code: None,
+        };
+        // A stream that goes on says nothing more, and is not read to its end.
+        let read = responses.timeout(Duration::from_millis(100));
+        read.map_while(Result::ok)
+            .map(|read| read.expect("a response"))
+            .collect()
+            .await
+    }
+
+    fn named(id: &str) -> QueryRequest {
+        QueryRequest {
+            message_identifier: id.to_owned(),
+            query: "name".to_owned(),
+            ..QueryRequest::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_sent_before_the_limit_is_read_after_it() {
+        let codes = |read: Vec<QueryResponse>| -> Vec<String> {
+            read.into_iter().map(|response| response.error_code).collect()
+        };
+        for streams in [false, true] {
+            assert_eq!(codes(read_past_the_limit(streams, true).await), [""], "{streams}");
+        }
+        assert_eq!(
+            codes(read_past_the_limit(false, false).await),
+            ["", QUERY_TIMED_OUT_CODE]
+        );
+        assert_eq!(codes(read_past_the_limit(true, false).await), [""]);
+    }
 
     fn with(instructions: Vec<(ProcessingKey, Data)>) -> QueryRequest {
         QueryRequest {

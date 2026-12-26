@@ -28,7 +28,7 @@ use crate::commands::{CommandSettings, Commands};
 use crate::limits::Limits;
 use crate::proto::compat::{OTHER_ERROR_CODE, UNSUPPORTED_INSTRUCTION_CODE};
 use crate::proto::grpc::{ErrorMessage, InstructionAck};
-use crate::queries::Queries;
+use crate::queries::{Queries, QuerySettings};
 
 /// How often the handlers are written and read when nothing is known to have changed.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -63,7 +63,7 @@ pub struct Gateway {
 
 impl Gateway {
     /// Creates the buses of a node, which remembers answered commands in the
-    /// database of `events` as `settings` says.
+    /// database of `events` as `commands` says, and has queries take as long as `queries` says.
     ///
     /// `leaders` is this node's part in the leadership of contexts, which knows the contexts
     /// there are. The other nodes reach this one at `endpoint`, and this one speaks TLS to them with
@@ -74,7 +74,8 @@ impl Gateway {
         leaders: &Arc<Leaders>,
         endpoint: String,
         internode: Option<ClientTlsConfig>,
-        settings: CommandSettings,
+        commands: CommandSettings,
+        queries: QuerySettings,
         limits: Limits,
     ) -> Self {
         let node = leaders.node();
@@ -83,10 +84,10 @@ impl Gateway {
                 Arc::clone(&events),
                 Arc::clone(leaders),
                 internode.clone(),
-                settings,
+                commands,
                 limits,
             )),
-            queries: Arc::new(Queries::new(Arc::clone(leaders), internode, limits)),
+            queries: Arc::new(Queries::new(Arc::clone(leaders), internode, queries, limits)),
             events,
             node: node.to_owned(),
             endpoint,

@@ -70,6 +70,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A time limit for commands (`LAMPORT_COMMAND_TIMEOUT_MS`, 5 minutes): the sender is answered with
   `AXONIQ-4002` then. A command no handler was sent by then is taken back, and the success of one that
   was is still remembered
+- A time limit for queries (`LAMPORT_QUERY_TIMEOUT_MS`, 5 minutes): a query without a response by then is
+  answered with `AXONIQ-5006`, and its handler is told. One with responses that is not completed ends too,
+  unless its sender takes streamed responses
 - A command's events appended once: the append a handler makes records its command in the same
   statement, by the events' `causationId` or the request metadata `lamport-command-id`
 - Query bus: queries to one handler per application, whose instances take turns for each query name,

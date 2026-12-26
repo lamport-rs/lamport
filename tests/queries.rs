@@ -28,6 +28,7 @@ use lamport_frontend::proto::grpc::query::{
 };
 use lamport_server::Access;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
@@ -40,6 +41,9 @@ const NO_HANDLER: &str = "AXONIQ-5000";
 
 /// Error code of a query whose handler left before completing it.
 const HANDLER_LOST: &str = "AXONIQ-4001";
+
+/// Error code of a query that was not answered in time.
+const TIMED_OUT: &str = "AXONIQ-5006";
 
 /// Error code of an instruction the server does not know.
 const UNSUPPORTED_INSTRUCTION: &str = "AXONIQ-1002";
@@ -1397,4 +1401,158 @@ async fn a_subscription_query_older_than_its_token_goes_on_without_the_handlers_
     let _last = Handler::of(&there, "handler-4", "app", name).await;
     assert_eq!(elsewhere.said_soon().await, None);
     assert_eq!(log.named("queries.node.unanswered").len(), 1);
+}
+
+// ---- The time limit of a query ------------------------------------------------------------
+//
+// Axon Server ends a query after five minutes, unless its sender takes streamed responses. Lamport
+// ends one of those too while it has no response. These tests use nodes of their own with a short
+// limit.
+
+/// The limit of the servers that [`limited`] starts.
+const LIMIT: Duration = Duration::from_secs(2);
+
+/// Starts nodes that give a query [`LIMIT`]: one to send queries to, and the one the handlers are
+/// connected to, which is the same if `servers` is 1. Returns a channel to each. There is
+/// nothing to start on an engine that serves fewer nodes.
+async fn limited(prefix: &str, servers: usize) -> Option<(Fixture, [ContextChannel; 2])> {
+    if servers > 1 && common::embedded() {
+        return None;
+    }
+    let mut fixture = Fixture::without_servers(prefix, Access::open()).await;
+    fixture.answer_queries_within(LIMIT);
+    for _ in 0..servers {
+        fixture.add_server().await;
+    }
+    let sending = fixture.context("default").await;
+    let handling = fixture.channel_to(servers - 1, "default").await;
+    Some((fixture, [sending, handling]))
+}
+
+/// The query `id` as a sender asks it that takes its responses one by one.
+fn streamed(id: &str, name: &str) -> QueryRequest {
+    QueryRequest {
+        processing_instructions: vec![instruction(
+            ProcessingKey::ClientSupportsStreaming,
+            Data::BooleanValue(true),
+        )],
+        ..query(id, name)
+    }
+}
+
+/// Reads the end of the query `id` that was not answered in time: an error that says so, and
+/// nothing after it.
+async fn assert_timed_out(responses: &mut Subscription<QueryResponse>, id: &str) {
+    let last = responses.next().await;
+    assert_eq!(last.error_code, TIMED_OUT, "{last:?}");
+    assert_eq!(last.request_identifier, id);
+    assert!(last.payload.is_none(), "{last:?}");
+    assert_ended(responses).await;
+}
+
+#[tokio::test]
+async fn a_query_without_a_response_ends_at_the_limit_whether_or_not_its_sender_takes_streams() {
+    for servers in [1, 2] {
+        let Some((_fixture, [sending, handling])) = limited(&format!("silent-{servers}"), servers).await else {
+            return;
+        };
+        let name = "queries.silent";
+        let mut handler = Handler::of(&handling, "handler-1", "app", name).await;
+        introduce(&sending, name, &mut [&mut handler]).await;
+
+        for request in [query("q-1", name), streamed("q-2", name)] {
+            let id = request.message_identifier.clone();
+            let began = Instant::now();
+            let mut responses = ask(&sending, request);
+            assert_eq!(handler.query().await.message_identifier, id);
+            assert_timed_out(&mut responses, &id).await;
+            assert!(began.elapsed() >= LIMIT, "{:?}", began.elapsed());
+            handler.cancelled(&id).await;
+        }
+
+        // The handler goes on with other queries.
+        let mut next = ask(&sending, query("q-3", name));
+        let received = handler.query().await;
+        handler.answer(&received).await;
+        assert_eq!(responses_of(&mut next).await, ["handler-1 (1)"]);
+    }
+}
+
+#[tokio::test]
+async fn a_query_without_a_permit_at_the_limit_never_reaches_its_handler() {
+    for servers in [1, 2] {
+        let Some((_fixture, [sending, handling])) = limited(&format!("unsent-{servers}"), servers).await else {
+            return;
+        };
+        let name = "queries.unsent";
+        let mut idle = Handler::connect(handling, "handler-1", "app");
+        idle.subscribe(name).await;
+        idle.permit(1).await;
+        introduce(&sending, name, &mut [&mut idle]).await;
+
+        assert_timed_out(&mut ask(&sending, query("q-1", name)), "q-1").await;
+        // The node of the handler hears of it.
+        tokio::time::sleep(SETTLE).await;
+        let _next = ask(&sending, query("q-2", name));
+        idle.permit(1).await;
+        assert_eq!(idle.query().await.message_identifier, "q-2");
+    }
+}
+
+#[tokio::test]
+async fn a_query_that_has_a_response_ends_at_the_limit_unless_its_sender_takes_streams() {
+    for servers in [1, 2] {
+        let Some((_fixture, [sending, handling])) = limited(&format!("begun-{servers}"), servers).await else {
+            return;
+        };
+        let name = "queries.begun";
+        let mut handler = Handler::of(&handling, "handler-1", "app", name).await;
+        introduce(&sending, name, &mut [&mut handler]).await;
+
+        let mut whole = ask(&sending, query("q-whole", name));
+        let received = handler.query().await;
+        handler.respond(&received, 1).await;
+        let mut stream = ask(&sending, streamed("q-stream", name));
+        let streaming = handler.query().await;
+        handler.respond(&streaming, 1).await;
+        assert_eq!(text_of(&whole.next().await), "handler-1 (1)");
+        assert_eq!(text_of(&stream.next().await), "handler-1 (1)");
+
+        assert_timed_out(&mut whole, "q-whole").await;
+        tokio::time::sleep(SETTLE).await;
+        stream.assert_quiet().await;
+        handler.respond(&streaming, 2).await;
+        handler.complete(&streaming).await;
+        assert_eq!(responses_of(&mut stream).await, ["handler-1 (2)"]);
+    }
+}
+
+#[tokio::test]
+async fn a_failure_kept_back_gives_way_to_the_limit() {
+    let Some((_fixture, [channel, _])) = limited("refused", 1).await else {
+        return;
+    };
+    let mut refusing = Handler::of(&channel, "handler-a1", "app-a", "queries.refused").await;
+    let mut silent = Handler::of(&channel, "handler-b1", "app-b", "queries.refused").await;
+
+    let mut responses = ask(&channel, asking_for("q-1", "queries.refused", -1));
+    let received = refusing.query().await;
+    refusing.refuse(&received).await;
+    refusing.complete(&received).await;
+    silent.query().await;
+    assert_timed_out(&mut responses, "q-1").await;
+}
+
+#[tokio::test]
+async fn a_subscription_query_goes_on_past_the_limit_of_queries() {
+    let Some((_fixture, [channel, _])) = limited("followed", 1).await else {
+        return;
+    };
+    let mut handler = Handler::of(&channel, "handler-1", "app", "queries.followed").await;
+    let mut subscriber = Subscriber::subscribed(&channel, "s-1", "queries.followed", 10).await;
+    assert_eq!(begun(&handler.said().await), Some("s-1"));
+    subscriber.ask_initial_result().await;
+
+    tokio::time::sleep(LIMIT + SETTLE).await;
+    takes_part(&handler, &mut subscriber, 1).await;
 }

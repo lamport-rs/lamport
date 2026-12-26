@@ -146,6 +146,21 @@ connected to receives it. Then the sender is answered with `AXONIQ-4002`:
 
 Axon Server has the same limit, but still sends a command that waited to its handler afterwards.
 
+### Time limit of a query
+
+A query may take 5 minutes (`LAMPORT_QUERY_TIMEOUT_MS`), counted from when the node its sender is
+connected to receives it:
+
+- **Query without a response**: its sender is answered with `AXONIQ-5006`
+- **Query with responses that isn't completed**: ends with `AXONIQ-5006` after them, unless its sender takes
+  streamed responses. Then it goes on as long as it likes
+- **Handler**: told that the query is over. It never gets a query that was still waiting for a permit
+- **Subscription query**: no time limit
+
+Axon Server never ends a query whose sender takes streamed responses, even without any response. Axon
+Framework 5 asks every query that way, so a handler of it that needs more than 5 minutes before its first
+response needs a longer limit here.
+
 ### Commands sent twice
 
 A command is named by its message identifier. Once a handler has answered it with success, Lamport

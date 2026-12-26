@@ -187,6 +187,21 @@ fn a_server_that_gives_commands_no_time_ends() {
     assert_eq!(server.ended().code(), Some(1));
 }
 
+/// Every query would have ended before its handler could answer.
+#[test]
+fn a_server_that_gives_queries_no_time_ends() {
+    let mut server = Server::start(
+        Command::new(env!("CARGO_BIN_EXE_lamport"))
+            .arg("start-dev")
+            .env("LAMPORT_QUERY_TIMEOUT_MS", "0")
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_HTTP_PORT", free_port().to_string())
+            .env("LAMPORT_METRICS_PORT", free_port().to_string()),
+    );
+    server.logs("Error: LAMPORT_QUERY_TIMEOUT_MS is not ");
+    assert_eq!(server.ended().code(), Some(1));
+}
+
 /// An empty value is what a variable gets that stands for another one that is not set.
 #[test]
 fn an_empty_setting_is_none() {

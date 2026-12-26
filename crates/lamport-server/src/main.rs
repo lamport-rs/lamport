@@ -58,6 +58,7 @@
 //! | `LAMPORT_RECLAIM_INTERVAL_MS` | How often the node looks for deleted contexts to reclaim, besides when it hears that one was deleted | 10000 |
 //! | `LAMPORT_COMMAND_RETENTION_MS` | How long the answer of a command is kept at least. A command that was answered with success and is sent again under its identifier within that time is answered as the first time and not handled again. With `0`, commands are not remembered: each is handled as often as it is sent | 86400000 |
 //! | `LAMPORT_COMMAND_TIMEOUT_MS` | How long a command may take from when the node receives it, at least 1. Its sender is answered with `AXONIQ-4002` then. A command that still waits for a permit is taken back, and its handler never gets it. One that is with its handler goes on, and if it succeeds later it is remembered, so that sending it again returns the answer | 300000 |
+//! | `LAMPORT_QUERY_TIMEOUT_MS` | How long a query may take from when the node receives it, at least 1. One that has no response by then ends: its sender is answered with `AXONIQ-5006`, and its handler is told. So does one that has responses and is not completed, unless its sender takes streamed responses, as Axon Framework 5 does. Subscription queries go on | 300000 |
 //! | `LAMPORT_LIMIT_STREAM_SEGMENTS` | Most segments of a persistent stream or a subscription, when it is created or changed. For this limit and the ones below, a client that sends more is refused, and the node does not start with a limit of 0 | 1024 |
 //! | `LAMPORT_LIMIT_FILTER_BYTES` | Most bytes in the filter of a persistent stream, when it is created, and in an ad-hoc query | 16384 |
 //! | `LAMPORT_LIMIT_FILTER_DEPTH` | Most parentheses and `not`s inside each other in such a filter, 256 at the highest | 64 |
@@ -91,7 +92,7 @@ use lamport_server::security::jwt::JwtSettings;
 use lamport_server::security::tls::{ClientTls, KeyPairFiles, ServerTls};
 use lamport_server::{
     Access, ClientSettings, CommandSettings, Config, Database, Durability, LeaderSettings, Limits, ProcessorSettings,
-    ReclaimSettings, Tls,
+    QuerySettings, ReclaimSettings, Tls,
 };
 use lamport_telemetry::Identity;
 
@@ -200,16 +201,27 @@ fn clients() -> Result<ClientSettings, Box<dyn Error>> {
 /// Reads how long commands may take and how they are remembered from the environment.
 fn commands() -> Result<CommandSettings, Box<dyn Error>> {
     let defaults = CommandSettings::default();
-    let timeout = milliseconds("LAMPORT_COMMAND_TIMEOUT_MS", defaults.timeout)?;
-    if timeout.is_zero() {
-        return Err(
-            "LAMPORT_COMMAND_TIMEOUT_MS is not at least 1: every command would end before it is handled".into(),
-        );
-    }
     Ok(CommandSettings {
         retention: milliseconds("LAMPORT_COMMAND_RETENTION_MS", defaults.retention)?,
-        timeout,
+        timeout: time_limit("LAMPORT_COMMAND_TIMEOUT_MS", defaults.timeout, "command")?,
     })
+}
+
+/// Reads how long queries may take from the environment.
+fn queries() -> Result<QuerySettings, Box<dyn Error>> {
+    let defaults = QuerySettings::default();
+    Ok(QuerySettings {
+        timeout: time_limit("LAMPORT_QUERY_TIMEOUT_MS", defaults.timeout, "query")?,
+    })
+}
+
+/// Reads how long each `message` may take from `variable`, or returns `default` without it.
+fn time_limit(variable: &str, default: Duration, message: &str) -> Result<Duration, Box<dyn Error>> {
+    let timeout = milliseconds(variable, default)?;
+    if timeout.is_zero() {
+        return Err(format!("{variable} is not at least 1: every {message} would end before it is handled").into());
+    }
+    Ok(timeout)
 }
 
 /// Reads a limit from the text of its variable, `text`, or returns `default` without one. It is
@@ -580,6 +592,7 @@ fn node() -> Result<Config, Box<dyn Error>> {
         leaders: leaders()?,
         clients: clients()?,
         commands: commands()?,
+        queries: queries()?,
         limits: limits()?,
         append_durability: append_durability()?,
         reclaim: reclaim()?,
@@ -618,6 +631,7 @@ fn development(file: Option<PathBuf>) -> Result<Config, Box<dyn Error>> {
             ..ClientSettings::default()
         },
         commands: commands()?,
+        queries: queries()?,
         limits: limits()?,
         append_durability: append_durability()?,
         reclaim: reclaim()?,

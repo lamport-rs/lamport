@@ -77,6 +77,7 @@ pub use crate::gateway::Gateway;
 pub use crate::http::{http_router, metrics_router};
 pub use crate::limits::Limits;
 pub use crate::observe::observed;
+pub use crate::queries::QuerySettings;
 pub use lamport_eventstore::{LeaderSettings, Node};
 
 /// Context used by calls that do not name one.

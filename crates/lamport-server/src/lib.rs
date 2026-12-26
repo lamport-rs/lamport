@@ -31,7 +31,7 @@ use futures_util::Stream;
 pub use lamport_eventstore::ReclaimSettings;
 use lamport_eventstore::health::Health;
 use lamport_eventstore::{EventStore, Leaders, SessionFailure, claim_name};
-pub use lamport_frontend::{ClientSettings, CommandSettings, LeaderSettings, Limits, ProcessorSettings};
+pub use lamport_frontend::{ClientSettings, CommandSettings, LeaderSettings, Limits, ProcessorSettings, QuerySettings};
 use lamport_frontend::{Clients, Control, Gateway, Node, grpc_routes, http_router, metrics_router, observed};
 use lamport_frontend_native as native;
 pub use lamport_persistence::{Database, Durability};
@@ -163,6 +163,8 @@ pub struct Config {
     pub clients: ClientSettings,
     /// How the node remembers the commands that were answered.
     pub commands: CommandSettings,
+    /// How long queries may take.
+    pub queries: QuerySettings,
     /// How much a client may send before it is refused.
     pub limits: Limits,
     /// When an append of events is confirmed.
@@ -579,6 +581,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
         endpoint,
         internode_tls.clone(),
         config.commands,
+        config.queries,
         config.limits,
     );
     let native = native_router(&events, &leaders, internode_tls.clone(), &config.access, config.limits);

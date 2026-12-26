@@ -31,7 +31,7 @@ use lamport_frontend::proto::grpc::SerializedObject;
 use lamport_frontend::proto::grpc::event::Event;
 use lamport_server::{
     Access, ClientSettings, CommandSettings, Config, Database, Durability, LeaderSettings, Limits, ProcessorSettings,
-    ReclaimSettings, Running, SsoSettings, Tls,
+    QuerySettings, ReclaimSettings, Running, SsoSettings, Tls,
 };
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::bollard::Docker;
@@ -133,6 +133,8 @@ pub struct Fixture {
     clients: ClientSettings,
     /// How the servers started from now on remember answered commands.
     commands: CommandSettings,
+    /// How long a query of the servers started from now on may take.
+    queries: QuerySettings,
     /// How much a client of the servers started from now on may send.
     limits: Limits,
     /// How long the servers started from now on wait for their clients to leave.
@@ -214,6 +216,7 @@ impl Fixture {
                 ..ClientSettings::default()
             },
             commands: CommandSettings::default(),
+            queries: QuerySettings::default(),
             limits: Limits::default(),
             shutdown_drain: Duration::from_secs(1),
             replica: None,
@@ -255,6 +258,11 @@ impl Fixture {
     /// Has the servers started from now on answer a command within `timeout`.
     pub fn answer_commands_within(&mut self, timeout: Duration) {
         self.commands.timeout = timeout;
+    }
+
+    /// Has the servers started from now on end a query that is not answered within `timeout`.
+    pub fn answer_queries_within(&mut self, timeout: Duration) {
+        self.queries.timeout = timeout;
     }
 
     /// Has the servers started from now on refuse a client that sends more than `limits` allow.
@@ -470,6 +478,7 @@ impl Fixture {
             leaders,
             clients: self.clients,
             commands: self.commands,
+            queries: self.queries,
             limits: self.limits,
             append_durability: append_durability(),
             reclaim: RECLAIM,

@@ -141,6 +141,9 @@ pub const QUERY_DISPATCH_ERROR_CODE: &str = "AXONIQ-5002";
 /// Error code of the answer to a query whose handler disconnected before completing it.
 pub const QUERY_HANDLER_LOST_CODE: &str = "AXONIQ-4001";
 
+/// Error code of the answer to a query that took longer than the server lets a query take.
+pub const QUERY_TIMED_OUT_CODE: &str = "AXONIQ-5006";
+
 /// Milliseconds a handler is told a query has, when its sender gave it no time of its own.
 pub const DEFAULT_QUERY_TIMEOUT_MS: i64 = 5_000;
 
