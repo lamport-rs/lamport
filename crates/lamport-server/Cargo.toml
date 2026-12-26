@@ -38,7 +38,7 @@ lamport-security = { path = "../lamport-security" }
 lamport-telemetry = { path = "../lamport-telemetry" }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["process", "system"] }
 
 [features]
 default = ["ui"]

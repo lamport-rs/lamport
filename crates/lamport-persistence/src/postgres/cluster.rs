@@ -3,18 +3,18 @@
 //! node when it commits.
 
 use std::io::ErrorKind;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPool, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPool, PgRow};
 use sqlx::{Acquire, Connection as _, PgExecutor, Row};
 
 use crate::cluster::{
-    ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_FORGOTTEN_SECONDS, NODE_TIMEOUT_SECONDS,
-    NodeRecord,
+    ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_TIMEOUT_SECONDS, NodeRecord,
 };
 use crate::engine::Cluster;
 use crate::postgres::connections::{ANSWER, Connections, QUIET, is_host_gone};
-use crate::postgres::{Postgres, alive, answered_within};
+use crate::postgres::{Postgres, Settings, alive, answered_within, pool_options};
 use crate::{Change, Result};
 
 /// Notification channel for appends. The payload is the position the appends left the
@@ -224,8 +224,7 @@ impl Cluster for Postgres {
         // On a pool of its own: a listener whose database went silent returns its connection only
         // when TCP gives it up, and would keep one of the main pool until then.
         let options = self.pool.options();
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
+        let pool = pool_options(1, Settings::of_every_session())
             .idle_timeout(None)
             .max_lifetime(None)
             .connect_lazy_with(options.clone());
@@ -273,6 +272,23 @@ impl Cluster for Postgres {
         nodes(&self.pool).await
     }
 
+    async fn forget_nodes(&self, age: Duration) -> Result<u64> {
+        // The handlers' part still sees the nodes the first part removes.
+        let forgotten: i64 = sqlx::query_scalar(
+            "WITH gone AS ( \
+               DELETE FROM nodes WHERE seen_at < now() - make_interval(secs => $1) RETURNING name \
+             ), handlers AS ( \
+               DELETE FROM request_handlers h WHERE h.node IN (SELECT name FROM gone) \
+                 OR NOT EXISTS (SELECT 1 FROM nodes n WHERE n.name = h.node) \
+             ) \
+             SELECT count(*) FROM gone",
+        )
+        .bind(age.as_secs_f64())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(u64::try_from(forgotten).unwrap_or_default())
+    }
+
     async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()> {
         // Only what differs is written, so a node may publish what it has as often as it likes.
         sqlx::query(
@@ -294,9 +310,6 @@ impl Cluster for Postgres {
                  (EXCLUDED.context, EXCLUDED.client_id, EXCLUDED.component, EXCLUDED.load, EXCLUDED.node, \
                   EXCLUDED.endpoint) \
                RETURNING 1 \
-             ), forgotten AS ( \
-               DELETE FROM request_handlers h USING nodes n \
-               WHERE h.node = n.name AND h.node <> $1 AND n.seen_at < now() - make_interval(secs => $11) \
              ) \
              SELECT pg_notify($10, $1) WHERE EXISTS (SELECT 1 FROM gone) OR EXISTS (SELECT 1 FROM put)",
         )
@@ -310,7 +323,6 @@ impl Cluster for Postgres {
         .bind(column(handlers, |handler| handler.component.as_str()))
         .bind(column(handlers, |handler| handler.load))
         .bind(HANDLERS_CHANNEL)
-        .bind(NODE_FORGOTTEN_SECONDS)
         .execute(&self.pool)
         .await?;
         Ok(())

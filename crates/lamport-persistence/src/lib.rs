@@ -234,6 +234,12 @@ pub enum Error {
         /// Epoch the write carried.
         epoch: i64,
     },
+    /// Another node of the database holds the name of this one: only one at a time may.
+    #[error("another node of this database has the name {0}")]
+    NameTaken(String),
+    /// The leader session this node had before is still there. The database ends it soon.
+    #[error("the last leader session of this node has not ended yet")]
+    EarlierSession,
     /// The named persistent stream, given as `context/stream`, does not exist.
     #[error("cannot find stream: {0}")]
     UnknownStream(String),
@@ -373,10 +379,6 @@ pub enum Database {
         /// is one: a single hot standby, not several behind one address. What one of its
         /// connections shows, all of them must show.
         replica_url: Option<String>,
-        /// Connection URL of the leader session, if not `url`. Give one when `url` goes
-        /// through a connection pooler: the session must reach PostgreSQL itself, or
-        /// through a pooler that keeps one server session per client session.
-        session_url: Option<String>,
         /// Most connections the node reads and writes through at once, besides those of the
         /// appends and of the read of new events for all streams; `None` for
         /// [`Database::DEFAULT_CONNECTIONS`].
@@ -417,15 +419,10 @@ impl fmt::Debug for Database {
         // A URL may carry a password; only say whether there is one.
         let set = |url: &Option<String>| url.as_ref().map(|_| "<set>");
         match self {
-            Self::Postgres {
-                replica_url,
-                session_url,
-                ..
-            } => f
+            Self::Postgres { replica_url, .. } => f
                 .debug_struct("Postgres")
                 .field("url", &"<set>")
                 .field("replica_url", &set(replica_url))
-                .field("session_url", &set(session_url))
                 .finish(),
             Self::Embedded { path } => f.debug_struct("Embedded").field("path", path).finish(),
         }
@@ -446,14 +443,12 @@ impl Store {
             Database::Postgres {
                 url,
                 replica_url,
-                session_url,
                 connections,
                 event_cache,
             } => Arc::new(
                 postgres::Postgres::connect(
                     url,
                     replica_url.as_deref(),
-                    session_url.as_deref(),
                     connections.unwrap_or(Database::DEFAULT_CONNECTIONS),
                     event_cache.unwrap_or(Database::DEFAULT_EVENT_CACHE),
                 )
@@ -474,7 +469,6 @@ impl Store {
         Self::open(&Database::Postgres {
             url: url.to_owned(),
             replica_url: None,
-            session_url: None,
             connections: None,
             event_cache: None,
         })
@@ -1513,12 +1507,25 @@ impl Store {
         self.engine.nodes().await
     }
 
+    /// Removes the nodes that did not refresh their registration for `age`, with their
+    /// handlers, and the handlers of nodes that are not registered. Returns how many nodes
+    /// there were.
+    ///
+    /// A node that lives after all registers again, and publishes its handlers again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn forget_nodes(&self, age: Duration) -> Result<u64> {
+        self.engine.forget_nodes(age).await
+    }
+
     /// Makes `handlers` the handlers connected to `node`, which other nodes reach at
     /// `endpoint`, and announces it if that changes anything.
     ///
     /// They replace what the node published before, so publishing the same again is safe,
     /// and restores what a database failover lost. No two of them have the same
-    /// connection, kind, and name. Handlers of nodes that have long been gone are removed.
+    /// connection, kind, and name.
     ///
     /// # Errors
     ///
@@ -1773,7 +1780,8 @@ impl Store {
         self.engine.prune_accepted_commands(rows).await
     }
 
-    /// Opens the session `node` takes its group locks on.
+    /// Opens the session `node` takes its group locks on, and with it takes the name: while the
+    /// session is open, no other node gets one under that name.
     ///
     /// `timeout` is how long the session may go unanswered before the database ends it and
     /// releases its locks: a node that vanished without closing its session is replaced
@@ -1783,7 +1791,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database is unreachable.
+    /// Returns [`Error::NameTaken`] if another node has the name, or had it and the database has
+    /// not ended its session yet, [`Error::EarlierSession`] if that session is one this store
+    /// opened, and another error if the database is unreachable.
     pub async fn leader_session(&self, node: &str, timeout: Duration) -> Result<LeaderSession> {
         let locks = self.engine.leader_session(node, timeout).await?;
         Ok(LeaderSession::new(locks, node))

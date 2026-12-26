@@ -106,17 +106,19 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Returns what the server at `address` answers when it is asked for its health.
+fn answer(address: SocketAddr) -> std::io::Result<String> {
+    let mut connection = TcpStream::connect(address)?;
+    connection.set_read_timeout(Some(Duration::from_secs(2)))?;
+    connection.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut answer = String::new();
+    connection.read_to_string(&mut answer)?;
+    Ok(answer)
+}
+
 /// Returns whether the server at `address` answers a request within a second or two.
 fn answers(address: SocketAddr) -> bool {
-    let asked = || -> std::io::Result<String> {
-        let mut connection = TcpStream::connect(address)?;
-        connection.set_read_timeout(Some(Duration::from_secs(2)))?;
-        connection.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-        let mut answer = String::new();
-        connection.read_to_string(&mut answer)?;
-        Ok(answer)
-    };
-    asked().is_ok_and(|answer| answer.starts_with("HTTP/1.1 200"))
+    answer(address).is_ok_and(|answer| answer.starts_with("HTTP/1.1 200"))
 }
 
 /// Returns what `wait` returns, which must not take longer than [`PATIENCE`].
@@ -140,6 +142,31 @@ fn connect(address: SocketAddr) -> Vec<TcpStream> {
     (0..100)
         .map(|_| TcpStream::connect(address).expect("the kernel takes the connection"))
         .collect()
+}
+
+/// Whoever runs it reads why it ended, not how the reason is written in its source.
+#[test]
+fn a_server_that_cannot_start_says_why() {
+    let mut server = Server::start(Command::new(env!("CARGO_BIN_EXE_lamport")).env_remove("LAMPORT_DATABASE_URL"));
+    server.logs("Error: LAMPORT_DATABASE_URL is not usable: ");
+    assert_eq!(server.ended().code(), Some(1));
+}
+
+/// An empty value is what a variable gets that stands for another one that is not set.
+#[test]
+fn an_empty_name_is_none() {
+    let (grpc, http, metrics) = (free_port(), free_port(), free_port());
+    let server = Server::start(
+        Command::new(env!("CARGO_BIN_EXE_lamport"))
+            .arg("start-dev")
+            .env("LAMPORT_NODE_NAME", "")
+            .env("LAMPORT_GRPC_PORT", grpc.to_string())
+            .env("LAMPORT_HTTP_PORT", http.to_string())
+            .env("LAMPORT_METRICS_PORT", metrics.to_string()),
+    );
+    server.logs("serving gRPC on");
+    let health = answer(SocketAddr::from((Ipv4Addr::LOCALHOST, metrics))).expect("it answers");
+    assert!(health.contains("\"lamport\""), "{health}");
 }
 
 /// The first process of a container gets no signal that it does not ask for, and is killed after

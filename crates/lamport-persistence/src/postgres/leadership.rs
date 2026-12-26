@@ -5,27 +5,31 @@
 //! another client between transactions. When the session ends, however it ends, PostgreSQL
 //! releases its locks and another node can take over.
 //!
-//! The session also holds a lock named after its node, a shared one that nobody ever waits
-//! for: while it is held, the node can lead. It says so without a row that could go stale.
+//! The session also holds a lock named after its node. While it is held, the node can lead,
+//! which it says without a row that could go stale, and no other node can have its name.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sqlx::postgres::{PgAdvisoryLock, PgConnectOptions};
+use sqlx::postgres::{PgAdvisoryLock, PgAdvisoryLockGuard};
 use sqlx::{ConnectOptions as _, Connection as _, Either, PgConnection, PgExecutor, Row};
 
 use crate::engine::Leadership;
 use crate::leadership::{ContextLeader, LeaderLocks, Term};
 use crate::postgres::cluster::{LEADER_CHANNEL, nodes};
-use crate::postgres::{NODE_CUT_OFF, Postgres, session_options};
-use crate::{NodeRecord, Result};
+use crate::postgres::{NODE_CUT_OFF, Postgres, Settings, TRANSACTION_PATIENCE};
+use crate::{Error, NodeRecord, Result};
 
 /// Prefix of the text an advisory lock key is derived from, followed by the group name.
 const LOCK_PREFIX: &str = "lamport/group-leader/";
 
 /// Prefix of the text the key of a node's own lock is derived from, followed by its name.
 const NODE_LOCK_PREFIX: &str = "lamport/leader-node/";
+
+/// Prefix of the text the key of the lock is derived from that tells which process has a node's
+/// name, followed by the process and the name.
+const PROCESS_LOCK_PREFIX: &str = "lamport/leader-process/";
 
 /// Prefix of the application name of a leader session, followed by the node name. It is
 /// what tells the session apart from the node's other connections in `pg_stat_activity`.
@@ -36,7 +40,8 @@ fn lock_of(group: &str) -> PgAdvisoryLock {
     PgAdvisoryLock::new(format!("{LOCK_PREFIX}{group}"))
 }
 
-/// Returns the advisory lock that shows that the node `node` has a leader session.
+/// Returns the advisory lock that gives the node `node` its name, for as long as its leader
+/// session is open.
 fn lock_of_node(node: &str) -> PgAdvisoryLock {
     PgAdvisoryLock::new(format!("{NODE_LOCK_PREFIX}{node}"))
 }
@@ -58,26 +63,26 @@ fn term_limit(timeout: Duration) -> i64 {
         .into()
 }
 
-/// Returns the options of the leader session of `node`, which may go unanswered for `timeout`.
-fn leader_options(options: PgConnectOptions, node: &str, timeout: Duration) -> PgConnectOptions {
+/// Returns the settings of a leader session, which may go unanswered for `timeout`.
+fn leader_settings(timeout: Duration) -> Settings {
     let cut_off = timeout.max(NODE_CUT_OFF).as_millis().to_string();
-    session_options(options)
-        .application_name(&format!("{LEADER_SESSION_PREFIX}{node}"))
-        .options([
-            // Of a setting that is given twice the last counts. The node may be cut off for as
-            // long as it may leave the session unused.
-            ("tcp_user_timeout", cut_off.as_str()),
-            // The server ends a session that nobody used for `timeout`, and with it the
-            // locks: the node vanished, or its process stands still, and its host may
-            // still answer for the connection. A node that runs uses its session more
-            // often than that. Any user may set this for a session.
-            ("idle_session_timeout", timeout.as_millis().max(1).to_string().as_str()),
-            // A change of term waits for the group's row and then for the rows of its
-            // contexts, which a write in flight may hold for longer than the session may
-            // go unanswered. Given up then, the session would hold the locks of all its
-            // groups until its wait is over.
-            ("lock_timeout", term_patience(timeout).to_string().as_str()),
-        ])
+    let patience = timeout.min(TRANSACTION_PATIENCE).as_millis().max(1).to_string();
+    Settings::of_every_session().and([
+        // The limit on an idle session leaves out one whose transaction stands still.
+        ("idle_in_transaction_session_timeout", patience.as_str()),
+        // The node may be cut off for as long as it may leave the session unused.
+        ("tcp_user_timeout", cut_off.as_str()),
+        // The server ends a session that nobody used for `timeout`, and with it the
+        // locks: the node vanished, or its process stands still, and its host may
+        // still answer for the connection. A node that runs uses its session more
+        // often than that. Any user may set this for a session.
+        ("idle_session_timeout", timeout.as_millis().max(1).to_string().as_str()),
+        // A change of term waits for the group's row and then for the rows of its
+        // contexts, which a write in flight may hold for longer than the session may
+        // go unanswered. Given up then, the session would hold the locks of all its
+        // groups until its wait is over.
+        ("lock_timeout", term_patience(timeout).to_string().as_str()),
+    ])
 }
 
 /// Whether `error` says that a lock was not to be had within the session's `lock_timeout`, or
@@ -179,24 +184,45 @@ impl Leadership for Postgres {
     }
 
     async fn leader_session(&self, node: &str, timeout: Duration) -> Result<Box<dyn LeaderLocks>> {
-        let options = match &self.session {
-            Some(options) => options.0.clone(),
-            None => self.pool.options(),
-        };
-        let mut connection = leader_options(options, node, timeout).connect().await?;
-        // Shared, so that a node that starts again does not wait for what is left of its
-        // last session. SQLx takes a lock by its name in exclusive mode only.
-        sqlx::query("SELECT pg_advisory_lock_shared($1)")
-            .bind(lock_of_node(node).key().as_bigint())
-            .execute(&mut connection)
-            .await?;
-        Ok(Box::new(Session {
+        let name = format!("{LEADER_SESSION_PREFIX}{node}");
+        let options = self.pool.options().application_name(&name);
+        let mut connection = options.connect().await?;
+        // Before it takes a lock: without them nothing ends the session of a node that froze.
+        leader_settings(timeout).give(&mut connection).await?;
+        let mut session = Session {
             connection,
             patience: term_patience(timeout).to_string(),
             limit: term_limit(timeout),
-        }))
+        };
+        // The lock of the process first: every session of this process that has the name has that
+        // one too, so whoever has the name once it is taken is another process.
+        let process = PgAdvisoryLock::new(format!("{PROCESS_LOCK_PREFIX}{}/{node}", self.process));
+        if !session.take(&process).await? {
+            return Err(Error::EarlierSession);
+        }
+        // Waited for, as long as the session's `lock_timeout` allows: a session that ends, this
+        // process's own among them, lets go of its locks one after the other.
+        let name = lock_of_node(node);
+        let taken = name.acquire(&mut session.connection).await;
+        // The lock is to outlive the guard.
+        match taken.map(PgAdvisoryLockGuard::leak) {
+            Ok(_) => Ok(Box::new(session)),
+            Err(error) if waited_in_vain(&error) => {
+                // Not left to the end of the session, which comes a moment later: this process
+                // may have asked again by then, and would take what is left of this for its own.
+                process.force_release(&mut session.connection).await?;
+                Err(Error::NameTaken(node.to_owned()))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }
+
+/// Selects the keys of the advisory locks that any session of the database holds. A lock taken by
+/// one 64-bit key shows as the two halves of the key.
+const HELD_LOCKS: &str = "SELECT (classid::bigint << 32) | objid::bigint FROM pg_locks \
+     WHERE locktype = 'advisory' AND objsubid = 1 AND granted \
+     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())";
 
 /// The connection a node holds its group locks on.
 #[derive(Debug)]
@@ -211,15 +237,21 @@ struct Session {
 impl Session {
     /// Returns the keys of the advisory locks that any session of the database holds.
     async fn held(&mut self) -> Result<HashSet<i64>> {
-        // An advisory lock taken by one 64-bit key shows as the two halves of the key.
-        let held = sqlx::query_scalar(
-            "SELECT (classid::bigint << 32) | objid::bigint FROM pg_locks \
-             WHERE locktype = 'advisory' AND objsubid = 1 AND granted \
-             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
-        )
-        .fetch_all(&mut self.connection)
-        .await?;
+        let held = sqlx::query_scalar(HELD_LOCKS).fetch_all(&mut self.connection).await?;
         Ok(held.into_iter().collect())
+    }
+
+    /// Takes `lock` for as long as the session lasts, or until it is released by its key, if no
+    /// session has it, and tells whether it did.
+    async fn take(&mut self, lock: &PgAdvisoryLock) -> Result<bool> {
+        match lock.try_acquire(&mut self.connection).await? {
+            // The lock is to outlive the guard.
+            Either::Left(guard) => {
+                let _connection = guard.leak();
+                Ok(true)
+            }
+            Either::Right(_) => Ok(false),
+        }
     }
 
     /// Starts a term in one transaction, and returns its epoch; `None` if there is no such
@@ -305,14 +337,7 @@ impl LeaderLocks for Session {
     }
 
     async fn lock(&mut self, group: &str) -> Result<bool> {
-        match lock_of(group).try_acquire(&mut self.connection).await? {
-            // The lock is to outlive the guard: it is released by name, or with the session.
-            Either::Left(guard) => {
-                let _connection = guard.leak();
-                Ok(true)
-            }
-            Either::Right(_) => Ok(false),
-        }
+        self.take(&lock_of(group)).await
     }
 
     async fn unlock(&mut self, group: &str) -> Result<()> {
@@ -354,21 +379,23 @@ impl LeaderLocks for Session {
 mod tests {
     use super::*;
 
-    /// Returns what the session made with `options` has for `setting`: the last value given.
-    fn setting(options: &PgConnectOptions, setting: &str) -> u128 {
-        let given = options.get_options().unwrap();
-        let last = given.rsplit_once(&format!("{setting}=")).unwrap().1;
-        last.split_whitespace().next().unwrap().parse().unwrap()
+    /// Returns what a session with `settings` has for `setting`: the last value given.
+    fn value(settings: &Settings, setting: &str) -> u128 {
+        let last = settings.0.rsplit_once(&format!("SET {setting} = '")).unwrap().1;
+        last.split('\'').next().unwrap().parse().unwrap()
     }
 
     #[test]
     fn the_database_keeps_a_leader_session_for_as_long_as_its_node_counts_on_it() {
-        for seconds in [5, 30, 31, 90] {
+        for seconds in [2, 5, 30, 31, 90] {
             let timeout = Duration::from_secs(seconds);
-            let options = leader_options(PgConnectOptions::new_without_pgpass(), "node", timeout);
-            assert_eq!(setting(&options, "idle_session_timeout"), timeout.as_millis());
-            let cut_off = setting(&options, "tcp_user_timeout");
+            let settings = leader_settings(timeout);
+            assert_eq!(value(&settings, "idle_session_timeout"), timeout.as_millis());
+            let cut_off = value(&settings, "tcp_user_timeout");
             assert!(cut_off >= timeout.as_millis(), "{seconds} s: {cut_off} ms");
+            // Not longer in the middle of a transaction, and no longer than any other session.
+            let patience = value(&settings, "idle_in_transaction_session_timeout");
+            assert_eq!(patience, timeout.min(TRANSACTION_PATIENCE).as_millis());
         }
     }
 }

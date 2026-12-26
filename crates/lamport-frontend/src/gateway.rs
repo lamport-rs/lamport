@@ -33,6 +33,13 @@ use crate::queries::Queries;
 /// How often the handlers are written and read when nothing is known to have changed.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long a node may be gone before the others remove its registration and its handlers.
+/// Until then it is listed as one that was not seen for a while.
+const NODE_FORGOTTEN: Duration = Duration::from_secs(600);
+
+/// How often nodes that are gone for so long are looked for.
+const FORGET_INTERVAL: Duration = Duration::from_secs(60);
+
 /// How long the handlers of a node that is missing in the registry stay known, from the first
 /// look at the registry after this node lost sight of its changes or hears of them again.
 ///
@@ -87,8 +94,8 @@ impl Gateway {
     }
 
     /// Keeps the handlers of this node and those of the others known to each other, claims
-    /// the accepted commands of nodes that are gone, and removes old records of commands,
-    /// until `shutdown` completes.
+    /// the accepted commands of nodes that are gone, and removes old records of commands and
+    /// nodes that have long been gone, until `shutdown` completes.
     pub async fn run(&self, shutdown: impl Future<Output = ()>) {
         let (stop, stopped) = watch::channel(false);
         let stopping = |mut stopped: watch::Receiver<bool>| async move {
@@ -101,9 +108,26 @@ impl Gateway {
                 stop.send_replace(true);
             },
             self.follow(stopping(stopped.clone())),
+            self.forget(stopping(stopped.clone())),
             self.commands.prune(stopping(stopped.clone())),
             self.commands.claim(stopping(stopped.clone())),
         );
+    }
+
+    /// Removes nodes that have long been gone, with their handlers, until `shutdown` completes.
+    async fn forget(&self, shutdown: impl Future<Output = ()>) {
+        let mut look = tokio::time::interval(FORGET_INTERVAL);
+        look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                () = &mut shutdown => return,
+                _ = look.tick() => {}
+            }
+            if let Err(error) = self.events.store().forget_nodes(NODE_FORGOTTEN).await {
+                tracing::warn!(name: "nodes.forget.failed", error = %error, "cannot remove the nodes that are gone");
+            }
+        }
     }
 
     /// Keeps the buses and the registry in step until `shutdown` completes.
@@ -152,7 +176,10 @@ impl Gateway {
                 }
             }
         }
-        self.publish(&[]).await;
+        // Without the name, what is published under it may be another node's.
+        if self.events.had_name_at_stop().await {
+            self.publish(&[]).await;
+        }
     }
 
     async fn publish(&self, handlers: &[HandlerRecord]) {

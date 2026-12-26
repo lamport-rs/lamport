@@ -331,7 +331,12 @@ fn status(error: Error) -> Status {
         // Not as the other limits, which are about one client: this is the node's, and what
         // counts failed appends takes `CANCELLED` for a condition that did not hold.
         Error::TooManyAppends => coded(Status::resource_exhausted(error.to_string()), OTHER_ERROR_CODE),
-        Error::Database(_) | Error::SharedTransaction(_) | Error::Migration(_) => {
+        // No call opens a leader session, which is what the last two are about.
+        Error::Database(_)
+        | Error::SharedTransaction(_)
+        | Error::Migration(_)
+        | Error::NameTaken(_)
+        | Error::EarlierSession => {
             tracing::error!(name: "frontend.storage.failed", error = %error, "storage operation failed");
             coded(Status::internal("storage operation failed"), OTHER_ERROR_CODE)
         }

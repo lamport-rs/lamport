@@ -271,6 +271,7 @@ pub(crate) trait Cluster {
     async fn register_node(&self, name: &str, host_name: &str, grpc_port: i32, http_port: i32) -> Result<()>;
     async fn remove_node(&self, name: &str) -> Result<()>;
     async fn nodes(&self) -> Result<Vec<NodeRecord>>;
+    async fn forget_nodes(&self, age: Duration) -> Result<u64>;
     async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()>;
     async fn handlers_elsewhere(&self, node: &str) -> Result<Vec<HandlerElsewhere>>;
     async fn handlers(&self, context: &str) -> Result<Vec<HandlerElsewhere>>;

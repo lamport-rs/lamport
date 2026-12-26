@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgConnection, Row};
+use sqlx::{Executor as _, PgConnection, Row};
+use uuid::Uuid;
 
 use crate::append::{Appends, Durability, Locked, Room};
 use crate::engine::{Contexts, Engine, Health, from_millis};
@@ -72,9 +73,15 @@ async fn answered_within<T>(patience: Duration, answer: impl Future<Output = sql
 /// is all but certainly alive, and asking every time would double the round trips of every
 /// statement. A connection that broke after all fails the statement it was used for. One that
 /// does not answer within [`ALIVE_TIMEOUT`] is replaced by another.
-fn pool_options(connections: u32) -> PgPoolOptions {
+///
+/// Every session gets `settings` before anything else uses it.
+fn pool_options(connections: u32, settings: Settings) -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(connections.max(1))
+        .after_connect(move |connection, _metadata| {
+            let settings = settings.clone();
+            Box::pin(async move { settings.give(connection).await })
+        })
         .test_before_acquire(false)
         .before_acquire(|connection, metadata| {
             Box::pin(async move {
@@ -107,20 +114,46 @@ const NODE_PATIENCE: [(&str, &str); 4] = [
 /// How long a node is cut off before the database ends its idle sessions, by [`NODE_PATIENCE`].
 const NODE_CUT_OFF: Duration = Duration::from_secs(30);
 
-/// Has the database end a session made with `options` when its node is gone.
+/// What a session is told of itself as soon as it is connected. Of a setting that is given twice
+/// the last counts.
 ///
-/// Otherwise a node that vanished or froze in the middle of a transaction keeps the rows it
-/// locked: until TCP gives up, up to hours later, or for as long as it is frozen. And the idle
-/// sessions of nodes that vanished use up the connections the database has. Any user may set
-/// this for a session, on Amazon RDS too.
-///
-/// A transaction also stands still while its next statement is on its way: before one that
-/// carries much, call [`allow_transfer`].
-fn session_options(options: PgConnectOptions) -> PgConnectOptions {
-    let patience = TRANSACTION_PATIENCE.as_millis().to_string();
-    options
-        .options(NODE_PATIENCE)
-        .options([("idle_in_transaction_session_timeout", patience)])
+/// It is told by a statement, which costs a round trip, and not among the options a connection
+/// starts with: a connection pooler in session mode drops those, `PgBouncer` for one, and the
+/// session would have none of its settings without a word.
+#[derive(Debug, Clone)]
+struct Settings(String);
+
+impl Settings {
+    /// Returns what has the database end a session when its node is gone, which every session
+    /// is given.
+    ///
+    /// Otherwise a node that vanished or froze in the middle of a transaction keeps the rows it
+    /// locked: until TCP gives up, up to hours later, or for as long as it is frozen. And the
+    /// idle sessions of nodes that vanished use up the connections the database has. Any user
+    /// may set this for a session, on Amazon RDS too.
+    ///
+    /// A transaction also stands still while its next statement is on its way: before one that
+    /// carries much, call [`allow_transfer`].
+    fn of_every_session() -> Self {
+        let patience = TRANSACTION_PATIENCE.as_millis().to_string();
+        Self(String::new())
+            .and(NODE_PATIENCE)
+            .and([("idle_in_transaction_session_timeout", patience.as_str())])
+    }
+
+    /// Adds `more`, whose values are Lamport's own: they are not escaped.
+    fn and<const N: usize>(mut self, more: [(&str, &str); N]) -> Self {
+        for (setting, value) in more {
+            self.0.extend(["SET ", setting, " = '", value, "';"]);
+        }
+        self
+    }
+
+    /// Gives the settings to the session of `connection`.
+    async fn give(&self, connection: &mut PgConnection) -> sqlx::Result<()> {
+        connection.execute(sqlx::raw_sql(&self.0)).await?;
+        Ok(())
+    }
 }
 
 /// Gives the rest of the transaction on `connection` the time to send a statement of `bytes`
@@ -150,9 +183,9 @@ const APPEND_CONNECTIONS: u32 = 12;
 /// contexts share them, each for a moment: a read brings what was stored since the one before.
 const FOLLOW_CONNECTIONS: u32 = 4;
 
-/// Returns how the pools connect that run few statements often, for the appends and for the read
-/// of new events for all streams: as the main pool does, with every statement planned once for all
-/// its executions, by key.
+/// Returns the settings of the sessions that run few statements often, for the appends and for the
+/// read of new events for all streams: those of every session, with every statement planned once
+/// for all its executions, by key.
 ///
 /// The statement that stores appends takes arrays of the events' fields. Planned for each
 /// execution, which PostgreSQL does when a plan for the lengths of the arrays at hand looks
@@ -167,8 +200,8 @@ const FOLLOW_CONNECTIONS: u32 = 4;
 /// hundredth of one. So nothing is compiled.
 ///
 /// Each setting is one the session may make for itself, as every user may, on Amazon RDS too.
-fn planned_once(main: &PgConnectOptions) -> PgConnectOptions {
-    main.clone().options([
+fn planned_once() -> Settings {
+    Settings::of_every_session().and([
         ("plan_cache_mode", "force_generic_plan"),
         ("enable_seqscan", "off"),
         ("enable_bitmapscan", "off"),
@@ -181,6 +214,8 @@ fn planned_once(main: &PgConnectOptions) -> PgConnectOptions {
 /// The PostgreSQL engine. Cloning is cheap and shares the connection pools.
 #[derive(Debug, Clone)]
 pub(crate) struct Postgres {
+    /// Tells the leader sessions of this process from those of another under the same name.
+    process: Uuid,
     pool: Connections,
     /// Where this handle reads stored events and the position of a context: the pool, or
     /// the replica's.
@@ -189,8 +224,6 @@ pub(crate) struct Postgres {
     reads_replica: bool,
     /// The pool of the replica, if there is one.
     replica: Option<Connections>,
-    /// Where the leader session connects, if not where the pool does.
-    session: Option<SessionOptions>,
     /// The pool that appends are written on, and what tells that this node is there. Clients that
     /// read can hold every connection of the main pool; the node must not look gone then. It still
     /// does if appends stand still in as many contexts as this pool has connections.
@@ -211,43 +244,32 @@ pub(crate) struct Postgres {
     histories: Arc<Histories>,
 }
 
-/// How a leader session connects. The options carry a password, which `Debug` leaves out.
-#[derive(Clone)]
-struct SessionOptions(PgConnectOptions);
-
-impl std::fmt::Debug for SessionOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<set>")
-    }
-}
-
 impl Postgres {
     /// Connects to the database at `url`, brings the schema up to date, and connects to the
-    /// replica at `replica_url`, if one is given. Leader sessions connect to `session_url`,
-    /// if one is given, and to `url` otherwise. Up to `event_cache` bytes of the bodies of
+    /// replica at `replica_url`, if one is given. Up to `event_cache` bytes of the bodies of
     /// events it reads are kept in memory.
     pub(crate) async fn connect(
         url: &str,
         replica_url: Option<&str>,
-        session_url: Option<&str>,
         connections: u32,
         event_cache: usize,
     ) -> Result<Self> {
-        // Read before anything connects, so that a URL that is not one fails at the start.
-        let session = session_url.map(|url| url.parse().map(SessionOptions)).transpose()?;
-        let options = session_options(url.parse()?);
-        let pool = pool_options(connections).connect_with(options.clone()).await?;
+        let options: PgConnectOptions = url.parse()?;
+        let every = Settings::of_every_session();
+        let pool = pool_options(connections, every.clone())
+            .connect_with(options.clone())
+            .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         let pool = Connections::new(pool);
         let often = |connections| {
-            let pool = pool_options(connections).connect_lazy_with(planned_once(&options));
+            let pool = pool_options(connections, planned_once()).connect_lazy_with(options.clone());
             Connections::new(pool)
         };
         let (append_pool, follow_pool) = (often(APPEND_CONNECTIONS), often(FOLLOW_CONNECTIONS));
         let replica = match replica_url {
             Some(replica_url) => {
-                let options = session_options(replica_url.parse()?);
-                let replica = Connections::new(pool_options(connections).connect_with(options).await?);
+                let replica = pool_options(connections, every).connect_with(replica_url.parse()?);
+                let replica = Connections::new(replica.await?);
                 tokio::spawn(give_up_when_silent(replica.downgrade()));
                 Some(replica)
             }
@@ -257,6 +279,7 @@ impl Postgres {
         let tail = Arc::new(Tail::default());
         let room = Arc::new(Room::default());
         Ok(Self {
+            process: Uuid::new_v4(),
             histories: Arc::new(Histories::new(event_cache)),
             reads: pool.clone(),
             reads_replica: false,
@@ -272,7 +295,6 @@ impl Postgres {
             follow_pool,
             pool,
             replica,
-            session,
         })
     }
 

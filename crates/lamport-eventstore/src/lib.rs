@@ -38,7 +38,7 @@ mod watches;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use lamport_persistence::{Change, Criterion, DcbAppend, NewDcbEvent, Result, Store};
@@ -46,7 +46,7 @@ use tokio::sync::{Notify, broadcast, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::followed::{Awaited, without};
-pub use crate::leaders::{LeaderSettings, Leaders, Located};
+pub use crate::leaders::{LeaderSettings, Leaders, Located, SessionFailure, claim_name};
 pub use crate::reclaim::ReclaimSettings;
 pub use crate::sharing::Watch;
 use crate::sharing::{Followed, News};
@@ -84,6 +84,17 @@ pub struct Node {
     pub grpc_port: i32,
     /// Port the HTTP endpoints listen on.
     pub http_port: i32,
+}
+
+/// Whose the name of this node is, as far as it knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Name {
+    /// Nobody can say: this node has no leader session.
+    Unsure,
+    /// Its own: the leader session answered a question asked at this instant.
+    Held(tokio::time::Instant),
+    /// Another node's.
+    Taken,
 }
 
 /// Storage plus change notification for open streams.
@@ -128,6 +139,10 @@ pub struct EventStore {
     registered_at: Mutex<Option<Instant>>,
     /// Told when a context is deleted, here or on another node, for the reclaimer.
     deletions: Notify,
+    /// Whose the name of this node is, as far as it knows.
+    name: watch::Sender<Name>,
+    /// When the first part of this node that has to know heard that the node stops.
+    stopped_at: OnceLock<tokio::time::Instant>,
     /// Set as soon as this node stops: until when the clients of streams and subscriptions have
     /// time to finish what they are at.
     stopping: watch::Sender<Option<tokio::time::Instant>>,
@@ -157,6 +172,8 @@ impl EventStore {
             listening: Mutex::new(None),
             registered_at: Mutex::new(None),
             deletions: Notify::new(),
+            name: watch::Sender::new(Name::Unsure),
+            stopped_at: OnceLock::new(),
             stopping: watch::Sender::new(None),
         }
     }
@@ -449,11 +466,52 @@ impl EventStore {
         }
     }
 
+    /// Returns whether this node has its name, as far as it knows: its leader session
+    /// answered when it was last asked.
+    #[must_use]
+    pub fn has_name(&self) -> bool {
+        matches!(*self.name.borrow(), Name::Held(_))
+    }
+
+    /// Returns whether this node had its name at `instant`, as soon as that is certain.
+    ///
+    /// [`EventStore::has_name`] says what the node last heard. It goes on saying so for a moment
+    /// when another node took the name, of a process that stood still for one. This waits until
+    /// the leader session answers a question asked later than `instant`: it had the name all the
+    /// while then.
+    pub async fn had_name_at(&self, instant: tokio::time::Instant) -> bool {
+        let mut name = self.name.subscribe();
+        // The sender lives as long as this does.
+        let known = name.wait_for(|name| !matches!(name, Name::Held(asked) if *asked <= instant));
+        matches!(known.await.as_deref(), Ok(Name::Held(_)))
+    }
+
+    /// Returns when this node was asked to stop: now, unless somebody asked before.
+    pub(crate) fn stopped_at(&self) -> tokio::time::Instant {
+        *self.stopped_at.get_or_init(tokio::time::Instant::now)
+    }
+
+    /// Returns whether this node, which has been asked to stop, had its name at that time.
+    ///
+    /// What the database keeps under the name may be another node's otherwise: a node that stops
+    /// removes it only if this is so.
+    pub async fn had_name_at_stop(&self) -> bool {
+        self.had_name_at(self.stopped_at()).await
+    }
+
+    /// Completes once another node has the name of this one. There is no place for this one then.
+    pub async fn replaced(&self) {
+        let mut name = self.name.subscribe();
+        // The sender lives as long as this does.
+        let _taken = name.wait_for(|name| *name == Name::Taken).await;
+    }
+
     /// Runs this node's background work until `shutdown` completes.
     ///
     /// Relays changes made on other nodes to this node's streams, reads for them what several of them
     /// follow, wakes the streams that read from the replica as it catches up, and refreshes the
-    /// registration of `node`, which is removed on the way out.
+    /// registration of `node`. The registration is removed on the way out, unless it may be another
+    /// node's by then.
     ///
     /// All of it runs side by side, so that none waits while another waits for the database.
     ///
@@ -479,6 +537,9 @@ impl EventStore {
             () = self.end_deleted() => {}
             () = stopped => {}
             () = registered => {}
+        }
+        if !self.had_name_at_stop().await {
+            return;
         }
         if let Err(error) = self.store.remove_node(&node.name).await {
             tracing::warn!(name: "eventstore.deregister.failed", error = %error, "cannot remove the node registration");

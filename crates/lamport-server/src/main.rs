@@ -42,7 +42,7 @@
 //! | `LAMPORT_SHUTDOWN_DELAY_MS` | How long a node that is asked to stop reports that it does not serve (`/health`, the gRPC health service) before it stops taking calls; set it to the time the load balancer takes to notice | 0 |
 //! | `LAMPORT_SHUTDOWN_DRAIN_MS` | How long the node then waits for clients to finish and leave before it stops without them. It refuses connections meanwhile and leads no context: another node takes the appends, and a server that runs alone fails them. Axon clients stay connected, so a node with clients takes this long to stop. The handlers of persistent streams and subscriptions have three quarters of it, and 30 seconds at most, to finish their events before another node delivers them; set it to more if they take longer. Keep it and the delay together well under the time the container runtime allows before it kills the node, which `docker stop --timeout` and Kubernetes' `terminationGracePeriodSeconds` set | 1000 |
 //! | `LAMPORT_LOG_LEVEL` | Most detailed level logged: `trace`, `debug`, `info`, `warn`, `error`, `off` | `info` |
-//! | `LAMPORT_NODE_NAME` | Name of this node, unique in a cluster | `lamport` |
+//! | `LAMPORT_NODE_NAME` | Name of this node. No two nodes of a database run under one name: a node whose name is taken waits for as long as `LAMPORT_LEADER_SESSION_TIMEOUT_MS` and a second, and ends | the host name of the machine or container; `lamport` for `start-dev` |
 //! | `LAMPORT_HOST_NAME` | Host name clients are told to use | `localhost` |
 //! | `LAMPORT_INTERNAL_HOST_NAME` | Host name the other nodes of a cluster reach this node at | the host name |
 //! | `LAMPORT_INTERNAL_GRPC_PORT` | Port the other nodes of a cluster reach this node's gRPC services at | the gRPC port |
@@ -51,7 +51,6 @@
 //! | `LAMPORT_LEADER_WAIT_MS` | How long an append waits for its context to get a leader before it is refused. Replacing a leader whose host vanished, or whose process stands still, takes the session timeout and the election interval; writes that wait less fail then | 8000 |
 //! | `LAMPORT_LEADER_SESSION_TIMEOUT_MS` | How long the session holding the context locks may go unanswered; a node that is cut off from the database, or whose process stands still, is replaced this much later | 5000 |
 //! | `LAMPORT_LEADER_BALANCING` | Whether the node hands contexts over to nodes that lead fewer: `true` or `false` | `true` |
-//! | `LAMPORT_LEADER_DATABASE_URL` | PostgreSQL connection URL of the session the node holds its context locks on; set it when `LAMPORT_DATABASE_URL` goes through a connection pooler, and point it at PostgreSQL itself | `LAMPORT_DATABASE_URL` |
 //! | `LAMPORT_AUTO_BALANCING` | Whether the node sends clients to the node that holds fewest of their application, when they ask where to connect and by asking one to connect again when it holds too many: `true` or `false`. Clients are sent to `LAMPORT_HOST_NAME` and the gRPC port of a node, so turn it off where clients reach the nodes at other addresses | `true` |
 //! | `LAMPORT_BALANCING_RATE_MS` | How often the node asks one client of an application it holds too many of to connect again | 15000 |
 //! | `LAMPORT_RECLAIM_BATCH_ROWS` | Most rows of a deleted context's events, tags, and snapshots the node removes in one transaction. A deleted context is gone at once; what it stored is removed afterwards, by every node, a batch at a time | 5000 |
@@ -80,6 +79,7 @@
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use lamport_server::security::jwt::JwtSettings;
@@ -115,9 +115,30 @@ fn port(variable: &str, default: u16) -> Result<u16, Box<dyn Error>> {
     }
 }
 
-/// Reads a setting from `variable`, or returns `default`.
+/// Reads a setting from `variable`, or returns `default` if it is not set or empty.
 fn setting_or(variable: &str, default: &str) -> String {
-    std::env::var(variable).unwrap_or_else(|_| default.to_owned())
+    optional(variable).unwrap_or_else(|| default.to_owned())
+}
+
+/// Name of a node that has no other: of a development server, which is alone.
+const DEFAULT_NODE_NAME: &str = "lamport";
+
+/// Returns the name of a node that was `given` one or not, on a machine named `machine`.
+fn name_of_node(given: Option<String>, machine: Option<String>) -> String {
+    given.or(machine).unwrap_or_else(|| DEFAULT_NODE_NAME.to_owned())
+}
+
+/// Returns the name of the machine, which in a container is that of the container.
+#[cfg(unix)]
+fn machine_name() -> Option<String> {
+    let name = rustix::system::uname().nodename().to_str().ok()?.to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Returns the name of the machine, if it is known.
+#[cfg(not(unix))]
+fn machine_name() -> Option<String> {
+    optional("COMPUTERNAME")
 }
 
 /// Reads a duration in milliseconds from `variable`, or returns `default`.
@@ -508,9 +529,6 @@ fn node() -> Result<Config, Box<dyn Error>> {
             replica_url: std::env::var("LAMPORT_REPLICA_DATABASE_URL")
                 .ok()
                 .filter(|url| !url.is_empty()),
-            session_url: std::env::var("LAMPORT_LEADER_DATABASE_URL")
-                .ok()
-                .filter(|url| !url.is_empty()),
             connections: match optional("LAMPORT_DATABASE_MAX_CONNECTIONS") {
                 Some(value) => Some(
                     value
@@ -538,7 +556,7 @@ fn node() -> Result<Config, Box<dyn Error>> {
             Ipv4Addr::UNSPECIFIED,
             port("LAMPORT_METRICS_PORT", DEFAULT_METRICS_PORT)?,
         )),
-        node_name: setting_or("LAMPORT_NODE_NAME", "lamport"),
+        node_name: name_of_node(optional("LAMPORT_NODE_NAME"), machine_name()),
         internal_grpc_port: match std::env::var("LAMPORT_INTERNAL_GRPC_PORT") {
             Ok(_) => Some(port("LAMPORT_INTERNAL_GRPC_PORT", DEFAULT_GRPC_PORT)?),
             Err(_) => None,
@@ -576,7 +594,7 @@ fn development(file: Option<PathBuf>) -> Result<Config, Box<dyn Error>> {
             Ipv4Addr::UNSPECIFIED,
             port("LAMPORT_METRICS_PORT", DEFAULT_METRICS_PORT)?,
         )),
-        node_name: setting_or("LAMPORT_NODE_NAME", "lamport"),
+        node_name: setting_or("LAMPORT_NODE_NAME", DEFAULT_NODE_NAME),
         internal_grpc_port: None,
         internal_host_name: host_name.clone(),
         // Read once telemetry is up, so that reading the identity provider's keys is logged.
@@ -611,13 +629,22 @@ fn development(file: Option<PathBuf>) -> Result<Config, Box<dyn Error>> {
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let runtime = tokio::runtime::Runtime::new()?;
-    let ended = runtime.block_on(run());
-    // Dropped, it would wait for every thread that is blocked, as looking up the name of the
-    // database blocks one for as long as the resolver takes.
-    runtime.shutdown_background();
-    ended
+fn main() -> ExitCode {
+    let ended = tokio::runtime::Runtime::new().map_err(Box::from).and_then(|runtime| {
+        let ended = runtime.block_on(run());
+        // Dropped, it would wait for every thread that is blocked, as looking up the name of
+        // the database blocks one for as long as the resolver takes.
+        runtime.shutdown_background();
+        ended
+    });
+    match ended {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // Returned from here, it would be printed as it is written in the source.
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Runs what the command line asks for until it ends or is asked to stop.
@@ -682,7 +709,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Mode, limit, mode};
+    use super::{Mode, limit, machine_name, mode, name_of_node};
 
     fn parsed(arguments: &[&str]) -> Result<Mode, String> {
         mode(arguments.iter().map(|argument| (*argument).to_owned()))
@@ -700,6 +727,21 @@ mod tests {
         parsed(&["start-dev", "--db-file"]).unwrap_err();
         parsed(&["start-dev", "--join", "other"]).unwrap_err();
         parsed(&["serve"]).unwrap_err();
+    }
+
+    #[test]
+    fn a_node_without_a_name_goes_by_that_of_its_machine() {
+        let machine = || Some("machine".to_owned());
+        assert_eq!(name_of_node(Some("node-1".to_owned()), machine()), "node-1");
+        assert_eq!(name_of_node(None, machine()), "machine");
+        assert_eq!(name_of_node(None, None), "lamport");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_has_the_name_it_says() {
+        let said = std::process::Command::new("uname").arg("-n").output().unwrap().stdout;
+        assert_eq!(machine_name().unwrap(), String::from_utf8(said).unwrap().trim());
     }
 
     #[test]

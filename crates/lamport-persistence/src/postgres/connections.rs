@@ -28,7 +28,7 @@ use sqlx::{Connection as _, Describe, Either, Execute, Executor, Postgres, Trans
 use tokio::sync::{Notify, watch};
 use tokio_stream::{Stream, StreamExt};
 
-use crate::postgres::{alive, answered_within};
+use crate::postgres::{Settings, alive, answered_within};
 
 type Waiting<'e, T> = Pin<Box<dyn Future<Output = sqlx::Result<T>> + Send + 'e>>;
 type Rows<'e> = Pin<Box<dyn Stream<Item = sqlx::Result<Either<PgQueryResult, PgRow>>> + Send + 'e>>;
@@ -380,7 +380,12 @@ const AGAIN: Duration = Duration::from_secs(1);
 /// Asks a host for a sign of life from time to time, on a connection of its own. Returns when
 /// nobody has `connections` any more, or with what ended the answers.
 async fn hear(options: &PgConnectOptions, connections: &WeakConnections) -> sqlx::Result<()> {
-    let mut asking = answered_within(ANSWER, PgConnection::connect_with(options)).await?;
+    let mut asking = answered_within(ANSWER, async {
+        let mut asking = PgConnection::connect_with(options).await?;
+        Settings::of_every_session().give(&mut asking).await?;
+        Ok(asking)
+    })
+    .await?;
     while connections.upgrade().is_some() {
         tokio::time::sleep(QUIET).await;
         alive(&mut asking, ANSWER).await?;

@@ -224,7 +224,6 @@ async fn an_idle_connection_that_went_silent_holds_nothing_up() {
     let store = Store::open(&Database::Postgres {
         url: relayed,
         replica_url: None,
-        session_url: None,
         connections: Some(1),
         event_cache: None,
     })
@@ -497,7 +496,6 @@ async fn a_node_whose_replica_went_silent_goes_on_with_the_next() {
     let store = Store::open(&Database::Postgres {
         url: fixture.database_url().to_owned(),
         replica_url: Some(relayed),
-        session_url: None,
         connections: Some(2),
         event_cache: None,
     })
@@ -529,8 +527,8 @@ async fn a_node_whose_replica_went_silent_goes_on_with_the_next() {
 #[tokio::test]
 async fn a_client_is_answered_when_the_database_of_its_node_vanishes() {
     let mut fixture = Fixture::without_servers("node", Access::open()).await;
-    let (relay, relayed) = relay_to(&fixture).await;
-    fixture.reach_database_at(relayed);
+    let relay = Proxy::start(&fixture.database_address()).await;
+    fixture.reach_database_through(Some(&relay));
     fixture.add_server().await;
     fixture.context("orders").await;
     let mut client = native::client(&fixture, 0, "orders").await;
@@ -581,7 +579,6 @@ async fn with_replica_behind_a_relay() -> (Behind, Watch) {
     let store = Store::open(&Database::Postgres {
         url: fixture.database_url().to_owned(),
         replica_url: Some(relayed),
-        session_url: None,
         connections: None,
         event_cache: None,
     })

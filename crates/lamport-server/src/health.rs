@@ -98,12 +98,14 @@ fn serving(state: State) -> ServingStatus {
 
 /// Keeps the gRPC health service's state current until the node is asked to stop; then
 /// reports that it does not serve, and waits `delay` before returning, so that those who
-/// route to the node turn elsewhere before it stops taking calls.
+/// route to the node turn elsewhere before it stops taking calls. Not once `replaced` completes:
+/// another node has the name of this one then, and is harmed by all this one still does.
 pub(crate) async fn report_until_stopped(
     health: &Health,
     reporter: &HealthReporter,
     mut stopping: watch::Receiver<bool>,
     delay: Duration,
+    replaced: impl Future<Output = ()>,
 ) {
     let mut tick = tokio::time::interval(CHECK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -132,6 +134,9 @@ pub(crate) async fn report_until_stopped(
             delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
             "reporting that the node does not serve for {{delay_ms}} ms before it stops taking calls",
         );
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = replaced => {}
+        }
     }
 }

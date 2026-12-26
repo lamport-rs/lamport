@@ -51,7 +51,6 @@ impl Subject {
                     mapped_address(&container).await
                 ),
                 replica_url: None,
-                session_url: None,
                 connections: None,
                 event_cache: None,
             },
@@ -2260,6 +2259,41 @@ async fn handlers_are_known_to_the_other_nodes_while_their_node_lives(subject: S
     assert_eq!(next_change(&mut changes).await, Change::Handlers("one".to_owned()));
 }
 
+/// A container made anew has a new name, so the names of those before it would pile up.
+async fn a_node_gone_for_long_is_forgotten_with_its_handlers(subject: Subject) {
+    let store = subject.open().await;
+    let place = |connection: &str| handler(connection, HandlerKind::Command, "place", 100);
+    for node in ["gone", "here", "left"] {
+        store.register_node(node, "localhost", 8124, 9024).await.unwrap();
+        store
+            .publish_handlers(node, "http://node", &[place(node)])
+            .await
+            .unwrap();
+    }
+    // One that stopped takes its registration with it, but may fail to take its handlers.
+    store.remove_node("left").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    store.register_node("here", "localhost", 8124, 9024).await.unwrap();
+
+    assert_eq!(store.forget_nodes(Duration::from_secs(600)).await.unwrap(), 0);
+    let connections = |handlers: Vec<HandlerElsewhere>| {
+        let connections = handlers.into_iter().map(|handler| handler.handler.connection);
+        connections.collect::<Vec<_>>()
+    };
+    let known = connections(store.handlers_elsewhere("asking").await.unwrap());
+    assert_eq!(known, ["gone", "here"]);
+
+    assert_eq!(store.forget_nodes(Duration::from_secs(3)).await.unwrap(), 1);
+    let nodes: Vec<_> = store.nodes().await.unwrap().into_iter().map(|node| node.name).collect();
+    assert_eq!(nodes, ["here"]);
+    // Nodes of these names have none of the handlers that were there before.
+    for node in ["gone", "left"] {
+        store.register_node(node, "localhost", 8124, 9024).await.unwrap();
+    }
+    let known = connections(store.handlers_elsewhere("asking").await.unwrap());
+    assert_eq!(known, ["here"]);
+}
+
 /// Taking a living node for gone costs a client nothing, as another node takes it, but loses
 /// the commands at its handlers. So its clients go elsewhere sooner than its handlers do.
 async fn a_node_that_stopped_refreshing_gets_no_clients_but_keeps_its_handlers(subject: Subject) {
@@ -2301,6 +2335,7 @@ async fn a_node_that_stopped_refreshing_gets_no_clients_but_keeps_its_handlers(s
 
 on_every_engine!(
     a_node_that_stopped_refreshing_gets_no_clients_but_keeps_its_handlers,
+    a_node_gone_for_long_is_forgotten_with_its_handlers,
     handlers_are_known_to_the_other_nodes_while_their_node_lives,
     events_matching_criteria_are_read_newest_first,
     a_context_stands_where_its_last_append_left_it,
@@ -2513,13 +2548,8 @@ async fn postgres_a_node_is_present_for_as_long_as_its_leader_session() {
     let nodes = ["one".to_owned(), "two".to_owned(), "never".to_owned()];
     let mut one = store.leader_session("one", timeout).await.unwrap();
     let two = store.leader_session("two", timeout).await.unwrap();
-    // A node that starts again does not wait for what is left of its last session.
-    let two_again = store.leader_session("two", timeout).await.unwrap();
     assert_eq!(one.present(&nodes).await.unwrap(), ["one", "two"]);
-
-    two.close().await.unwrap();
-    assert_eq!(one.present(&nodes).await.unwrap(), ["one", "two"]);
-    drop(two_again);
+    drop(two);
     // PostgreSQL releases the locks once it notices that the connection has ended.
     tokio::time::timeout(Duration::from_secs(10), async {
         while one.present(&nodes).await.unwrap() != ["one"] {
@@ -2530,33 +2560,54 @@ async fn postgres_a_node_is_present_for_as_long_as_its_leader_session() {
     .expect("a node without a session is not present");
 }
 
-/// The leader session connects where the database says, which may be elsewhere than the
-/// rest of the store: here nowhere, so that the store works and the session does not.
+/// A name is one node's at a time, and a node tells what is left of its own last session from
+/// another node.
 #[tokio::test]
-async fn postgres_a_leader_session_connects_to_its_own_url() {
+async fn postgres_a_name_is_taken_for_as_long_as_the_leader_session_of_its_node() {
     let subject = Subject::postgres().await;
-    let Database::Postgres { url, .. } = &subject.database else {
-        unreachable!("a PostgreSQL subject")
-    };
-    let elsewhere = Database::Postgres {
-        url: url.clone(),
-        replica_url: None,
-        session_url: Some("postgres://postgres:postgres@127.0.0.1:1/postgres".to_owned()),
-        connections: None,
-        event_cache: None,
-    };
-    let store = Store::open(&elsewhere).await.unwrap();
-    assert!(store.create_context("c").await.unwrap());
-    store.leader_session("node", Duration::from_secs(1)).await.unwrap_err();
+    let (node, other) = (subject.store().await, subject.open().await);
+    let timeout = Duration::from_secs(5);
+    let held = node.leader_session("one", timeout).await.unwrap();
+    // One try after the other: what is left of the last is not in the way of the next.
+    for _ in 0..30 {
+        let taken = other
+            .leader_session("one", Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert!(matches!(&taken, Error::NameTaken(name) if name == "one"), "{taken}");
+    }
+    let lingers = node.leader_session("one", timeout).await.unwrap_err();
+    assert!(matches!(lingers, Error::EarlierSession), "{lingers}");
 
-    let not_a_url = Database::Postgres {
-        url: url.clone(),
-        replica_url: None,
-        session_url: Some("not a url".to_owned()),
-        connections: None,
-        event_cache: None,
-    };
-    Store::open(&not_a_url).await.unwrap_err();
+    held.close().await.unwrap();
+    // PostgreSQL releases the locks once it notices that the connection has ended.
+    let taken = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(session) = other.leader_session("one", timeout).await {
+                return session;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let _held = taken.await.expect("the name is free again");
+    let taken = node.leader_session("one", timeout).await.unwrap_err();
+    assert!(matches!(taken, Error::NameTaken(_)), "{taken}");
+}
+
+/// PostgreSQL releases the locks of a session that ends one after the other, so a node that lost
+/// its own may find it gone, and its name not free yet. That is no other node.
+#[tokio::test]
+async fn postgres_a_name_that_is_about_to_be_free_is_waited_for() {
+    let subject = Subject::postgres().await;
+    let (node, other) = (subject.store().await, subject.open().await);
+    let timeout = Duration::from_secs(5);
+    let held = node.leader_session("one", timeout).await.unwrap();
+    let (taken, closed) = tokio::join!(other.leader_session("one", timeout), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        held.close().await
+    });
+    closed.unwrap();
+    taken.expect("the name is free a moment later");
 }
 
 /// A node takes a condition as met from the events it wrote itself. That holds only if no
@@ -3211,7 +3262,6 @@ async fn store_keeping(subject: &Subject, event_cache: usize) -> Store {
     let store = Store::open(&Database::Postgres {
         url: url.clone(),
         replica_url: None,
-        session_url: None,
         connections: None,
         event_cache: Some(event_cache),
     })
@@ -3310,7 +3360,6 @@ async fn rows_read_under_a_plan_made_on_empty_tables(
     let store = Store::open(&Database::Postgres {
         url: url.clone(),
         replica_url: None,
-        session_url: None,
         // One, so that every read finds the plans of those before it.
         connections: Some(1),
         event_cache,
