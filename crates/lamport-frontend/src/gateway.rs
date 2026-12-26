@@ -93,9 +93,8 @@ impl Gateway {
         }
     }
 
-    /// Keeps the handlers of this node and those of the others known to each other, claims
-    /// the accepted commands of nodes that are gone, and removes old records of commands and
-    /// nodes that have long been gone, until `shutdown` completes.
+    /// Keeps the handlers of this node and those of the others known to each other, and removes
+    /// old records of commands and nodes that have long been gone, until `shutdown` completes.
     pub async fn run(&self, shutdown: impl Future<Output = ()>) {
         let (stop, stopped) = watch::channel(false);
         let stopping = |mut stopped: watch::Receiver<bool>| async move {
@@ -110,7 +109,6 @@ impl Gateway {
             self.follow(stopping(stopped.clone())),
             self.forget(stopping(stopped.clone())),
             self.commands.prune(stopping(stopped.clone())),
-            self.commands.claim(stopping(stopped.clone())),
         );
     }
 

@@ -29,8 +29,8 @@ use crate::shared::Page;
 use crate::streams::{Assignment, ReadTo, SegmentStatus, SelectionChange, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
-    AcceptedCommand, AcceptedCount, AcceptedState, AppendPaths, CommandLookup, ContextHead, ContextSummary,
-    EventCacheUsage, HandlerElsewhere, HandlerRecord, HeldCommand, NodeRecord, OpenCommands, Reclaimed, Result, Stored,
+    AppendPaths, CommandRecord, ContextHead, ContextSummary, EventCacheUsage, HandlerElsewhere, HandlerRecord,
+    NodeRecord, Reclaimed, Result, Stored,
 };
 
 /// A database engine: every concern of the store, and where it reads events from.
@@ -283,40 +283,12 @@ pub(crate) trait Cluster {
     async fn handlers(&self, context: &str) -> Result<Vec<HandlerElsewhere>>;
 }
 
-/// The records of the commands that were answered, which a command sent again is answered
-/// with, and the commands that were accepted and have not ended.
+/// The records of the commands that were answered, which a command sent again is answered with.
 #[async_trait]
 pub(crate) trait Commands {
-    async fn command(&self, context: &str, id: &str) -> Result<CommandLookup>;
+    async fn command(&self, context: &str, id: &str) -> Result<Option<CommandRecord>>;
     async fn record_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<bool>;
     async fn prune_commands(&self, age: Duration, rows: i64) -> Result<u64>;
-    async fn set_command_deadline(&self, context: &str, deadline: Option<Duration>) -> Result<bool>;
-    /// Returns the number of the new hold and the time left until the command's deadline
-    /// if `node` has the command now, and nothing if another node has it.
-    async fn accept_command(
-        &self,
-        node: &str,
-        context: &str,
-        id: &str,
-        name: &str,
-        body: &[u8],
-        deadline: Duration,
-    ) -> Result<Option<(i64, Duration)>>;
-    async fn accepted_command(&self, context: &str, id: &str, hold: i64) -> Result<AcceptedState>;
-    async fn finish_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<()>;
-    async fn end_command(&self, context: &str, id: &str, hold: i64) -> Result<()>;
-    async fn held_commands(&self, node: &str) -> Result<Vec<HeldCommand>>;
-    async fn accepted_command_counts(&self) -> Result<Vec<AcceptedCount>>;
-    async fn open_commands(&self, context: &str, limit: i64) -> Result<OpenCommands>;
-    async fn release_commands(&self, node: &str) -> Result<()>;
-    async fn release_command(&self, context: &str, id: &str, hold: i64) -> Result<()>;
-    async fn claim_commands(
-        &self,
-        node: &str,
-        handlers: &[(String, String)],
-        limit: i64,
-    ) -> Result<Vec<AcceptedCommand>>;
-    async fn prune_accepted_commands(&self, node: &str, rows: i64) -> Result<u64>;
 }
 
 /// The leadership of replication groups: the registry, the sessions that hold the locks,
@@ -328,29 +300,4 @@ pub(crate) trait Leadership {
     async fn leaders_named(&self, name: &str) -> Result<Vec<ContextLeader>>;
     async fn prune_append_receipts(&self, age: Duration) -> Result<u64>;
     async fn leader_session(&self, node: &str, timeout: Duration) -> Result<Box<dyn LeaderLocks>>;
-}
-
-/// Returns `duration` in the whole milliseconds a column holds.
-pub(crate) fn as_millis(duration: Duration) -> i64 {
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-}
-
-/// Returns the duration of `millis`, none if negative.
-pub(crate) fn from_millis(millis: i64) -> Duration {
-    Duration::from_millis(u64::try_from(millis).unwrap_or(0))
-}
-
-/// Returns `names`, each with how many accepted commands `context` has of it, as counts.
-pub(crate) fn counted(context: &str, names: Vec<(String, i64)>) -> Vec<AcceptedCount> {
-    let of = |(name, commands)| AcceptedCount {
-        context: context.to_owned(),
-        name,
-        commands,
-    };
-    names.into_iter().map(of).collect()
-}
-
-/// Returns the duration of `seconds`, none if negative.
-pub(crate) fn from_seconds(seconds: f64) -> Duration {
-    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO)
 }

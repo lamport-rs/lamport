@@ -473,30 +473,25 @@ impl EventStore {
         matches!(*self.name.borrow(), Name::Held(_))
     }
 
-    /// Returns whether this node had its name at `instant`, as soon as that is certain.
-    ///
-    /// [`EventStore::has_name`] says what the node last heard. It goes on saying so for a moment
-    /// when another node took the name, of a process that stood still for one. This waits until
-    /// the leader session answers a question asked later than `instant`: it had the name all the
-    /// while then.
-    pub async fn had_name_at(&self, instant: tokio::time::Instant) -> bool {
-        let mut name = self.name.subscribe();
-        // The sender lives as long as this does.
-        let known = name.wait_for(|name| !matches!(name, Name::Held(asked) if *asked <= instant));
-        matches!(known.await.as_deref(), Ok(Name::Held(_)))
-    }
-
     /// Returns when this node was asked to stop: now, unless somebody asked before.
     pub(crate) fn stopped_at(&self) -> tokio::time::Instant {
         *self.stopped_at.get_or_init(tokio::time::Instant::now)
     }
 
-    /// Returns whether this node, which has been asked to stop, had its name at that time.
+    /// Returns whether this node, which has been asked to stop, had its name at that time, as
+    /// soon as that is certain.
     ///
     /// What the database keeps under the name may be another node's otherwise: a node that stops
-    /// removes it only if this is so.
+    /// removes it only if this is so. [`EventStore::has_name`] says what the node last heard. It
+    /// goes on saying so for a moment when another node took the name, of a process that stood
+    /// still for one. This waits until the leader session answers a question asked later than
+    /// the node was stopped: it had the name all the while then.
     pub async fn had_name_at_stop(&self) -> bool {
-        self.had_name_at(self.stopped_at()).await
+        let stopped = self.stopped_at();
+        let mut name = self.name.subscribe();
+        // The sender lives as long as this does.
+        let known = name.wait_for(|name| !matches!(name, Name::Held(asked) if *asked <= stopped));
+        matches!(known.await.as_deref(), Ok(Name::Held(_)))
     }
 
     /// Completes once another node has the name of this one. There is no place for this one then.

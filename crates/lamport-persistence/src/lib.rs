@@ -92,113 +92,6 @@ pub enum CommandRecord {
     Appended,
 }
 
-/// What a command is to be handled by: what is recorded of it, and whether its context
-/// accepts commands before they are handled.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CommandLookup {
-    /// What is recorded of the command, if anything is.
-    pub record: Option<CommandRecord>,
-    /// How long after it was accepted a command of the context is still given to a handler;
-    /// none if the context accepts no commands, or does not exist.
-    pub deadline: Option<Duration>,
-}
-
-/// What became of a command a node wanted to accept.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Accepted {
-    /// The node has the command, and is the one to see it through.
-    Here {
-        /// The number of this hold on the command: see [`AcceptedCommand::hold`].
-        hold: i64,
-        /// The time left until the command's deadline.
-        remaining: Duration,
-    },
-    /// Another node that lives has it.
-    Elsewhere,
-}
-
-/// What the holder of an accepted command finds of it, before it gives the command to a
-/// handler.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AcceptedState {
-    /// The hold stands, and nothing is recorded of the command.
-    Held,
-    /// The command was handled, and this is what is recorded of it.
-    Recorded(CommandRecord),
-    /// The hold stands no longer, and nothing is recorded of the command: it ended, it was
-    /// given back, another took it, or its context is gone.
-    Gone,
-}
-
-/// An accepted command as the node that has it is found to hold it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeldCommand {
-    /// The context of the command.
-    pub context: String,
-    /// The identifier of the command.
-    pub id: String,
-    /// The hold the node has it under.
-    pub hold: i64,
-}
-
-/// The accepted commands of one name in a context that have not ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AcceptedCount {
-    /// The context of the commands.
-    pub context: String,
-    /// The name their handlers subscribe to.
-    pub name: String,
-    /// How many there are.
-    pub commands: i64,
-}
-
-/// The accepted commands of a context that have not ended, as those who look after the system
-/// see them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenCommands {
-    /// How long an accepted command is given to handlers, or `None` if the context accepts
-    /// none any more.
-    pub deadline: Option<Duration>,
-    /// How many there are of each name, in the order of the names.
-    pub names: Vec<AcceptedCount>,
-    /// The oldest of them, oldest first.
-    pub oldest: Vec<OpenCommand>,
-}
-
-/// An accepted command that has not ended, as those who look after the system see it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenCommand {
-    /// The identifier that names it.
-    pub id: String,
-    /// The name its handlers subscribe to.
-    pub name: String,
-    /// The living node that sees it through, or `None` while it waits to be claimed.
-    pub node: Option<String>,
-    /// The time since it was accepted.
-    pub age: Duration,
-    /// The time left until its deadline, zero once that has passed.
-    pub remaining: Duration,
-}
-
-/// A command that was accepted by a node that is gone, claimed by another.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AcceptedCommand {
-    /// The context the command was sent in.
-    pub context: String,
-    /// The identifier that names it.
-    pub id: String,
-    /// The name its handlers subscribe to.
-    pub name: String,
-    /// The command, in the form of the protocol that accepted it.
-    pub body: Vec<u8>,
-    /// The number of this hold on the command. A command gets a new one each time a node
-    /// accepts or claims it, and whoever has it names it when it asks for the command's
-    /// state, gives it back, or ends it: what an earlier holder still does changes nothing.
-    pub hold: i64,
-    /// The time left until its deadline.
-    pub remaining: Duration,
-}
-
 /// Failure of a storage operation.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -325,9 +218,6 @@ pub struct ContextSummary {
     pub events: i64,
     /// Number of snapshots stored.
     pub snapshots: i64,
-    /// How long an accepted command of the context is given to handlers; none if it
-    /// accepts none.
-    pub command_deadline: Option<Duration>,
 }
 
 /// A stored body together with its position.
@@ -1622,13 +1512,13 @@ impl Store {
         self.engine.prune_append_receipts(age).await
     }
 
-    /// Returns what is recorded of the command `id` of `context`, and whether the context
-    /// accepts commands.
+    /// Returns what is recorded of the command `id` of `context`, or `None` if nothing is or
+    /// the context does not exist.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn command(&self, context: &str, id: &str) -> Result<CommandLookup> {
+    pub async fn command(&self, context: &str, id: &str) -> Result<Option<CommandRecord>> {
         self.engine.command(context, id).await
     }
 
@@ -1645,171 +1535,13 @@ impl Store {
     }
 
     /// Removes at most `rows` of the command records that are older than `age`, oldest
-    /// first, and returns how many it removed. The record of a command that is still
-    /// accepted stays: it is what keeps the command from being handled again.
+    /// first, and returns how many it removed.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
     pub async fn prune_commands(&self, age: Duration, rows: i64) -> Result<u64> {
         self.engine.prune_commands(age, rows).await
-    }
-
-    /// Has `context` accept commands before they are handled, and give them to handlers
-    /// until `deadline` after that; with none, it accepts no more. Returns `false` if the
-    /// context does not exist. Commands accepted already keep their deadline.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn set_command_deadline(&self, context: &str, deadline: Option<Duration>) -> Result<bool> {
-        self.engine.set_command_deadline(context, deadline).await
-    }
-
-    /// Accepts the command `id` of `context`, a command named `name`, for `node`: it is
-    /// stored until it ends, and `node` is the one to see it through, under a new hold.
-    ///
-    /// A command another node has is taken over if that node gave it back or `node` takes it
-    /// for gone (see [`Store::claim_commands`]), with what is left of its deadline, or with
-    /// `deadline` anew once that has passed. Whether
-    /// the command was handled before is not looked at: see [`Store::accepted_command`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::UnknownContext`] if the context does not exist, and an error if the
-    /// database fails.
-    pub async fn accept_command(
-        &self,
-        node: &str,
-        context: &str,
-        id: &str,
-        name: &str,
-        body: &[u8],
-        deadline: Duration,
-    ) -> Result<Accepted> {
-        let accepted = self
-            .engine
-            .accept_command(node, context, id, name, body, deadline)
-            .await?;
-        Ok(
-            accepted.map_or(Accepted::Elsewhere, |(hold, remaining)| Accepted::Here {
-                hold,
-                remaining,
-            }),
-        )
-    }
-
-    /// Returns what the holder under `hold` finds of the command `id` of `context`: what is
-    /// recorded of it, or else whether the hold stands.
-    ///
-    /// A node asks before it gives the command to a handler, and only after it accepted or
-    /// claimed the command: whoever had it before may have recorded it until then.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn accepted_command(&self, context: &str, id: &str, hold: i64) -> Result<AcceptedState> {
-        self.engine.accepted_command(context, id, hold).await
-    }
-
-    /// Records `answer` as what the accepted command `id` of `context`, a command named
-    /// `name`, was answered with, as [`Store::record_command`] does, and ends the command,
-    /// whoever has it. Both or neither: the command is never neither accepted nor recorded.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn finish_command(&self, context: &str, id: &str, name: &str, answer: &[u8]) -> Result<()> {
-        self.engine.finish_command(context, id, name, answer).await
-    }
-
-    /// Ends the accepted command `id` of `context` without a record, if `hold` stands or
-    /// was given back and not taken since. The command may be accepted anew.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn end_command(&self, context: &str, id: &str, hold: i64) -> Result<()> {
-        self.engine.end_command(context, id, hold).await
-    }
-
-    /// Returns the accepted commands `node` has, each with the hold it has it under.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn held_commands(&self, node: &str) -> Result<Vec<HeldCommand>> {
-        self.engine.held_commands(node).await
-    }
-
-    /// Counts the accepted commands that have not ended, by context and name, in that order.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn accepted_command_counts(&self) -> Result<Vec<AcceptedCount>> {
-        self.engine.accepted_command_counts().await
-    }
-
-    /// Returns the accepted commands of `context` that have not ended: how many there are of
-    /// each name, and the `limit` oldest.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::UnknownContext`] if the context does not exist, or an error if the
-    /// database fails.
-    pub async fn open_commands(&self, context: &str, limit: i64) -> Result<OpenCommands> {
-        self.engine.open_commands(context, limit).await
-    }
-
-    /// Gives back every accepted command `node` has, for another node to claim.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn release_commands(&self, node: &str) -> Result<()> {
-        self.engine.release_commands(node).await
-    }
-
-    /// Gives back the accepted command `id` of `context` if `hold` stands.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn release_command(&self, context: &str, id: &str, hold: i64) -> Result<()> {
-        self.engine.release_command(context, id, hold).await
-    }
-
-    /// Gives `node` at most `limit` of the accepted commands that no living node has, are
-    /// not past their deadline, and are for one of `handlers`, each a context and the name
-    /// of a command, each under a new hold. Oldest first.
-    ///
-    /// A node lives while its registration is refreshed, and `node` can tell only once it
-    /// refreshed its own for 10 seconds without a gap: when the database was away, every
-    /// registration is old, and the others are still at their commands.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn claim_commands(
-        &self,
-        node: &str,
-        handlers: &[(String, String)],
-        limit: i64,
-    ) -> Result<Vec<AcceptedCommand>> {
-        self.engine.claim_commands(node, handlers, limit).await
-    }
-
-    /// Removes at most `rows` of the accepted commands that are past their deadline and that
-    /// no living node has, as `node` can tell (see [`Store::claim_commands`]), and returns how
-    /// many it removed. What a living node has is its
-    /// own to end: a handler may still be at it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn prune_accepted_commands(&self, node: &str, rows: i64) -> Result<u64> {
-        self.engine.prune_accepted_commands(node, rows).await
     }
 
     /// Opens the session `node` takes its group locks on, and with it takes the name: while the

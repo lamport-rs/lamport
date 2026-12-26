@@ -714,38 +714,22 @@ async fn commands_that_wait_are_counted_until_they_do_not() {
     let node = "waiting-0";
     let fixture = Fixture::start_as("waiting", Access::open()).await;
     let channel = fixture.context("default").await;
-    let url = format!("{}/api/v1/contexts/default/commands", fixture.http(0));
-    let accepting = reqwest::Client::new()
-        .put(url)
-        .json(&serde_json::json!({ "deadlineMs": 3_600_000 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(accepting.status(), 204);
     let read = |scraped: &str, name: &str| {
-        [
-            metric::COMMAND_HANDLERS,
-            metric::COMMANDS_WAITING,
-            metric::COMMANDS_ACCEPTED,
-        ]
-        .map(|gauge| sample(scraped, gauge, &named(node, name)))
+        [metric::COMMAND_HANDLERS, metric::COMMANDS_WAITING].map(|gauge| sample(scraped, gauge, &named(node, name)))
     };
-    let until = async |name: &str, expected: [Option<f64>; 3]| {
+    let until = async |name: &str, expected: [Option<f64>; 2]| {
         let scraped = scrape_until(&fixture, |scraped| read(scraped, name) == expected).await;
         assert_eq!(read(&scraped, name), expected, "{name}");
     };
 
     let mut handler = commands::Handler::connect(channel.clone(), "slow");
     handler.subscribe("book").await;
-    until("book", [Some(1.0), Some(0.0), None]).await;
+    until("book", [Some(1.0), Some(0.0)]).await;
     let first = start(&channel, command("c-1", "book"));
     let second = start(&channel, command("c-2", "book"));
-    let nobodys = start(&channel, command("c-3", "cancel"));
-    until("book", [Some(1.0), Some(2.0), Some(2.0)]).await;
-    // An accepted command without a handler waits as well, stored rather than at a handler.
-    until("cancel", [None, None, Some(1.0)]).await;
+    until("book", [Some(1.0), Some(2.0)]).await;
     let sending = sample(&scrape(&fixture).await, metric::COMMAND.active, &of(node, "default"));
-    assert_eq!(sending, Some(3.0));
+    assert_eq!(sending, Some(2.0));
 
     handler.permit(5).await;
     for _ in 0..2 {
@@ -755,10 +739,9 @@ async fn commands_that_wait_are_counted_until_they_do_not() {
     answer_of(first).await;
     answer_of(second).await;
     // What is no more is said to be none, not left as it was.
-    until("book", [Some(1.0), Some(0.0), Some(0.0)]).await;
+    until("book", [Some(1.0), Some(0.0)]).await;
     handler.hang_up();
-    until("book", [Some(0.0), Some(0.0), Some(0.0)]).await;
-    nobodys.abort();
+    until("book", [Some(0.0), Some(0.0)]).await;
 }
 
 #[tokio::test]

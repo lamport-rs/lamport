@@ -1116,6 +1116,41 @@ async fn a_command_whose_sender_is_cut_off_from_its_handler_keeps_its_answer() {
     assert_eq!(text_of(again.payload.as_ref()), "handler-1", "{again:?}");
 }
 
+/// Nobody else has that answer: whoever sent the command was told that its handler is lost.
+#[tokio::test]
+async fn an_answer_nobody_waits_for_is_recorded_once_the_database_takes_it() {
+    let Some((fixture, node, relay)) = node_behind_a_relay("unwritten").await else {
+        return;
+    };
+    let sending = fixture.channel_to(0, "default").await;
+    let handling = fixture.channel_to(node, "default").await;
+    let mut handler = handler_of(&handling, "commands.unwritten").await;
+    let pending = start_once_known(&sending, command("c-1", "commands.unwritten"));
+    let received = handler.command().await;
+    relay.disable();
+    assert_eq!(finished(pending).await.error_code, HANDLER_LOST);
+
+    fixture
+        .in_database("ALTER TABLE commands RENAME COLUMN answer TO not_there")
+        .await;
+    handler.answer(&received).await;
+    tokio::time::sleep(SETTLE).await;
+    fixture
+        .in_database("ALTER TABLE commands RENAME COLUMN not_there TO answer")
+        .await;
+
+    let recorded = "SELECT count(*) FROM commands WHERE id = 'c-1' AND answer IS NOT NULL";
+    tokio::time::timeout(common::EVENTUALLY, async {
+        while fixture.in_database(recorded).await != "1" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the answer is recorded");
+    let again = dispatch(&handling, command("c-1", "commands.unwritten")).await;
+    assert_eq!(text_of(again.payload.as_ref()), "handler-1", "{again:?}");
+}
+
 #[tokio::test]
 async fn hundreds_of_commands_are_under_way_at_once_between_two_nodes() {
     let Some(fixture) = nodes("many", 2).await else {

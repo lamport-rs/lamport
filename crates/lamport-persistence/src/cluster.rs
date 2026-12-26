@@ -13,14 +13,6 @@ use crate::tail::Tail;
 /// [`NODE_SERVING_SECONDS`].
 pub(crate) const NODE_TIMEOUT_SECONDS: f64 = 10.0;
 
-/// Seconds without a refreshed registration after which a node that is there again counts as
-/// having been away, more than two refreshes.
-///
-/// What kept it from refreshing may have kept the others as well, as a database that was away
-/// does. So it takes over nothing that another node has under way until it refreshed for
-/// [`NODE_TIMEOUT_SECONDS`] without such a gap, in which the others are back too.
-pub(crate) const NODE_GAP_SECONDS: f64 = 5.0;
-
 /// Seconds without a refreshed registration after which no more clients are sent to a node.
 ///
 /// A node refreshes every 2 seconds, so this is two refreshes missed, and about the time

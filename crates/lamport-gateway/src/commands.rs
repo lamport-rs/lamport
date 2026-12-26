@@ -10,8 +10,7 @@
 //! still waited for it was sent to nobody, so another handler is chosen for it. If that one is
 //! connected to this bus as well, the command keeps its place: it goes before those of its
 //! priority that came later. On its way between nodes it loses its place, and joins behind
-//! those of its priority. Nothing else moves a command, and one that was only offered
-//! ([`Commands::offer`]) is returned instead.
+//! those of its priority. Nothing else moves a command.
 //!
 //! The bus also knows the handlers connected to other nodes, once it is told of them. It
 //! picks among all of them, and every node picks alike. A command whose handler is
@@ -103,8 +102,6 @@ pub struct Commands<C, R> {
     instance: String,
     /// Changes with every subscription that begins, ends, or changes.
     subscriptions: watch::Sender<()>,
-    /// Changes with those, and with the handlers known on other nodes.
-    handlers: watch::Sender<()>,
 }
 
 /// The subscription of a handler connected to a node, as other nodes are told of it.
@@ -231,7 +228,8 @@ struct Place {
 
 struct Waiting<C, R> {
     command: Command<C>,
-    /// Whether another handler is chosen for it if this one leaves. It is returned otherwise.
+    /// Whether another handler is chosen for it if this one leaves. It is returned otherwise,
+    /// to the node that sent it here.
     moves: bool,
     reply: oneshot::Sender<Given<C, R>>,
 }
@@ -319,15 +317,6 @@ enum Chosen<'a> {
     There(&'a Elsewhere),
 }
 
-/// The handlers a command is dispatched among.
-#[derive(Clone, Copy)]
-enum Among {
-    /// Those of every node.
-    All,
-    /// Those connected to this bus.
-    Here,
-}
-
 impl Chosen<'_> {
     /// The name of the handler's connection, on any node.
     fn connection(&self, instance: &str) -> String {
@@ -351,17 +340,9 @@ pub(crate) fn connection_named(instance: &str, name: &str) -> Option<u64> {
 
 impl<C, R> State<C, R> {
     /// Picks the handler of a command by its key, among the subscribers to its name on
-    /// every node, or on this one if `among` says so. Nodes that know the same handlers
-    /// pick the same one. The connections `gone` of other nodes are left out.
-    fn choose(
-        &self,
-        instance: &str,
-        among: Among,
-        gone: &[String],
-        context: &str,
-        name: &str,
-        key: &str,
-    ) -> Option<Chosen<'_>> {
+    /// every node. Nodes that know the same handlers pick the same one. The connections
+    /// `gone` of other nodes are left out.
+    fn choose(&self, instance: &str, gone: &[String], context: &str, name: &str, key: &str) -> Option<Chosen<'_>> {
         fn named<'a, S>(all: &'a HashMap<String, HashMap<String, Vec<S>>>, context: &str, name: &str) -> &'a [S] {
             all.get(context)
                 .and_then(|names| names.get(name))
@@ -374,11 +355,7 @@ impl<C, R> State<C, R> {
                 Chosen::Here(subscriber.connection),
             ))
         });
-        let elsewhere = match among {
-            Among::All => named(&self.elsewhere, context, name),
-            Among::Here => &[],
-        };
-        let elsewhere = elsewhere
+        let elsewhere = named(&self.elsewhere, context, name)
             .iter()
             .filter(|handler| !gone.contains(&handler.subscription.connection));
         let there = elsewhere.map(|handler| {
@@ -443,7 +420,7 @@ impl<C, R> State<C, R> {
     /// has each wait in its old place among those of its new handler.
     ///
     /// A command that is for a handler on another node goes back to its sender, which sends
-    /// it there. So does one that is not to move.
+    /// it there. So does one that another node sent, whose bus chooses again.
     fn move_on(&mut self, instance: &str, context: &str, left: BTreeMap<Turn, Waiting<C, R>>) {
         let mut takers = BTreeSet::new();
         for (turn, waiting) in left {
@@ -453,7 +430,7 @@ impl<C, R> State<C, R> {
             let given = if waiting.moves {
                 let command = &waiting.command;
                 let key = key(command, turn.1);
-                match self.choose(instance, Among::All, &[], context, &command.name, &key) {
+                match self.choose(instance, &[], context, &command.name, &key) {
                     None => Given::Over(Outcome::NoHandler),
                     Some(Chosen::There(_)) => Given::Returned(waiting.command),
                     Some(Chosen::Here(connection)) => {
@@ -498,7 +475,6 @@ impl<C, R> Commands<C, R> {
             }),
             instance: Uuid::new_v4().to_string(),
             subscriptions: watch::Sender::new(()),
-            handlers: watch::Sender::new(()),
         }
     }
 
@@ -546,8 +522,7 @@ impl<C, R> Commands<C, R> {
     /// returns what [`Commands::deliver`] made of it there.
     ///
     /// Another handler is chosen if that one leaves before it was sent the command, as often
-    /// as it takes. `send` is given a handler for the command once at most. For a command that
-    /// may not go to another without its sender's word, use [`Commands::offer`].
+    /// as it takes. `send` is given a handler for the command once at most.
     pub async fn dispatch<F>(
         &self,
         context: &str,
@@ -561,71 +536,23 @@ impl<C, R> Commands<C, R> {
         // there for a while yet, and would choose them again.
         let mut gone = Vec::new();
         loop {
-            let given = self
-                .attempt(Among::All, true, &mut gone, context, command, &mut send)
-                .await;
+            let (reply, outcome) = oneshot::channel();
+            let given = match self.enqueue(&gone, context, command, reply) {
+                Placed::Nowhere => return Outcome::NoHandler,
+                Placed::Here(place) => self.outcome(place, outcome).await,
+                Placed::There(handler, command) => {
+                    let connection = handler.subscription.connection.clone();
+                    let given = send(handler, command).await;
+                    if matches!(given, Given::Returned(_)) {
+                        gone.push(connection);
+                    }
+                    given
+                }
+            };
             command = match given {
                 Given::Over(outcome) => return outcome,
                 Given::Returned(command) => command,
             };
-        }
-    }
-
-    /// Gives `command` to a handler of its name in `context` as [`Commands::dispatch`] does,
-    /// but to one handler only: the command is returned if that one leaves before it was sent
-    /// it.
-    ///
-    /// A handler on another node that returns the command is added to `gone`, and none in it is
-    /// chosen. The same list given with the next offer keeps the command from it, though this
-    /// node may count it as there for a while yet.
-    pub async fn offer<F>(
-        &self,
-        gone: &mut Vec<String>,
-        context: &str,
-        command: Command<C>,
-        send: impl FnMut(Elsewhere, Command<C>) -> F,
-    ) -> Given<C, R>
-    where
-        F: Future<Output = Given<C, R>>,
-    {
-        self.attempt(Among::All, false, gone, context, command, send).await
-    }
-
-    /// Gives `command` to a handler of its name in `context` that is connected to this bus, as
-    /// [`Commands::offer`] does; handlers known on other nodes are not considered.
-    pub async fn offer_here(&self, context: &str, command: Command<C>) -> Given<C, R> {
-        // None of these handlers is on another node.
-        let send = |_, command| std::future::ready(Given::Returned(command));
-        self.attempt(Among::Here, false, &mut Vec::new(), context, command, send)
-            .await
-    }
-
-    /// Gives `command` to the handler chosen for it and returns what became of it. The
-    /// connections `gone` are not chosen, and one on another node that returns it is added.
-    async fn attempt<F>(
-        &self,
-        among: Among,
-        moves: bool,
-        gone: &mut Vec<String>,
-        context: &str,
-        command: Command<C>,
-        mut send: impl FnMut(Elsewhere, Command<C>) -> F,
-    ) -> Given<C, R>
-    where
-        F: Future<Output = Given<C, R>>,
-    {
-        let (reply, outcome) = oneshot::channel();
-        match self.enqueue(among, moves, gone, context, command, reply) {
-            Placed::Nowhere => Given::Over(Outcome::NoHandler),
-            Placed::Here(place) => self.outcome(place, outcome).await,
-            Placed::There(handler, command) => {
-                let connection = handler.subscription.connection.clone();
-                let given = send(handler, command).await;
-                if matches!(given, Given::Returned(_)) {
-                    gone.push(connection);
-                }
-                given
-            }
         }
     }
 
@@ -726,17 +653,9 @@ impl<C, R> Commands<C, R> {
         self.subscriptions.subscribe()
     }
 
-    /// Returns a receiver that hears of every change to the handlers a command is
-    /// dispatched among: those connected here, and those known on other nodes.
-    #[must_use]
-    pub fn handler_changes(&self) -> watch::Receiver<()> {
-        self.handlers.subscribe()
-    }
-
     /// Tells of a change to the subscriptions of this bus.
     fn changed(&self) {
         self.subscriptions.send_replace(());
-        self.handlers.send_replace(());
     }
 
     /// Makes `handlers` the handlers this bus knows on other nodes.
@@ -751,38 +670,21 @@ impl<C, R> Commands<C, R> {
                 .or_default()
                 .push(handler);
         }
-        let mut state = self.state();
-        if state.elsewhere != elsewhere {
-            state.elsewhere = elsewhere;
-            self.handlers.send_replace(());
-        }
+        self.state().elsewhere = elsewhere;
     }
 
     /// Returns whether a command named `name` has a handler in `context`: one connected to
     /// this bus, or one known on another node.
     #[must_use]
     pub fn handles(&self, context: &str, name: &str) -> bool {
-        self.state()
-            .choose(&self.instance, Among::All, &[], context, name, "")
-            .is_some()
-    }
-
-    /// Returns whether a command named `name` has a handler in `context` that is connected
-    /// to this bus.
-    #[must_use]
-    pub fn handles_here(&self, context: &str, name: &str) -> bool {
-        self.state()
-            .choose(&self.instance, Among::Here, &[], context, name, "")
-            .is_some()
+        self.state().choose(&self.instance, &[], context, name, "").is_some()
     }
 
     /// Has `command` wait for its handler, which tells `reply` what becomes of it, or returns
     /// the handler with the command if it is on another node. The connections `gone` of other
-    /// nodes get it no more. `moves` says whether it goes to another if its handler leaves.
+    /// nodes get it no more.
     fn enqueue(
         &self,
-        among: Among,
-        moves: bool,
         gone: &[String],
         context: &str,
         command: Command<C>,
@@ -790,9 +692,9 @@ impl<C, R> Commands<C, R> {
     ) -> Placed<C> {
         let mut state = self.state();
         let key = key(&command, state.next_command);
-        match state.choose(&self.instance, among, gone, context, &command.name, &key) {
+        match state.choose(&self.instance, gone, context, &command.name, &key) {
             None => Placed::Nowhere,
-            Some(Chosen::Here(connection)) => Placed::Here(state.give(connection, command, moves, reply)),
+            Some(Chosen::Here(connection)) => Placed::Here(state.give(connection, command, true, reply)),
             Some(Chosen::There(handler)) => {
                 let handler = handler.clone();
                 // The order of commands spreads those without a key or an identifier.
@@ -1038,28 +940,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_command_for_this_node_goes_to_a_handler_connected_here_or_to_none() {
-        let bus = Arc::new(Bus::new());
-        // It would get every command that is dispatched among all handlers.
-        bus.know(vec![
-            on_another_node("there", "name"),
-            on_another_node("there", "other"),
-        ]);
-        let (handler, mut commands) = handler(&bus, "here", "name", 1);
-
-        let mut dispatched = pin!(bus.offer_here("context", command("c-1", "name")));
-        assert!(started(dispatched.as_mut()).is_pending());
-        assert_eq!(commands.recv().await, Some("body"));
-        handler.answer("c-1", "done");
-
-        assert_eq!(dispatched.await, Given::Over(Outcome::Answered("done")));
-        assert_eq!(
-            bus.offer_here("context", command("c-2", "other")).await,
-            Given::Over(Outcome::NoHandler)
-        );
-    }
-
-    #[tokio::test]
     async fn a_queue_holds_what_waits_for_the_handlers_connected_here() {
         let bus = Arc::new(Bus::new());
         let queue = |name: &str, handlers, waiting| Queue {
@@ -1114,10 +994,8 @@ mod tests {
         };
         let waited = timeout(too_late, dispatch(&bus, "context", within(2, "c-2"))).await;
         assert_eq!(waited, Ok(unsent.clone()));
-        let waited = timeout(too_late, bus.offer_here("context", within(2, "c-3"))).await;
-        assert_eq!(waited, Ok(Given::Over(unsent.clone())));
         let connection = bus.subscriptions().remove(0).connection;
-        let waited = timeout(too_late, bus.deliver("context", &connection, within(2, "c-4"))).await;
+        let waited = timeout(too_late, bus.deliver("context", &connection, within(2, "c-3"))).await;
         assert_eq!(waited, Ok(Given::Over(unsent)));
 
         handler.permit(5);
@@ -1127,30 +1005,13 @@ mod tests {
         assert_eq!(first.await, Outcome::Answered("done"));
         assert!(commands.try_recv().is_err(), "a command that was taken back was sent");
         // One that gets its permit in time is sent, and no later time takes it back.
-        let mut last = pin!(dispatch(&bus, "context", within(1, "c-5")));
+        let mut last = pin!(dispatch(&bus, "context", within(1, "c-4")));
         assert!(started(last.as_mut()).is_pending());
         assert_eq!(commands.recv().await, Some("body"));
         tokio::time::sleep(too_late).await;
         assert!(started(last.as_mut()).is_pending());
-        handler.answer("c-5", "late");
+        handler.answer("c-4", "late");
         assert_eq!(last.await, Outcome::Answered("late"));
-    }
-
-    #[tokio::test]
-    async fn who_waits_for_a_handler_hears_of_one_on_any_node() {
-        let bus = Arc::new(Bus::new());
-        let mut changes = bus.handler_changes();
-        assert!(!changes.has_changed().unwrap());
-
-        bus.know(vec![on_another_node("there", "name")]);
-        assert!(changes.has_changed().unwrap(), "one on another node");
-        changes.mark_unchanged();
-        // Read again every so often, the same handlers are no news.
-        bus.know(vec![on_another_node("there", "name")]);
-        assert!(!changes.has_changed().unwrap(), "the same handlers");
-
-        let (_handler, _commands) = handler(&bus, "here", "name", 1);
-        assert!(changes.has_changed().unwrap(), "one connected here");
     }
 
     #[tokio::test]
@@ -1160,17 +1021,16 @@ mod tests {
 
         bus.know(vec![on_another_node("there", "name")]);
         assert!(bus.handles("context", "name"), "one on another node");
-        assert!(!bus.handles_here("context", "name"), "none connected here");
+        bus.know(Vec::new());
+        assert!(!bus.handles("context", "name"), "it left");
 
         let (handler, _commands) = handler(&bus, "here", "name", 1);
-        assert!(bus.handles_here("context", "name"), "one connected here");
-        assert!(!bus.handles_here("context", "other"));
-        assert!(!bus.handles_here("elsewhere", "name"));
+        assert!(bus.handles("context", "name"), "one connected here");
+        assert!(!bus.handles("context", "other"));
         assert!(!bus.handles("elsewhere", "name"));
 
         drop(handler);
-        assert!(!bus.handles_here("context", "name"), "it left");
-        assert!(bus.handles("context", "name"));
+        assert!(!bus.handles("context", "name"), "it left as well");
     }
 
     #[tokio::test]
@@ -1399,54 +1259,6 @@ mod tests {
 
         assert_eq!(anywhere.await, Outcome::Answered("there"));
         assert_eq!(sent, [("there".to_owned(), command("anywhere", "name"))]);
-    }
-
-    #[tokio::test]
-    async fn a_command_that_was_offered_is_returned_when_its_handler_leaves() {
-        let bus = Arc::new(Bus::new());
-        let (leaving, _left) = handler(&bus, "leaving", "name", 0);
-        let nowhere_else = |handler: Elsewhere, _| async move { panic!("sent to {handler:?}") };
-        let mut gone = Vec::new();
-        let mut anywhere = Box::pin(bus.offer(&mut gone, "context", prioritized("anywhere", 3), nowhere_else));
-        let mut here = pin!(bus.offer_here("context", prioritized("here", 0)));
-        assert!(started(anywhere.as_mut()).is_pending());
-        assert!(started(here.as_mut()).is_pending());
-        let (staying, mut commands) = handler(&bus, "staying", "name", 1);
-
-        drop(leaving);
-
-        assert_eq!(anywhere.as_mut().await, Given::Returned(prioritized("anywhere", 3)));
-        drop(anywhere);
-        assert_eq!(here.await, Given::Returned(prioritized("here", 0)));
-        assert!(
-            commands.try_recv().is_err(),
-            "whoever offered it decides what becomes of it"
-        );
-
-        // Offered again, it goes to a handler on another node, for as long as that one doesn't
-        // return it: one that had too much to do, or was lost, may take it the next time.
-        bus.know(vec![on_another_node("there", "name")]);
-        let busy = Given::Over(Outcome::Overloaded {
-            client: "there".to_owned(),
-        });
-        for _ in 0..2 {
-            let refused = bus.offer(&mut gone, "context", prioritized("again", 0), |_, _| async {
-                busy.clone()
-            });
-            assert_eq!(started(pin!(refused)), Poll::Ready(busy.clone()));
-        }
-        let returned = bus
-            .offer(&mut gone, "context", prioritized("again", 0), |_, command| async {
-                Given::Returned(command)
-            })
-            .await;
-        assert_eq!(returned, Given::Returned(prioritized("again", 0)));
-        assert_eq!(gone, ["another-there"]);
-        let mut again = Box::pin(bus.offer(&mut gone, "context", prioritized("again", 0), nowhere_else));
-        assert!(started(again.as_mut()).is_pending());
-        assert_eq!(commands.try_recv(), Ok("again"));
-        staying.answer("again", "done");
-        assert_eq!(again.await, Given::Over(Outcome::Answered("done")));
     }
 
     #[tokio::test]

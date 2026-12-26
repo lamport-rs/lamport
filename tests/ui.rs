@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use common::commands::{self, command, start};
+use common::commands;
 use common::identity::Issuer;
 use common::queries;
 use common::{EVENTUALLY, Fixture, domain_event, event};
@@ -45,19 +45,18 @@ async fn get_until(url: &str, ready: impl Fn(&Value) -> bool) -> Value {
 }
 
 #[tokio::test]
-async fn the_api_lists_handlers_and_accepted_commands() {
+async fn the_api_lists_handlers() {
     let fixture = Fixture::start().await;
     let channel = fixture.context("orders").await;
     let api = format!("{}/api/v1/contexts", fixture.http(0));
 
     let none = json!({ "commands": [], "queries": [] });
     assert_eq!(get(format!("{api}/orders/handlers")).await, none);
-    let nothing = json!({ "deadlineMs": null, "names": [], "oldest": [] });
-    assert_eq!(get(format!("{api}/orders/commands")).await, nothing);
-    for listed in ["commands", "handlers"] {
-        let missing = reqwest::get(format!("{api}/missing/{listed}")).await.unwrap();
-        assert_eq!(missing.status(), 404, "{listed}");
-    }
+    let missing = reqwest::get(format!("{api}/missing/handlers")).await.unwrap();
+    assert_eq!(missing.status(), 404);
+    // No command waits in the database, so there are none to list.
+    let commands = reqwest::get(format!("{api}/orders/commands")).await.unwrap();
+    assert_eq!(commands.status(), 404);
 
     let mut commanded = commands::Handler::connect(channel.clone(), "worker-1");
     commanded.subscribe("book").await;
@@ -73,40 +72,6 @@ async fn the_api_lists_handlers_and_accepted_commands() {
             "queries": [{ "name": "seats", "client": "reader-1", "component": "projections", "node": "node-0" }],
         })
     );
-
-    let accepting = reqwest::Client::new()
-        .put(format!("{api}/orders/commands"))
-        .json(&json!({ "deadlineMs": 3_600_000 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(accepting.status(), 204);
-    let first = start(&channel, command("c-1", "book"));
-    let url = format!("{api}/orders/commands");
-    get_until(&url, |answer| answer["oldest"][0].is_object()).await;
-    let second = start(&channel, command("c-2", "cancel"));
-    let mut open = get_until(&url, |answer| {
-        // The two are read one after the other, so one may show a command before the other.
-        answer["oldest"][1].is_object() && answer["names"][1].is_object()
-    })
-    .await;
-    for (index, id) in ["c-1", "c-2"].into_iter().enumerate() {
-        let listed = open["oldest"][index].take();
-        assert_eq!((&listed["id"], &listed["node"]), (&json!(id), &json!("node-0")));
-        let (age, left) = (
-            listed["ageMs"].as_u64().unwrap(),
-            listed["remainingMs"].as_u64().unwrap(),
-        );
-        assert!(age < 60_000, "{age}");
-        assert!((3_500_000..=3_600_000).contains(&left), "{left}");
-    }
-    assert_eq!(open["deadlineMs"], 3_600_000);
-    assert_eq!(
-        open["names"],
-        json!([{ "name": "book", "commands": 1 }, { "name": "cancel", "commands": 1 }])
-    );
-    first.abort();
-    second.abort();
 }
 
 #[tokio::test]
@@ -165,7 +130,6 @@ async fn the_api_lists_events_streams_and_nodes() {
             "replicationGroup": "orders",
             "events": 5,
             "snapshots": 1,
-            "commandDeadlineMs": null,
             "leader": "node-0",
             "leaderEndpoint": endpoint,
             "leaderEpoch": epoch,

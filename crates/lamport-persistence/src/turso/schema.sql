@@ -19,9 +19,7 @@ CREATE TABLE contexts (
     -- Position the next event appended gets.
     next_token        INTEGER NOT NULL DEFAULT 0,
     -- The epoch of the group's term, which a write that carries an epoch must match.
-    leader_epoch      INTEGER NOT NULL DEFAULT 0,
-    -- How long an accepted command is given to handlers; none if commands are not accepted.
-    command_deadline_ms INTEGER
+    leader_epoch      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX contexts_replication_group ON contexts (replication_group);
 
@@ -80,21 +78,6 @@ CREATE TABLE commands (
     PRIMARY KEY (context, id)
 );
 
--- The commands that were accepted and have not ended. A row without a node was given back;
--- the hold is a number the row gets anew each time it is taken.
-CREATE TABLE accepted_commands (
-    context     TEXT NOT NULL,
-    id          TEXT NOT NULL,
-    name        TEXT NOT NULL,
-    body        BLOB NOT NULL,
-    node        TEXT,
-    hold        INTEGER NOT NULL,
-    accepted_at REAL NOT NULL,
-    deadline_at REAL NOT NULL,
-    PRIMARY KEY (context, id)
-);
-CREATE INDEX accepted_commands_name ON accepted_commands (context, name, accepted_at);
-
 CREATE TABLE persistent_streams (
     context           TEXT    NOT NULL,
     stream_id         TEXT    NOT NULL,
@@ -139,8 +122,7 @@ CREATE TABLE nodes (
     host_name TEXT    NOT NULL,
     grpc_port INTEGER NOT NULL,
     http_port INTEGER NOT NULL,
-    seen_at   REAL    NOT NULL,
-    steady_since REAL NOT NULL
+    seen_at   REAL    NOT NULL
 );
 
 CREATE TABLE platform_clients (
