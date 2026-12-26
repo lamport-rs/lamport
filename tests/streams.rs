@@ -4,7 +4,7 @@ use lamport_tests as common;
 
 use common::{
     ContextChannel, DEATH_NOTICED, EVENTUALLY, Fixture, Proxy, QUIET, assert_ends, assert_quiet, domain_event, drain,
-    event, next,
+    event, event_of, next,
 };
 use lamport_frontend::proto::grpc::event::Event;
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
@@ -209,6 +209,44 @@ async fn append_orders(fixture: &Fixture, context: &str, rounds: i64) -> Vec<Str
     let payloads = events.iter().map(common::payload).collect();
     store.append_event(tokio_stream::iter(events)).await.unwrap();
     payloads
+}
+
+/// Pages end by their size too, and a stream goes on where the page before it ended.
+#[tokio::test]
+async fn large_events_between_small_ones_are_delivered_once_and_in_order() {
+    const COUNT: usize = 40;
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut events = Vec::new();
+    for index in 0..COUNT {
+        let mut stored = domain_event(&index.to_string(), &format!("order-{}", index % 3), 0);
+        if index % 2 == 1 {
+            let text = format!("{index} {}", "x".repeat(1024 * 1024));
+            stored.payload.as_mut().unwrap().data = text.into_bytes();
+        }
+        events.push(stored);
+    }
+    let expected: Vec<(i64, String)> = (0..).zip(events.iter().map(common::payload)).collect();
+    let mut store = EventStoreClient::new(channel.clone());
+    store.append_event(tokio_stream::iter(events)).await.unwrap();
+
+    let mut client = PersistentStreamServiceClient::new(channel);
+    let created = Some(properties(2, PER_AGGREGATE, 0));
+    let mut connection = Connection::open(&mut client, "projection", "c", created).await;
+    connection.opened(2, 1_000).await;
+    let events = connection.events(COUNT).await;
+    for number in 0..2 {
+        let of_segment = events.iter().filter(|(segment, ..)| *segment == number);
+        let tokens: Vec<i64> = of_segment.map(|(_, token, ..)| *token).collect();
+        assert!(!tokens.is_empty() && tokens.is_sorted(), "segment {number}: {tokens:?}");
+    }
+    let mut delivered: Vec<(i64, String)> = events
+        .into_iter()
+        .map(|(_, token, payload, _)| (token, payload))
+        .collect();
+    delivered.sort_unstable();
+    // Compared without printing them: they are 20 MiB.
+    assert!(delivered == expected, "{} events", delivered.len());
 }
 
 #[tokio::test]
@@ -977,6 +1015,39 @@ async fn a_client_that_takes_nothing_gives_up_its_segments() {
         .expect("the other client has the segments");
     let end = stuck.ended().await.expect("the stream is still there");
     assert_eq!(end.code(), Code::Unavailable);
+}
+
+/// It takes an event every few seconds. The large one waits until all before it are taken, which
+/// is longer than a client may take nothing.
+#[tokio::test]
+async fn a_client_that_takes_events_keeps_its_segments_while_a_large_one_waits() {
+    const SMALLER: usize = 6;
+    let fixture = Fixture::start().await;
+    let channel = fixture.context("orders").await;
+    let mut store = EventStoreClient::new(channel);
+    let sizes = (0..=SMALLER).map(|index| if index < SMALLER { 500_000 } else { 2_100_000 });
+    let events: Vec<_> = (0..)
+        .zip(sizes.clone())
+        .map(|(number, size)| event_of(size, number))
+        .collect();
+    store.append_event(tokio_stream::iter(events)).await.unwrap();
+
+    let mut client = PersistentStreamServiceClient::new(fixture.narrow_channel("orders").await);
+    let one = Some(properties(1, "SequentialPolicy", 0));
+    let mut slow = Connection::open(&mut client, "shared", "slow", one).await;
+    slow.opened(1, 1_000).await;
+    for (token, size) in (0..).zip(sizes) {
+        if size < 1_000_000 {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+        }
+        let signal = next(&mut slow.signals).await;
+        let Some(Signal::Event(delivered)) = signal.r#type else {
+            panic!("expected event {token}, got {:?}", signal.r#type)
+        };
+        let delivered = delivered.event.unwrap();
+        assert_eq!(delivered.token, token);
+        assert_eq!(common::payload(&delivered.event.unwrap()).len(), size);
+    }
 }
 
 /// Its connection waits for the database when the time is up, and its client has read everything

@@ -34,12 +34,12 @@ mod processors;
 mod queries;
 mod reach;
 mod record;
+mod replies;
 mod route;
 mod streams;
 mod time;
 mod transformation;
 
-use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::gateway::MAX_BETWEEN_NODES;
@@ -62,8 +62,8 @@ use lamport_gateway::proto::command_handlers_server::CommandHandlersServer;
 use lamport_gateway::proto::query_handlers_server::QueryHandlersServer;
 use lamport_persistence::Error;
 use tokio::sync::mpsc;
+use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::{Stream, StreamExt as _};
 use tonic::metadata::MetadataValue;
 use tonic::service::Routes;
 use tonic::transport::ClientTlsConfig;
@@ -78,6 +78,7 @@ pub use crate::http::{http_router, metrics_router};
 pub use crate::limits::Limits;
 pub use crate::observe::observed;
 pub use crate::queries::QuerySettings;
+use crate::replies::{ReplyStream, reply_queue};
 pub use lamport_eventstore::{LeaderSettings, Node};
 
 /// Context used by calls that do not name one.
@@ -185,10 +186,8 @@ pub fn grpc_routes(
     Routes::from(observed(checked, &name, CONTEXT_METADATA_KEY, access::serves))
 }
 
-/// A stream of replies sent to a client.
-type ReplyStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
-
-/// Creates the sending half and the client-facing half of a reply stream.
+/// Creates the sending half and the client-facing half of a reply stream. One of events is made
+/// with [`reply_queue`], which goes by their size as well.
 fn reply_channel<T: Send + 'static>() -> (mpsc::Sender<Result<T, Status>>, ReplyStream<T>) {
     reply_channel_of(REPLY_BUFFER)
 }
@@ -210,16 +209,12 @@ fn add_permits(left: &mut i64, given: i64) {
 /// Until this returns, the call has sent the client nothing, not even response headers; a
 /// stream that waits for its first event stays that way. A failure before the first reply
 /// is the failure of the call.
-async fn after_first_reply<T: Send + 'static>(
-    mut receiver: mpsc::Receiver<Result<T, Status>>,
-) -> Result<ReplyStream<T>, Status> {
-    let Some(first) = receiver.recv().await else {
+async fn after_first_reply<T: Send + 'static>(mut stream: ReplyStream<T>) -> Result<ReplyStream<T>, Status> {
+    let Some(first) = stream.next().await else {
         return Ok(Box::pin(tokio_stream::empty()));
     };
     let first = first?;
-    Ok(Box::pin(
-        tokio_stream::once(Ok(first)).chain(ReceiverStream::new(receiver)),
-    ))
+    Ok(Box::pin(tokio_stream::once(Ok(first)).chain(stream)))
 }
 
 /// Returns a reply stream that yields `items` and then ends.
@@ -243,7 +238,7 @@ async fn reply_pages<T, C, F>(
     mut read: impl FnMut(C) -> F + Send + 'static,
 ) -> Result<ReplyStream<T>, Status>
 where
-    T: Send + 'static,
+    T: prost::Message + 'static,
     C: Send + 'static,
     F: Future<Output = Result<Page<T, C>, Status>> + Send,
 {
@@ -252,7 +247,7 @@ where
             operation.finish(outcome, 1);
         }
     };
-    let (mut replies, mut next) = match read(start).await {
+    let (mut page, mut next) = match read(start).await {
         Ok(first) => first,
         Err(failure) => {
             let failed = Err(failure);
@@ -262,12 +257,12 @@ where
     };
     if next.is_none() {
         finish(&Ok(()));
-        return Ok(reply_all(replies));
+        return Ok(reply_all(page));
     }
-    let (sender, stream) = reply_channel();
+    let (sender, stream) = reply_queue();
     let rest = async move {
         let outcome = loop {
-            for reply in replies {
+            for reply in page {
                 if sender.send(Ok(reply)).await.is_err() {
                     // The client left: neither a success nor a failure.
                     return;
@@ -275,7 +270,7 @@ where
             }
             let Some(cursor) = next.take() else { break Ok(()) };
             match read(cursor).await {
-                Ok(page) => (replies, next) = page,
+                Ok(read) => (page, next) = read,
                 Err(failure) => break Err(failure),
             }
         };

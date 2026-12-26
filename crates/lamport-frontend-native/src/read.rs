@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use lamport_eventstore::EventStore;
-use lamport_persistence::{Criterion, Error, Store, Stored, Tag};
+use lamport_persistence::{Criterion, Error, EventPage, Store, Stored, Tag};
 use prost::Message as _;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
@@ -65,20 +65,19 @@ pub(crate) async fn read(store: &Arc<EventStore>, context: String, request: Read
     }
     let bound = request.before.unwrap_or(i64::MAX);
     let mut progress = Progress::new(request.from, bound, request.limit);
-    let page = progress.page();
-    let (head, events) = store
+    let (head, page) = store
         .store()
         .read_dcb_head_and_events(
             &selection.context,
             progress.position,
             &selection.criteria,
-            page,
+            progress.limit(),
             selection.tags,
         )
         .await
         .map_err(status)?;
     progress.end = bound.min(head);
-    let (events, next) = progress.take(page, events);
+    let (events, next) = progress.take(page);
     let first = replies(selection.shown(store.store(), events).await?, next);
     if next.is_some() {
         return Ok(Box::pin(tokio_stream::iter(first.into_iter().map(Ok))));
@@ -148,9 +147,8 @@ impl Selection {
                     return Ok(());
                 }
             }
-            let page = progress.page();
-            let events = self.page(store, &progress, page).await.map_err(status)?;
-            let (events, next) = progress.take(page, events);
+            let page = self.page(store, &progress).await.map_err(status)?;
+            let (events, next) = progress.take(page);
             let events = self.shown(store, events).await?;
             if next.is_some() {
                 self.still_there(store, progress.end).await?;
@@ -159,16 +157,16 @@ impl Selection {
         }
     }
 
-    /// Reads up to `page` events from where `progress` is.
-    async fn page(&self, store: &Store, progress: &Progress, page: i64) -> Result<Vec<Stored>, Error> {
-        let (from, end) = (progress.position, progress.end);
+    /// Reads the page of events from where `progress` is.
+    async fn page(&self, store: &Store, progress: &Progress) -> Result<EventPage, Error> {
+        let (from, end, limit) = (progress.position, progress.end, progress.limit());
         if self.tags {
             store
-                .read_dcb_events_tagged(&self.context, from, end, &self.criteria, page)
+                .read_dcb_events_tagged(&self.context, from, end, &self.criteria, limit)
                 .await
         } else {
             store
-                .read_dcb_events(&self.context, from, end, &self.criteria, page)
+                .read_dcb_events(&self.context, from, end, &self.criteria, limit)
                 .await
         }
     }
@@ -230,15 +228,16 @@ impl Progress {
         }
     }
 
-    /// How many events to read next.
-    fn page(&self) -> i64 {
+    /// How many events to read next, at the most.
+    fn limit(&self) -> i64 {
         let below_end = self.end.saturating_sub(self.position).max(1);
         PAGE.min(self.left).min(below_end)
     }
 
-    /// Takes the events found when `page` were asked for, and returns those that belong to the
-    /// read with the position it ended at, if it has.
-    fn take(&mut self, page: i64, mut events: Vec<Stored>) -> (Vec<Stored>, Option<i64>) {
+    /// Takes the next page, and returns the events of it that belong to the read with the
+    /// position it ended at, if it has.
+    fn take(&mut self, page: EventPage) -> (Vec<Stored>, Option<i64>) {
+        let EventPage { mut events, more } = page;
         let found = count(&events);
         events.retain(|event| event.position < self.end);
         let taken = count(&events);
@@ -248,7 +247,7 @@ impl Progress {
         }
         let next = if self.left == 0 {
             Some(self.position)
-        } else if taken < page || taken < found || self.position >= self.end {
+        } else if !more || taken < found || self.position >= self.end {
             Some(self.end)
         } else {
             None
@@ -287,7 +286,7 @@ pub(crate) fn replies(events: Vec<StoredEvent>, next: Option<i64>) -> Vec<ReadRe
 
 #[cfg(test)]
 mod tests {
-    use lamport_persistence::{Store, Stored};
+    use lamport_persistence::{EventPage, Store, Stored};
     use tokio::sync::mpsc;
     use tonic::Code;
 
@@ -304,13 +303,18 @@ mod tests {
 
     /// Takes what a search of `matches` finds, and returns the positions taken and the end.
     fn step(progress: &mut Progress, matches: &[i64]) -> (Vec<i64>, Option<i64>) {
-        let page = progress.page();
-        let found = matches
+        let limit = usize::try_from(progress.limit()).unwrap();
+        let found: Vec<_> = matches
             .iter()
             .copied()
             .filter(|position| *position >= progress.position)
-            .take(usize::try_from(page).unwrap());
-        let (taken, next) = progress.take(page, events(found));
+            .take(limit)
+            .collect();
+        let more = found.len() == limit;
+        let (taken, next) = progress.take(EventPage {
+            events: events(found),
+            more,
+        });
         (taken.iter().map(|event| event.position).collect(), next)
     }
 
@@ -342,20 +346,24 @@ mod tests {
 
     #[test]
     fn events_stored_since_the_head_was_read_or_beyond_the_bound_are_left_out() {
+        let page = |positions: &[i64]| EventPage {
+            events: events(positions.iter().copied()),
+            more: true,
+        };
         let mut progress = Progress::new(0, 5, 0);
-        assert_eq!(progress.take(2, events([4, 5])).1, Some(5));
+        assert_eq!(progress.take(page(&[4, 5])).1, Some(5));
         let mut progress = Progress::new(7, 5, 0);
-        assert_eq!(progress.page(), 1);
-        let (taken, next) = progress.take(1, events([7]));
+        assert_eq!(progress.limit(), 1);
+        let (taken, next) = progress.take(page(&[7]));
         assert_eq!((taken.len(), next), (0, Some(5)));
     }
 
     #[test]
     fn no_read_asks_for_more_than_it_returns() {
-        assert_eq!(Progress::new(0, i64::MAX, 0).page(), PAGE);
-        assert_eq!(Progress::new(0, i64::MAX, 3).page(), 3);
-        assert_eq!(Progress::new(4, 6, 0).page(), 2);
-        assert_eq!(Progress::new(i64::MAX, i64::MAX, 0).page(), 1);
+        assert_eq!(Progress::new(0, i64::MAX, 0).limit(), PAGE);
+        assert_eq!(Progress::new(0, i64::MAX, 3).limit(), 3);
+        assert_eq!(Progress::new(4, 6, 0).limit(), 2);
+        assert_eq!(Progress::new(i64::MAX, i64::MAX, 0).limit(), 1);
     }
 
     #[tokio::test]

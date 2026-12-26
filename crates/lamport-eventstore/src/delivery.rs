@@ -43,15 +43,9 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// What is lost of it with a consumer costs a read, so this need not be often.
 const STORE_PASSED: Duration = Duration::from_secs(5);
 
-/// The most events read from the database at a time.
+/// The most events read from the database at a time. A page of large ones is shorter: it waits in
+/// memory for a client that is slow, and what that is told of its segments waits behind it.
 const PAGE: i64 = 256;
-
-/// Events read at first, when nothing is known of their size.
-const FIRST_PAGE: i64 = 32;
-
-/// About how many bytes a page is to have, however large the events are. A page waits in memory
-/// for a client that is slow, and what it is told of its segments waits behind it.
-const PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The most messages of a consumer that are taken in before what it confirmed is stored.
 const TAKEN_IN: usize = 256;
@@ -305,7 +299,6 @@ pub async fn consume<E>(
         following: Arc::new(store.store().following(&context)),
         consumer: Arc::new(consumer),
         connection,
-        page: FIRST_PAGE,
         renewed: Instant::now(),
         stored_passed: Instant::now(),
         untold: VecDeque::new(),
@@ -328,8 +321,6 @@ struct Service {
     /// Names the consumer in the database.
     connection: String,
     grants: Grants,
-    /// How many events to read at a time, by the size of those that were.
-    page: i64,
     /// When the claim on the segments was last renewed, or was to be.
     renewed: Instant,
     /// When positions were last stored of segments that events were passed over for.
@@ -717,7 +708,7 @@ impl Service {
             criteria, order, tags, ..
         } = &*consumer;
         let with_tags = *tags || *order != Order::Everything;
-        let limit = room.min(self.page);
+        let limit = room.min(PAGE);
         let (store, following) = (Arc::clone(&self.store), Arc::clone(&self.following));
         let reading = following.read_dcb_head_and_events(from, criteria, limit, with_tags);
         let mut stopping = store.stopping.subscribe();
@@ -731,18 +722,16 @@ impl Service {
         if appended.has_changed().is_err() {
             return Err(End::Deleted);
         }
-        let (head, events) = match read {
+        let (head, page) = match read {
             Ok(read) => read,
             Err(Error::UnknownContext(_)) => return Err(End::Deleted),
             Err(error) => return Err(End::Failed(error)),
         };
-        let full = i64::try_from(events.len()).is_ok_and(|count| count >= limit);
-        self.page = next_page(self.page, &events);
-        let covered = match events.last() {
-            Some(last) if full => last.position + 1,
+        let covered = match page.events.last() {
+            Some(last) if page.more => last.position + 1,
             _ => head.max(from),
         };
-        let mut said = self.grants.deliver(order, from, covered, head, events);
+        let mut said = self.grants.deliver(order, from, covered, head, page.events);
         if with_tags && !tags {
             for said in &mut said {
                 if let Said::Events { events, .. } = said {
@@ -760,22 +749,6 @@ impl Service {
         }
         Ok(self.grants.wants_any())
     }
-}
-
-/// Returns how many events to read at a time after a page of `page` brought `events`: about
-/// [`PAGE_BYTES`] of the like, and at most twice as many as before, as the next may be larger.
-fn next_page(page: i64, events: &[Stored]) -> i64 {
-    let size = |event: &Stored| {
-        let tags = event.tags.iter().flatten();
-        event.body.len() + tags.map(|tag| tag.key.len() + tag.value.len()).sum::<usize>()
-    };
-    let bytes: usize = events.iter().map(size).sum();
-    if events.is_empty() {
-        return page;
-    }
-    let fitting = PAGE_BYTES.saturating_mul(events.len()) / bytes.max(1);
-    let fitting = i64::try_from(fitting).unwrap_or(i64::MAX);
-    fitting.min(page * 2).clamp(1, PAGE)
 }
 
 /// Adds `said` to what a consumer is to be told.
@@ -827,7 +800,7 @@ mod tests {
 
     use lamport_persistence::{Stored, Tag};
 
-    use super::{FIRST_PAGE, Order, PAGE, PAGE_BYTES, Reason, Said, add, next_page, segment_of, stable_hash};
+    use super::{Order, Reason, Said, add, segment_of, stable_hash};
 
     fn event(tags: &[(&str, &str)]) -> Stored {
         let tags = tags.iter().map(|(key, value)| Tag {
@@ -839,23 +812,6 @@ mod tests {
             body: Vec::new(),
             tags: Some(tags.collect()),
         }
-    }
-
-    #[test]
-    fn a_page_is_as_long_as_the_size_of_the_events_allows() {
-        let of = |count: usize, bytes: usize| {
-            let event = Stored {
-                body: vec![0; bytes],
-                ..event(&[])
-            };
-            vec![event; count]
-        };
-        assert_eq!(next_page(FIRST_PAGE, &of(32, 100)), 64, "it grows step by step");
-        assert_eq!(next_page(PAGE, &of(256, 100)), PAGE);
-        assert_eq!(next_page(PAGE, &of(4, PAGE_BYTES / 2)), 2);
-        assert_eq!(next_page(2, &of(1, PAGE_BYTES * 3)), 1);
-        assert_eq!(next_page(1, &of(1, 0)), 2);
-        assert_eq!(next_page(7, &[]), 7);
     }
 
     #[test]

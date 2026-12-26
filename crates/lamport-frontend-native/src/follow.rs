@@ -8,14 +8,14 @@
 use std::sync::Arc;
 
 use lamport_eventstore::{EventStore, Watch};
-use lamport_persistence::{Error, Following};
+use lamport_persistence::{Error, EventPage, Following};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tracing::Instrument as _;
 
 use crate::proto::ReadReply;
-use crate::read::{PAGE, REPLY_BUFFER, Replies, Selection, count, replies};
+use crate::read::{PAGE, REPLY_BUFFER, Replies, Selection, replies};
 use crate::status;
 
 /// Answers a read that follows `selection` from the position `from` on.
@@ -59,8 +59,8 @@ async fn look(store: &EventStore, following: &Following, selection: &Selection, 
     let found = following
         .read_dcb_head_and_events(from, &selection.criteria, PAGE, selection.tags)
         .await;
-    let (head, events) = match found {
-        Ok((head, events)) if head >= from => (head, events),
+    let (head, EventPage { events, more }) = match found {
+        Ok((head, page)) if head >= from => (head, page),
         // A replica may be behind what the client knows, and not show the context at all. The
         // database is not, unless its context is another one than the client read.
         Ok(_) | Err(Error::UnknownContext(_)) => {
@@ -71,11 +71,10 @@ async fn look(store: &EventStore, following: &Following, selection: &Selection, 
                 )));
             }
             // It hears once the replica shows more.
-            (from, Vec::new())
+            (from, EventPage::default())
         }
         Err(failure) => return Err(status(failure)),
     };
-    let more = count(&events) >= PAGE;
     let position = match events.last() {
         Some(last) if more => last.position + 1,
         _ => head,

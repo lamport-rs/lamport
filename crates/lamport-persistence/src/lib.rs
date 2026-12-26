@@ -24,6 +24,7 @@ mod following;
 mod histories;
 mod known;
 mod leadership;
+mod page;
 mod postgres;
 mod processors;
 mod ring;
@@ -248,6 +249,17 @@ pub struct Stored {
     pub tags: Option<Vec<Tag>>,
 }
 
+/// The events one read returned, in the order it reads them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventPage {
+    /// The events, up to as many as were asked for. Their bodies and tags have 4 MiB at the most
+    /// together, unless there is one event only.
+    pub events: Vec<Stored>,
+    /// Whether there may be more behind the last of [`EventPage::events`]. Without it, there was
+    /// nothing else to read.
+    pub more: bool,
+}
+
 /// How a node's cache of event bodies was used since the node started, and what it holds.
 ///
 /// A read of tagged events gets the bodies it returns in one of three ways, and each body
@@ -256,7 +268,7 @@ pub struct Stored {
 pub struct EventCacheUsage {
     /// Bodies answered from memory.
     pub held: u64,
-    /// Bodies the database sent with the positions of a read.
+    /// Bodies from the database that were not expected in memory.
     pub read: u64,
     /// Bodies expected in memory that had to be read by their position after all.
     pub missed: u64,
@@ -681,7 +693,7 @@ impl Store {
         before: i64,
         criteria: &[Criterion],
         limit: i64,
-    ) -> Result<Vec<Stored>> {
+    ) -> Result<EventPage> {
         if let Some(read) = self.engine.tail().read(context, from, before, criteria, limit, false) {
             return Ok(read);
         }
@@ -707,7 +719,7 @@ impl Store {
         before: i64,
         criteria: &[Criterion],
         limit: i64,
-    ) -> Result<Vec<Stored>> {
+    ) -> Result<EventPage> {
         let tags = self.engine.rows_hold_tags() || !dcb::selects_everything(criteria);
         if let Some(read) = self.engine.tail().read(context, from, before, criteria, limit, tags) {
             return Ok(read);
@@ -738,7 +750,7 @@ impl Store {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<(i64, Vec<Stored>)> {
+    ) -> Result<(i64, EventPage)> {
         if let Some(read) = self.engine.tail().read_with_head(context, from, criteria, limit, tags) {
             return Ok(read);
         }
@@ -760,23 +772,13 @@ impl Store {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<Vec<Stored>> {
+    ) -> Result<EventPage> {
         if let Some(read) = self.engine.tail().read_backward(context, before, criteria, limit, tags) {
             return Ok(read);
         }
         self.engine
             .read_dcb_events_backward(context, before, criteria, limit, tags)
             .await
-    }
-
-    /// Reads up to `limit` tagged events with a sequence below `before`, newest first,
-    /// without their tags, for the reason given at [`Store::read_dcb_events_tagged`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<Vec<Stored>> {
-        self.engine.read_dcb_newest(context, before, limit).await
     }
 
     /// Returns the tags of the events at `sequences`, as `(sequence, tag)` pairs.

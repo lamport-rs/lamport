@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use crate::dcb::selects_everything;
 use crate::shared::{Counted, Fill, FollowerReads, Page, Shared, Step};
-use crate::{Criterion, Error, Result, Store, Stored};
+use crate::{Criterion, Error, EventPage, Result, Store};
 
 /// A failed read is made again if it took no longer than this: its connection had broken, most
 /// likely, and the next one may not have.
@@ -187,7 +187,7 @@ impl Following {
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn read_dcb_events_tagged(&self, from: i64, criteria: &[Criterion], limit: i64) -> Result<Vec<Stored>> {
+    pub async fn read_dcb_events_tagged(&self, from: i64, criteria: &[Criterion], limit: i64) -> Result<EventPage> {
         let (engine, context) = (&self.store.engine, &self.context);
         let tags = engine.rows_hold_tags() || !selects_everything(criteria);
         if self.follows(engine.tail().id(context)).await?
@@ -219,7 +219,7 @@ impl Following {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<(i64, Vec<Stored>)> {
+    ) -> Result<(i64, EventPage)> {
         let (engine, context) = (&self.store.engine, &self.context);
         if self.follows(engine.tail().id(context)).await?
             && let Some(read) = engine.tail().read_with_head(context, from, criteria, limit, tags)
@@ -249,15 +249,15 @@ impl Following {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<Option<(i64, Vec<Stored>)>> {
+    ) -> Result<Option<(i64, EventPage)>> {
         if self.store.engine.reads_replica() {
             return Ok(None);
         }
         let shared = self.store.shared();
-        let Some((of, head, events)) = shared.read(&self.context, from, criteria, limit, tags) else {
+        let Some((of, head, page)) = shared.read(&self.context, from, criteria, limit, tags) else {
             return Ok(None);
         };
-        Ok(self.follows(Some(of)).await?.then_some((head, events)))
+        Ok(self.follows(Some(of)).await?.then_some((head, page)))
     }
 
     /// Returns whether a memory is of the context this stream follows, by the identifier of
@@ -344,7 +344,7 @@ mod tests {
                 body: event.body,
                 tags: Some(event.tags),
             });
-            assert_eq!(paged.collect::<Vec<_>>(), read);
+            assert_eq!(paged.collect::<Vec<_>>(), read.events);
         }
         let head = store.engine.read_dcb_page("c", None, 10).await.unwrap();
         assert_eq!((head.head, head.events.len()), (4, 0));

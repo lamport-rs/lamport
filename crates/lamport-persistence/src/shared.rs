@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::Stored;
+use crate::EventPage;
 use crate::dcb::{Criterion, NewDcbEvent};
 use crate::ring::{self, MAX_BYTES, Ring};
 
@@ -71,6 +71,31 @@ pub(crate) struct Page {
     pub(crate) head: i64,
     /// The events with their positions, in order.
     pub(crate) events: Vec<(i64, NewDcbEvent)>,
+    /// Whether the page ended for its number of events or its size, so that there may be more.
+    pub(crate) more: bool,
+}
+
+impl Page {
+    /// The events of `page`, each with its time and its name from `rest`, which goes on for as long
+    /// as the events did before the page was cut.
+    pub(crate) fn of(of: (i64, i64), head: i64, page: EventPage, rest: Vec<(i64, String)>) -> Self {
+        let events = page.events.into_iter().zip(rest);
+        let events = events.map(|(stored, (timestamp, name))| {
+            let event = NewDcbEvent {
+                timestamp,
+                name,
+                tags: stored.tags.unwrap_or_default(),
+                body: stored.body,
+            };
+            (stored.position, event)
+        });
+        Self {
+            of,
+            head,
+            events: events.collect(),
+            more: page.more,
+        }
+    }
 }
 
 /// A page to read.
@@ -217,7 +242,7 @@ impl Context {
         let count = page.events.len();
         let end = from + i64::try_from(count).unwrap_or(i64::MAX);
         let one_after_another = page.events.iter().map(|(position, _)| *position).eq(from..end);
-        let whole = one_after_another && (end == page.head || usize::try_from(limit).is_ok_and(|limit| count == limit));
+        let whole = one_after_another && (end == page.head || (page.more && count > 0));
         if memory.of != page.of || memory.ring.end() != from || !whole {
             // Another context, or another history of this one, also when the head is lower.
             self.wake |= self.forget(Some(Missing::anything(now)));
@@ -234,8 +259,8 @@ impl Context {
         self.drops = 0;
         let bytes: usize = page.events.iter().map(|(_, event)| ring::cost(event)).sum();
         if count > 0 {
-            // The next events may be larger: half of what memory takes, and more of them than
-            // before only if there were that many.
+            // As many as fill half of what memory takes, so that streams can take a page before
+            // the next one pushes it out. More than last time only if there were that many.
             let fitting = (MAX_BYTES / 2).saturating_mul(count) / bytes.max(1);
             let fitting = i64::try_from(fitting).unwrap_or(i64::MAX);
             let most = if end < page.head { limit * 2 } else { limit };
@@ -546,7 +571,7 @@ impl Shared {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Option<(i64, i64, Vec<Stored>)> {
+    ) -> Option<(i64, i64, EventPage)> {
         let (id, head, found) = {
             let state = self.lock();
             let Memory { of: (id, _), ring, .. } = state.contexts.get(context)?.memory.as_ref()?;
@@ -555,7 +580,7 @@ impl Shared {
             }
             (*id, ring.end(), ring.matching(from, ring.end(), criteria, limit)?)
         };
-        Some((id, head, found.stored(tags)))
+        Some((id, head, found.page(tags)))
     }
 }
 
@@ -591,11 +616,20 @@ mod tests {
             of,
             head,
             events: positions.map(|position| (position, event(position))).collect(),
+            more: false,
         }
     }
 
     fn page(positions: Range<i64>, head: i64) -> Page {
         page_of(OF, positions, head)
+    }
+
+    /// One that ended before the head, for its number of events.
+    fn full_page(positions: Range<i64>, head: i64) -> Page {
+        Page {
+            more: true,
+            ..page(positions, head)
+        }
     }
 
     /// The context `c`, shared by a node that hears of appends.
@@ -660,8 +694,8 @@ mod tests {
 
         /// What a stream at `from` reads: the head, and the positions of the events.
         fn read(&self, from: i64) -> Option<(i64, Vec<i64>)> {
-            let (_, head, events) = self.shared.read("c", from, &[], 10_000, true)?;
-            Some((head, events.iter().map(|event| event.position).collect()))
+            let (_, head, page) = self.shared.read("c", from, &[], 10_000, true)?;
+            Some((head, page.events.iter().map(|event| event.position).collect()))
         }
     }
 
@@ -1106,7 +1140,7 @@ mod tests {
             let fill = node.reads();
             assert_eq!(fill.from, Some(from));
             let end = (from + fill.limit).min(head);
-            assert!(node.finish(&fill, page(from..end, head)));
+            assert!(node.finish(&fill, full_page(from..end, head)));
             // A stream that keeps up finds every event.
             assert_eq!(node.read(from), Some((end, (from..end).collect())));
             pages.push(fill.limit);
@@ -1156,14 +1190,19 @@ mod tests {
             of: OF,
             head,
             events: positions.map(|position| (position, large(position))).collect(),
+            more: true,
         };
         assert!(node.announced(40));
         let fill = node.reads();
         assert_eq!(fill.limit, FIRST_PAGE);
-        assert!(node.finish(&fill, page(0..FIRST_PAGE, 40)));
-        assert_eq!(node.shared.held("c"), Some(FIRST_PAGE - 3..FIRST_PAGE));
-        // Half of what memory takes, as the next may be larger.
-        assert_eq!(node.reads().limit, 1);
+        // Cut for its size.
+        assert!(node.finish(&fill, page(0..3, 40)));
+        assert_eq!(node.shared.held("c"), Some(0..3));
+        // Half of what memory takes.
+        let fill = node.reads();
+        assert_eq!((fill.from, fill.limit), (Some(3), 1));
+        assert!(node.finish(&fill, page(3..4, 40)));
+        assert_eq!(node.shared.held("c"), Some(1..4));
     }
 
     /// Whatever is appended next may be a burst of large ones.
@@ -1178,7 +1217,7 @@ mod tests {
         }
         // Nor does what was read before the database failed.
         assert!(node.announced(120));
-        assert!(node.finish(&node.reads(), page(20..36, 120)));
+        assert!(node.finish(&node.reads(), full_page(20..36, 120)));
         let fill = node.reads();
         assert_eq!(fill.limit, 32);
         assert!(node.fails(&fill));
@@ -1219,7 +1258,10 @@ mod tests {
             let from = fill.from.unwrap();
             node.now += PATIENCE / 2;
             assert!(!node.shared.overdue("c", node.now));
-            assert!(node.finish(&fill, page(from..from + fill.limit, long)), "{page_ended}");
+            assert!(
+                node.finish(&fill, full_page(from..from + fill.limit, long)),
+                "{page_ended}"
+            );
         }
         let fill = node.reads();
         assert_eq!(fill.deadline, Some(node.now + PATIENCE));
@@ -1234,17 +1276,18 @@ mod tests {
             names: vec!["odd".to_owned()],
             tags: Vec::new(),
         }];
-        let (id, head, events) = node.shared.read("c", 4, &odd, 10, true).unwrap();
+        let (id, head, page) = node.shared.read("c", 4, &odd, 10, true).unwrap();
         assert_eq!((id, head), (OF.0, 9));
-        for (found, position) in events.iter().zip([5, 7]) {
+        for (found, position) in page.events.iter().zip([5, 7]) {
             let expected = event(position);
             assert_eq!(found.position, position);
             assert_eq!(found.body, expected.body);
             assert_eq!(found.tags.as_ref(), Some(&expected.tags));
         }
-        assert_eq!(events.len(), 2);
-        let (.., events) = node.shared.read("c", 6, &odd, 1, false).unwrap();
-        assert_eq!((events[0].position, &events[0].tags), (7, &None));
+        assert_eq!((page.events.len(), page.more), (2, false));
+        let (.., page) = node.shared.read("c", 6, &odd, 1, false).unwrap();
+        assert_eq!((page.events[0].position, &page.events[0].tags), (7, &None));
+        assert!(page.more, "it has as many as were asked for");
         assert!(node.shared.read("other", 4, &odd, 1, false).is_none());
     }
 }

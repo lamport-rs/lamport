@@ -20,7 +20,6 @@ use crate::proto::grpc::event::{
 use lamport_eventstore::EventStore as Store;
 use lamport_persistence::{Stored, Tag};
 use prost::Message as _;
-use tokio::sync::mpsc;
 use tonic::{Extensions, Request, Response, Status, Streaming};
 
 use crate::access::{Caller, READ};
@@ -29,12 +28,10 @@ use crate::expression::{self, Query, Record};
 use crate::limits::{AppendSize, Limits};
 use crate::metrics::{Delivery, Open, Operation, delivered};
 use crate::record::{shown_metadata, stored_event, stored_snapshot, value_text};
+use crate::replies::{Replies, ReplyStream, reply_queue};
 use crate::route::Routing;
 use crate::time::iso_instant;
-use crate::{
-    READ_BATCH, REPLY_BUFFER, ReplyStream, SNAPSHOT_BATCH, add_permits, after_first_reply, coded, context_of,
-    reply_channel, reply_pages, status,
-};
+use crate::{READ_BATCH, SNAPSHOT_BATCH, add_permits, after_first_reply, coded, context_of, reply_pages, status};
 use lamport_eventstore::record;
 
 /// Serves the aggregate-based event store.
@@ -293,7 +290,7 @@ struct Rows {
     query: Query,
     columns: Vec<String>,
     flow: Flow,
-    replies: mpsc::Sender<Result<QueryEventsResponse, Status>>,
+    replies: Replies<QueryEventsResponse>,
     /// Rows that passed the filter so far.
     matched: u64,
     /// Sort values of the first row that passed the filter, which a count is sorted by.
@@ -373,10 +370,56 @@ async fn query_snapshots(store: &Store, context: &str, rows: &mut Rows) -> Resul
     Ok(())
 }
 
+/// Bytes of matches a query with a limit keeps in memory: what a page of a read holds at most.
+const KEPT_BYTES: usize = 4 << 20;
+
+/// What a query with a limit has found so far: the matches themselves while they are no more than
+/// a page of a read holds, and otherwise only where the last one is.
+#[derive(Debug)]
+struct Matches {
+    /// How many are wanted.
+    limit: u64,
+    count: u64,
+    /// Sequence of the last match.
+    last: Option<i64>,
+    /// The matches, oldest first, or `None` once they were too many or too large to keep.
+    kept: Option<Vec<Loaded>>,
+    /// Size of the events in `kept`.
+    bytes: usize,
+}
+
+impl Matches {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            count: 0,
+            last: None,
+            kept: Some(Vec::new()),
+            bytes: 0,
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.count >= self.limit
+    }
+
+    fn add(&mut self, loaded: Loaded) {
+        self.count += 1;
+        self.last = Some(loaded.sequence);
+        self.bytes += loaded.event.encoded_len();
+        if self.count > READ_BATCH.unsigned_abs() || self.bytes > KEPT_BYTES {
+            self.kept = None;
+        }
+        if let Some(kept) = &mut self.kept {
+            kept.push(loaded);
+        }
+    }
+}
+
 /// Runs a query with a limit: the first rows that pass the filter, oldest first, are the
 /// result, and are sent newest first. Such a query ends there, live or not.
 ///
-/// A result of more than a batch is read twice, first to find where it ends, so that it is never
+/// A result of more than a page is read twice, first to find where it ends, so that it is never
 /// all in memory. Tags that change in between count as they are when an event is sent, as in a
 /// query without a limit; the oldest rows can then be missing.
 async fn query_first(
@@ -385,48 +428,39 @@ async fn query_first(
     rows: &mut Rows,
     limit: u64,
 ) -> Result<(), Status> {
-    // Few matches are kept as they are found. Of more, only where the last one is: they are
-    // read again from there backward, a batch at a time.
-    let kept = limit.min(READ_BATCH.unsigned_abs());
-    let mut found: Vec<Loaded> = Vec::new();
-    let (mut matches, mut last_match) = (0, None);
+    let mut matches = Matches::new(limit);
     let mut from = 0;
-    while matches < limit {
-        let batch = reads
+    while !matches.is_complete() {
+        let page = reads
             .read_dcb_events_tagged(context, from, i64::MAX, &[], READ_BATCH)
             .await
             .map_err(status)?;
-        let Some(last) = batch.last() else { break };
+        let Some(last) = page.events.last() else { break };
         from = last.position + 1;
-        // A batch short of the limit is the last there is.
-        let complete = !is_full(&batch, READ_BATCH);
-        for loaded in load(reads, context, batch).await? {
-            if matches < limit && rows.query.filter.matches(&loaded) {
-                matches += 1;
-                last_match = Some(loaded.sequence);
-                if matches <= kept {
-                    found.push(loaded);
-                }
+        for loaded in load(reads, context, page.events).await? {
+            if !matches.is_complete() && rows.query.filter.matches(&loaded) {
+                matches.add(loaded);
             }
         }
-        if complete {
+        if !page.more {
             break;
         }
     }
-    if matches <= kept {
-        for loaded in found.iter().rev() {
+    if let Some(kept) = matches.kept {
+        for loaded in kept.iter().rev() {
             if !rows.offer(loaded, || loaded.row()).await {
                 return Ok(());
             }
         }
     } else {
-        drop(found);
-        let mut before = last_match.map_or(0, |last| last + 1);
+        // Read again from the last match backward, a page at a time.
+        let mut before = matches.last.map_or(0, |last| last + 1);
         while !rows.complete() {
             let batch = reads
-                .read_dcb_newest(context, before, READ_BATCH)
+                .read_dcb_events_backward(context, before, &[], READ_BATCH, true)
                 .await
-                .map_err(status)?;
+                .map_err(status)?
+                .events;
             let Some(oldest) = batch.last() else { break };
             before = oldest.position;
             for loaded in load(reads, context, batch).await? {
@@ -440,7 +474,7 @@ async fn query_first(
     Ok(())
 }
 
-/// Returns whether `batch` has as many rows as were asked for, so that there may be more.
+/// Returns whether `batch` has as many snapshots as were asked for, so that there may be more.
 pub(crate) fn is_full(batch: &[Stored], limit: i64) -> bool {
     i64::try_from(batch.len()).unwrap_or(i64::MAX) >= limit
 }
@@ -475,9 +509,10 @@ async fn run_query(
     let mut before = head;
     loop {
         let batch = reads
-            .read_dcb_newest(&context, before, READ_BATCH)
+            .read_dcb_events_backward(&context, before, &[], READ_BATCH, true)
             .await
-            .map_err(status)?;
+            .map_err(status)?
+            .events;
         let Some(oldest) = batch.last() else { break };
         before = oldest.position;
         for loaded in load(reads, &context, batch).await? {
@@ -501,7 +536,8 @@ async fn run_query(
         let batch = following
             .read_dcb_events_tagged(position, &[], READ_BATCH)
             .await
-            .map_err(status)?;
+            .map_err(status)?
+            .events;
         let quiet = batch.is_empty();
         let matched_before = rows.matched;
         for loaded in load(reads, &context, batch).await? {
@@ -534,7 +570,7 @@ async fn run_event_stream(
     node: String,
     context: String,
     mut inbound: Streaming<GetEventsRequest>,
-    replies: mpsc::Sender<Result<EventWithToken, Status>>,
+    replies: Replies<EventWithToken>,
 ) -> Result<(), Status> {
     let Ok(Some(first)) = inbound.message().await else {
         return Ok(());
@@ -553,7 +589,8 @@ async fn run_event_stream(
             let batch = following
                 .read_dcb_events_tagged(position, &[], permits.min(READ_BATCH))
                 .await
-                .map_err(status)?;
+                .map_err(status)?
+                .events;
             if !batch.is_empty() {
                 for loaded in load(reads, &context, batch).await? {
                     let token = loaded.sequence;
@@ -702,11 +739,11 @@ impl EventStore for Events {
             let (store, context, criteria) = (Arc::clone(&store), context.clone(), criteria.clone());
             async move {
                 let store = store.store();
-                let (to, batch) = match to {
+                let (to, page) = match to {
                     Some(to) => store
                         .read_dcb_events_tagged(&context, from, to, &criteria, READ_BATCH)
                         .await
-                        .map(|batch| (to, batch)),
+                        .map(|page| (to, page)),
                     None => {
                         store
                             .read_dcb_head_and_events(&context, from, &criteria, READ_BATCH, true)
@@ -714,12 +751,12 @@ impl EventStore for Events {
                     }
                 }
                 .map_err(status)?;
-                // A batch short of the limit holds every event of the aggregate up to `to`.
-                let next = batch
+                let next = page
+                    .events
                     .last()
-                    .filter(|_| is_full(&batch, READ_BATCH))
+                    .filter(|_| page.more)
                     .map(|last| (last.position + 1, Some(to)));
-                let events = load(store, &context, batch).await?;
+                let events = load(store, &context, page.events).await?;
                 let events = events
                     .into_iter()
                     .map(|loaded| loaded.classic(Numbering::Sequence))
@@ -778,7 +815,7 @@ impl EventStore for Events {
         request: Request<Streaming<GetEventsRequest>>,
     ) -> Result<Response<Self::ListEventsStream>, Status> {
         let context = context_of(&request);
-        let (replies, receiver) = mpsc::channel(REPLY_BUFFER);
+        let (replies, stream) = reply_queue();
         let store = Arc::clone(&self.store);
         let node = self.node.clone();
         tokio::spawn(async move {
@@ -786,7 +823,7 @@ impl EventStore for Events {
                 let _ignored = replies.send(Err(error)).await;
             }
         });
-        Ok(Response::new(after_first_reply(receiver).await?))
+        Ok(Response::new(after_first_reply(stream).await?))
     }
 
     /// Refuses: an aggregate has no sequence numbers of its own in a tagged store.
@@ -806,7 +843,7 @@ impl EventStore for Events {
         let caller = Caller::of(&request)?;
         let context = context_of(&request);
         let mut inbound = request.into_inner();
-        let (replies, stream) = reply_channel();
+        let (replies, stream) = reply_queue();
         let Ok(Some(first)) = inbound.message().await else {
             return Ok(Response::new(stream));
         };
@@ -872,5 +909,39 @@ impl EventStore for Events {
             .await
             .map_err(status)?;
         Ok(Response::new(TrackingToken { token }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Loaded, Matches, READ_BATCH};
+    use lamport_eventstore::record;
+
+    /// Adds `count` matches of `size` bytes each, and returns how many are kept, if they are.
+    fn kept(count: i64, size: usize) -> Option<usize> {
+        let mut matches = Matches::new(1_000);
+        for sequence in 0..count {
+            matches.add(Loaded {
+                sequence,
+                event: record::Event {
+                    payload: vec![0; size],
+                    ..record::Event::default()
+                },
+                tags: Vec::new(),
+            });
+        }
+        assert_eq!(matches.last, (count > 0).then(|| count - 1));
+        assert!(!matches.is_complete());
+        matches.kept.map(|kept| kept.len())
+    }
+
+    #[test]
+    fn matches_are_kept_while_they_are_few_and_small() {
+        assert_eq!(kept(0, 0), Some(0));
+        assert_eq!(kept(READ_BATCH, 100), Some(256));
+        assert_eq!(kept(READ_BATCH + 1, 100), None, "too many");
+        assert_eq!(kept(3, 1 << 20), Some(3));
+        assert_eq!(kept(5, 1 << 20), None, "too large together");
+        assert_eq!(kept(1, 5 << 20), None, "too large by itself");
     }
 }

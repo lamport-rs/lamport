@@ -29,8 +29,8 @@ use crate::shared::Page;
 use crate::streams::{Assignment, ReadTo, SegmentStatus, SelectionChange, StreamDefinition};
 use crate::tail::Tail;
 use crate::{
-    AppendPaths, CommandRecord, ContextHead, ContextSummary, EventCacheUsage, HandlerElsewhere, HandlerRecord,
-    NodeRecord, Reclaimed, Result, Stored,
+    AppendPaths, CommandRecord, ContextHead, ContextSummary, EventCacheUsage, EventPage, HandlerElsewhere,
+    HandlerRecord, NodeRecord, Reclaimed, Result, Stored,
 };
 
 /// A database engine: every concern of the store, and where it reads events from.
@@ -123,7 +123,7 @@ pub(crate) trait Events {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<Vec<Stored>>;
+    ) -> Result<EventPage>;
     async fn read_dcb_head_and_events(
         &self,
         context: &str,
@@ -131,9 +131,9 @@ pub(crate) trait Events {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<(i64, Vec<Stored>)>;
-    /// The events of a context from `from` on, `limit` at most, whole and with their tags, with
-    /// the head they lie below; without `from`, the head alone.
+    ) -> Result<(i64, EventPage)>;
+    /// A page of the events of a context from `from` on, `limit` at most, whole and with their
+    /// tags, with the head they lie below; without `from`, the head alone.
     async fn read_dcb_page(&self, context: &str, from: Option<i64>, limit: i64) -> Result<Page>;
     async fn read_dcb_events_backward(
         &self,
@@ -142,8 +142,7 @@ pub(crate) trait Events {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<Vec<Stored>>;
-    async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<Vec<Stored>>;
+    ) -> Result<EventPage>;
     async fn dcb_tags_of(&self, context: &str, sequences: &[i64]) -> Result<Vec<(i64, Tag)>>;
     async fn dcb_sequence_at(&self, context: &str, timestamp: i64) -> Result<i64>;
     async fn dcb_tags(&self, context: &str, sequence: i64) -> Result<Vec<Tag>>;

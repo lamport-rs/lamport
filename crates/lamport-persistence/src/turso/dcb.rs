@@ -23,9 +23,10 @@ use crate::engine::{Contexts as _, Events, Snapshots};
 use crate::shared::Page;
 use ::turso::Connection;
 
+use crate::page::{Body, Draft, Found, SENT_ALONG};
 use crate::turso::sql::{self, Rows, Sql};
 use crate::turso::{Db, Turso, Tx, now};
-use crate::{Change, Criterion, DatabaseError, Error, NewDcbEvent, Result, Stored, Tag};
+use crate::{Change, Criterion, DatabaseError, Error, EventPage, Result, Stored, Tag};
 
 /// Most values bound in one `IN` list.
 const IN_LIST: usize = 500;
@@ -64,8 +65,9 @@ fn matching_query(context: &str, criterion: &Criterion, range: Range, events: bo
     let alias = if let Some((first, others)) = criterion.tags.split_first() {
         if events {
             sql.push(&format!(
-                "SELECT e.sequence, e.body FROM dcb_tags t JOIN dcb_events e INDEXED BY {EVENTS_BY_SEQUENCE} \
-                 ON e.context = t.context AND e.sequence = t.sequence WHERE t.context = "
+                "SELECT e.sequence, {} FROM dcb_tags t JOIN dcb_events e INDEXED BY {EVENTS_BY_SEQUENCE} \
+                 ON e.context = t.context AND e.sequence = t.sequence WHERE t.context = ",
+                body("e")
             ));
         } else {
             sql.push("SELECT t.sequence FROM dcb_tags t WHERE t.context = ");
@@ -96,15 +98,16 @@ fn matching_query(context: &str, criterion: &Criterion, range: Range, events: bo
         }
         "t"
     } else {
-        sql.push(if events {
-            "SELECT n.sequence, n.body FROM dcb_events n WHERE n.context = "
+        let columns = if events {
+            format!("n.sequence, {}", body("n"))
         } else {
-            "SELECT n.sequence FROM dcb_events n WHERE n.context = "
-        })
-        .bind(context)
-        .push(" AND n.name IN (")
-        .bind_all(criterion.names.iter().map(String::as_str))
-        .push(")");
+            "n.sequence".to_owned()
+        };
+        sql.push(&format!("SELECT {columns} FROM dcb_events n WHERE n.context = "))
+            .bind(context)
+            .push(" AND n.name IN (")
+            .bind_all(criterion.names.iter().map(String::as_str))
+            .push(")");
         push_bounds(&mut sql, "n", range);
         "n"
     };
@@ -150,6 +153,24 @@ fn stored(rows: &Rows) -> Result<Vec<Stored>> {
             })
         })
         .collect()
+}
+
+/// The body of the event `alias` if it is small enough to come with its event, and how large it
+/// is.
+fn body(alias: &str) -> String {
+    format!("CASE WHEN length({alias}.body) <= {SENT_ALONG} THEN {alias}.body END, length({alias}.body)")
+}
+
+/// Reads the events in rows of a position and what [`body`] says of a body.
+fn found(rows: &Rows) -> Result<Vec<Found>> {
+    let event = |row: &sql::Row| -> Result<Found> {
+        Ok(Found {
+            position: row.int(0)?,
+            body: Body::sent(row.opt_blob(1)?, Some(row.int(2)?)),
+            tags: None,
+        })
+    };
+    rows.iter().map(event).collect()
 }
 
 /// Reads the tags of the events at `sequences`, which must be sorted and distinct, in the
@@ -208,10 +229,13 @@ async fn tags_of(connection: &Connection, context: &str, sequences: &[i64]) -> R
 /// Reads up to `limit` events in `range` that match `criteria`, in order, with their tags if
 /// `tags` is set. Everything is read on one connection, which nothing else uses in between,
 /// so the events and their tags are read as they were at one moment.
-async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion], tags: bool) -> Result<Vec<Stored>> {
+async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion], tags: bool) -> Result<EventPage> {
     let connection = db.connection().await?;
-    let mut events = if selects_everything(criteria) {
-        let mut sql = Sql::new("SELECT e.sequence, e.body FROM dcb_events e WHERE e.context = ");
+    let events = if selects_everything(criteria) {
+        let mut sql = Sql::new(&format!(
+            "SELECT e.sequence, {} FROM dcb_events e WHERE e.context = ",
+            body("e")
+        ));
         sql.bind(context);
         push_bounds(&mut sql, "e", range);
         sql.push(if range.newest_first {
@@ -220,37 +244,61 @@ async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion
             " ORDER BY e.sequence LIMIT "
         })
         .bind(range.limit.unwrap_or(i64::MAX));
-        stored(&sql::query(&connection, &sql).await?)?
+        found(&sql::query(&connection, &sql).await?)?
     } else {
         // Each criterion's matches are found from its index and joined to their events, so
         // that the events are looked up by the few sequences found and never walked in
         // order in search of them; the criteria's matches are united here.
-        let mut found = std::collections::BTreeMap::new();
+        let mut matched = std::collections::BTreeMap::new();
         for criterion in criteria {
-            for event in stored(&sql::query(&connection, &matched_events(context, criterion, range)).await?)? {
-                found.entry(event.position).or_insert(event);
+            for event in found(&sql::query(&connection, &matched_events(context, criterion, range)).await?)? {
+                matched.entry(event.position).or_insert(event);
             }
         }
         let limit = range
             .limit
             .map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(0));
         if range.newest_first {
-            found.into_values().rev().take(limit).collect()
+            matched.into_values().rev().take(limit).collect()
         } else {
-            found.into_values().take(limit).collect()
+            matched.into_values().take(limit).collect()
         }
     };
+    page(&connection, context, events, range.limit.unwrap_or(i64::MAX), tags).await
+}
+
+/// Makes a page of the `events` that a read of up to `limit` found, in the order it found them.
+/// Reads their tags if `tags` is set, and the bodies that were left out.
+async fn page(
+    connection: &Connection,
+    context: &str,
+    mut events: Vec<Found>,
+    limit: i64,
+    tags: bool,
+) -> Result<EventPage> {
     if tags {
-        let sequences: Vec<i64> = events.iter().map(|event| event.position).collect();
+        let mut sequences: Vec<i64> = events.iter().map(|event| event.position).collect();
+        sequences.sort_unstable();
         let mut tags: HashMap<i64, Vec<Tag>> = HashMap::new();
-        for (sequence, tag) in tags_of(&connection, context, &sequences).await? {
+        for (sequence, tag) in tags_of(connection, context, &sequences).await? {
             tags.entry(sequence).or_default().push(tag);
         }
         for event in &mut events {
             event.tags = Some(tags.remove(&event.position).unwrap_or_default());
         }
     }
-    Ok(events)
+    let mut draft = Draft::of(events, limit);
+    draft.cut();
+    let mut bodies = Vec::new();
+    for position in draft.left_out() {
+        let mut sql = Sql::new("SELECT body FROM dcb_events INDEXED BY sqlite_autoindex_dcb_events_1 WHERE context = ");
+        sql.bind(context).push(" AND sequence = ").bind(position);
+        if let Some(row) = sql::query(connection, &sql).await?.first() {
+            bodies.push((position, Body::Read(row.blob(0)?)));
+        }
+    }
+    draft.fill(bodies);
+    draft.page().ok_or_else(|| Error::UnknownContext(context.to_owned()))
 }
 
 /// Tells for each `(marker, criteria)` of `conditions` whether an event at or after the
@@ -467,7 +515,7 @@ impl Events for Turso {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<Vec<Stored>> {
+    ) -> Result<EventPage> {
         let range = Range {
             from,
             before: Some(before),
@@ -485,7 +533,7 @@ impl Events for Turso {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<(i64, Vec<Stored>)> {
+    ) -> Result<(i64, EventPage)> {
         let head = self.next_position(context).await?;
         let range = Range {
             from,
@@ -509,42 +557,26 @@ impl Events for Turso {
         .first()
         .ok_or_else(|| Error::UnknownContext(context.to_owned()))?
         .int(0)?;
-        let mut page = Page {
-            of: (0, 0),
-            head,
-            events: Vec::new(),
-        };
         let Some(from) = from else {
-            return Ok(page);
+            return Ok(Page::of((0, 0), head, EventPage::default(), Vec::new()));
         };
         let rows = sql::query(
             &connection,
-            Sql::new("SELECT sequence, timestamp, name, body FROM dcb_events WHERE context = ")
-                .bind(context)
-                .push(" AND sequence >= ")
-                .bind(from)
-                .push(" ORDER BY sequence LIMIT ")
-                .bind(limit),
+            Sql::new(&format!(
+                "SELECT e.sequence, {}, e.timestamp, e.name FROM dcb_events e WHERE e.context = ",
+                body("e")
+            ))
+            .bind(context)
+            .push(" AND e.sequence >= ")
+            .bind(from)
+            .push(" ORDER BY e.sequence LIMIT ")
+            .bind(limit),
         )
         .await?;
-        for row in rows.iter() {
-            let event = NewDcbEvent {
-                timestamp: row.int(1)?,
-                name: row.text(2)?,
-                tags: Vec::new(),
-                body: row.blob(3)?,
-            };
-            page.events.push((row.int(0)?, event));
-        }
-        let positions: Vec<i64> = page.events.iter().map(|(position, _)| *position).collect();
-        let mut events = page.events.iter_mut().peekable();
-        for (position, tag) in tags_of(&connection, context, &positions).await? {
-            while events.next_if(|(of, _)| *of < position).is_some() {}
-            if let Some((_, event)) = events.peek_mut() {
-                event.tags.push(tag);
-            }
-        }
-        Ok(page)
+        let rest = rows.iter().map(|row| Ok((row.int(3)?, row.text(4)?)));
+        let rest = rest.collect::<Result<_>>()?;
+        let page = page(&connection, context, found(&rows)?, limit, true).await?;
+        Ok(Page::of((0, 0), head, page, rest))
     }
 
     async fn read_dcb_events_backward(
@@ -554,7 +586,7 @@ impl Events for Turso {
         criteria: &[Criterion],
         limit: i64,
         tags: bool,
-    ) -> Result<Vec<Stored>> {
+    ) -> Result<EventPage> {
         let range = Range {
             from: 0,
             before: Some(before),
@@ -562,27 +594,6 @@ impl Events for Turso {
             newest_first: true,
         };
         read_events(&self.db, context, range, criteria, tags).await
-    }
-
-    async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<Vec<Stored>> {
-        let connection = self.db.connection().await?;
-        let mut sql = Sql::new("SELECT e.sequence, e.body FROM dcb_events e WHERE e.context = ");
-        sql.bind(context)
-            .push(" AND e.sequence < ")
-            .bind(before)
-            .push(" ORDER BY e.sequence DESC LIMIT ")
-            .bind(limit);
-        let mut events = stored(&sql::query(&connection, &sql).await?)?;
-        // Newest first; the tags are read lowest first.
-        let sequences: Vec<i64> = events.iter().rev().map(|event| event.position).collect();
-        let mut tags: HashMap<i64, Vec<Tag>> = HashMap::new();
-        for (sequence, tag) in tags_of(&connection, context, &sequences).await? {
-            tags.entry(sequence).or_default().push(tag);
-        }
-        for event in &mut events {
-            event.tags = Some(tags.remove(&event.position).unwrap_or_default());
-        }
-        Ok(events)
     }
 
     async fn dcb_tags_of(&self, context: &str, sequences: &[i64]) -> Result<Vec<(i64, Tag)>> {

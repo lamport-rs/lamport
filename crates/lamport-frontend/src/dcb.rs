@@ -16,7 +16,6 @@ use crate::proto::{COMMAND_ID_MAX_LENGTH, COMMAND_ID_METADATA_KEY};
 use lamport_eventstore::EventStore;
 use lamport_persistence::{Criterion, NewDcbEvent, Store, Stored, Tag};
 use prost::Message as _;
-use tokio::sync::mpsc;
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Extensions, Request, Response, Status, Streaming};
 use tracing::Instrument as _;
@@ -25,11 +24,9 @@ use crate::events::is_full;
 use crate::limits::{AppendSize, Limits, check_criteria};
 use crate::metrics::{Delivery, Operation, delivered};
 use crate::record::{event_body, shown_event, shown_snapshot as shown, snapshot_body, stored_event, stored_snapshot};
+use crate::replies::{Replies, ReplyStream, reply_queue};
 use crate::route::Routing;
-use crate::{
-    READ_BATCH, REPLY_BUFFER, ReplyStream, SNAPSHOT_BATCH, after_first_reply, coded, context_of, reply_all,
-    reply_channel, reply_pages, status,
-};
+use crate::{READ_BATCH, SNAPSHOT_BATCH, after_first_reply, coded, context_of, reply_all, reply_pages, status};
 
 /// Serves the DCB event store, its snapshot store, and snapshot-aware sourcing.
 #[derive(Debug)]
@@ -175,34 +172,32 @@ fn shown_snapshot(body: &[u8]) -> Result<dcb::Snapshot, Status> {
 /// Sends the events in `from..head` that match `criteria`, in order, as `reads` shows them.
 ///
 /// Returns how many were sent, or `None` when the client has gone away.
-async fn send_range<T: Send>(
+async fn send_range<T: prost::Message>(
     reads: &Store,
     context: &str,
     mut from: i64,
     head: i64,
     criteria: &[Criterion],
-    replies: &mpsc::Sender<Result<T, Status>>,
+    replies: &Replies<T>,
     wrap: fn(dcb::SequencedEvent) -> T,
 ) -> Result<Option<usize>, Status> {
     let mut sent = 0;
     loop {
-        let batch = reads
+        let page = reads
             .read_dcb_events(context, from, head, criteria, READ_BATCH)
             .await
             .map_err(status)?;
-        let Some(last) = batch.last() else {
+        let Some(last) = page.events.last() else {
             return Ok(Some(sent));
         };
         from = last.position + 1;
-        // A batch short of the limit holds every match up to the head.
-        let complete = i64::try_from(batch.len()).unwrap_or(i64::MAX) < READ_BATCH;
-        for stored in &batch {
+        for stored in &page.events {
             if replies.send(Ok(wrap(sequenced(stored)?))).await.is_err() {
                 return Ok(None);
             }
             sent += 1;
         }
-        if complete {
+        if !page.more {
             return Ok(Some(sent));
         }
     }
@@ -220,9 +215,9 @@ fn sourced(node: &str, context: &str, events: usize) {
 
 /// Spawns `work`, measured as `operation`, and forwards its failure, if any, to the client
 /// as the end of the stream.
-fn spawn_stream<T, F>(replies: mpsc::Sender<Result<T, Status>>, operation: Operation, work: F)
+fn spawn_stream<T, F>(replies: Replies<T>, operation: Operation, work: F)
 where
-    T: Send + 'static,
+    T: prost::Message + 'static,
     F: Future<Output = Result<(), Status>> + Send + 'static,
 {
     let task = async move {
@@ -353,12 +348,14 @@ impl DcbEventStore for Dcb {
             .map_err(status)
             .and_then(|(head, first)| {
                 let replies = first
+                    .events
                     .iter()
                     .map(|stored| sequenced(stored).map(wrap))
                     .collect::<Result<Vec<_>, Status>>()?;
-                Ok((head, first.last().map(|stored| stored.position + 1), replies))
+                let rest_from = first.events.last().map(|last| last.position + 1).filter(|_| first.more);
+                Ok((head, rest_from, replies))
             });
-        let (head, after_last, mut replies) = match first {
+        let (head, rest_from, mut replies) = match first {
             Ok(first) => first,
             Err(failure) => {
                 operation.failed(&failure);
@@ -369,18 +366,17 @@ impl DcbEventStore for Dcb {
             result: Some(SourceResult::ConsistencyMarker(head.max(request.from_sequence))),
         };
         sourced(&self.node, &context, replies.len());
-        if i64::try_from(replies.len()).unwrap_or(i64::MAX) < READ_BATCH {
+        let Some(rest_from) = rest_from else {
             // Everything there is: the reply is complete before it is sent, and goes out as
             // one, with no task or channel between the database and the client.
             replies.push(marker);
             operation.finish(&Ok(()), 1);
             return Ok(Response::new(reply_all(replies)));
-        }
-        // More than a batch: the rest is read and sent while the first batch goes out.
+        };
+        // More than a page: the rest is read and sent while the first page goes out.
         let store = Arc::clone(&self.store);
-        let (sender, stream) = reply_channel();
+        let (sender, stream) = reply_queue();
         let forwarding = sender.clone();
-        let rest_from = after_last.unwrap_or(request.from_sequence);
         let node = self.node.clone();
         spawn_stream(forwarding, operation, async move {
             for reply in replies {
@@ -403,7 +399,7 @@ impl DcbEventStore for Dcb {
         let context = context_of(&request);
         let request = request.into_inner();
         let store = Arc::clone(&self.store);
-        let (replies, receiver) = mpsc::channel(REPLY_BUFFER);
+        let (replies, stream) = reply_queue();
         let sender = replies.clone();
         let node = self.node.clone();
         let limits = self.limits;
@@ -418,16 +414,14 @@ impl DcbEventStore for Dcb {
             loop {
                 // The head comes with the events below it, from one source, so the next round
                 // starts exactly where this one ended, whether or not the events in between
-                // matched the criteria. A batch that fills its limit may have more after it,
-                // which the next read takes up from its last event: a later head from another
-                // source never makes the stream skip, and an earlier one never takes it back.
-                let (head, batch) = following
+                // matched the criteria. A page may have more after it, which the next read takes
+                // up from its last event: a later head from another source never makes the stream
+                // skip, and an earlier one never takes it back.
+                let (head, page) = following
                     .read_dcb_head_and_events(position, &criteria, READ_BATCH, false)
                     .await
                     .map_err(status)?;
-                let full = i64::try_from(batch.len()).unwrap_or(i64::MAX) >= READ_BATCH;
-                let last = batch.last().map(|stored| stored.position);
-                for stored in &batch {
+                for stored in &page.events {
                     let reply = dcb::StreamEventsResponse {
                         event: Some(sequenced(stored)?),
                     };
@@ -439,10 +433,10 @@ impl DcbEventStore for Dcb {
                     &node,
                     &context,
                     Delivery::Tagged,
-                    u64::try_from(batch.len()).unwrap_or(0),
+                    u64::try_from(page.events.len()).unwrap_or(0),
                 );
-                if let (true, Some(last)) = (full, last) {
-                    position = last + 1;
+                if let (true, Some(last)) = (page.more, page.events.last()) {
+                    position = last.position + 1;
                     continue;
                 }
                 position = position.max(head);
@@ -452,7 +446,7 @@ impl DcbEventStore for Dcb {
                 }
             }
         });
-        Ok(Response::new(after_first_reply(receiver).await?))
+        Ok(Response::new(after_first_reply(stream).await?))
     }
 
     /// Replies with the sequence the next appended event will get.
@@ -681,7 +675,7 @@ impl SnapshottedDcbEventStore for Dcb {
         let context = context_of(&request);
         let request = request.into_inner();
         let store = Arc::clone(&self.store);
-        let (replies, stream) = reply_channel();
+        let (replies, stream) = reply_queue();
         let sender = replies.clone();
         let operation = Operation::start(&crate::metrics::SOURCE, self.routing.leaders(), &context);
         let node = self.node.clone();

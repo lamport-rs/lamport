@@ -825,6 +825,13 @@ pub fn event(payload: &str, timestamp: i64) -> Event {
     }
 }
 
+/// Builds the event `number` of a test, with a payload of `size` bytes, that belongs to no aggregate.
+pub fn event_of(size: usize, number: usize) -> Event {
+    let mut event = event(&number.to_string(), 0);
+    event.payload.as_mut().expect("event has a payload").data = vec![b'x'; size];
+    event
+}
+
 /// When the servers of a test confirm appends: `LAMPORT_TEST_APPEND_DURABILITY=deferred`
 /// runs a suite with appends confirmed before they are flushed.
 fn append_durability() -> Durability {

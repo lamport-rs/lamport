@@ -237,7 +237,8 @@ async fn stored(store: &Store, context: &str) -> Vec<String> {
     let events = store
         .read_dcb_events(context, 0, head, &[], head.max(1))
         .await
-        .expect("the events are readable");
+        .expect("the events are readable")
+        .events;
     assert_eq!(
         events.iter().map(|event| event.position).collect::<Vec<_>>(),
         (0..head).collect::<Vec<_>>(),
@@ -2478,7 +2479,7 @@ async fn appends_take_up_from_where_another_writer_left_the_context() {
         .unwrap();
     assert_eq!(met.first_sequence, 8);
 
-    let stored = mine.read_dcb_events("orders", 0, 9, &[], 9).await.unwrap();
+    let stored = mine.read_dcb_events("orders", 0, 9, &[], 9).await.unwrap().events;
     assert_eq!(
         stored.iter().map(|stored| stored.position).collect::<Vec<_>>(),
         (0..9).collect::<Vec<_>>()
@@ -2783,6 +2784,7 @@ async fn an_append_of_a_term_that_has_ended_is_refused_and_stores_nothing() {
         .read_dcb_events("orders", 0, 3, &[], 3)
         .await
         .unwrap()
+        .events
         .into_iter()
         .map(|event| event.body)
         .collect();
@@ -2933,7 +2935,11 @@ async fn appends_racing_a_change_of_leader_are_written_in_their_term_or_not_at_a
     // Everything confirmed is stored where it was confirmed, and nothing else is.
     let head = store.next_position("orders").await.unwrap();
     assert_eq!(usize::try_from(head).unwrap(), written.len() + 1);
-    let bodies = store.read_dcb_events("orders", 0, head, &[], head).await.unwrap();
+    let bodies = store
+        .read_dcb_events("orders", 0, head, &[], head)
+        .await
+        .unwrap()
+        .events;
     for (position, name) in written {
         assert_eq!(bodies[usize::try_from(*position).unwrap()].body, name.as_bytes());
     }

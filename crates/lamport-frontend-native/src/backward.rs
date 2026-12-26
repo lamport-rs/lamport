@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use lamport_eventstore::EventStore;
-use lamport_persistence::{Store, Stored};
+use lamport_persistence::{EventPage, Store, Stored};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
@@ -86,22 +86,22 @@ async fn descend(
     descent: &mut Descent,
     head: i64,
 ) -> Result<Vec<ReadReply>, Status> {
-    let page = descent.page();
-    let events = if page > 0 {
+    let limit = descent.limit();
+    let page = if limit > 0 {
         store
             .read_dcb_events_backward(
                 &selection.context,
                 descent.end,
                 &selection.criteria,
-                page,
+                limit,
                 selection.tags,
             )
             .await
             .map_err(status)?
     } else {
-        Vec::new()
+        EventPage::default()
     };
-    let events = selection.shown(store, descent.take(page, events)).await?;
+    let events = selection.shown(store, descent.take(page)).await?;
     if descent.ended {
         // A context that was deleted meanwhile has no events, which looks like the last page.
         selection.still_there(store, head).await?;
@@ -134,14 +134,16 @@ impl Descent {
         }
     }
 
-    /// How many events to read next, which are none if there is no position to look at.
-    fn page(&self) -> i64 {
+    /// How many events to read next at the most, which are none if there is no position to look
+    /// at.
+    fn limit(&self) -> i64 {
         PAGE.min(self.left).min((self.end - self.from).max(0))
     }
 
-    /// Takes the events found when `page` were asked for, and returns those that belong to the
-    /// read.
-    fn take(&mut self, page: i64, mut events: Vec<Stored>) -> Vec<Stored> {
+    /// Takes the next page, and returns the events of it that belong to the read.
+    fn take(&mut self, page: EventPage) -> Vec<Stored> {
+        let EventPage { mut events, more } = page;
+        let found = events.len();
         // The store is told no lowest position, so it may find events below it.
         events.retain(|event| event.position >= self.from);
         let taken = count(&events);
@@ -149,14 +151,14 @@ impl Descent {
         if let Some(last) = events.last() {
             self.end = last.position;
         }
-        self.ended = taken < page || self.left == 0 || self.end <= self.from;
+        self.ended = !more || events.len() < found || self.left == 0 || self.end <= self.from;
         events
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use lamport_persistence::{Store, Stored};
+    use lamport_persistence::{EventPage, Store, Stored};
     use tokio::sync::mpsc;
     use tonic::Code;
 
@@ -175,19 +177,20 @@ mod tests {
 
     /// Takes what a search of `matches`, highest first, finds, and returns the positions taken.
     fn step(descent: &mut Descent, matches: &[i64]) -> Vec<i64> {
-        let page = descent.page();
-        let found = matches
+        let limit = usize::try_from(descent.limit()).unwrap();
+        let events: Vec<_> = matches
             .iter()
             .copied()
             .filter(|position| *position < descent.end)
-            .take(usize::try_from(page).unwrap())
+            .take(limit)
             .map(|position| Stored {
                 position,
                 body: Vec::new(),
                 tags: None,
             })
             .collect();
-        let taken = descent.take(page, found);
+        let more = events.len() == limit;
+        let taken = descent.take(EventPage { events, more });
         taken.iter().map(|event| event.position).collect()
     }
 
@@ -228,10 +231,10 @@ mod tests {
 
     #[test]
     fn no_read_asks_for_more_than_it_returns() {
-        assert_eq!(Descent::new(0, i64::MAX, 0).page(), PAGE);
-        assert_eq!(Descent::new(0, 1_000, 3).page(), 3);
-        assert_eq!(Descent::new(4, 6, 0).page(), 2);
-        assert_eq!(Descent::new(i64::MAX, 6, 0).page(), 0);
+        assert_eq!(Descent::new(0, i64::MAX, 0).limit(), PAGE);
+        assert_eq!(Descent::new(0, 1_000, 3).limit(), 3);
+        assert_eq!(Descent::new(4, 6, 0).limit(), 2);
+        assert_eq!(Descent::new(i64::MAX, 6, 0).limit(), 0);
         let mut nothing = Descent::new(6, 6, 0);
         assert_eq!(step(&mut nothing, &[5, 4]), [0; 0]);
         assert!(nothing.ended);
