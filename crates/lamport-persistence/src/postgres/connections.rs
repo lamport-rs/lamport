@@ -18,6 +18,7 @@
 use std::fmt;
 use std::future::pending;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -42,6 +43,8 @@ struct Shared {
     pool: watch::Sender<PgPool>,
     /// Told when the database is there again, for those that wait for a connection.
     back: Notify,
+    /// Whether anybody got a connection since they were given up the last time.
+    used: AtomicBool,
 }
 
 impl fmt::Debug for Connections {
@@ -55,6 +58,7 @@ impl Connections {
         Self(Arc::new(Shared {
             pool: watch::Sender::new(pool),
             back: Notify::new(),
+            used: AtomicBool::new(false),
         }))
     }
 
@@ -74,12 +78,15 @@ impl Connections {
     /// error. What comes after is made on new connections.
     pub(super) fn give_up(&self) {
         let options = self.options();
-        tracing::warn!(
-            name: "store.database.given_up",
-            host = options.get_host(),
-            port = options.get_port(),
-            "the database stopped answering; letting go of the connections to it"
-        );
+        // While it stays away this comes again with every try to reach it.
+        if self.0.used.swap(false, Ordering::Relaxed) {
+            tracing::warn!(
+                name: "store.database.given_up",
+                host = options.get_host(),
+                port = options.get_port(),
+                "the database stopped answering; letting go of the connections to it"
+            );
+        }
         let next = self.0.pool.borrow().options().clone().connect_lazy_with(options);
         let gone = self.0.pool.send_replace(next);
         // Closing says goodbye to a host that may not answer, and takes until TCP gives up then.
@@ -133,7 +140,11 @@ impl Connections {
                 }
             }
         });
-        taken.await.unwrap_or(Err(sqlx::Error::PoolTimedOut))
+        let taken = taken.await.unwrap_or(Err(sqlx::Error::PoolTimedOut));
+        if taken.is_ok() {
+            self.0.used.store(true, Ordering::Relaxed);
+        }
+        taken
     }
 
     /// Returns what refers to the connections and does not keep them.

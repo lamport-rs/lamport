@@ -52,6 +52,9 @@ const INSTRUMENTATION_NAME: &str = "lamport";
 /// Failure to set up telemetry.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// `LAMPORT_LOG_LEVEL` names no level.
+    #[error("{LOG_LEVEL} is not trace, debug, info, warn, error, or off: {0}")]
+    Level(String),
     /// An OTLP exporter could not be built from the environment's settings.
     #[error("cannot set up OpenTelemetry export: {0}")]
     Exporter(#[from] opentelemetry_otlp::ExporterBuildError),
@@ -107,18 +110,20 @@ impl Telemetry {
 /// Environment variable naming the most detailed level that is logged and traced.
 const LOG_LEVEL: &str = "LAMPORT_LOG_LEVEL";
 
-/// Parses a level name. Anything but `trace`, `debug`, `warn`, `error`, and `off` is `info`.
+/// Parses a level name. The level is `info` without one.
 ///
 /// The default matters under load: at `debug` the database client reports every statement,
 /// and writing those lines costs more processor time than executing the statements.
-fn level(name: Option<&str>) -> LevelFilter {
-    match name.map(|name| name.trim().to_ascii_lowercase()).as_deref() {
-        Some("trace") => LevelFilter::TRACE,
-        Some("debug") => LevelFilter::DEBUG,
-        Some("warn") => LevelFilter::WARN,
-        Some("error") => LevelFilter::ERROR,
-        Some("off") => LevelFilter::OFF,
-        _ => LevelFilter::INFO,
+fn level(name: Option<&str>) -> Result<LevelFilter, Error> {
+    let name = name.unwrap_or_default().trim();
+    match name.to_ascii_lowercase().as_str() {
+        "trace" => Ok(LevelFilter::TRACE),
+        "debug" => Ok(LevelFilter::DEBUG),
+        "" | "info" => Ok(LevelFilter::INFO),
+        "warn" => Ok(LevelFilter::WARN),
+        "error" => Ok(LevelFilter::ERROR),
+        "off" => Ok(LevelFilter::OFF),
+        _ => Err(Error::Level(name.to_owned())),
     }
 }
 
@@ -214,11 +219,11 @@ pub fn prometheus() -> &'static PrometheusHandle {
 ///
 /// # Errors
 ///
-/// Returns an error if the exporters cannot be built from the environment's settings or a
+/// Returns an error if `LAMPORT_LOG_LEVEL` names no level, the exporters cannot be built from the environment's settings or a
 /// tracing subscriber is already installed.
 pub fn init(identity: &Identity) -> Result<Telemetry, Error> {
     let console = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
-    let level = level(std::env::var(LOG_LEVEL).ok().as_deref());
+    let level = level(std::env::var(LOG_LEVEL).ok().as_deref())?;
     let providers = if export_configured() {
         Some(providers(identity)?)
     } else {
@@ -313,10 +318,26 @@ mod tests {
     }
 
     #[test]
-    fn the_level_is_info_unless_a_known_level_is_named() {
-        assert_eq!(level(None), LevelFilter::INFO);
-        assert_eq!(level(Some("verbose")), LevelFilter::INFO);
-        assert_eq!(level(Some(" Debug ")), LevelFilter::DEBUG);
-        assert_eq!(level(Some("off")), LevelFilter::OFF);
+    fn the_level_is_info_unless_another_is_named() {
+        for (name, meant) in [
+            (None, LevelFilter::INFO),
+            (Some(""), LevelFilter::INFO),
+            (Some(" "), LevelFilter::INFO),
+            (Some("info"), LevelFilter::INFO),
+            (Some(" Debug "), LevelFilter::DEBUG),
+            (Some("off"), LevelFilter::OFF),
+        ] {
+            assert_eq!(level(name).unwrap(), meant, "{name:?}");
+        }
+    }
+
+    /// Without the level somebody asked for, they would look for lines that are not written.
+    #[test]
+    fn a_level_that_there_is_not_is_refused() {
+        let refusal = level(Some("verbose")).unwrap_err().to_string();
+        assert_eq!(
+            refusal,
+            "LAMPORT_LOG_LEVEL is not trace, debug, info, warn, error, or off: verbose"
+        );
     }
 }

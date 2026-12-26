@@ -20,14 +20,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{Executor as _, PgConnection, Row};
+use sqlx::{Executor as _, PgConnection, PgExecutor, Row};
 use uuid::Uuid;
 
 use crate::append::{Appends, Durability, Locked, Room};
 use crate::engine::{Contexts, Engine, Health, from_millis};
 use crate::histories::Histories;
 use crate::known::Known;
-use crate::postgres::connections::{Connections, Session, give_up_when_silent};
+use crate::postgres::cluster::admitted;
+use crate::postgres::connections::{ANSWER, Connections, Session, give_up_when_silent};
 use crate::tail::Tail;
 use crate::{ContextHead, ContextSummary, DatabaseError, Error, Reclaimed, Result, Stored, Tag};
 
@@ -244,6 +245,59 @@ pub(crate) struct Postgres {
     histories: Arc<Histories>,
 }
 
+/// Returns when Lamport's schema was made in the database, in microseconds since 1970, if it is
+/// there.
+///
+/// A replica shows its database's, and so does every copy: a dump that was read into another
+/// database, or a backup that was restored. Of databases made on their own it is not the same.
+async fn schema_made(database: impl PgExecutor<'_>) -> sqlx::Result<Option<i64>> {
+    /// The code of a table that there is not.
+    const UNDEFINED_TABLE: &str = "42P01";
+
+    let made =
+        "SELECT (extract(epoch FROM installed_on) * 1000000)::bigint FROM _sqlx_migrations ORDER BY version LIMIT 1";
+    match sqlx::query_scalar(made).fetch_optional(database).await {
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(UNDEFINED_TABLE) => Ok(None),
+        made => made,
+    }
+}
+
+/// Connects to the replica at `url` of the database that `database` is connected to.
+///
+/// One that has not received the schema yet is taken: nothing is read there until it has. One of a
+/// copy of the database is taken as well, because it says the same as the database does.
+async fn connect_replica(url: &str, pool: PgPoolOptions, database: &Connections) -> Result<Connections> {
+    let options: PgConnectOptions = url
+        .parse()
+        .map_err(|error| Error::Replica(format!(": its URL cannot be read: {error}")))?;
+    let unusable = |reason: &str| {
+        let place = options.get_socket().map_or_else(
+            || format!("{}:{}", options.get_host(), options.get_port()),
+            |socket| socket.display().to_string(),
+        );
+        Error::Replica(format!(" at {place}: {reason}"))
+    };
+    let connected = async {
+        let pool = match pool.connect_with(options.clone()).await {
+            // The pool tried until its time was up and keeps to itself why it was refused.
+            Err(sqlx::Error::PoolTimedOut) => {
+                answered_within(ANSWER, admitted(&options)).await?;
+                return Err(sqlx::Error::PoolTimedOut);
+            }
+            pool => pool?,
+        };
+        let made = schema_made(&pool).await?;
+        Ok::<_, sqlx::Error>((pool, made))
+    };
+    let (replica, shown) = connected.await.map_err(|error| unusable(&error.to_string()))?;
+    if shown.is_some() && shown != schema_made(database).await? {
+        return Err(unusable(
+            "it shows another database than this one, or this one as it was before it was made anew",
+        ));
+    }
+    Ok(Connections::new(replica))
+}
+
 impl Postgres {
     /// Connects to the database at `url`, brings the schema up to date, and connects to the
     /// replica at `replica_url`, if one is given. Up to `event_cache` bytes of the bodies of
@@ -268,8 +322,8 @@ impl Postgres {
         let (append_pool, follow_pool) = (often(APPEND_CONNECTIONS), often(FOLLOW_CONNECTIONS));
         let replica = match replica_url {
             Some(replica_url) => {
-                let replica = pool_options(connections, every).connect_with(replica_url.parse()?);
-                let replica = Connections::new(replica.await?);
+                // Boxed, or whatever starts a node would be that much larger.
+                let replica = Box::pin(connect_replica(replica_url, pool_options(connections, every), &pool)).await?;
                 tokio::spawn(give_up_when_silent(replica.downgrade()));
                 Some(replica)
             }

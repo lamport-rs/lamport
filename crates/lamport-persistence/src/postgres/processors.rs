@@ -293,7 +293,7 @@ impl Platform for Postgres {
     }
 
     async fn forget_instruction(&self, instruction_id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM processor_instructions WHERE instruction_id = $1")
+        sqlx::query("DELETE FROM processor_instructions WHERE instruction_id = $1 AND sent")
             .bind(instruction_id)
             .execute(&self.pool)
             .await?;

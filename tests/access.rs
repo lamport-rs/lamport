@@ -985,6 +985,63 @@ async fn steering_a_processor_needs_the_administration_of_the_context_the_reques
 }
 
 #[tokio::test]
+async fn axon_servers_paths_for_processors_need_the_role_in_the_context_of_their_query() {
+    collect_audit_log();
+    let issuer = Issuer::new();
+    let fixture = with_two_contexts(&issuer).await;
+    let _running = run_processor(&fixture, &issuer, "billing").await;
+    let http = reqwest::Client::new();
+    let base = format!("{}/v1/components/application/processors", fixture.http(0));
+    let called = async |method: reqwest::Method, call: &str, token: &str| {
+        let request = http.request(method, format!("{base}{call}")).bearer_auth(token);
+        request.send().await.unwrap().status().as_u16()
+    };
+    let listing = async |query: &str, token: &str| called(reqwest::Method::GET, query, token).await;
+    let store = "tokenStoreIdentifier=store";
+    let moving = |context: &str| format!("/projection/segments/0/move?context={context}&{store}&target=billing-client");
+
+    let subject = "paths-orders-owner";
+    let token = issuer.token(subject, &["orders:admin", "billing:write"]);
+    assert_eq!(listing("?context=orders", &token).await, 200);
+    assert_eq!(
+        listing("?context=billing", &issuer.token(subject, &["orders:admin"])).await,
+        403
+    );
+    for query in ["?context=", ""] {
+        let expected = if query.is_empty() { 400 } else { 403 };
+        assert_eq!(
+            listing(query, &token).await,
+            expected,
+            "an empty name is the default context's"
+        );
+    }
+    for call in [
+        format!("/projection/pause?context=billing&{store}"),
+        format!("/projection/start?context=billing&{store}"),
+        format!("/projection/segments/split?context=billing&{store}"),
+        format!("/projection/segments/merge?context=billing&{store}"),
+        moving("billing"),
+        // Whichever of the two counts, it counts for the check as well.
+        moving("orders&context=billing"),
+    ] {
+        assert_eq!(called(reqwest::Method::PATCH, &call, &token).await, 403, "{call}");
+    }
+    let refused = audited(subject);
+    assert_eq!(refused.len(), 6, "{refused:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|(_, context, outcome)| context == "billing" && outcome == "denied"),
+        "{refused:?}"
+    );
+
+    // The client has the segment already, so the move succeeds without asking it.
+    let owner = issuer.token("paths-billing-owner", &["billing:admin"]);
+    assert_eq!(called(reqwest::Method::PATCH, &moving("billing"), &owner).await, 200);
+    assert_eq!(audited("paths-billing-owner"), [entry("move", "billing", "200")]);
+}
+
+#[tokio::test]
 async fn a_listing_of_processors_shows_the_contexts_the_caller_may_read() {
     let issuer = Issuer::new();
     let fixture = with_two_contexts(&issuer).await;

@@ -29,6 +29,7 @@ pub mod metrics;
 mod observe;
 mod platform;
 mod processor_api;
+mod processor_paths;
 mod processors;
 mod queries;
 mod reach;
@@ -331,10 +332,11 @@ fn status(error: Error) -> Status {
         // Not as the other limits, which are about one client: this is the node's, and what
         // counts failed appends takes `CANCELLED` for a condition that did not hold.
         Error::TooManyAppends => coded(Status::resource_exhausted(error.to_string()), OTHER_ERROR_CODE),
-        // No call opens a leader session, which is what the last two are about.
+        // No call opens a store or a leader session, which is what the last three are about.
         Error::Database(_)
         | Error::SharedTransaction(_)
         | Error::Migration(_)
+        | Error::Replica(_)
         | Error::NameTaken(_)
         | Error::EarlierSession => {
             tracing::error!(name: "frontend.storage.failed", error = %error, "storage operation failed");

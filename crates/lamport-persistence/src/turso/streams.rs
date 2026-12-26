@@ -91,6 +91,8 @@ fn refresh(connection: &str, at: f64) -> Sql {
     sql.bind(at)
         .push(", steady_since = CASE WHEN seen_at < ")
         .bind(at - CONNECTION_GAP_SECONDS)
+        .push(" OR steady_since > ")
+        .bind(at)
         .push(" THEN ")
         .bind(at)
         .push(" ELSE steady_since END WHERE id = ")

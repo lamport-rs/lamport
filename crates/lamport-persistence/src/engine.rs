@@ -310,7 +310,7 @@ pub(crate) trait Commands {
         handlers: &[(String, String)],
         limit: i64,
     ) -> Result<Vec<AcceptedCommand>>;
-    async fn prune_accepted_commands(&self, rows: i64) -> Result<u64>;
+    async fn prune_accepted_commands(&self, node: &str, rows: i64) -> Result<u64>;
 }
 
 /// The leadership of replication groups: the registry, the sessions that hold the locks,

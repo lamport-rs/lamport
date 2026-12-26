@@ -13,11 +13,11 @@
 //!
 //! | Variable | Meaning | Default |
 //! | --- | --- | --- |
-//! | `LAMPORT_DATABASE_URL` | PostgreSQL connection URL. Connections are encrypted if the database offers TLS, without verifying it. End the URL with `?sslmode=require` to refuse an unencrypted connection, or with `?sslmode=verify-full&sslrootcert=<PEM file>` to verify the database's certificate too, against that authority and the system's; the other `sslmode`s, `sslcert`, and `sslkey` are libpq's as well. The same goes for the other database URLs | required, except by `start-dev` |
+//! | `LAMPORT_DATABASE_URL` | PostgreSQL connection URL. Connections are encrypted if the database offers TLS, and nothing tells when it does not. End the URL with `?sslmode=require` to refuse an unencrypted connection, which checks no certificate, `sslrootcert` or not; or with `?sslmode=verify-full&sslrootcert=<PEM file>` to check the database's certificate and host name too, against that authority and the system's. `verify-ca` checks the same. A certificate of the node's own goes into `sslcert` and `sslkey`. The same goes for the URL of the replica | required, except by `start-dev` |
 //! | `LAMPORT_APPEND_DURABILITY` | When an append of events is confirmed: `flushed`, once its commit is on disk; or `deferred`, once its commit is in the database's write-ahead log, which the database writes to disk within a fraction of a second, as Axon Server does. With `deferred`, a crash of the database can lose the appends of that last fraction of a second, never part of one and never one without those before it. On a development server it holds for every write: a crash of the machine, not of the process, can lose the last ones | `flushed` |
 //! | `LAMPORT_DATABASE_MAX_CONNECTIONS` | Most connections to the database (and to the replica) the node reads and writes through at once, besides a few of its own for appends and for the new events of other nodes. Few is faster: a statement that waits for a connection waits in the node, while one more running in the database shares its cores with the others and holds up the appends that every writer waits for. Raise it for a database with many cores | 12 |
 //! | `LAMPORT_EVENT_CACHE_MB` | Memory, in MiB, for the bodies of events the node has read. A read of tagged events that was made before with the same criteria then gets those bodies from the node's memory and asks the database only which events match, and for the bodies of the events stored since. What a read returns is the same either way. 0 keeps none | 256 |
-//! | `LAMPORT_REPLICA_DATABASE_URL` | PostgreSQL connection URL of a replica of the database (a hot standby) that streams of events read from, so that they do not load the database that takes the writes. One server, not several behind one address; give each node a replica of its own to spread the reads | none: everything is read from the database |
+//! | `LAMPORT_REPLICA_DATABASE_URL` | PostgreSQL connection URL of a replica of the database (a hot standby) that streams of events read from, so that they do not load the database that takes the writes. One server, not several behind one address; give each node a replica of its own to spread the reads. The node does not start while it is away, or if it is a replica of the database of another Lamport. A replica of a copy is not told apart, so change this setting too when the database is restored from a backup or a dump | none: everything is read from the database |
 //! | `LAMPORT_GRPC_PORT` | Port of the gRPC services | 8124 |
 //! | `LAMPORT_HTTP_PORT` | Port of the HTTP endpoints: the web UI and its API, and health | 9024 |
 //! | `LAMPORT_METRICS_PORT` | Port of the metrics endpoint, `/metrics`, in the Prometheus text format, and of `/health` for probes: never over TLS | 9124 |
@@ -41,13 +41,13 @@
 //! | `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector to export metrics, traces, and logs to | none: no export |
 //! | `LAMPORT_SHUTDOWN_DELAY_MS` | How long a node that is asked to stop reports that it does not serve (`/health`, the gRPC health service) before it stops taking calls; set it to the time the load balancer takes to notice | 0 |
 //! | `LAMPORT_SHUTDOWN_DRAIN_MS` | How long the node then waits for clients to finish and leave before it stops without them. It refuses connections meanwhile and leads no context: another node takes the appends, and a server that runs alone fails them. Axon clients stay connected, so a node with clients takes this long to stop. The handlers of persistent streams and subscriptions have three quarters of it, and 30 seconds at most, to finish their events before another node delivers them; set it to more if they take longer. Keep it and the delay together well under the time the container runtime allows before it kills the node, which `docker stop --timeout` and Kubernetes' `terminationGracePeriodSeconds` set | 1000 |
-//! | `LAMPORT_LOG_LEVEL` | Most detailed level logged: `trace`, `debug`, `info`, `warn`, `error`, `off` | `info` |
+//! | `LAMPORT_LOG_LEVEL` | Most detailed level logged: `trace`, `debug`, `info`, `warn`, `error`, `off`. The node does not start with another | `info` |
 //! | `LAMPORT_NODE_NAME` | Name of this node. No two nodes of a database run under one name: a node whose name is taken waits for as long as `LAMPORT_LEADER_SESSION_TIMEOUT_MS` and a second, and ends | the host name of the machine or container; `lamport` for `start-dev` |
 //! | `LAMPORT_HOST_NAME` | Host name clients are told to use | `localhost` |
 //! | `LAMPORT_INTERNAL_HOST_NAME` | Host name the other nodes of a cluster reach this node at | the host name |
 //! | `LAMPORT_INTERNAL_GRPC_PORT` | Port the other nodes of a cluster reach this node's gRPC services at | the gRPC port |
 //! | `LAMPORT_INSTRUCTION_TIMEOUT_MS` | How long an event processor operation waits for the clients to answer | 10000 |
-//! | `LAMPORT_ELECTION_INTERVAL_MS` | How often the node stands for the contexts it does not lead; a leader that dies is replaced within this time | 1000 |
+//! | `LAMPORT_ELECTION_INTERVAL_MS` | How often the node stands for the contexts it does not lead. A leader whose process ended is replaced within this time, or twice this time if the nodes share several contexts; one whose host vanished, or whose process stands still, after `LAMPORT_LEADER_SESSION_TIMEOUT_MS` and this time | 1000 |
 //! | `LAMPORT_LEADER_WAIT_MS` | How long an append waits for its context to get a leader before it is refused. Replacing a leader whose host vanished, or whose process stands still, takes the session timeout and the election interval; writes that wait less fail then | 8000 |
 //! | `LAMPORT_LEADER_SESSION_TIMEOUT_MS` | How long the session holding the context locks may go unanswered; a node that is cut off from the database, or whose process stands still, is replaced this much later | 5000 |
 //! | `LAMPORT_LEADER_BALANCING` | Whether the node hands contexts over to nodes that lead fewer: `true` or `false` | `true` |
@@ -70,6 +70,10 @@
 //! | `LAMPORT_LIMIT_UNREAD_BYTES` | Most bytes of what handlers sent for one query or subscription query and its sender has not read yet, counted as the node holds them | 67108864 |
 //! | `LAMPORT_LIMIT_REPORT_BYTES` | Most bytes of the latest reports of event processors that one connection of a client sent, counted as the node holds them | 16777216 |
 //! | `LAMPORT_AUTO_BALANCE_DELAY_MS` | How long after its instances changed a processor with a load balancing strategy is rebalanced | 15000 |
+//!
+//! A variable that is set to nothing counts as not set. So does a port that is an address such as
+//! `tcp://10.96.0.12:8124`: Kubernetes sets `LAMPORT_GRPC_PORT` to one for a Service named
+//! `lamport-grpc`, and the other ports likewise.
 //!
 //! The other standard `OTEL_*` variables apply as well, such as `OTEL_EXPORTER_OTLP_PROTOCOL`
 //! (`grpc`, the default, or `http/protobuf`), `OTEL_SERVICE_NAME`, and
@@ -106,13 +110,25 @@ const DEFAULT_METRICS_PORT: u16 = 9124;
 /// little as three seconds after it asks it to stop, and the last telemetry is sent after this.
 const DEFAULT_SHUTDOWN_DRAIN: Duration = Duration::from_secs(1);
 
-fn port(variable: &str, default: u16) -> Result<u16, Box<dyn Error>> {
-    match std::env::var(variable) {
-        Ok(value) => Ok(value
-            .parse()
-            .map_err(|error| format!("{variable} is not a port: {error}"))?),
-        Err(_) => Ok(default),
-    }
+/// Reads a port from the text of its variable, `text`: none without one.
+///
+/// Kubernetes gives every container a variable `<NAME>_PORT` for each Service of its namespace, an
+/// address such as `tcp://10.96.0.12:8124`. A Service called `lamport-grpc` sets `LAMPORT_GRPC_PORT`
+/// that way, and nobody means a port by it.
+fn port(variable: &str, text: Option<&str>) -> Result<Option<u16>, String> {
+    text.filter(|text| !text.starts_with("tcp://"))
+        .map(|text| {
+            text.parse()
+                .map_err(|error| format!("{variable} is not a port: {error}"))
+        })
+        .transpose()
+}
+
+/// Returns where the node listens: on every address, at the port that `variable` or else
+/// `default` says.
+fn listens_on(variable: &str, default: u16) -> Result<SocketAddr, String> {
+    let port = port(variable, optional(variable).as_deref())?.unwrap_or(default);
+    Ok(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
 }
 
 /// Reads a setting from `variable`, or returns `default` if it is not set or empty.
@@ -143,13 +159,13 @@ fn machine_name() -> Option<String> {
 
 /// Reads a duration in milliseconds from `variable`, or returns `default`.
 fn milliseconds(variable: &str, default: Duration) -> Result<Duration, Box<dyn Error>> {
-    match std::env::var(variable) {
-        Ok(value) => {
+    match optional(variable) {
+        Some(value) => {
             Ok(Duration::from_millis(value.parse().map_err(|error| {
                 format!("{variable} is not a number of milliseconds: {error}")
             })?))
         }
-        Err(_) => Ok(default),
+        None => Ok(default),
     }
 }
 
@@ -175,12 +191,7 @@ fn processors() -> Result<ProcessorSettings, Box<dyn Error>> {
 fn clients() -> Result<ClientSettings, Box<dyn Error>> {
     let defaults = ClientSettings::default();
     Ok(ClientSettings {
-        auto_balancing: match std::env::var("LAMPORT_AUTO_BALANCING") {
-            Ok(value) => value
-                .parse()
-                .map_err(|error| format!("LAMPORT_AUTO_BALANCING is not true or false: {error}"))?,
-            Err(_) => defaults.auto_balancing,
-        },
+        auto_balancing: flag("LAMPORT_AUTO_BALANCING", defaults.auto_balancing)?,
         balancing_rate: milliseconds("LAMPORT_BALANCING_RATE_MS", defaults.balancing_rate)?,
     })
 }
@@ -244,13 +255,13 @@ fn limits() -> Result<Limits, Box<dyn Error>> {
 fn reclaim() -> Result<ReclaimSettings, Box<dyn Error>> {
     let defaults = ReclaimSettings::default();
     Ok(ReclaimSettings {
-        batch_rows: match std::env::var("LAMPORT_RECLAIM_BATCH_ROWS") {
-            Ok(value) => value
+        batch_rows: match optional("LAMPORT_RECLAIM_BATCH_ROWS") {
+            Some(value) => value
                 .parse()
                 .ok()
                 .filter(|rows| *rows > 0)
                 .ok_or_else(|| format!("LAMPORT_RECLAIM_BATCH_ROWS is not a positive number: {value}"))?,
-            Err(_) => defaults.batch_rows,
+            None => defaults.batch_rows,
         },
         pause: milliseconds("LAMPORT_RECLAIM_PAUSE_MS", defaults.pause)?,
         interval: milliseconds("LAMPORT_RECLAIM_INTERVAL_MS", defaults.interval)?,
@@ -264,12 +275,7 @@ fn leaders() -> Result<LeaderSettings, Box<dyn Error>> {
         election_interval: milliseconds("LAMPORT_ELECTION_INTERVAL_MS", defaults.election_interval)?,
         leader_wait: milliseconds("LAMPORT_LEADER_WAIT_MS", defaults.leader_wait)?,
         session_timeout: milliseconds("LAMPORT_LEADER_SESSION_TIMEOUT_MS", defaults.session_timeout)?,
-        balance: match std::env::var("LAMPORT_LEADER_BALANCING") {
-            Ok(value) => value
-                .parse()
-                .map_err(|error| format!("LAMPORT_LEADER_BALANCING is not true or false: {error}"))?,
-            Err(_) => defaults.balance,
-        },
+        balance: flag("LAMPORT_LEADER_BALANCING", defaults.balance)?,
     })
 }
 
@@ -520,15 +526,12 @@ fn mode(mut arguments: impl Iterator<Item = String>) -> Result<Mode, String> {
 
 /// Builds the configuration of a node on PostgreSQL.
 fn node() -> Result<Config, Box<dyn Error>> {
-    let database_url = std::env::var("LAMPORT_DATABASE_URL")
-        .map_err(|error| format!("LAMPORT_DATABASE_URL is not usable: {error}"))?;
+    let database_url = optional("LAMPORT_DATABASE_URL").ok_or("LAMPORT_DATABASE_URL is not set")?;
     let host_name = setting_or("LAMPORT_HOST_NAME", "localhost");
     Ok(Config {
         database: Database::Postgres {
             url: database_url,
-            replica_url: std::env::var("LAMPORT_REPLICA_DATABASE_URL")
-                .ok()
-                .filter(|url| !url.is_empty()),
+            replica_url: optional("LAMPORT_REPLICA_DATABASE_URL"),
             connections: match optional("LAMPORT_DATABASE_MAX_CONNECTIONS") {
                 Some(value) => Some(
                     value
@@ -550,17 +553,14 @@ fn node() -> Result<Config, Box<dyn Error>> {
                 None => None,
             },
         },
-        grpc_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, port("LAMPORT_GRPC_PORT", DEFAULT_GRPC_PORT)?)),
-        http_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, port("LAMPORT_HTTP_PORT", DEFAULT_HTTP_PORT)?)),
-        metrics_addr: SocketAddr::from((
-            Ipv4Addr::UNSPECIFIED,
-            port("LAMPORT_METRICS_PORT", DEFAULT_METRICS_PORT)?,
-        )),
+        grpc_addr: listens_on("LAMPORT_GRPC_PORT", DEFAULT_GRPC_PORT)?,
+        http_addr: listens_on("LAMPORT_HTTP_PORT", DEFAULT_HTTP_PORT)?,
+        metrics_addr: listens_on("LAMPORT_METRICS_PORT", DEFAULT_METRICS_PORT)?,
         node_name: name_of_node(optional("LAMPORT_NODE_NAME"), machine_name()),
-        internal_grpc_port: match std::env::var("LAMPORT_INTERNAL_GRPC_PORT") {
-            Ok(_) => Some(port("LAMPORT_INTERNAL_GRPC_PORT", DEFAULT_GRPC_PORT)?),
-            Err(_) => None,
-        },
+        internal_grpc_port: port(
+            "LAMPORT_INTERNAL_GRPC_PORT",
+            optional("LAMPORT_INTERNAL_GRPC_PORT").as_deref(),
+        )?,
         internal_host_name: setting_or("LAMPORT_INTERNAL_HOST_NAME", &host_name),
         // Read once telemetry is up, so that reading the identity provider's keys is logged.
         access: Access::open(),
@@ -588,12 +588,9 @@ fn development(file: Option<PathBuf>) -> Result<Config, Box<dyn Error>> {
     let host_name = setting_or("LAMPORT_HOST_NAME", "localhost");
     Ok(Config {
         database: Database::Embedded { path: file },
-        grpc_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, port("LAMPORT_GRPC_PORT", DEFAULT_GRPC_PORT)?)),
-        http_addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, port("LAMPORT_HTTP_PORT", DEFAULT_HTTP_PORT)?)),
-        metrics_addr: SocketAddr::from((
-            Ipv4Addr::UNSPECIFIED,
-            port("LAMPORT_METRICS_PORT", DEFAULT_METRICS_PORT)?,
-        )),
+        grpc_addr: listens_on("LAMPORT_GRPC_PORT", DEFAULT_GRPC_PORT)?,
+        http_addr: listens_on("LAMPORT_HTTP_PORT", DEFAULT_HTTP_PORT)?,
+        metrics_addr: listens_on("LAMPORT_METRICS_PORT", DEFAULT_METRICS_PORT)?,
         node_name: setting_or("LAMPORT_NODE_NAME", DEFAULT_NODE_NAME),
         internal_grpc_port: None,
         internal_host_name: host_name.clone(),
@@ -709,7 +706,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Mode, limit, machine_name, mode, name_of_node};
+    use super::{Mode, limit, machine_name, mode, name_of_node, port};
 
     fn parsed(arguments: &[&str]) -> Result<Mode, String> {
         mode(arguments.iter().map(|argument| (*argument).to_owned()))
@@ -742,6 +739,19 @@ mod tests {
     fn a_machine_has_the_name_it_says() {
         let said = std::process::Command::new("uname").arg("-n").output().unwrap().stdout;
         assert_eq!(machine_name().unwrap(), String::from_utf8(said).unwrap().trim());
+    }
+
+    /// Kubernetes sets `LAMPORT_GRPC_PORT` to such an address for a Service named `lamport-grpc`.
+    #[test]
+    fn a_port_is_a_number_and_the_address_of_a_service_is_none() {
+        let read = |text| port("LAMPORT_GRPC_PORT", text);
+        assert_eq!(read(None), Ok(None));
+        assert_eq!(read(Some("8125")), Ok(Some(8125)));
+        assert_eq!(read(Some("tcp://10.96.0.12:8124")), Ok(None));
+        for refused in ["65536", "-1", "grpc", "8125 ", "10.96.0.12:8124"] {
+            let error = read(Some(refused)).expect_err(refused);
+            assert!(error.starts_with("LAMPORT_GRPC_PORT is not a port: "), "{error}");
+        }
     }
 
     #[test]

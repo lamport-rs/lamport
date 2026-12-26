@@ -147,19 +147,42 @@ fn connect(address: SocketAddr) -> Vec<TcpStream> {
 /// Whoever runs it reads why it ended, not how the reason is written in its source.
 #[test]
 fn a_server_that_cannot_start_says_why() {
-    let mut server = Server::start(Command::new(env!("CARGO_BIN_EXE_lamport")).env_remove("LAMPORT_DATABASE_URL"));
-    server.logs("Error: LAMPORT_DATABASE_URL is not usable: ");
+    for url in [None, Some("")] {
+        let mut server = Server::start(
+            Command::new(env!("CARGO_BIN_EXE_lamport"))
+                .env_remove("LAMPORT_DATABASE_URL")
+                .envs(url.map(|url| ("LAMPORT_DATABASE_URL", url))),
+        );
+        server.logs("Error: LAMPORT_DATABASE_URL is not set");
+        assert_eq!(server.ended().code(), Some(1));
+    }
+}
+
+#[test]
+fn a_server_that_is_told_a_level_there_is_not_ends() {
+    let mut server = Server::start(
+        Command::new(env!("CARGO_BIN_EXE_lamport"))
+            .arg("start-dev")
+            .env("LAMPORT_LOG_LEVEL", "verbose")
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_HTTP_PORT", free_port().to_string())
+            .env("LAMPORT_METRICS_PORT", free_port().to_string()),
+    );
+    server.logs("Error: LAMPORT_LOG_LEVEL is not ");
     assert_eq!(server.ended().code(), Some(1));
 }
 
 /// An empty value is what a variable gets that stands for another one that is not set.
 #[test]
-fn an_empty_name_is_none() {
+fn an_empty_setting_is_none() {
     let (grpc, http, metrics) = (free_port(), free_port(), free_port());
     let server = Server::start(
         Command::new(env!("CARGO_BIN_EXE_lamport"))
             .arg("start-dev")
             .env("LAMPORT_NODE_NAME", "")
+            .env("LAMPORT_LOG_LEVEL", "")
+            .env("LAMPORT_COMMAND_RETENTION_MS", "")
+            .env("LAMPORT_RECLAIM_BATCH_ROWS", "")
             .env("LAMPORT_GRPC_PORT", grpc.to_string())
             .env("LAMPORT_HTTP_PORT", http.to_string())
             .env("LAMPORT_METRICS_PORT", metrics.to_string()),

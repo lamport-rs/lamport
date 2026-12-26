@@ -267,6 +267,9 @@ pub enum Error {
     /// The schema could not be brought up to date.
     #[error(transparent)]
     Migration(DatabaseError),
+    /// The replica cannot be used: which one it is, and why.
+    #[error("cannot use the replica{0}. Without a replica the node starts, and reads everything from the database")]
+    Replica(String),
 }
 
 impl Error {
@@ -279,7 +282,7 @@ impl Error {
         match self {
             Self::Database(error) => error.0.downcast_ref().is_some_and(postgres::is_refusal),
             Self::SharedTransaction(error) => error.is_refusal(),
-            Self::Migration(_) => false,
+            Self::Migration(_) | Self::Replica(_) => false,
             _ => true,
         }
     }
@@ -435,9 +438,10 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database is unreachable, a URL is not a connection URL, the
-    /// file cannot be opened or is open in another process, or the schema cannot be brought
-    /// up to date.
+    /// Returns [`Error::Replica`] if there is to be a replica and it cannot be reached, or is
+    /// one of another database than this. Returns an error if the database is unreachable, its
+    /// URL is not a connection URL, the file cannot be opened or is open in another process, or
+    /// the schema cannot be brought up to date.
     pub async fn open(database: &Database) -> Result<Self> {
         let engine: Arc<dyn Engine> = match database {
             Database::Postgres {
@@ -1386,6 +1390,9 @@ impl Store {
 
     /// Removes the rows of an instruction, once nobody waits for it any more.
     ///
+    /// Those that their connection has not taken yet stay, and it still takes them: an operation
+    /// ends with the first failure, and does not wait for every client it instructs.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
@@ -1643,8 +1650,9 @@ impl Store {
     /// Accepts the command `id` of `context`, a command named `name`, for `node`: it is
     /// stored until it ends, and `node` is the one to see it through, under a new hold.
     ///
-    /// A command another node has is taken over if that node gave it back or is gone, with
-    /// what is left of its deadline, or with `deadline` anew once that has passed. Whether
+    /// A command another node has is taken over if that node gave it back or `node` takes it
+    /// for gone (see [`Store::claim_commands`]), with what is left of its deadline, or with
+    /// `deadline` anew once that has passed. Whether
     /// the command was handled before is not looked at: see [`Store::accepted_command`].
     ///
     /// # Errors
@@ -1757,6 +1765,10 @@ impl Store {
     /// not past their deadline, and are for one of `handlers`, each a context and the name
     /// of a command, each under a new hold. Oldest first.
     ///
+    /// A node lives while its registration is refreshed, and `node` can tell only once it
+    /// refreshed its own for 10 seconds without a gap: when the database was away, every
+    /// registration is old, and the others are still at their commands.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
@@ -1770,14 +1782,15 @@ impl Store {
     }
 
     /// Removes at most `rows` of the accepted commands that are past their deadline and that
-    /// no living node has, and returns how many it removed. What a living node has is its
+    /// no living node has, as `node` can tell (see [`Store::claim_commands`]), and returns how
+    /// many it removed. What a living node has is its
     /// own to end: a handler may still be at it.
     ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
-    pub async fn prune_accepted_commands(&self, rows: i64) -> Result<u64> {
-        self.engine.prune_accepted_commands(rows).await
+    pub async fn prune_accepted_commands(&self, node: &str, rows: i64) -> Result<u64> {
+        self.engine.prune_accepted_commands(node, rows).await
     }
 
     /// Opens the session `node` takes its group locks on, and with it takes the name: while the

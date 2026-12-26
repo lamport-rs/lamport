@@ -301,13 +301,27 @@ pub(crate) fn sibling(segment: i32, one_part_of: i32) -> i32 {
     segment ^ (one_part_of >> 1)
 }
 
-/// Plans splitting the largest segment of the processor `name`, on the instance holding it.
+/// Returns the segment that `size`, given how many such segments make up the whole, puts first,
+/// with the instance that holds it and that number.
 ///
-/// Of several segments of that size, the lowest-numbered is split.
+/// Of several equal ones it is that of the instance whose client's identifier comes first, and
+/// of those the one it reported last. Clients of Axon Server count on the last: the connector's own
+/// test has one instance report two halves, and expects the second to be split and merged.
+fn pick<K: Ord>(instances: &[Instance], size: impl Fn(i32) -> K) -> Option<(&Instance, i32, i32)> {
+    let mut by_client: Vec<&Instance> = instances.iter().collect();
+    by_client.sort_by(|a, b| (&a.client_id, &a.stream_id).cmp(&(&b.client_id, &b.stream_id)));
+    by_client
+        .into_iter()
+        .flat_map(|instance| {
+            let reported = instance.info.segment_status.iter().rev();
+            reported.map(move |segment| (instance, segment.segment_id, segment.one_part_of))
+        })
+        .min_by_key(|&(_, _, one_part_of)| size(one_part_of))
+}
+
+/// Plans splitting the largest segment of the processor `name`, on the instance holding it.
 pub(crate) fn plan_split(instances: &[Instance], name: &str) -> Result<Dispatch, Refusal> {
-    let (owner, segment, _) = segments(instances)
-        .min_by_key(|&(_, segment, one_part_of)| (one_part_of, segment))
-        .ok_or(Refusal::NotFound)?;
+    let (owner, segment, _) = pick(instances, |one_part_of| one_part_of).ok_or(Refusal::NotFound)?;
     let mut dispatch = Dispatch::new(OPERATION_SPLIT, name, &[owner]);
     let split = Outbound::SplitEventProcessorSegment(segment_reference(name, segment));
     dispatch.send.push((owner.stream_id.clone(), split));
@@ -318,12 +332,10 @@ pub(crate) fn plan_split(instances: &[Instance], name: &str) -> Result<Dispatch,
 /// instance holding the former.
 ///
 /// The other clients holding segments are told to release the counterpart, so that the
-/// merging instance can claim it; only that instance's answer is waited for. Of several
-/// segments of the smallest size, the lowest-numbered is merged.
+/// merging instance can claim it; only that instance's answer is waited for.
 pub(crate) fn plan_merge(instances: &[Instance], name: &str) -> Result<Dispatch, Refusal> {
-    let (owner, segment, one_part_of) = segments(instances)
-        .min_by_key(|&(_, segment, one_part_of)| (std::cmp::Reverse(one_part_of), segment))
-        .ok_or_else(|| Refusal::NoSegments(name.to_owned()))?;
+    let (owner, segment, one_part_of) =
+        pick(instances, std::cmp::Reverse).ok_or_else(|| Refusal::NoSegments(name.to_owned()))?;
     let mut dispatch = Dispatch::new(OPERATION_MERGE, name, &[owner]);
     let counterpart = segment_reference(name, sibling(segment, one_part_of));
     dispatch.send = instances
@@ -815,19 +827,55 @@ pub(crate) mod tests {
         );
     }
 
+    /// Returns the segment that `plan` has split or merged, and the client that is to do it.
+    fn picked(plan: &Dispatch) -> (i32, &str) {
+        let segment = plan.send.iter().find_map(|(_, request)| match request {
+            Outbound::SplitEventProcessorSegment(segment) | Outbound::MergeEventProcessorSegment(segment) => {
+                Some(segment.segment_identifier)
+            }
+            _ => None,
+        });
+        (segment.expect("a segment is picked"), &plan.awaited[0].1)
+    }
+
+    /// The spreads that Axon Server was asked to split and merge, with what it picked. The instance
+    /// it prefers is `a` here.
     #[test]
-    fn of_equally_large_segments_the_lowest_numbered_is_split() {
-        let (a, b) = (instance("a", "orders", &[(0, 2)]), instance("b", "orders", &[(1, 2)]));
-
-        for instances in [[a.clone(), b.clone()], [b, a]] {
-            let split = plan_split(&instances, "orders").unwrap();
-
-            let reference = segment_reference("orders", 0);
-            assert_eq!(
-                split.send,
-                [("stream-a".to_owned(), Outbound::SplitEventProcessorSegment(reference))],
-                "the order the instances reported in does not matter"
-            );
+    fn of_equal_segments_the_one_the_first_instance_reported_last_is_picked() {
+        type Spread = &'static [(i32, i32)];
+        type Picked = (i32, &'static str);
+        let spreads: [(Spread, Spread, Picked, Picked); 15] = [
+            (&[(0, 1)], &[], (0, "a"), (0, "a")),
+            (&[(0, 2), (1, 2)], &[], (1, "a"), (1, "a")),
+            (&[(1, 2), (0, 2)], &[], (0, "a"), (0, "a")),
+            (&[(0, 2)], &[(1, 2)], (0, "a"), (0, "a")),
+            (&[(1, 2)], &[(0, 2)], (1, "a"), (1, "a")),
+            (&[(0, 2)], &[(1, 4), (3, 4)], (0, "a"), (3, "b")),
+            (&[(1, 4), (3, 4)], &[(0, 2)], (0, "b"), (3, "a")),
+            (&[(1, 2), (0, 4)], &[(2, 4)], (1, "a"), (0, "a")),
+            (&[(2, 4)], &[(1, 2), (0, 4)], (1, "b"), (2, "a")),
+            (&[(0, 4), (2, 4)], &[(1, 4), (3, 4)], (2, "a"), (2, "a")),
+            (&[(1, 4), (3, 4)], &[(0, 4), (2, 4)], (3, "a"), (3, "a")),
+            (&[(0, 4), (1, 4)], &[(2, 4), (3, 4)], (1, "a"), (1, "a")),
+            (&[(0, 4), (1, 4), (2, 4), (3, 4)], &[], (3, "a"), (3, "a")),
+            (&[(0, 2), (3, 8)], &[(1, 4), (7, 8)], (0, "a"), (3, "a")),
+            (&[(1, 4), (7, 8)], &[(0, 2), (3, 8)], (0, "b"), (7, "a")),
+        ];
+        for (first, second, split, merged) in spreads {
+            let (a, b) = (instance("a", "orders", first), instance("b", "orders", second));
+            for instances in [[a.clone(), b.clone()], [b, a]] {
+                let spread = format!("{first:?} and {second:?}");
+                assert_eq!(
+                    picked(&plan_split(&instances, "orders").unwrap()),
+                    split,
+                    "split of {spread}"
+                );
+                assert_eq!(
+                    picked(&plan_merge(&instances, "orders").unwrap()),
+                    merged,
+                    "merge of {spread}"
+                );
+            }
         }
     }
 
@@ -853,7 +901,7 @@ pub(crate) mod tests {
                     Outbound::MergeEventProcessorSegment(segment_reference("orders", 1))
                 ),
             ],
-            "the lowest-numbered of the smallest segments is merged; the clients holding \
+            "of the smallest segments the first instance's is merged; the clients holding \
              segments release its counterpart, and one holding none is left alone"
         );
         assert_eq!(merge.awaited, [("stream-b".to_owned(), "b".to_owned())]);
