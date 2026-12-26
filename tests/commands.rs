@@ -1018,6 +1018,42 @@ async fn a_command_whose_handlers_node_dies_is_answered_as_lost() {
     until_nobody_handles(&sending, "commands.dying").await;
 }
 
+/// Nobody there was given the command, so another may have it. That is how it is for some 15
+/// seconds after a node is gone, and for as long as two nodes are cut off from each other.
+#[tokio::test]
+async fn a_command_goes_to_another_handler_when_the_node_of_its_own_cannot_be_reached() {
+    let Some((fixture, node, mut relay)) = node_behind_a_relay("unreached").await else {
+        return;
+    };
+    // Before any command goes there: there is no connection that could break under one.
+    relay.refuse().await;
+    let sending = fixture.channel_to(0, "default").await;
+    let cut_off = fixture.channel_to(node, "default").await;
+    let mut there = Handler::connect(cut_off, "there");
+    there.subscribe("commands.unreached").await;
+    there.subscribe("commands.only-there").await;
+    until_known(&fixture, node, "commands.unreached").await;
+    until_known(&fixture, node, "commands.only-there").await;
+    let mut here = handler_named(&sending, "here", "commands.unreached").await;
+    here.permit(100).await;
+    tokio::spawn(async move {
+        loop {
+            let command = here.command_or_wait().await;
+            here.answer(&command).await;
+        }
+    });
+
+    for number in 0..20 {
+        let sent = routed(&format!("c-{number}"), "commands.unreached", &format!("order-{number}"));
+        let answer = dispatch(&sending, sent).await;
+        assert_eq!(answer.error_code, "", "{answer:?}");
+        assert_eq!(text_of(answer.payload.as_ref()), "here");
+    }
+    // There is a handler, only no way to it.
+    let answer = dispatch(&sending, command("c-only-there", "commands.only-there")).await;
+    assert_eq!(answer.error_code, HANDLER_LOST, "{answer:?}");
+}
+
 #[tokio::test]
 async fn a_command_waits_on_another_node_for_a_permit_and_is_taken_back_when_its_sender_leaves() {
     let Some(mut fixture) = nodes("waits", 1).await else {

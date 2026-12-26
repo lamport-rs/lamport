@@ -92,7 +92,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the TLS handshake with another node may take after that.
 ///
 /// As long as a probe may go unanswered on a connection that is made: a node too busy to
-/// shake hands is given no less time, because a command that finds no connection is lost.
+/// shake hands is given no less time, because a command or a query that finds no connection goes
+/// to another handler, or fails if there is none.
 const HANDSHAKE_TIMEOUT: Duration = KEEP_ALIVE;
 
 /// How long a call sent on to another node may take.
@@ -220,7 +221,7 @@ impl Connection {
 
 /// Whether `failure` is that of a call for which no connection could be made, the TLS
 /// handshake included, so that nothing of it was sent.
-fn never_sent(failure: &Status) -> bool {
+pub(crate) fn never_sent(failure: &Status) -> bool {
     caused_by::<tonic::ConnectError>(failure)
 }
 

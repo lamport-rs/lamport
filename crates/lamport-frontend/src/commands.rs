@@ -25,7 +25,7 @@ mod accepted;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use lamport_eventstore::{EventStore, Leaders};
@@ -58,7 +58,7 @@ use crate::proto::grpc::command::{
 };
 use crate::proto::grpc::meta_data_value::Data;
 use crate::proto::grpc::{ErrorMessage, InstructionAck, ProcessingKey};
-use crate::route::{Nodes, passed_on};
+use crate::route::{Nodes, never_sent, passed_on};
 use crate::{ReplyStream, context_of, reply_channel};
 
 /// This node's command bus, for the commands and answers of Axon Server's protocol.
@@ -149,6 +149,20 @@ impl Call {
             metadata,
             refused: AtomicBool::new(false),
         }
+    }
+}
+
+/// The nodes there was no way to with one command, by their endpoints.
+///
+/// Nobody there was given the command, so it goes to a handler on another node or on this one. A
+/// node is tried once for a command, however many handlers it has: one whose host is gone costs
+/// some seconds each time.
+#[derive(Default)]
+struct Unreached(Mutex<Vec<String>>);
+
+impl Unreached {
+    fn nodes(&self) -> MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -342,7 +356,9 @@ impl Handling {
             Reach::Everywhere(call) => {
                 self.bus
                     .offer(gone, context, command, |handler, command| {
-                        self.sent_on(handler, call, command)
+                        // Who returns it is left out for as long as the command is there, which
+                        // is no way to treat a node that cannot be reached for a moment.
+                        self.sent_on(handler, call, None, command)
                     })
                     .await
             }
@@ -389,11 +405,12 @@ impl Handling {
     async fn handled(&self, context: &str, reach: &Reach, command: Command) -> CommandResponse {
         let (id, name) = (command.message_identifier.clone(), command.name.clone());
         let command = routed(command, None);
+        let unreached = Unreached::default();
         let outcome = match reach {
             Reach::Everywhere(call) => {
                 self.bus
                     .dispatch(context, command, |handler, command| {
-                        self.sent_on(handler, call, command)
+                        self.sent_on(handler, call, Some(&unreached), command)
                     })
                     .await
             }
@@ -410,6 +427,14 @@ impl Handling {
                 &self.node,
             );
         }
+        if matches!(outcome, Outcome::NoHandler) && !unreached.nodes().is_empty() {
+            return failed(
+                id,
+                COMMAND_HANDLER_LOST_CODE,
+                format!("there is no way to the node of any handler of the command {name}"),
+                &self.node,
+            );
+        }
         self.answer_for(id, &name, outcome)
     }
 
@@ -422,35 +447,38 @@ impl Handling {
     /// command is returned, and `call` marked as refused. No other node is asked with that
     /// token then.
     ///
+    /// Without a connection nothing was sent. The command is returned then, and the node
+    /// noted in `unreached`, where it is found if another handler there is chosen next. If that
+    /// is `None`, the handler counts as lost.
+    ///
     /// A command that names a time to be sent by is an accepted one. The other node is told
     /// so, and how long the handler has to take it.
     async fn sent_on(
         &self,
         handler: Elsewhere,
         call: &Call,
+        unreached: Option<&Unreached>,
         command: lamport_gateway::Command<Command>,
     ) -> Given<Command, CommandResponse> {
-        if call.refused.load(Ordering::Acquire) {
+        let Elsewhere { endpoint, subscription } = handler;
+        if call.refused.load(Ordering::Acquire) || unreached.is_some_and(|there| there.nodes().contains(&endpoint)) {
             return Given::Returned(command);
         }
-        let Elsewhere { endpoint, subscription } = handler;
         let lost = || {
             Given::Over(Outcome::HandlerLost {
                 client: subscription.client.clone(),
             })
         };
-        let failure = |error: &(dyn std::error::Error + 'static)| {
-            tracing::warn!(
-                name: "commands.node.unanswered",
-                endpoint = endpoint.as_str(),
-                error,
-                "the node at {{endpoint}} did not answer for its handler",
-            );
-            lost()
+        // That the node cannot be reached is logged where the connections are made.
+        let not_sent = |command| match unreached {
+            Some(unreached) => {
+                unreached.nodes().push(endpoint.clone());
+                Given::Returned(command)
+            }
+            None => lost(),
         };
-        let connection = match self.nodes.connection(&endpoint).await {
-            Ok(connection) => connection,
-            Err(error) => return failure(&*error),
+        let Ok(connection) = self.nodes.connection(&endpoint).await else {
+            return not_sent(command);
         };
         let sent = CommandCall {
             connection: subscription.connection.clone(),
@@ -498,7 +526,16 @@ impl Handling {
             }
             Err(error) => {
                 self.nodes.disconnect(&connection, &error);
-                failure(&error)
+                if never_sent(&error) {
+                    return not_sent(command);
+                }
+                tracing::warn!(
+                    name: "commands.node.unanswered",
+                    endpoint = endpoint.as_str(),
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "the node at {{endpoint}} did not answer for its handler",
+                );
+                lost()
             }
         }
     }
@@ -1033,10 +1070,101 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
-    use super::{priority, routing_key};
-    use crate::proto::grpc::command::Command;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use lamport_gateway::{Elsewhere, Given, Outcome, Subscription};
+    use tokio::time::Instant;
+    use tonic::metadata::MetadataMap;
+
+    use super::{Bus, Call, Handling, Reach, priority, routing_key};
+    use crate::proto::compat::COMMAND_HANDLER_LOST_CODE;
+    use crate::proto::grpc::command::{Command, CommandResponse};
     use crate::proto::grpc::meta_data_value::Data;
     use crate::proto::grpc::{MetaDataValue, ProcessingInstruction, ProcessingKey};
+    use crate::route::Nodes;
+
+    /// A node that knows two handlers of the commands named `place` on a node that is gone. They
+    /// ask for so many commands that either is chosen before a handler that is connected here.
+    fn beside_a_node_that_is_gone() -> Handling {
+        let bus = Arc::new(Bus::new());
+        let gone = |client: &str| Elsewhere {
+            // Nobody listens there, and the system says so at once.
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            subscription: Subscription {
+                connection: format!("gone-{client}"),
+                context: "orders".to_owned(),
+                name: "place".to_owned(),
+                client: client.to_owned(),
+                load: u32::MAX,
+            },
+        };
+        bus.know(vec![gone("handler-1"), gone("handler-2")]);
+        Handling {
+            bus,
+            node: "node".into(),
+            nodes: Nodes::new(None, None),
+        }
+    }
+
+    fn placed(id: &str) -> Command {
+        Command {
+            message_identifier: id.to_owned(),
+            name: "place".to_owned(),
+            ..Command::default()
+        }
+    }
+
+    fn everywhere() -> Reach {
+        Reach::Everywhere(Call::new(MetadataMap::new()))
+    }
+
+    #[tokio::test]
+    async fn a_command_goes_to_another_handler_when_the_node_of_its_own_cannot_be_reached() {
+        let handling = beside_a_node_that_is_gone();
+        let (handler, mut commands) = handling.bus.connect("orders");
+        handler.subscribe("place", 1);
+        handler.permit(10);
+        tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                let answer = CommandResponse {
+                    request_identifier: command.message_identifier.clone(),
+                    ..CommandResponse::default()
+                };
+                handler.answer(&command.message_identifier, answer);
+            }
+        });
+
+        for id in ["c-1", "c-2", "c-3"] {
+            let answer = handling.handled("orders", &everywhere(), placed(id)).await;
+            assert_eq!(answer.error_code, "", "{answer:?}");
+            assert_eq!(answer.request_identifier, id);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_no_other_handler_can_take_is_answered_as_lost() {
+        let handling = beside_a_node_that_is_gone();
+        // There are handlers, so it would be wrong to say that there is none.
+        let answer = handling.handled("orders", &everywhere(), placed("c-1")).await;
+        assert_eq!(answer.error_code, COMMAND_HANDLER_LOST_CODE, "{answer:?}");
+    }
+
+    /// It is offered for as long as its deadline allows, and leaves out for all that time who
+    /// returned it. A node that cannot be reached for a moment must not be left out for hours.
+    #[tokio::test]
+    async fn an_accepted_command_leaves_out_no_handler_whose_node_cannot_be_reached() {
+        let handling = beside_a_node_that_is_gone();
+        let (mut gone, deadline) = (Vec::new(), Instant::now() + Duration::from_secs(60));
+        let offered = handling
+            .offered(&mut gone, "orders", &everywhere(), placed("c-1"), deadline)
+            .await;
+        assert!(
+            matches!(offered, Given::Over(Outcome::HandlerLost { .. })),
+            "{offered:?}"
+        );
+        assert_eq!(gone, Vec::<String>::new());
+    }
 
     fn with(instructions: Vec<(ProcessingKey, Data)>) -> Command {
         Command {
