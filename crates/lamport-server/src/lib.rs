@@ -30,7 +30,7 @@ use axum::serve::{Listener as _, ListenerExt as _};
 use futures_util::Stream;
 pub use lamport_eventstore::ReclaimSettings;
 use lamport_eventstore::health::Health;
-use lamport_eventstore::{EventStore, Leaders, claim_name};
+use lamport_eventstore::{EventStore, Leaders, SessionFailure, claim_name};
 pub use lamport_frontend::{ClientSettings, CommandSettings, LeaderSettings, Limits, ProcessorSettings};
 use lamport_frontend::{Clients, Control, Gateway, Node, grpc_routes, http_router, metrics_router, observed};
 use lamport_frontend_native as native;
@@ -42,7 +42,7 @@ pub use lamport_security::authentication::Authentication as Access;
 use lamport_security::jwt::KeyProvider;
 use lamport_security::tls::{TlsError, TlsListener};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tonic::service::Routes;
 use tonic::transport::{ClientTlsConfig, Server, ServerTlsConfig};
@@ -73,6 +73,9 @@ pub enum Error {
     /// The database could not be reached or migrated.
     #[error("cannot open the database: {0}")]
     Storage(#[source] lamport_persistence::Error),
+    /// The database did not say whether another node has the name of this one.
+    #[error("cannot open the leader session: {0}")]
+    Session(#[source] SessionFailure),
     /// The TLS settings cannot be used.
     #[error("cannot use the TLS settings: {0}")]
     Tls(#[from] TlsError),
@@ -102,6 +105,15 @@ impl From<lamport_persistence::Error> for Error {
         match error {
             lamport_persistence::Error::NameTaken(name) => Self::NameTaken(name),
             error => Self::Storage(error),
+        }
+    }
+}
+
+impl From<SessionFailure> for Error {
+    fn from(failure: SessionFailure) -> Self {
+        match failure {
+            SessionFailure::Storage(lamport_persistence::Error::NameTaken(name)) => Self::NameTaken(name),
+            failure => Self::Session(failure),
         }
     }
 }
@@ -404,8 +416,8 @@ struct Background {
     clients: Arc<Clients>,
     gateway: Gateway,
     leaders: Arc<Leaders>,
-    /// The leader session that came with the node's name, if there is one.
-    session: Option<LeaderSession>,
+    /// The leader session that came with the node's name.
+    session: LeaderSession,
     /// The identity provider's keys, if calls are authorized by its tokens.
     keys: Option<Arc<KeyProvider>>,
 }
@@ -434,9 +446,12 @@ impl Background {
             deleted.reclaim_deleted(reclaim, done).await;
             Ok(())
         });
-        let done = stopped(draining.clone());
+        // The node keeps its name until those have ended that remove what is kept under it.
+        let (cleans, mut cleaned) = mpsc::channel::<()>(1);
+        let (removes, done) = (cleans.clone(), stopped(draining.clone()));
         tasks.spawn(async move {
             events.run(&node, done).await;
+            drop(removes);
             Ok(())
         });
         let done = stopped(draining.clone());
@@ -447,10 +462,16 @@ impl Background {
         let done = stopped(draining.clone());
         tasks.spawn(async move {
             gateway.run(done).await;
+            drop(cleans);
             Ok(())
         });
         let done = stopped(draining.clone());
-        tasks.spawn(async move { Ok(leaders.run(session, done).await?) });
+        tasks.spawn(async move {
+            let cleaned = async {
+                let _none_is_left = cleaned.recv().await;
+            };
+            Ok(leaders.run(session, done, cleaned).await?)
+        });
         let done = stopped(draining.clone());
         tasks.spawn(async move {
             tokio::pin!(done);
@@ -491,7 +512,7 @@ fn announce(grpc: SocketAddr, http: SocketAddr, metrics: SocketAddr) {
 
 /// Opens the database, and takes the name of the node before anything is written under it or
 /// anybody reaches the node.
-async fn open(config: &Config) -> Result<(Store, Option<LeaderSession>), Error> {
+async fn open(config: &Config) -> Result<(Store, LeaderSession), Error> {
     let store = Store::open(&config.database)
         .await?
         .with_durability(config.append_durability)
@@ -504,8 +525,8 @@ async fn open(config: &Config) -> Result<(Store, Option<LeaderSession>), Error> 
 ///
 /// # Errors
 ///
-/// Returns an error if the TLS settings cannot be used, the database cannot be opened, or a
-/// listener cannot be bound.
+/// Returns an error if the TLS settings cannot be used, the database cannot be opened, another
+/// node has the name of this one or may have it, or a listener cannot be bound.
 pub async fn start(config: Config) -> Result<Running, Error> {
     lamport_security::tls::install_default_provider();
     let (grpc_tls, http_tls) = (config.tls.grpc_config()?, config.tls.http_config()?);
@@ -585,7 +606,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     serve_http(&mut tasks, metrics_listener, None, metrics, &draining)?;
     let background = Background {
         node,
-        events,
+        events: Arc::clone(&events),
         reclaim: config.reclaim,
         control,
         clients,
@@ -596,7 +617,7 @@ pub async fn start(config: Config) -> Result<Running, Error> {
     };
     background.spawn(&mut tasks, &draining);
     tasks.spawn(async move {
-        health::report_until_stopped(&health, &reporter, stopping, config.shutdown_delay).await;
+        health::report_until_stopped(&health, &reporter, stopping, config.shutdown_delay, events.replaced()).await;
         let _ignored = drain.send(true);
         Ok(())
     });

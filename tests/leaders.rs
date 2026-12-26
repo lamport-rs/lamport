@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use common::commands::{command, handler_of, start};
 use common::{ContextChannel, ELECTION_INTERVAL, EVENTUALLY, Fixture, Proxy, domain_event, event, subscribe};
 use lamport_frontend::metrics::{APPEND, CONTEXT_LABEL, NODE_LABEL};
 use lamport_frontend::proto::WRITE_ID_METADATA_KEY;
@@ -2289,17 +2290,19 @@ async fn a_group_is_not_handed_to_a_node_that_cannot_lead() {
     };
     let mut fixture = Fixture::without_servers("unable", Access::open()).await;
     fixture.add_server_with(evening_out(), None).await;
+    let session = Proxy::leader_sessions(&fixture.database_address()).await;
+    fixture.reach_database_through(Some(&session));
+    fixture.add_server_with(evening_out(), None).await;
+    // A node does not start without a session. This one loses it before there is a group.
+    session.disable();
     let store = store(&fixture).await;
     for context in ["a", "b"] {
         fixture.context(context).await;
         any_leader(&store, context).await;
     }
     let before = store.context_leaders().await.unwrap();
+    assert!(before.iter().all(|leader| name(leader) == "unable-0"), "{before:?}");
 
-    let session = Proxy::leader_sessions(&fixture.database_address()).await;
-    session.disable();
-    fixture.reach_database_through(Some(&session));
-    fixture.add_server_with(evening_out(), None).await;
     tokio::time::sleep(ELECTION_INTERVAL * 12).await;
     assert_eq!(store.context_leaders().await.unwrap(), before);
     let scrape = scrape(&fixture, 0).await;
@@ -3367,8 +3370,8 @@ async fn the_database_ends_the_session_of_a_node_that_vanished() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_database_ends_the_session_of_a_node_that_froze() {
     let (fixture, store) = sessions("orders").await;
-    let (user, address) = fixture.database_url().rsplit_once('@').unwrap();
-    let relay = Proxy::pooler(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let (user, _) = fixture.database_url().rsplit_once('@').unwrap();
+    let relay = Proxy::pooler(&fixture.database_address()).await;
     let node = Store::connect(&format!("{user}@127.0.0.1:{}/postgres", relay.port()))
         .await
         .unwrap();
@@ -3399,25 +3402,51 @@ fn soon_noticed() -> LeaderSettings {
     }
 }
 
+/// Returns the registered nodes, each with the port its clients reach it at.
+async fn registered(store: &Store) -> Vec<(String, i32)> {
+    let nodes = store.nodes().await.unwrap();
+    nodes.into_iter().map(|node| (node.name, node.grpc_port)).collect()
+}
+
+/// Waits until the database answers `sql` with `expected`.
+async fn until_stored(fixture: &Fixture, sql: &str, expected: &str) {
+    tokio::time::timeout(EVENTUALLY, async {
+        while fixture.in_database(sql).await != expected {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{sql} gives {expected}"));
+}
+
+/// Returns the port the clients of `server` reach it at.
+fn port(fixture: &Fixture, server: usize) -> i32 {
+    fixture.grpc(server).rsplit_once(':').unwrap().1.parse().unwrap()
+}
+
 /// Two nodes of one name would take each other for themselves: each overwrites what the other
 /// registers, and neither sends the other a write.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_node_of_a_name_does_not_start_and_says_why() {
     let mut fixture = Fixture::without_servers("name", Access::open()).await;
-    let first = fixture.add_server_with(soon_noticed(), None).await;
+    let leaders = LeaderSettings {
+        session_timeout: Duration::from_secs(3),
+        ..Fixture::leader_settings()
+    };
+    let first = fixture.add_server_with(leaders.clone(), None).await;
     fixture.context("orders").await;
     let store = store(&fixture).await;
     let leading = any_leader(&store, "orders").await;
 
     let started = tokio::time::Instant::now();
-    let refused = fixture.start_beside(first, soon_noticed()).await.unwrap_err();
+    let refused = fixture.start_beside(first, leaders).await.unwrap_err();
     assert!(
         matches!(&refused, lamport_server::Error::NameTaken(name) if name == "name-0"),
         "{refused}"
     );
     assert!(refused.to_string().contains("LAMPORT_NODE_NAME"), "{refused}");
     // It had to wait for as long as a node of its name that is gone keeps the name.
-    assert!(started.elapsed() > Duration::from_secs(1), "{:?}", started.elapsed());
+    assert!(started.elapsed() > Duration::from_secs(3), "{:?}", started.elapsed());
 
     // The first took no notice.
     append(fixture.channel_to(first, "orders").await, "after")
@@ -3426,22 +3455,54 @@ async fn a_second_node_of_a_name_does_not_start_and_says_why() {
     assert_eq!(any_leader(&store, "orders").await, leading);
 }
 
-/// A process that stands still is replaced by another of its name, as a container is that was
-/// moved from a host that hangs. When it goes on it is one too many.
+/// Without a leader session a node does not know whether its name is another's, and would write
+/// over what that one keeps under it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_registered() {
+async fn a_node_that_cannot_tell_whether_its_name_is_free_does_not_start() {
+    let mut fixture = Fixture::without_servers("unsure", Access::open()).await;
+    let first = fixture.add_server().await;
+    let store = store(&fixture).await;
+    let relay = Proxy::leader_sessions(&fixture.database_address()).await;
+    fixture.reach_database_through(Some(&relay));
+    relay.stall();
+
+    let refused = fixture.start_beside(first, soon_noticed()).await.unwrap_err();
+    assert!(refused.to_string().contains("leader session"), "{refused}");
+    assert_eq!(
+        registered(&store).await,
+        [("unsure-0".to_owned(), port(&fixture, first))]
+    );
+}
+
+/// A process that stands still is replaced by another of its name, as a container is that was
+/// moved from a host that hangs. When it goes on it is one too many: it ends at once, however
+/// long a node that stops in order leaves its clients, and what is kept under the name is not
+/// its own any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_kept_under_it() {
     let mut fixture = Fixture::without_servers("frozen", Access::open()).await;
     let relay = Proxy::start(&fixture.database_address()).await;
     fixture.reach_database_through(Some(&relay));
+    fixture.stop_within(Duration::from_secs(60), Duration::from_secs(1));
     let frozen = fixture.add_server_with(soon_noticed(), None).await;
     fixture.context("orders").await;
     let store = store(&fixture).await;
     let before = any_leader(&store, "orders").await;
+    fixture
+        .in_database("UPDATE contexts SET command_deadline_ms = 3600000")
+        .await;
 
     relay.stall();
     fixture.reach_database_through(None);
     let next = fixture.start_beside(frozen, soon_noticed()).await.unwrap();
     leader(&store, "orders", |leader| leader.epoch > before.epoch).await;
+    let channel = fixture.channel_to(next, "orders").await;
+    let _handler = handler_of(&channel, "frozen.handled").await;
+    let _waits = start(&channel, command("c-1", "frozen.waits"));
+    let held = "SELECT node, hold FROM accepted_commands WHERE id = 'c-1'";
+    let handlers = "SELECT node, name FROM request_handlers";
+    until_stored(&fixture, "SELECT node FROM accepted_commands", "frozen-0").await;
+    let hold = fixture.in_database(held).await;
 
     relay.enable();
     let ended = tokio::time::timeout(EVENTUALLY, fixture.ended(frozen))
@@ -3452,9 +3513,14 @@ async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_registered(
         matches!(&ended, lamport_server::Error::NameTaken(name) if name == "frozen-0"),
         "{ended}"
     );
-    let nodes: Vec<String> = store.nodes().await.unwrap().into_iter().map(|node| node.name).collect();
-    assert_eq!(nodes, ["frozen-0"]);
-    append(fixture.channel_to(next, "orders").await, "after").await.unwrap();
+    let names: Vec<String> = registered(&store).await.into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["frozen-0"]);
+    assert_eq!(fixture.in_database(held).await, hold);
+    // What the node wrote before it found out is made good by the next refresh.
+    until_stored(&fixture, handlers, "frozen-0|frozen.handled").await;
+    let ports = "SELECT name, grpc_port FROM nodes";
+    until_stored(&fixture, ports, &format!("frozen-0|{}", port(&fixture, next))).await;
+    append(channel, "after").await.unwrap();
 }
 
 /// The database may keep a session for a while that its node has given up. That one is no
@@ -3462,23 +3528,92 @@ async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_registered(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_waits_for_its_own_last_session_to_end() {
     let mut fixture = Fixture::without_servers("lingering", Access::open()).await;
-    let relay = Proxy::leader_sessions(&fixture.database_address()).await;
-    fixture.reach_database_through(Some(&relay));
-    let leaders = LeaderSettings {
-        session_timeout: Duration::from_secs(2),
-        ..Fixture::leader_settings()
-    };
-    let server = fixture.add_server_with(leaders, None).await;
+    let server = fixture.add_server_with(soon_noticed(), None).await;
     fixture.context("orders").await;
     let store = store(&fixture).await;
     let before = any_leader(&store, "orders").await;
+    let health = format!("{}/health", fixture.http(server));
+    let leads = async || {
+        let report: serde_json::Value = reqwest::get(&health).await.unwrap().json().await.unwrap();
+        let checks = report["checks"].as_array().unwrap().iter();
+        checks
+            .filter(|check| check["name"] == "leader_session")
+            .any(|check| check["status"] == "SERVING")
+    };
+    assert!(leads().await);
 
-    // Its session gets no answer any more, and the next one it opens does.
-    relay.strand();
+    // The process that serves its session stands still, and has the locks for as long.
+    let session = format!("{LEADER_SESSION_PREFIX}lingering-0");
+    fixture.signal_session(&session, "STOP").await;
+    tokio::time::timeout(EVENTUALLY, async {
+        while leads().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the node gives its session up");
+    // It asks for its name several times meanwhile, and does not take itself for another.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!leads().await, "the database still has the last session");
+
+    fixture.signal_session(&session, "CONT").await;
     leader(&store, "orders", |leader| leader.epoch > before.epoch).await;
     append(fixture.channel_to(server, "orders").await, "after")
         .await
         .unwrap();
+}
+
+/// A node that stops takes back what it keeps under its name. If the name were free before that,
+/// it could be what the next node of the name just wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_stops_has_its_name_until_it_has_cleaned_up() {
+    let mut fixture = Fixture::without_servers("stopping", Access::open()).await;
+    fixture.stop_within(Duration::ZERO, Duration::from_secs(20));
+    let server = fixture.add_server().await;
+    let channel = fixture.context("orders").await;
+    let _handler = handler_of(&channel, "stopping.handled").await;
+    any_leader(&store(&fixture).await, "orders").await;
+    let (mut database, mut lock) = (connection(&fixture).await, connection(&fixture).await);
+    // Its handlers cannot be removed for now.
+    sqlx::raw_sql("BEGIN; LOCK TABLE request_handlers IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut lock)
+        .await
+        .unwrap();
+    let mut sessions = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1")
+            .bind(format!("{LEADER_SESSION_PREFIX}stopping-0"))
+            .fetch_one(&mut database)
+            .await
+            .unwrap()
+    };
+    assert_eq!(sessions().await, 1);
+
+    let ((), ()) = tokio::join!(fixture.stop(server), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(sessions().await, 1, "the name is the node's while it cleans up");
+        sqlx::raw_sql("COMMIT").execute(&mut lock).await.unwrap();
+    });
+    assert_eq!(sessions().await, 0);
+    assert_eq!(advisory_locks(&fixture).await, 0);
+    assert_eq!(fixture.in_database("SELECT count(*) FROM request_handlers").await, "0");
+}
+
+/// A node made anew in a container has a new name, so the names of those before would pile up.
+#[tokio::test]
+async fn nodes_that_have_long_been_gone_are_forgotten() {
+    let mut fixture = cluster("forgets", 1).await;
+    fixture
+        .in_database(
+            "INSERT INTO nodes (name, host_name, grpc_port, http_port, seen_at) VALUES \
+             ('minutes-9', 'localhost', 8124, 8024, now() - interval '9 minutes'), \
+             ('minutes-11', 'localhost', 8124, 8024, now() - interval '11 minutes')",
+        )
+        .await;
+
+    // A node looks as it starts, and once a minute.
+    fixture.add_server().await;
+    let known = "SELECT name FROM nodes ORDER BY name";
+    until_stored(&fixture, known, "forgets-0\nforgets-1\nminutes-9").await;
 }
 
 // ---- What the database does for a node that is gone ----------------------------------------
@@ -3579,8 +3714,8 @@ async fn the_database_frees_what_a_node_that_vanished_had_locked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_database_frees_what_a_node_that_froze_had_locked() {
     let (fixture, _) = sessions("orders").await;
-    let (user, address) = fixture.database_url().rsplit_once('@').unwrap();
-    let relay = Proxy::pooler(&format!("http://{}", address.split('/').next().unwrap())).await;
+    let (user, _) = fixture.database_url().rsplit_once('@').unwrap();
+    let relay = Proxy::pooler(&fixture.database_address()).await;
     let node = Store::connect(&format!("{user}@127.0.0.1:{}/postgres", relay.port()))
         .await
         .unwrap();

@@ -41,7 +41,7 @@ use tokio::sync::{Notify, broadcast, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::followed::{Awaited, without};
-pub use crate::leaders::{LeaderSettings, Leaders, Located, claim_name};
+pub use crate::leaders::{LeaderSettings, Leaders, Located, SessionFailure, claim_name};
 pub use crate::reclaim::ReclaimSettings;
 use crate::watches::Watches;
 
@@ -77,6 +77,17 @@ pub struct Node {
     pub grpc_port: i32,
     /// Port the HTTP endpoints listen on.
     pub http_port: i32,
+}
+
+/// Whose the name of this node is, as far as it knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Name {
+    /// Nobody can say: this node has no leader session.
+    Unsure,
+    /// Its own.
+    Held,
+    /// Another node's.
+    Taken,
 }
 
 /// Storage plus change notification for open streams.
@@ -117,8 +128,8 @@ pub struct EventStore {
     registered_at: Mutex<Option<Instant>>,
     /// Told when a context is deleted, here or on another node, for the reclaimer.
     deletions: Notify,
-    /// Set once another node has the name of this one.
-    replaced: AtomicBool,
+    /// Whose the name of this node is, as far as it knows.
+    name: watch::Sender<Name>,
     /// Set once this node no longer hears of changes because it stops.
     stopping: watch::Sender<bool>,
 }
@@ -145,7 +156,7 @@ impl EventStore {
             listening: AtomicBool::new(false),
             registered_at: Mutex::new(None),
             deletions: Notify::new(),
-            replaced: AtomicBool::new(false),
+            name: watch::Sender::new(Name::Unsure),
             stopping: watch::Sender::new(false),
         }
     }
@@ -410,18 +421,27 @@ impl EventStore {
         }
     }
 
-    /// Returns whether another node has the name of this one. What the database keeps under the
-    /// name is that node's then, and this one leaves it alone as it stops.
+    /// Returns whether this node has its name, which it has while its leader session is open.
+    ///
+    /// What the database keeps under the name may be another node's otherwise: a node that stops
+    /// removes it only if it has the name.
     #[must_use]
-    pub fn is_replaced(&self) -> bool {
-        self.replaced.load(Ordering::Relaxed)
+    pub fn has_name(&self) -> bool {
+        *self.name.borrow() == Name::Held
+    }
+
+    /// Completes once another node has the name of this one. There is no place for this one then.
+    pub async fn replaced(&self) {
+        let mut name = self.name.subscribe();
+        // The sender lives as long as this does.
+        let _taken = name.wait_for(|name| *name == Name::Taken).await;
     }
 
     /// Runs this node's background work until `shutdown` completes.
     ///
     /// Relays changes made on other nodes to this node's streams, wakes the streams that
     /// read from the replica as it catches up, and refreshes the registration of `node`. The
-    /// registration is removed on the way out, unless it is another node's by then.
+    /// registration is removed on the way out, unless it may be another node's by then.
     ///
     /// All of it runs side by side, so that none waits while another waits for the database.
     pub async fn run(&self, node: &Node, shutdown: impl Future<Output = ()>) {
@@ -432,7 +452,7 @@ impl EventStore {
             () = self.keep_registered(node, shutdown) => {}
         }
         self.stopping.send_replace(true);
-        if self.is_replaced() {
+        if !self.has_name() {
             return;
         }
         if let Err(error) = self.store.remove_node(&node.name).await {

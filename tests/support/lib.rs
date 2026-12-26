@@ -132,6 +132,9 @@ pub struct Fixture {
     replica: Option<Replica>,
     /// Where the servers started from now on reach the database, if not at its own URL.
     relayed_url: Option<String>,
+    /// How long the servers started from now on report that they do not serve once they are
+    /// asked to stop, and how long they wait for their clients and their work after that.
+    shutdown: (Duration, Duration),
     /// The servers in the order they were started; `None` once stopped or crashed.
     servers: Vec<Option<Running>>,
     /// The gRPC, HTTP, and metrics addresses of every server that was started.
@@ -205,6 +208,7 @@ impl Fixture {
             limits: Limits::default(),
             replica: None,
             relayed_url: None,
+            shutdown: (Duration::ZERO, Duration::from_secs(1)),
             servers: Vec::new(),
             addresses: Vec::new(),
             postgres,
@@ -243,10 +247,10 @@ impl Fixture {
         self.limits = limits;
     }
 
-    /// Has the servers started from now on reach the database at `url`, where a test has put
-    /// something between them.
-    pub fn reach_database_at(&mut self, url: String) {
-        self.relayed_url = Some(url);
+    /// Has the servers started from now on report for `delay` that they do not serve once they
+    /// are asked to stop, and wait at most `drain` for their clients and their work after that.
+    pub fn stop_within(&mut self, delay: Duration, drain: Duration) {
+        self.shutdown = (delay, drain);
     }
 
     /// Has the servers started from now on reach the database through `relay`, or at its own
@@ -448,8 +452,8 @@ impl Fixture {
             limits: self.limits,
             append_durability: append_durability(),
             reclaim: RECLAIM,
-            shutdown_delay: Duration::ZERO,
-            shutdown_drain: Duration::from_secs(1),
+            shutdown_delay: self.shutdown.0,
+            shutdown_drain: self.shutdown.1,
         };
         let server = lamport_server::start(config).await?;
         self.addresses
@@ -558,6 +562,25 @@ impl Fixture {
             .expect("the query runs in the container");
         let printed = ran.stdout_to_vec().await.expect("the query prints its rows");
         String::from_utf8_lossy(&printed).trim().to_owned()
+    }
+
+    /// Sends `signal`, `STOP` or `CONT`, to the oldest process of the database that serves a
+    /// session of the application `name`. One that is stopped keeps its locks, whatever becomes
+    /// of its client.
+    pub async fn signal_session(&self, name: &str, signal: &str) {
+        let script = r#"
+            pid=$(psql --username postgres --no-align --tuples-only --command "SELECT pid
+                FROM pg_stat_activity WHERE application_name = '$1' ORDER BY backend_start LIMIT 1")
+            kill "-$2" "$pid" && echo signalled
+        "#;
+        let command = ExecCommand::new(["bash", "-c", script, "signal", name, signal]);
+        let mut ran = self
+            .postgres()
+            .exec(command)
+            .await
+            .expect("the script runs in the container");
+        let printed = ran.stdout_to_vec().await.expect("the script prints its outcome");
+        assert_eq!(String::from_utf8_lossy(&printed), "signalled\n");
     }
 
     /// Has the database present the certificate of `pki`'s nodes and accept only connections

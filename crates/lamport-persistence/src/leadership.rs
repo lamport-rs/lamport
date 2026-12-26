@@ -291,21 +291,26 @@ impl LeaderSession {
         Ok(())
     }
 
+    /// Gives up every leadership. A group that is busy keeps its term ([`LeaderSession::resign`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure; the session should then be given up.
+    pub async fn resign_all(&mut self) -> Result<()> {
+        let groups: Vec<String> = self.held.keys().cloned().collect();
+        for group in groups {
+            self.resign(&group).await?;
+        }
+        Ok(())
+    }
+
     /// Gives up every leadership and closes the session.
     ///
     /// # Errors
     ///
     /// Returns the first failure. The session is closed either way, which releases its locks.
     pub async fn close(mut self) -> Result<()> {
-        let groups: Vec<String> = self.held.keys().cloned().collect();
-        let mut outcome = Ok(());
-        for group in groups {
-            // A group that is busy is left with its term, and its lock ends with the session.
-            if let Err(error) = self.resign(&group).await {
-                outcome = Err(error);
-                break;
-            }
-        }
+        let outcome = self.resign_all().await;
         self.locks.close().await?;
         outcome
     }

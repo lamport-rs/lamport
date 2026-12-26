@@ -50,6 +50,10 @@ const FIRST_PAUSE: Duration = Duration::from_secs(1);
 /// How often a node looks for commands to claim.
 const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long a node takes at most to notice a command under its name that it does not see
+/// through, and to give it to a handler: it looks every 30 seconds.
+const STRAYS_NOTICED: Duration = Duration::from_secs(40);
+
 /// Returns the next command `handler` is sent within the time a lost one takes to be
 /// given to another.
 async fn redelivered(handler: &mut Handler) -> Command {
@@ -507,6 +511,24 @@ async fn nothing_is_accepted_where_no_command_is_remembered() {
     assert_eq!(answer.error_code, NO_HANDLER);
 }
 
+/// Stores `command` as one that the first node of `fixture` has accepted, which no task of the
+/// node sees through.
+async fn leave_under_name(fixture: &Fixture, command: &Command) {
+    let mut body = String::new();
+    for byte in prost::Message::encode_to_vec(command) {
+        write!(body, "{byte:02x}").expect("a string takes what is written to it");
+    }
+    let accepted = format!(
+        "INSERT INTO accepted_commands (context_id, id, name, body, node, hold, deadline_at) \
+         SELECT id, '{}', '{}', decode('{body}', 'hex'), '{}', nextval('accepted_command_holds'), \
+           now() + interval '1 hour' FROM contexts WHERE name = 'default'",
+        command.message_identifier,
+        command.name,
+        fixture.node(0)
+    );
+    fixture.in_database(&accepted).await;
+}
+
 /// Starts `servers` nodes whose context `default` accepts commands, unless the tests run
 /// on an engine with one node only.
 async fn nodes_accepting(prefix: &str, servers: usize) -> Option<Fixture> {
@@ -899,17 +921,7 @@ async fn a_command_that_a_node_has_and_does_not_see_through_is_given_back_after_
 
     // A claim that the database made and the node never heard of: the command is the
     // node's by its row, and no task of the node sees it through.
-    let mut body = String::new();
-    for byte in prost::Message::encode_to_vec(&command("c-1", "durable.stray")) {
-        write!(body, "{byte:02x}").expect("a string takes what is written to it");
-    }
-    let stray = format!(
-        "INSERT INTO accepted_commands (context_id, id, name, body, node, hold, deadline_at) \
-         SELECT id, 'c-1', 'durable.stray', decode('{body}', 'hex'), '{}', nextval('accepted_command_holds'), \
-           now() + interval '1 hour' FROM contexts WHERE name = 'default'",
-        fixture.node(0)
-    );
-    fixture.in_database(&stray).await;
+    leave_under_name(&fixture, &command("c-1", "durable.stray")).await;
     // Nothing gives it to the handler: a living node has it.
     assert_eq!(handler.command_soon().await, None);
 
@@ -933,6 +945,31 @@ async fn a_command_that_a_node_has_and_does_not_see_through_is_given_back_after_
         hold,
         "what the node sees through stays its own"
     );
+}
+
+/// A process that was replaced while it stood still may accept a command under its name before
+/// it finds that out. Its successor has the name, and nobody sees that command through.
+#[tokio::test]
+async fn a_command_that_another_process_left_under_the_name_of_a_node_is_given_back() {
+    let Some(fixture) = nodes_accepting("durable-left", 1).await else {
+        return;
+    };
+    let channel = fixture.channel("default").await;
+    let mut handler = handler_of(&channel, "durable.left").await;
+    // The node has accepted one command, so what an earlier run had is given back by now.
+    let pending = start(&channel, command("c-0", "durable.left"));
+    let received = handler.command().await;
+    handler.answer(&received).await;
+    assert_eq!(answer_of(pending).await.error_code, "");
+
+    leave_under_name(&fixture, &command("c-1", "durable.left")).await;
+
+    let received = tokio::time::timeout(STRAYS_NOTICED, handler.command_or_wait())
+        .await
+        .expect("the command is given to a handler");
+    assert_eq!(received, command("c-1", "durable.left"));
+    handler.answer(&received).await;
+    until_finished(&fixture, "c-1").await;
 }
 
 /// Records the accepted command `id` as one whose events are stored, as the append of a

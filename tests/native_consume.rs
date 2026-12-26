@@ -1175,11 +1175,8 @@ async fn a_consumer_that_ended_while_the_database_was_away_keeps_no_segment() {
         return;
     }
     let mut fixture = Fixture::without_servers("node", Access::open()).await;
-    let (_, address) = fixture.database_url().rsplit_once('@').unwrap();
-    let (address, database) = address.split_once('/').unwrap();
-    let relay = Proxy::start(address).await;
-    let relayed = format!("postgres://postgres:postgres@127.0.0.1:{}/{database}", relay.port());
-    fixture.reach_database_at(relayed);
+    let relay = Proxy::start(&fixture.database_address()).await;
+    fixture.reach_database_through(Some(&relay));
     fixture.add_server().await;
     fixture.context("orders").await;
     let mut client = subscriptions(&fixture, 0, "orders").await;

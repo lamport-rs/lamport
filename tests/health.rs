@@ -183,11 +183,8 @@ async fn the_actuator_endpoints_that_clients_wait_on_report_health_and_the_versi
 #[tokio::test]
 async fn a_node_stops_without_waiting_for_the_answer_of_its_database() {
     let mut fixture = Fixture::without_servers("impatient", lamport_server::Access::open()).await;
-    let (credentials, address) = fixture.database_url().rsplit_once('@').unwrap();
-    let (host, name) = address.split_once('/').unwrap();
-    let relay = Proxy::start(&format!("http://{host}")).await;
-    let relayed = format!("{credentials}@127.0.0.1:{}/{name}", relay.port());
-    fixture.reach_database_at(relayed);
+    let relay = Proxy::start(&fixture.database_address()).await;
+    fixture.reach_database_through(Some(&relay));
     fixture.add_server().await;
 
     relay.stall();

@@ -62,8 +62,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Clients that go silent without closing their connection are given up after 15 seconds: the commands and
   queries they were sent are answered with `AXONIQ-4001`, and their segments go to others
 - One node for a name (`LAMPORT_NODE_NAME`), by default the host name of its machine or container. A node
-  whose name another node of the database has does not start, and says why. One that is gone for 10 minutes
-  is no longer listed
+  whose name another node of the database has does not start, and says why, and neither does one that
+  cannot find out. One that is gone for 10 minutes is no longer listed
 - PostgreSQL behind a connection pooler in session mode. One in transaction or statement mode is not supported
 - Leaders spread over the nodes that can lead. One without a session for it is left no group. The groups of
   a node that stops are led again within some 200 ms

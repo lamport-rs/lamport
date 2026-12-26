@@ -42,7 +42,7 @@
 //! | `LAMPORT_SHUTDOWN_DELAY_MS` | How long a node that is asked to stop reports that it does not serve (`/health`, the gRPC health service) before it stops taking calls; set it to the time the load balancer takes to notice | 0 |
 //! | `LAMPORT_SHUTDOWN_DRAIN_MS` | How long the node then waits for clients to finish and leave before it stops without them. It refuses connections meanwhile and leads no context: another node takes the appends, and a server that runs alone fails them. Axon clients stay connected, so a node with clients takes this long to stop. Keep it and the delay together well under the time the container runtime allows before it kills the node, which `docker stop --timeout` and Kubernetes' `terminationGracePeriodSeconds` set | 1000 |
 //! | `LAMPORT_LOG_LEVEL` | Most detailed level logged: `trace`, `debug`, `info`, `warn`, `error`, `off` | `info` |
-//! | `LAMPORT_NODE_NAME` | Name of this node. No two nodes of a database run under one name: a node whose name is taken waits for as long as `LAMPORT_LEADER_SESSION_TIMEOUT_MS` and a second, and ends | the host name of the machine or container |
+//! | `LAMPORT_NODE_NAME` | Name of this node. No two nodes of a database run under one name: a node whose name is taken waits for as long as `LAMPORT_LEADER_SESSION_TIMEOUT_MS` and a second, and ends | the host name of the machine or container; `lamport` for `start-dev` |
 //! | `LAMPORT_HOST_NAME` | Host name clients are told to use | `localhost` |
 //! | `LAMPORT_INTERNAL_HOST_NAME` | Host name the other nodes of a cluster reach this node at | the host name |
 //! | `LAMPORT_INTERNAL_GRPC_PORT` | Port the other nodes of a cluster reach this node's gRPC services at | the gRPC port |

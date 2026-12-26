@@ -160,7 +160,8 @@ impl Gateway {
                 }
             }
         }
-        if !self.events.is_replaced() {
+        // Without the name, what is published under it may be another node's.
+        if self.events.has_name() {
             self.publish(&[]).await;
         }
     }

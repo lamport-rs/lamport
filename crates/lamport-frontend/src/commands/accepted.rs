@@ -62,6 +62,10 @@ pub(super) const MAX_CLAIMED: usize = 1_000;
 /// failed.
 const STRAYS_SOUGHT: Duration = Duration::from_mins(1);
 
+/// How often it looks for them when nothing failed: another process may have left commands under
+/// the name of this node, one that was replaced by it and went on for a moment.
+const STRAYS_INTERVAL: Duration = Duration::from_secs(30);
+
 /// A node's hold on an accepted command.
 #[derive(Debug, Clone, Copy)]
 struct Hold {
@@ -145,11 +149,16 @@ impl Memory {
         }
     }
 
-    /// Has this node look for commands that it has and does not see through: the database
-    /// failed to say whether it gave it one.
+    /// Has this node look for commands that it has and does not see through for a while: the
+    /// database failed to say whether it gave it one.
     fn suspect_strays(&self) {
-        let until = Instant::now() + STRAYS_SOUGHT;
-        *self.strays.lock().unwrap_or_else(PoisonError::into_inner) = Some(until);
+        self.seek_strays(Instant::now() + STRAYS_SOUGHT);
+    }
+
+    /// Has this node look for such commands each time it claims, until `until`, and once at least.
+    fn seek_strays(&self, until: Instant) {
+        let mut sought = self.strays.lock().unwrap_or_else(PoisonError::into_inner);
+        *sought = (*sought).max(Some(until));
     }
 
     /// Reads something until the database says what it is, and returns it. Returns nothing
@@ -510,6 +519,8 @@ impl Commands {
         let mut handlers = self.bus().subscription_changes();
         let mut look = tokio::time::interval(CLAIM_INTERVAL);
         look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut strays = tokio::time::interval(STRAYS_INTERVAL);
+        strays.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // Whether the last claim says that there is more to claim at once.
         let mut more = false;
         tokio::pin!(shutdown);
@@ -518,6 +529,7 @@ impl Commands {
                 biased;
                 () = &mut shutdown => break,
                 () = std::future::ready(()), if more => {}
+                _ = strays.tick() => self.memory.seek_strays(Instant::now()),
                 _ = look.tick() => {}
                 Ok(()) = handlers.changed() => {}
             }
@@ -532,7 +544,8 @@ impl Commands {
         }
         let memory = &self.memory;
         memory.stopping.send_replace(true);
-        if memory.events.is_replaced() {
+        // Without the name, what is accepted under it may be another node's.
+        if !memory.events.has_name() {
             return;
         }
         if let Err(error) = memory.events.store().release_commands(&memory.node).await {

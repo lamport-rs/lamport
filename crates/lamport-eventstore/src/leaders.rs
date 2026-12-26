@@ -14,7 +14,7 @@
 //! ended.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::EventStore;
+use crate::{EventStore, Name};
 
 /// Seconds without a refreshed registration after which a node no longer counts as serving.
 /// A little more than two of the heartbeats that refresh it.
@@ -194,8 +194,6 @@ pub struct Leaders {
     elections: AtomicU64,
     losses: AtomicU64,
     handovers: AtomicU64,
-    /// Whether this node holds a leader session that answers.
-    session_open: AtomicBool,
 }
 
 impl Leaders {
@@ -226,7 +224,6 @@ impl Leaders {
             elections: AtomicU64::new(0),
             losses: AtomicU64::new(0),
             handovers: AtomicU64::new(0),
-            session_open: AtomicBool::new(false),
         }
     }
 
@@ -234,7 +231,7 @@ impl Leaders {
     /// asked. Without one the node leads nothing, and stands for nothing.
     #[must_use]
     pub fn session_open(&self) -> bool {
-        self.session_open.load(Ordering::Relaxed)
+        self.events.has_name()
     }
 
     /// Returns the name of this node.
@@ -552,22 +549,30 @@ impl Leaders {
         answered.await.unwrap_or(false)
     }
 
-    /// Stands for election until `shutdown` completes, then gives up what this node leads.
+    /// Stands for election until `shutdown` completes, then gives up what this node leads, and
+    /// its name once `cleaned` completes.
     ///
-    /// Begins on `session`, which [`claim_name`] opened, or opens one of its own. Runs once per
-    /// [`Leaders`]; a second call returns at once.
+    /// Begins on `session`, which [`claim_name`] opened. `cleaned` is to complete when all that
+    /// the database keeps under the name of this node is removed: once the name is free, another
+    /// node may write there. Runs once per [`Leaders`]; a second call returns at once.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NameTaken`] once another node has the name of this one, which it can get
     /// while this one has no session. There is no place for this node then.
-    pub async fn run(&self, session: Option<LeaderSession>, shutdown: impl Future<Output = ()>) -> Result<()> {
+    pub async fn run(
+        &self,
+        session: LeaderSession,
+        shutdown: impl Future<Output = ()>,
+        cleaned: impl Future<Output = ()>,
+    ) -> Result<()> {
         let Some(mut inbox) = self.inbox.lock().unwrap_or_else(PoisonError::into_inner).take() else {
             return Ok(());
         };
+        self.events.name.send_replace(Name::Held);
         let mut elector = Elector {
             leaders: self,
-            session,
+            session: Some(session),
             replaced: None,
             paused: HashMap::new(),
             vacant: HashMap::new(),
@@ -605,13 +610,14 @@ impl Leaders {
                     Err(RecvError::Closed) => break,
                 },
             }
-            if elector.replaced.is_some() {
-                break;
+            if let Some(taken) = elector.replaced.take() {
+                return Err(taken);
             }
         }
-        let replaced = elector.replaced.take();
+        elector.resign_all().await;
+        cleaned.await;
         elector.close().await;
-        replaced.map_or(Ok(()), Err)
+        Ok(())
     }
 }
 
@@ -625,37 +631,39 @@ async fn until(instant: Option<Instant>) {
 
 /// Takes the name `node` for a node that starts, on the leader session it is to run with.
 ///
-/// Waits for as long as the database may keep the session of a node that had the name and is
-/// gone. Returns `None` if the database does not say whether the name can be had: the node then
-/// starts without a session, and [`Leaders::run`] opens one.
+/// Tries for as long as the database may keep the session of a node that had the name and is
+/// gone.
 ///
 /// # Errors
 ///
-/// Returns [`Error::NameTaken`] if another node has the name.
-pub async fn claim_name(store: &Store, node: &str, settings: &LeaderSettings) -> Result<Option<LeaderSession>> {
+/// Returns why the name was not to be had at last: [`Error::NameTaken`] if another node has it.
+/// Without the name a node must not run, whatever the reason: it would write over what the one
+/// that has it keeps under it.
+pub async fn claim_name(
+    store: &Store,
+    node: &str,
+    settings: &LeaderSettings,
+) -> std::result::Result<LeaderSession, SessionFailure> {
     let limit = settings.session_timeout;
     let until = Instant::now() + limit + NAME_GRACE;
     let mut waits = false;
     loop {
-        match bounded(limit, store.leader_session(node, limit)).await {
-            Ok(session) => return Ok(Some(session)),
-            Err(SessionFailure::Storage(taken @ Error::NameTaken(_))) => {
-                if Instant::now() >= until {
-                    return Err(taken);
-                }
-                if !waits {
-                    waits = true;
-                    tracing::info!(
-                        name: "leaders.name.taken",
-                        node,
-                        "another node of this database has the name {{node}}; waiting for it to be gone",
-                    );
-                }
-            }
-            Err(error) => {
-                unavailable(node, &error);
-                return Ok(None);
-            }
+        let failure = match bounded(limit, store.leader_session(node, limit)).await {
+            Ok(session) => return Ok(session),
+            Err(failure) => failure,
+        };
+        if Instant::now() >= until {
+            return Err(failure);
+        }
+        if !matches!(failure, SessionFailure::Storage(Error::NameTaken(_))) {
+            unavailable(node, &failure);
+        } else if !waits {
+            waits = true;
+            tracing::info!(
+                name: "leaders.name.taken",
+                node,
+                "another node of this database has the name {{node}}; waiting for it to be gone",
+            );
         }
         tokio::time::sleep(NAME_RETRY).await;
     }
@@ -701,9 +709,9 @@ impl Drop for Elector<'_> {
     }
 }
 
-/// Why an operation of the elector on the database came to nothing.
+/// Why an operation on the leader session, or beside it, came to nothing.
 #[derive(Debug, thiserror::Error)]
-enum SessionFailure {
+pub enum SessionFailure {
     /// There was no answer in time.
     #[error("the database did not answer in time")]
     Unanswered,
@@ -778,7 +786,7 @@ impl Elector<'_> {
     /// Gives up the session after a failure, and with it every term of this node.
     fn lost(&mut self, error: &SessionFailure) {
         self.session = None;
-        self.leaders.session_open.store(false, Ordering::Relaxed);
+        self.leaders.events.name.send_replace(Name::Unsure);
         let ended = {
             let mut state = self.leaders.state();
             let ended = state.held.len();
@@ -810,17 +818,18 @@ impl Elector<'_> {
             let leaders = self.leaders;
             let opened = bounded(limit, leaders.events.store().leader_session(&leaders.node, limit)).await;
             match opened {
-                Ok(session) => self.session = Some(session),
+                Ok(session) => {
+                    self.session = Some(session);
+                    leaders.events.name.send_replace(Name::Held);
+                }
                 Err(SessionFailure::Storage(taken @ Error::NameTaken(_))) => {
-                    leaders.events.replaced.store(true, Ordering::Relaxed);
+                    leaders.events.name.send_replace(Name::Taken);
                     self.replaced = Some(taken);
                 }
                 Err(error) => unavailable(&leaders.node, &error),
             }
         }
-        let open = self.session.is_some();
-        self.leaders.session_open.store(open, Ordering::Relaxed);
-        open
+        self.session.is_some()
     }
 
     /// Returns how many groups a node leads when the groups are spread evenly over the
@@ -1147,10 +1156,20 @@ impl Elector<'_> {
         true
     }
 
-    /// Gives up everything this node leads and closes the session.
-    async fn close(mut self) {
+    /// Gives up everything this node leads, so that other nodes take it, and keeps the session.
+    async fn resign_all(&mut self) {
         self.leaders.state().held.clear();
         self.leaders.announce();
+        let limit = self.limit();
+        if let Some(session) = self.session.as_mut()
+            && let Err(error) = bounded(limit, session.resign_all()).await
+        {
+            self.lost(&error);
+        }
+    }
+
+    /// Closes the session, and gives up the name of this node with it.
+    async fn close(mut self) {
         let limit = self.limit();
         if let Some(session) = self.session.take()
             && let Err(error) = bounded(limit, session.close()).await

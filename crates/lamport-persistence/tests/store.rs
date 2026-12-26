@@ -2247,7 +2247,7 @@ async fn a_node_gone_for_long_is_forgotten_with_its_handlers(subject: Subject) {
     }
     // One that stopped takes its registration with it, but may fail to take its handlers.
     store.remove_node("left").await.unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
     store.register_node("here", "localhost", 8124, 9024).await.unwrap();
 
     assert_eq!(store.forget_nodes(Duration::from_secs(600)).await.unwrap(), 0);
@@ -2258,7 +2258,7 @@ async fn a_node_gone_for_long_is_forgotten_with_its_handlers(subject: Subject) {
     let known = connections(store.handlers_elsewhere("asking").await.unwrap());
     assert_eq!(known, ["gone", "here"]);
 
-    assert_eq!(store.forget_nodes(Duration::from_secs(1)).await.unwrap(), 1);
+    assert_eq!(store.forget_nodes(Duration::from_secs(3)).await.unwrap(), 1);
     let nodes: Vec<_> = store.nodes().await.unwrap().into_iter().map(|node| node.name).collect();
     assert_eq!(nodes, ["here"]);
     // Nodes of these names have none of the handlers that were there before.
@@ -2562,6 +2562,22 @@ async fn postgres_a_name_is_taken_for_as_long_as_the_leader_session_of_its_node(
     let _held = taken.await.expect("the name is free again");
     let taken = node.leader_session("one", timeout).await.unwrap_err();
     assert!(matches!(taken, Error::NameTaken(_)), "{taken}");
+}
+
+/// PostgreSQL releases the locks of a session that ends one after the other, so a node that lost
+/// its own may find it gone, and its name not free yet. That is no other node.
+#[tokio::test]
+async fn postgres_a_name_that_is_about_to_be_free_is_waited_for() {
+    let subject = Subject::postgres().await;
+    let (node, other) = (subject.store().await, subject.open().await);
+    let timeout = Duration::from_secs(5);
+    let held = node.leader_session("one", timeout).await.unwrap();
+    let (taken, closed) = tokio::join!(other.leader_session("one", timeout), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        held.close().await
+    });
+    closed.unwrap();
+    taken.expect("the name is free a moment later");
 }
 
 /// A node takes a condition as met from the events it wrote itself. That holds only if no
