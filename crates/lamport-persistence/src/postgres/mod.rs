@@ -169,6 +169,8 @@ pub(crate) struct Postgres {
     /// Where this handle reads stored events and the position of a context: the pool, or
     /// the replica's.
     reads: Connections,
+    /// Whether that is the replica's.
+    reads_replica: bool,
     /// The pool of the replica, if there is one.
     replica: Option<Connections>,
     /// Where the leader session connects, if not where the pool does.
@@ -234,6 +236,7 @@ impl Postgres {
         Ok(Self {
             histories: Arc::new(Histories::new(event_cache)),
             reads: pool.clone(),
+            reads_replica: false,
             appends: Appends::new(
                 append::Writer::new(append_pool.clone(), Durability::default(), Arc::clone(&known)),
                 Arc::clone(&tail),
@@ -269,8 +272,13 @@ impl Engine for Postgres {
     fn reader(&self) -> Arc<dyn Engine> {
         Arc::new(Self {
             reads: self.replica.clone().unwrap_or_else(|| self.pool.clone()),
+            reads_replica: self.replica.is_some(),
             ..self.clone()
         })
+    }
+
+    fn reads_replica(&self) -> bool {
+        self.reads_replica
     }
 
     fn tail(&self) -> &Arc<Tail> {

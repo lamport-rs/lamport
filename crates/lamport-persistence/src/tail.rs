@@ -28,110 +28,45 @@
 //! The tags of a stored event may change after it is appended. Before they do, the ring
 //! forgets the event and every event before it, so that no read returns tags the database
 //! no longer holds, or never will.
+//!
+//! What other nodes appended is not here. A node may read it once for all its streams
+//! ([`Shared`]), which hears of the changes, and of this node's own appends, through the tail.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use tokio::time::Instant;
+
 use crate::append::{Committed, Locked};
-use crate::dcb::{Criterion, NewDcbEvent, Tag, selects_everything};
+use crate::dcb::{Criterion, NewDcbEvent, Tag};
+use crate::ring::Ring;
+use crate::shared::Shared;
 use crate::{Change, Stored};
 
-/// Most events the ring of one context holds; past it, the oldest are forgotten. A stream
-/// that follows the head reads what the last transaction or two appended, which is rarely
-/// more than a few hundred events; this leaves room for streams that lag a little.
-pub(crate) const MAX_EVENTS: usize = 4096;
-
-/// Most bytes the ring of one context holds, counting each event's body, name, and tags
-/// with what holding them costs besides; past it, the oldest events are forgotten. An event
-/// larger than this on its own leaves the ring empty, still at the head.
-pub(crate) const MAX_BYTES: usize = 4 << 20;
-
-/// What it costs to hold an event besides the bytes of its fields.
-const EVENT_OVERHEAD: usize = std::mem::size_of::<NewDcbEvent>() + 2 * std::mem::size_of::<usize>();
-
-/// The events of one context from `start` on, one after another.
+/// The events this node appended last to one context.
 #[derive(Debug)]
-struct Ring {
+struct Held {
     /// Epoch of the term the events were appended in.
     epoch: i64,
     /// Which history of the context the events belong to.
     revision: i64,
-    /// Position of the first event held.
-    start: i64,
-    events: VecDeque<Arc<NewDcbEvent>>,
-    /// What the events cost, as [`MAX_BYTES`] counts it.
-    bytes: usize,
+    ring: Ring,
 }
 
-impl Ring {
+impl Held {
     fn at(head: Locked) -> Self {
         Self {
             epoch: head.leader_epoch,
             revision: head.revision,
-            start: head.next_token,
-            events: VecDeque::new(),
-            bytes: 0,
+            ring: Ring::at(head.next_token),
         }
     }
-
-    /// The position after the last event held.
-    fn end(&self) -> i64 {
-        self.start + position(self.events.len())
-    }
-
-    /// The event at `position`, which must lie in `start..end`.
-    fn get(&self, position: i64) -> &Arc<NewDcbEvent> {
-        &self.events[usize::try_from(position - self.start).unwrap_or(usize::MAX)]
-    }
-
-    fn push(&mut self, event: &NewDcbEvent) {
-        // A tag given twice is held once, where it was first given, as the database holds it.
-        let mut tags: Vec<Tag> = Vec::with_capacity(event.tags.len());
-        for tag in &event.tags {
-            if !tags.contains(tag) {
-                tags.push(tag.clone());
-            }
-        }
-        let event = NewDcbEvent {
-            timestamp: event.timestamp,
-            name: event.name.clone(),
-            tags,
-            body: event.body.clone(),
-        };
-        self.bytes += cost(&event);
-        self.events.push_back(Arc::new(event));
-        while self.events.len() > MAX_EVENTS || self.bytes > MAX_BYTES {
-            self.pop();
-        }
-    }
-
-    fn pop(&mut self) {
-        if let Some(event) = self.events.pop_front() {
-            self.bytes -= cost(&event);
-            self.start += 1;
-        }
-    }
-}
-
-/// What holding `event` costs.
-pub(crate) fn cost(event: &NewDcbEvent) -> usize {
-    let tags: usize = event
-        .tags
-        .iter()
-        .map(|tag| tag.key.len() + tag.value.len() + std::mem::size_of::<Tag>())
-        .sum();
-    EVENT_OVERHEAD + event.body.len() + event.name.len() + tags
-}
-
-/// Converts a count of events to a distance between positions.
-fn position(count: usize) -> i64 {
-    i64::try_from(count).unwrap_or(i64::MAX)
 }
 
 /// What the tail knows of one context.
 #[derive(Debug)]
 struct Context {
-    ring: Option<Ring>,
+    held: Option<Held>,
     /// The highest position an announced append left the context at, as far as the change
     /// feed has told. Past the ring's end, the ring does not answer past its end.
     heard: i64,
@@ -144,7 +79,7 @@ struct Context {
 impl Default for Context {
     fn default() -> Self {
         Self {
-            ring: None,
+            held: None,
             heard: i64::MIN,
             writing: 0,
             emptied: 0,
@@ -154,16 +89,20 @@ impl Default for Context {
 
 impl Context {
     fn empty(&mut self) {
-        if self.ring.take().is_some() {
+        if self.held.take().is_some() {
             self.emptied += 1;
         }
+    }
+
+    fn ring(&self) -> Option<&Ring> {
+        self.held.as_ref().map(|held| &held.ring)
     }
 
     /// The ring, if it may answer a read from `from`: one past its end only if its end is
     /// the head as far as this node has heard.
     fn ring_from(&self, from: i64) -> Option<(&Ring, bool)> {
-        let ring = self.ring.as_ref()?;
-        if from < ring.start || from > ring.end() {
+        let ring = self.ring()?;
+        if from < ring.start() || from > ring.end() {
             return None;
         }
         Some((ring, ring.end() >= self.heard))
@@ -172,35 +111,38 @@ impl Context {
     /// Adds the events of `committed` to the ring, or starts it again from them.
     fn fill(&mut self, committed: &Committed<'_>) {
         let at = committed.at;
-        match &self.ring {
+        match &self.held {
             // Another history: the ring's events may not be the ones stored. Asked first, as
             // the position and the term may have gone back too. That an append of the earlier
             // history was only filled late cannot be, since one task at a time writes a context.
-            Some(ring) if ring.revision != at.revision => {
+            Some(held) if held.revision != at.revision => {
                 self.empty();
-                self.ring = Some(Ring::at(at));
+                self.held = Some(Held::at(at));
             }
-            Some(ring) if ring.epoch == at.leader_epoch && ring.end() == at.next_token => {}
+            Some(held) if held.epoch == at.leader_epoch && held.ring.end() == at.next_token => {}
             // Committed before the events the ring holds, by another task appending to the
             // context, and filled late: the ring is ahead already.
-            Some(ring)
-                if at.leader_epoch < ring.epoch || (at.leader_epoch == ring.epoch && at.next_token < ring.end()) =>
+            Some(held)
+                if at.leader_epoch < held.epoch
+                    || (at.leader_epoch == held.epoch && at.next_token < held.ring.end()) =>
             {
                 return;
             }
             _ => {
                 self.empty();
-                self.ring = Some(Ring::at(at));
+                self.held = Some(Held::at(at));
             }
         }
-        let Some(ring) = self.ring.as_mut() else { return };
+        let Some(Held { ring, .. }) = self.held.as_mut() else {
+            return;
+        };
         let mut contiguous = true;
         for (sequence, event) in &committed.accepted {
             if *sequence != ring.end() {
                 contiguous = false;
                 break;
             }
-            ring.push(event);
+            ring.push((*event).clone());
         }
         if !contiguous || ring.end() != committed.next {
             self.empty();
@@ -209,7 +151,7 @@ impl Context {
 
     /// Whether nothing is kept for the context, so that it can go.
     fn idle(&self) -> bool {
-        self.ring.is_none() && self.writing == 0
+        self.held.is_none() && self.writing == 0
     }
 }
 
@@ -231,6 +173,27 @@ impl State {
         self.contexts.retain(|_, context| !context.idle());
     }
 
+    /// Records that an append left the context `name` at `head`, if its announcement says.
+    /// Returns whether this node made it: the ring reaches that far, or will once the
+    /// appends under way are in it.
+    fn appended(&mut self, name: &str, head: Option<i64>) -> bool {
+        let Some(context) = self.contexts.get_mut(name) else {
+            return false;
+        };
+        // An append announced without its position may lie anywhere.
+        let head = head.unwrap_or(i64::MAX);
+        context.heard = context.heard.max(head);
+        let behind = context.ring().is_some_and(|ring| ring.end() < context.heard);
+        if behind && context.writing == 0 {
+            context.empty();
+            if context.idle() {
+                self.contexts.remove(name);
+            }
+            return false;
+        }
+        context.held.is_some()
+    }
+
     /// The context to read from, if the tail answers reads at all.
     fn readable(&self, context: &str) -> Option<&Context> {
         if self.listening == 0 {
@@ -244,6 +207,9 @@ impl State {
 #[derive(Debug, Default)]
 pub(crate) struct Tail {
     state: Mutex<State>,
+    /// What this node read of other nodes' appends. Told while the state is locked, so that
+    /// both hear of everything in one order.
+    shared: Shared,
 }
 
 /// A transaction of appends to one context under way, from before it is written until what
@@ -266,6 +232,9 @@ impl Writing {
         self.finished = true;
         let mut state = self.tail.lock();
         let (all, listening) = (state.emptied, state.listening);
+        if !committed.is_empty() {
+            self.tail.shared.appended_here(&self.context);
+        }
         let Some(context) = state.contexts.get_mut(&self.context) else {
             return;
         };
@@ -280,7 +249,7 @@ impl Writing {
             // The ring is behind what was just committed, and is no longer at the head.
             context.empty();
         }
-        if context.writing == 0 && context.ring.as_ref().is_some_and(|ring| ring.end() < context.heard) {
+        if context.writing == 0 && context.ring().is_some_and(|ring| ring.end() < context.heard) {
             // An append was announced beyond what this node appended: another node's.
             context.empty();
         }
@@ -310,12 +279,18 @@ impl Tail {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// What this node read of other nodes' appends.
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
+    }
+
     /// Records that a change feed was opened. What happened before it was not heard of, so
     /// every ring starts again.
     pub(crate) fn listen(&self) {
         let mut state = self.lock();
         state.listening += 1;
         state.empty_all();
+        self.shared.start_over(true, Instant::now());
     }
 
     /// Records that a change feed was closed.
@@ -324,33 +299,42 @@ impl Tail {
         state.listening = state.listening.saturating_sub(1);
         if state.listening == 0 {
             state.empty_all();
+            self.shared.start_over(false, Instant::now());
         }
     }
 
     /// Records what the change feed heard, before it is passed on: `head` is the position an
-    /// announced append left its context at, if the announcement says.
-    pub(crate) fn heard(&self, change: &Change, head: Option<i64>) {
+    /// announced append left its context at, if the announcement says. Returns whether that
+    /// append is for the reader of the shared context to see to, and not for its streams.
+    pub(crate) fn heard(&self, change: &Change, head: Option<i64>) -> bool {
+        let now = Instant::now();
         let mut state = self.lock();
         match change {
             Change::Appended(name) => {
-                let Some(context) = state.contexts.get_mut(name) else {
-                    return;
-                };
-                // An append announced without its position may lie anywhere.
-                context.heard = context.heard.max(head.unwrap_or(i64::MAX));
-                let behind = context.ring.as_ref().is_some_and(|ring| ring.end() < context.heard);
-                if behind && context.writing == 0 {
-                    context.empty();
-                    if context.idle() {
-                        state.contexts.remove(name);
-                    }
-                }
+                let own = state.appended(name, head);
+                return self.shared.announced(name, head, own, now);
             }
-            Change::Created(name) | Change::Deleted(name) => Self::forget_in(&mut state, name),
+            Change::Created(name) | Change::Deleted(name) => {
+                Self::forget_in(&mut state, name);
+                self.shared.forget(name, now);
+            }
+            Change::Tagged(name, position) => self.shared.retagged(name, *position),
             // Another node may lead now, and append and change tags.
-            Change::Leader(_) | Change::Interrupted => state.empty_all(),
-            Change::Stream(_) | Change::Instruction(_) | Change::InstructionResult(_) | Change::Handlers(_) => {}
+            Change::Leader(_) => {
+                state.empty_all();
+                self.shared.start_over(state.listening > 0, now);
+            }
+            Change::Interrupted => {
+                state.empty_all();
+                self.shared.start_over(false, now);
+            }
+            Change::Shared(_)
+            | Change::Stream(_)
+            | Change::Instruction(_)
+            | Change::InstructionResult(_)
+            | Change::Handlers(_) => {}
         }
+        false
     }
 
     /// Records that a transaction of appends to `context` begins.
@@ -369,7 +353,9 @@ impl Tail {
 
     /// Forgets `context`, which was deleted, or created anew under its name.
     pub(crate) fn forget(&self, context: &str) {
-        Self::forget_in(&mut self.lock(), context);
+        let mut state = self.lock();
+        Self::forget_in(&mut state, context);
+        self.shared.forget(context, Instant::now());
     }
 
     fn forget_in(state: &mut State, name: &str) {
@@ -387,25 +373,20 @@ impl Tail {
     /// the events before it, so that the ring stays contiguous.
     pub(crate) fn retag(&self, context: &str, sequence: i64) {
         let mut state = self.lock();
-        let Some(ring) = state
+        if let Some(held) = state
             .contexts
             .get_mut(context)
-            .and_then(|context| context.ring.as_mut())
-        else {
-            return;
-        };
-        if sequence < ring.end() {
-            while ring.start <= sequence {
-                ring.pop();
-            }
+            .and_then(|context| context.held.as_mut())
+        {
+            held.ring.forget_through(sequence);
         }
     }
 
     /// The positions of the events of `context` that reads are served from memory, if any.
     pub(crate) fn held(&self, context: &str) -> Option<std::ops::Range<i64>> {
         let state = self.lock();
-        let ring = state.readable(context)?.ring.as_ref()?;
-        Some(ring.start..ring.end())
+        let ring = state.readable(context)?.ring()?;
+        Some(ring.start()..ring.end())
     }
 
     /// Up to `limit` events in `from..before` that match `criteria`, in order, with their
@@ -423,15 +404,15 @@ impl Tail {
         let found = {
             let state = self.lock();
             let (ring, at_head) = state.readable(context)?.ring_from(from)?;
-            let (found, full) = matching(ring, from, before, criteria, limit)?;
+            let found = ring.matching(from, before, criteria, limit)?;
             // Past the end, only a ring at the head knows there is nothing more. A read that
             // stops at a position past the end may know of a later head than was heard of here.
-            if before > ring.end() && !full && (before != i64::MAX || !at_head) {
+            if before > ring.end() && !found.full && (before != i64::MAX || !at_head) {
                 return None;
             }
             found
         };
-        Some(stored(found, tags))
+        Some(found.stored(tags))
     }
 
     /// Up to `limit` events below `before` that match `criteria`, newest first, with their
@@ -445,35 +426,24 @@ impl Tail {
         limit: i64,
         tags: bool,
     ) -> Option<Vec<Stored>> {
-        let limit = usize::try_from(limit).ok().filter(|limit| *limit > 0)?;
         let found = {
             let state = self.lock();
             let context = state.readable(context)?;
-            let ring = context.ring.as_ref()?;
+            let ring = context.ring()?;
             // Past the end as in `read`.
             let past_end = before > ring.end() && (before != i64::MAX || ring.end() < context.heard);
-            if before < ring.start || past_end {
+            if before < ring.start() || past_end {
                 return None;
             }
-            let everything = selects_everything(criteria);
-            let mut found = Vec::new();
-            for sequence in (ring.start..before.min(ring.end())).rev() {
-                let event = ring.get(sequence);
-                if everything || criteria.iter().any(|criterion| criterion.matches(event)) {
-                    found.push((sequence, Arc::clone(event)));
-                    if found.len() == limit {
-                        break;
-                    }
-                }
-            }
+            let found = ring.matching_backward(before, criteria, limit)?;
             // Short of the limit, the events before the ring would have to be looked at, of
             // which there are none only if the ring starts at the first.
-            if found.len() < limit && ring.start > 0 {
+            if !found.full && ring.start() > 0 {
                 return None;
             }
             found
         };
-        Some(stored(found, tags))
+        Some(found.stored(tags))
     }
 
     /// The head of `context` and up to `limit` events from `from` that match `criteria`, as
@@ -493,10 +463,9 @@ impl Tail {
             if !at_head {
                 return None;
             }
-            let (found, _) = matching(ring, from, ring.end(), criteria, limit)?;
-            (ring.end(), found)
+            (ring.end(), ring.matching(from, ring.end(), criteria, limit)?)
         };
-        Some((head, stored(found, tags)))
+        Some((head, found.stored(tags)))
     }
 
     /// The tags of the events at `sequences`, as `(sequence, tag)` pairs ordered by sequence,
@@ -507,8 +476,8 @@ impl Tail {
         sequences.dedup();
         let events: Vec<(i64, Arc<NewDcbEvent>)> = {
             let state = self.lock();
-            let ring = state.readable(context)?.ring.as_ref()?;
-            if sequences.first().is_some_and(|first| *first < ring.start)
+            let ring = state.readable(context)?.ring()?;
+            if sequences.first().is_some_and(|first| *first < ring.start())
                 || sequences.last().is_some_and(|last| *last >= ring.end())
             {
                 return None;
@@ -527,51 +496,14 @@ impl Tail {
     }
 }
 
-/// The events of `ring` in `from..before`, below its end, that match `criteria`, up to
-/// `limit` of them, and whether there were that many; `None` for a limit the database
-/// treats otherwise.
-#[allow(clippy::type_complexity, reason = "a local pair")]
-fn matching(
-    ring: &Ring,
-    from: i64,
-    before: i64,
-    criteria: &[Criterion],
-    limit: i64,
-) -> Option<(Vec<(i64, Arc<NewDcbEvent>)>, bool)> {
-    let limit = usize::try_from(limit).ok().filter(|limit| *limit > 0)?;
-    let everything = selects_everything(criteria);
-    let mut found = Vec::new();
-    for sequence in from..before.min(ring.end()) {
-        let event = ring.get(sequence);
-        if everything || criteria.iter().any(|criterion| criterion.matches(event)) {
-            found.push((sequence, Arc::clone(event)));
-            if found.len() == limit {
-                return Some((found, true));
-            }
-        }
-    }
-    Some((found, false))
-}
-
-/// The events `found` as the database returns them.
-fn stored(found: Vec<(i64, Arc<NewDcbEvent>)>, tags: bool) -> Vec<Stored> {
-    found
-        .into_iter()
-        .map(|(position, event)| Stored {
-            position,
-            body: event.body.clone(),
-            tags: tags.then(|| event.tags.clone()),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use super::{MAX_BYTES, MAX_EVENTS, Tail};
+    use super::Tail;
     use crate::append::{Committed, Locked};
     use crate::dcb::{Criterion, NewDcbEvent, Tag};
+    use crate::ring::{MAX_BYTES, MAX_EVENTS};
     use crate::{Change, Stored};
 
     fn tag(key: &str, value: &str) -> Tag {

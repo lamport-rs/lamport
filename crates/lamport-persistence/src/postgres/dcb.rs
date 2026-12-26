@@ -7,9 +7,11 @@ use sqlx::{Postgres as Pg, QueryBuilder, Row};
 use crate::append::{Appended, Write};
 use crate::dcb::{Range, selects_everything};
 use crate::engine::{Contexts as _, Events, Snapshots};
+use crate::postgres::cluster::TAGGED_CHANNEL;
 use crate::postgres::connections::Session;
 use crate::postgres::{FENCED, Postgres, PushContext as _, check_term, stored, stored_with_tags, tags_of};
-use crate::{Criterion, Result, Stored, Tag};
+use crate::shared::Page;
+use crate::{Criterion, NewDcbEvent, Result, Stored, Tag};
 
 /// How a query refers to the context it reads.
 #[derive(Debug, Clone, Copy)]
@@ -399,6 +401,42 @@ impl Events for Postgres {
         Ok((head, stored))
     }
 
+    /// In one statement, so that the context, its history, its head and the events are those of
+    /// one moment.
+    async fn read_dcb_page(&self, context: &str, from: Option<i64>, limit: i64) -> Result<Page> {
+        let rows = sqlx::query(
+            "WITH head AS (SELECT id, revision, next_token FROM contexts WHERE name = $1) \
+             SELECT head.id, head.revision, head.next_token, r.* FROM head LEFT JOIN LATERAL ( \
+                 SELECT e.sequence, e.timestamp, e.name, e.body, e.tag_keys, e.tag_values \
+                 FROM dcb_events e WHERE e.context_id = head.id AND e.sequence >= $2 \
+                 ORDER BY e.sequence LIMIT $3 \
+             ) r ON true ORDER BY r.sequence",
+        )
+        .bind(context)
+        .bind(from.unwrap_or(i64::MAX))
+        .bind(if from.is_some() { limit } else { 0 })
+        .fetch_all(&self.reads)
+        .await?;
+        let Some(first) = rows.first() else {
+            return Err(crate::Error::UnknownContext(context.to_owned()));
+        };
+        let (of, head) = ((first.try_get(0)?, first.try_get(1)?), first.try_get(2)?);
+        let mut events = Vec::with_capacity(rows.len());
+        for row in &rows {
+            // Without events one row holds the rest.
+            if let Some(position) = row.try_get::<Option<i64>, _>(3)? {
+                let event = NewDcbEvent {
+                    timestamp: row.try_get(4)?,
+                    name: row.try_get(5)?,
+                    body: row.try_get(6)?,
+                    tags: tags_of(row, 7)?,
+                };
+                events.push((position, event));
+            }
+        }
+        Ok(Page { of, head, events })
+    }
+
     async fn read_dcb_events_backward(
         &self,
         context: &str,
@@ -509,13 +547,15 @@ impl Events for Postgres {
                  SELECT tagged.context_id, $3, added.* FROM tagged, UNNEST($4::bytea[], $5::bytea[]) AS added \
                  ON CONFLICT DO NOTHING \
              ) \
-             SELECT leader_epoch, EXISTS (SELECT 1 FROM tagged) FROM term"
+             SELECT leader_epoch, EXISTS (SELECT 1 FROM tagged), \
+                    (SELECT pg_notify($6, $3 || ':' || $1) FROM tagged) FROM term"
         ))
         .bind(context)
         .bind(epoch)
         .bind(sequence)
         .bind(&keys)
         .bind(&values)
+        .bind(TAGGED_CHANNEL)
         .fetch_optional(&self.pool)
         .await?;
         let tagged = match &term {
@@ -543,17 +583,19 @@ impl Events for Postgres {
                      WHERE NOT EXISTS (SELECT 1 FROM UNNEST($4::bytea[], $5::bytea[]) r (key, value) \
                                        WHERE r.key = h.key AND r.value = h.value)) \
                  FROM fenced WHERE e.context_id = (SELECT id FROM term) AND e.sequence = $3 \
+                 RETURNING e.context_id \
              ), removed AS ( \
                  DELETE FROM dcb_tags WHERE context_id = (SELECT id FROM term) AND sequence = $3 AND EXISTS (SELECT 1 FROM fenced) \
                  AND (key, value) IN (SELECT * FROM UNNEST($4::bytea[], $5::bytea[])) \
              ) \
-             SELECT leader_epoch FROM term"
+             SELECT leader_epoch, (SELECT pg_notify($6, $3 || ':' || $1) FROM untagged) FROM term"
         ))
         .bind(context)
         .bind(epoch)
         .bind(sequence)
         .bind(&keys)
         .bind(&values)
+        .bind(TAGGED_CHANNEL)
         .fetch_optional(&self.pool)
         .await?;
         check_term(term, context, epoch)

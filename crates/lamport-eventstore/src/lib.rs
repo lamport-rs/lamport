@@ -534,7 +534,8 @@ impl EventStore {
     /// Passes a change made on another node on to those on this node it concerns.
     fn relay(&self, change: Change) {
         match change {
-            Change::Appended(context) => self.changed(&context),
+            // No context is shared yet, so each stream reads for itself.
+            Change::Appended(context) | Change::Shared(context) => self.changed(&context),
             Change::Deleted(context) => {
                 self.removed(&context);
                 let _ignored = self.context_changes.send(Arc::from(context));
@@ -559,8 +560,9 @@ impl EventStore {
             Change::Handlers(_) => {
                 self.handler_changes.send_replace(());
             }
-            // Handled where the subscription is.
-            Change::Interrupted => {}
+            // The end of the subscription is handled where that is, and no stream waits for a
+            // change of tags.
+            Change::Interrupted | Change::Tagged(..) => {}
         }
     }
 

@@ -6,6 +6,8 @@
 //! `postgres::`. What only one engine does is tested at the end, under that engine's name.
 
 use std::net::Ipv6Addr;
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use lamport_persistence::{
@@ -1298,6 +1300,24 @@ async fn changes_are_announced_when_they_are_committed(subject: Subject) {
     assert_eq!(next_change(&mut changes).await, Change::Deleted("c".to_owned()));
 }
 
+/// Whoever keeps an event in memory hears which one has other tags now.
+async fn a_change_of_tags_is_announced_with_the_event_it_concerns(subject: Subject) {
+    let store = subject.store().await;
+    let events = vec![event("a", &[tag("k", "1")]), event("b", &[]), event("c", &[])];
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    let mut changes = store.changes().await.unwrap();
+    store.add_dcb_tags("c", None, 2, &[tag("k", "2")]).await.unwrap();
+    assert_eq!(next_change(&mut changes).await, Change::Tagged("c".to_owned(), 2));
+    // There is no such event, so nothing is announced.
+    let _none = store.add_dcb_tags("c", None, 7, &[tag("k", "2")]).await;
+    let _none = store.remove_dcb_tags("c", None, 7, &[tag("k", "2")]).await;
+    // Refused, as the caller leads no longer.
+    let refused = store.add_dcb_tags("c", Some(9), 1, &[tag("k", "2")]).await;
+    assert!(matches!(refused, Err(Error::NotLeader { .. })), "{refused:?}");
+    store.remove_dcb_tags("c", None, 0, &[tag("k", "1")]).await.unwrap();
+    assert_eq!(next_change(&mut changes).await, Change::Tagged("c".to_owned(), 0));
+}
+
 fn stream_of(segments: i32) -> StreamDefinition {
     StreamDefinition {
         stream_id: "s".to_owned(),
@@ -1885,28 +1905,9 @@ async fn events_matching_either_of_two_tag_pairs_are_read_page_by_page(subject: 
 /// Every read that streams following the head make, of the events of `c` up to `end` and a
 /// little past it, written out to be compared.
 async fn every_read(store: &Store, end: i64) -> Vec<String> {
-    let criteria = [
-        Vec::new(),
-        by_tag(tag("k", "1")),
-        vec![Criterion {
-            names: vec!["a".to_owned(), "c".to_owned()],
-            tags: Vec::new(),
-        }],
-        vec![
-            Criterion {
-                names: vec!["b".to_owned()],
-                tags: vec![tag("k", "1"), tag("x", "1")],
-            },
-            Criterion {
-                names: Vec::new(),
-                tags: vec![tag("j", "1")],
-            },
-        ],
-        vec![Criterion::default(), by_tag(tag("k", "2")).remove(0)],
-    ];
     let mut reads = Vec::new();
     for from in 0..=end + 1 {
-        for criteria in &criteria {
+        for criteria in &selections() {
             for limit in [1, 2, 100] {
                 for before in [from, end - 1, end, i64::MAX] {
                     let plain = store.read_dcb_events("c", from, before, criteria, limit).await;
@@ -1925,6 +1926,29 @@ async fn every_read(store: &Store, end: i64) -> Vec<String> {
         reads.push(format!("{from} tags: {:?}", store.dcb_tags_of("c", &sequences).await));
     }
     reads
+}
+
+/// What streams select: everything, or by name, by tag, by both, and in several ways at once.
+fn selections() -> [Vec<Criterion>; 5] {
+    [
+        Vec::new(),
+        by_tag(tag("k", "1")),
+        vec![Criterion {
+            names: vec!["a".to_owned(), "c".to_owned()],
+            tags: Vec::new(),
+        }],
+        vec![
+            Criterion {
+                names: vec!["b".to_owned()],
+                tags: vec![tag("k", "1"), tag("x", "1")],
+            },
+            Criterion {
+                names: Vec::new(),
+                tags: vec![tag("j", "1")],
+            },
+        ],
+        vec![Criterion::default(), by_tag(tag("k", "2")).remove(0)],
+    ]
 }
 
 /// Reads `every_read` from the memory of `store`, which must hold `held` of the events of
@@ -2302,6 +2326,7 @@ on_every_engine!(
     snapshots_are_replaced_pruned_and_listed,
     a_leader_writes_in_its_term_and_is_fenced_out_of_the_next,
     changes_are_announced_when_they_are_committed,
+    a_change_of_tags_is_announced_with_the_event_it_concerns,
     the_segments_of_a_stream_are_shared_by_its_connections,
     a_segment_is_handed_on_once_its_client_is_done,
     a_segment_begins_anew_when_the_events_that_were_read_for_it_are_gone,
@@ -2649,6 +2674,317 @@ async fn postgres_an_append_that_could_not_be_announced_is_announced_once_it_can
         .await
         .unwrap();
     assert_eq!(next_change(&mut changes).await, Change::Appended("c".to_owned()));
+}
+
+/// Every read of the events of `c` that a stream makes that follows its head and is at one of
+/// `positions`, written out to be compared.
+async fn every_read_of_a_stream(store: &Store, positions: RangeInclusive<i64>) -> Vec<String> {
+    let mut reads = Vec::new();
+    let following = store.following();
+    for from in positions {
+        for criteria in &selections() {
+            for limit in [1, 2, 1_000] {
+                let tagged = following.read_dcb_events_tagged("c", from, criteria, limit).await;
+                reads.push(format!("{from} {criteria:?} {limit}: {tagged:?}"));
+                for tags in [false, true] {
+                    let read = following
+                        .read_dcb_head_and_events("c", from, criteria, limit, tags)
+                        .await;
+                    reads.push(format!("{from} head {criteria:?} {limit} {tags}: {read:?}"));
+                }
+            }
+        }
+    }
+    reads
+}
+
+/// The same, as the database answers each of them.
+async fn every_read_of_the_database(store: &Store, positions: RangeInclusive<i64>) -> Vec<String> {
+    let mut reads = Vec::new();
+    for from in positions {
+        for criteria in &selections() {
+            for limit in [1, 2, 1_000] {
+                let tagged = store.read_dcb_events_tagged("c", from, i64::MAX, criteria, limit).await;
+                reads.push(format!("{from} {criteria:?} {limit}: {tagged:?}"));
+                for tags in [false, true] {
+                    let read = store.read_dcb_head_and_events("c", from, criteria, limit, tags).await;
+                    reads.push(format!("{from} head {criteria:?} {limit} {tags}: {read:?}"));
+                }
+            }
+        }
+    }
+    reads
+}
+
+/// Fills the shared memory of `c`, and returns how often its streams were to be woken.
+async fn filled(store: &Store) -> usize {
+    let woken = AtomicUsize::new(0);
+    store
+        .fill("c", || {
+            woken.fetch_add(1, Ordering::Relaxed);
+        })
+        .await;
+    woken.into_inner()
+}
+
+/// Has `node` append `events` to `c`.
+async fn append(node: &Store, events: Vec<NewDcbEvent>) {
+    node.append_dcb_events("c", None, None, None, events).await.unwrap();
+}
+
+/// Two nodes on the PostgreSQL database of `subject`. The first hears of the changes and
+/// shares the context `c`, where the other one appended `events` before.
+async fn sharing(subject: &Subject, events: Vec<NewDcbEvent>) -> (Store, Changes, Store) {
+    let (store, other) = (subject.store().await, subject.open().await);
+    let mut changes = store.changes().await.unwrap();
+    append(&other, events).await;
+    // Heard of now, it is not taken for the next append later.
+    assert_eq!(next_change(&mut changes).await, Change::Appended("c".to_owned()));
+    assert!(store.share("c"));
+    assert_eq!(filled(&store).await, 1);
+    (store, changes, other)
+}
+
+/// Opens a connection of its own to the PostgreSQL database of `subject`.
+async fn connection(subject: &Subject) -> sqlx::PgConnection {
+    let Database::Postgres { url, .. } = &subject.database else {
+        unreachable!("a PostgreSQL subject")
+    };
+    sqlx::PgConnection::connect(url).await.unwrap()
+}
+
+/// Locks what the contexts hold away from everybody, until the connection is closed.
+async fn locked(subject: &Subject) -> sqlx::PgConnection {
+    let mut connection = connection(subject).await;
+    for statement in ["BEGIN", "LOCK TABLE contexts, dcb_events, dcb_tags"] {
+        connection.execute(statement).await.unwrap();
+    }
+    connection
+}
+
+/// What other nodes append to a shared context is read once. Its streams are not woken before,
+/// and then read from memory what they would read from the database.
+#[tokio::test]
+async fn postgres_what_another_node_appends_is_read_once_for_every_stream() {
+    let subject = Subject::postgres().await;
+    let (store, mut changes, other) = sharing(&subject, vec![event("a", &[tag("k", "1")])]).await;
+    // It begins where the head is, without what was appended before.
+    assert_eq!(store.in_shared_memory("c"), Some(1..1));
+
+    let events = vec![
+        event("a", &[tag("k", "1"), tag("k", "1"), tag("j", "1")]),
+        event("b", &[tag("k", "1"), tag("x", "1")]),
+        event("c", &[]),
+        event("a", &[tag("k", "2")]),
+        event("d", &[tag("j", "1")]),
+        event("b", &[tag("k", "1")]),
+    ];
+    append(&other, events).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    assert_eq!(filled(&store).await, 1);
+    assert_eq!(filled(&store).await, 0, "there is nothing more");
+    assert_eq!(store.in_shared_memory("c"), Some(1..7));
+
+    let expected = every_read_of_the_database(&store, 1..=7).await;
+    let lock = locked(&subject).await;
+    let reads = tokio::time::timeout(Duration::from_secs(10), every_read_of_a_stream(&store, 1..=7))
+        .await
+        .expect("no stream asks the database");
+    lock.close().await.unwrap();
+    assert_eq!(reads, expected);
+    // A stream that memory cannot answer, as it is behind or ahead, asks the database.
+    for from in [0, 8] {
+        assert_eq!(
+            every_read_of_a_stream(&store, from..=from).await,
+            every_read_of_the_database(&store, from..=from).await
+        );
+    }
+
+    // Tags that change are not read from memory any more.
+    other.add_dcb_tags("c", None, 3, &[tag("x", "1")]).await.unwrap();
+    assert_eq!(next_change(&mut changes).await, Change::Tagged("c".to_owned(), 3));
+    assert_eq!(store.in_shared_memory("c"), Some(4..7));
+    assert_eq!(filled(&store).await, 0);
+
+    // A burst comes in pages, and the streams are woken after each.
+    append(&other, vec![event("a", &[tag("k", "1")]); 600]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    let pages = filled(&store).await;
+    assert!((3..=10).contains(&pages), "{pages} pages");
+    assert_eq!(store.in_shared_memory("c"), Some(4..607));
+    for from in [1..=5, 200..=201, 606..=608] {
+        assert_eq!(
+            every_read_of_a_stream(&store, from.clone()).await,
+            every_read_of_the_database(&store, from).await
+        );
+    }
+}
+
+/// Memory is forgotten whenever it may hold something else than the database, or end before
+/// it, and nobody would tell the streams.
+#[tokio::test]
+async fn postgres_shared_events_are_forgotten_when_they_may_not_be_the_last() {
+    let subject = Subject::postgres().await;
+    let (store, mut changes, other) = sharing(&subject, vec![event("a", &[])]).await;
+    let head = async |store: &Store| {
+        let read = store.following().read_dcb_head_and_events("c", 0, &[], 10, false).await;
+        read.unwrap().0
+    };
+
+    // This node appends something itself. Its streams are woken for it as ever.
+    append(&store, vec![event("b", &[])]).await;
+    assert_eq!(store.in_shared_memory("c"), None);
+    assert_eq!(head(&store).await, 2);
+    assert_eq!(next_change(&mut changes).await, Change::Appended("c".to_owned()));
+    assert_eq!(filled(&store).await, 0);
+    // So they are for the next append of another node, which has memory begin again.
+    append(&other, vec![event("c", &[])]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Appended("c".to_owned()));
+    assert_eq!(head(&store).await, 3);
+    assert_eq!(filled(&store).await, 1);
+    assert_eq!(store.in_shared_memory("c"), Some(3..3));
+
+    // The context goes, and another one comes under its name.
+    assert!(other.delete_context("c").await.unwrap());
+    assert_eq!(next_change(&mut changes).await, Change::Deleted("c".to_owned()));
+    assert_eq!(store.in_shared_memory("c"), None);
+    assert_eq!(filled(&store).await, 0, "there is none to read, and nobody to tell");
+    assert!(other.create_context("c").await.unwrap());
+    assert_eq!(next_change(&mut changes).await, Change::Created("c".to_owned()));
+    assert_eq!(filled(&store).await, 1);
+    assert_eq!(store.in_shared_memory("c"), Some(0..0));
+
+    // Not heard of yet, its events are still told from those of the next one.
+    append(&other, vec![event("d", &[])]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    assert!(other.delete_context("c").await.unwrap());
+    assert!(other.create_context("c").await.unwrap());
+    append(&other, vec![event("e", &[]), event("f", &[])]).await;
+    assert_eq!(filled(&store).await, 2, "forgotten, and begun again");
+    assert_eq!(store.in_shared_memory("c"), Some(2..2));
+
+    // Nobody tells this node of appends.
+    drop(changes);
+    assert_eq!(store.in_shared_memory("c"), None);
+    assert_eq!(filled(&store).await, 0);
+    let _changes = store.changes().await.unwrap();
+    assert_eq!(filled(&store).await, 1);
+
+    store.unshare("c");
+    assert_eq!(store.in_shared_memory("c"), None);
+    assert_eq!(filled(&store).await, 0);
+}
+
+/// Has `other` append one more event to `c`, which the streams of `store` are woken for, and
+/// shared memory begin again at `head`.
+async fn begins_again(store: &Store, changes: &mut Changes, other: &Store, head: i64) {
+    append(other, vec![event("c", &[])]).await;
+    assert_eq!(next_change(changes).await, Change::Appended("c".to_owned()));
+    assert_eq!(filled(store).await, 1);
+    assert_eq!(store.in_shared_memory("c"), Some(head..head));
+}
+
+/// When the events do not come, the streams are woken to read for themselves, whether the
+/// database is slow, or fails, or whoever reads them gives up.
+#[tokio::test]
+async fn postgres_streams_read_for_themselves_what_is_not_read_for_them() {
+    let subject = Subject::postgres().await;
+    let (store, mut changes, other) = sharing(&subject, vec![event("a", &[])]).await;
+
+    // Slow: they are woken after two seconds, while the read goes on.
+    append(&other, vec![event("b", &[])]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    let lock = locked(&subject).await;
+    let (woken, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+    let filling = store.fill("c", || woken.send(()).unwrap());
+    let began = tokio::time::Instant::now();
+    let meanwhile = async {
+        wakes.recv().await.unwrap();
+        assert!(began.elapsed() > Duration::from_millis(1_500), "{:?}", began.elapsed());
+        assert_eq!(store.in_shared_memory("c"), None);
+        assert_eq!(filled(&store).await, 0, "one read is under way already");
+        lock.close().await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(filling, meanwhile) })
+        .await
+        .expect("the streams are woken, and the read ends");
+    wakes.try_recv().unwrap_err();
+    assert_eq!(store.in_shared_memory("c"), None);
+    begins_again(&store, &mut changes, &other, 3).await;
+
+    // Given up.
+    append(&other, vec![event("b", &[])]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    let lock = locked(&subject).await;
+    let woken = AtomicUsize::new(0);
+    let filling = store.fill("c", || {
+        woken.fetch_add(1, Ordering::Relaxed);
+    });
+    tokio::time::timeout(Duration::from_millis(300), filling)
+        .await
+        .unwrap_err();
+    assert_eq!(woken.into_inner(), 1);
+    assert_eq!(store.in_shared_memory("c"), None);
+    lock.close().await.unwrap();
+    begins_again(&store, &mut changes, &other, 5).await;
+
+    // The connection breaks, and another one reads them.
+    append(&other, vec![event("b", &[])]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    let mut root = connection(&subject).await;
+    let lock = locked(&subject).await;
+    let broken = async {
+        let waiting = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity \
+                       WHERE wait_event_type = 'Lock' AND query LIKE '%dcb_events%'";
+        while sqlx::query_scalar::<_, i64>(waiting)
+            .fetch_one(&mut root)
+            .await
+            .unwrap()
+            == 0
+        {}
+        lock.close().await.unwrap();
+    };
+    assert_eq!(tokio::join!(filled(&store), broken).0, 1);
+    assert_eq!(store.in_shared_memory("c"), Some(5..6));
+
+    // Failed: the database is not asked again before there is something new.
+    append(&other, vec![event("b", &[])]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    root.execute("ALTER TABLE dcb_events RENAME TO moved").await.unwrap();
+    assert_eq!(filled(&store).await, 1);
+    root.execute("ALTER TABLE moved RENAME TO dcb_events").await.unwrap();
+    assert_eq!(store.in_shared_memory("c"), None);
+    assert_eq!(filled(&store).await, 0);
+    begins_again(&store, &mut changes, &other, 8).await;
+}
+
+/// A stream that reads from a replica is woken once the replica shows an append, and shared
+/// memory may end before that. So it does not read there.
+#[tokio::test]
+async fn postgres_streams_on_a_replica_do_not_read_shared_events() {
+    let mut subject = Subject::postgres().await;
+    if let Database::Postgres { url, replica_url, .. } = &mut subject.database {
+        *replica_url = Some(url.clone());
+    }
+    let (store, mut changes, other) = sharing(&subject, vec![event("a", &[])]).await;
+    append(&other, vec![event("b", &[])]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    assert_eq!(filled(&store).await, 1);
+
+    // What never happens tells where an event is read from.
+    let mut root = connection(&subject).await;
+    root.execute("UPDATE dcb_events SET body = 'changed'").await.unwrap();
+    for (reader, expected) in [(store.clone(), "b"), (store.reader(), "changed")] {
+        let following = reader.following();
+        let tagged = following.read_dcb_events_tagged("c", 1, &[], 10).await.unwrap();
+        let (_, read) = following
+            .read_dcb_head_and_events("c", 1, &[], 10, false)
+            .await
+            .unwrap();
+        for stored in [tagged, read].concat() {
+            assert_eq!((stored.position, stored.body.as_slice()), (1, expected.as_bytes()));
+        }
+    }
 }
 
 /// Opens a store on the PostgreSQL database of `subject` that keeps up to `event_cache`

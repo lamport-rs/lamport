@@ -13,17 +13,21 @@
 //!
 //! One node at a time leads a context and appends to it; see [`LeaderSession`]. The events
 //! a node appended last stay in its memory, and reads of them are served from there while
-//! the node listens to the changes ([`Store::changes`]); see `tail`.
+//! the node listens to the changes ([`Store::changes`]); see `tail`. What other nodes append
+//! can be read once for all streams of the node ([`Store::share`]); see `shared`.
 
 mod append;
 mod cluster;
 mod dcb;
 mod engine;
+mod following;
 mod histories;
 mod known;
 mod leadership;
 mod postgres;
 mod processors;
+mod ring;
+mod shared;
 mod streams;
 mod tail;
 mod turso;
@@ -39,6 +43,7 @@ use crate::engine::Engine;
 pub use crate::append::Durability;
 pub use crate::cluster::{Change, Changes, HandlerElsewhere, HandlerKind, HandlerRecord, NodeRecord};
 pub use crate::dcb::{Criterion, DcbAppend, NewDcbEvent, Tag};
+pub use crate::following::Following;
 pub use crate::leadership::{ContextLeader, LeaderSession};
 pub use crate::processors::{
     ApplicationLoad, BalancingStrategy, DueBalance, Instruction, NewInstruction, NodeLoad, Outcome, PlatformClient,
