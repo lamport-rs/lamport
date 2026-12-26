@@ -268,7 +268,7 @@ pub struct EventPage {
 pub struct EventCacheUsage {
     /// Bodies answered from memory.
     pub held: u64,
-    /// Bodies the database sent with the positions of a read.
+    /// Bodies from the database that were not expected in memory.
     pub read: u64,
     /// Bodies expected in memory that had to be read by their position after all.
     pub missed: u64,

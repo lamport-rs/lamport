@@ -199,8 +199,7 @@ pub const EVENT_CACHE_BODIES: &str = "lamport_event_cache_bodies_total";
 pub const EVENT_CACHE_BYTES: &str = "lamport_event_cache_bytes";
 
 /// Label saying where a read got a body: `held` in this node's memory, `read` from the
-/// database with the positions, or `missed`, expected in memory and read from the database
-/// after all.
+/// database, or `missed`, expected in memory and read from the database after all.
 pub const RESULT_LABEL: &str = "result";
 
 /// Counter: transactions of appends, by how they were written ([`PATH_LABEL`]). One holds the

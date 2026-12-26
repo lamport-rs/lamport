@@ -6,6 +6,7 @@
 //! statement brings the bodies of up to [`SENT_ALONG`] bytes, and only the size of a larger one.
 //! What came of it is a [`Draft`], which is [cut](Draft::cut) to size, and then a second
 //! statement reads the bodies that are left out of it by their positions. Most pages have none.
+//! Tags all come with the first statement. They count when the page is cut, not before.
 //!
 //! Nothing here does I/O. The engines run the statements.
 
@@ -24,6 +25,15 @@ pub(crate) const PAGE_BYTES: usize = 4 << 20;
 /// The largest body that comes with the statement that finds its event. The usual page of 256
 /// events has no more than [`PAGE_BYTES`] of them.
 pub(crate) const SENT_ALONG: usize = 16 << 10;
+
+const _: () = assert!(
+    PAGE_BYTES >= crate::ring::MAX_BYTES,
+    "memory would return pages the database cuts"
+);
+const _: () = assert!(
+    256 * SENT_ALONG <= PAGE_BYTES,
+    "a first statement brings more bodies than a page has"
+);
 
 /// The body of an event that a read found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,9 +157,8 @@ impl Draft {
 
 #[cfg(test)]
 mod tests {
-    use super::{Body, Draft, Found, PAGE_BYTES, SENT_ALONG};
+    use super::{Body, Draft, Found, PAGE_BYTES};
     use crate::Tag;
-    use crate::ring::MAX_BYTES;
 
     fn found(position: i64, body: Body) -> Found {
         Found {
@@ -168,12 +177,6 @@ mod tests {
         draft.cut();
         draft
     }
-
-    const _: () = assert!(PAGE_BYTES >= MAX_BYTES, "memory would return pages the database cuts");
-    const _: () = assert!(
-        256 * SENT_ALONG <= PAGE_BYTES,
-        "a first statement brings more than a page"
-    );
 
     #[test]
     fn a_page_ends_before_the_event_that_is_too_much() {

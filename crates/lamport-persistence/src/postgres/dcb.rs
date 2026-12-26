@@ -313,9 +313,10 @@ impl Postgres {
     ///
     /// The database decides which events match, as in every read, and where the head is, in
     /// one statement. It sends the bodies of the matches from the position up to which the
-    /// same criteria were read before; the others are in memory ([`crate::histories`]). A
-    /// body that is not there after all, as when its event was given the tag since, is read
-    /// by its position in a statement of its own.
+    /// same criteria were read before; the others are in memory ([`crate::histories`]). Of a
+    /// body above [`SENT_ALONG`] it sends the size only. Those of them that fit into the page, and
+    /// a body that is not in memory after all, as when its event was given the tag since, are read
+    /// by their positions ([`complete`]).
     async fn read_head_and_held(
         &self,
         context: &str,

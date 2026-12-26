@@ -758,6 +758,8 @@ fn sizes() -> Vec<usize> {
     sizes.extend([MIB; 9]);
     sizes.extend([10, 5 * MIB, 10]);
     sizes.extend([20_000; 5]);
+    // None, the largest that comes with its event, and the smallest that does not.
+    sizes.extend([0, 16 << 10, (16 << 10) + 1]);
     sizes
 }
 
@@ -3259,7 +3261,14 @@ async fn postgres_events_are_read_for_all_by_key_however_empty_the_tables_were()
         sqlx::raw_sql(&kept).execute(&mut root).await.unwrap();
     }
     let (store, mut changes, other) = sharing(&subject, vec![event("a", &[])]).await;
-    // Large bodies are read by a statement of their own.
+    // Large bodies are read by a statement of their own, which is planned here as well.
+    let large = NewDcbEvent {
+        body: vec![7; 17_000],
+        ..event("a", &[])
+    };
+    append(&other, vec![large]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    assert_eq!(filled(&store).await, 1);
     let size = |index: i64| if index % 50 == 0 { 17_000 } else { 4 };
     let events = (0..MANY).map(|index| NewDcbEvent {
         body: vec![7; size(index)],
@@ -3269,7 +3278,7 @@ async fn postgres_events_are_read_for_all_by_key_however_empty_the_tables_were()
     assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
     let pages = filled(&store).await;
     assert!(pages > 50, "{pages} pages");
-    assert_eq!(store.in_shared_memory("c").map(|held| held.end), Some(MANY + 1));
+    assert_eq!(store.in_shared_memory("c").map(|held| held.end), Some(MANY + 2));
 
     drop((store, changes, other));
     end_others(&mut root).await;
@@ -3408,6 +3417,41 @@ async fn postgres_a_read_shows_what_another_node_appended_and_tagged_since() {
     );
 }
 
+/// What a node expects in memory and does not find has no size yet. Its page ends at 4 MiB as well.
+#[tokio::test]
+async fn postgres_large_events_that_another_node_tagged_since_are_read_in_pages() {
+    const LARGE: i64 = 6;
+    let subject = Subject::postgres().await;
+    let (store, other) = (subject.store().await, subject.open().await);
+    let k = || tag("k", "1");
+    let large = |index| NewDcbEvent {
+        body: vec![index; 1 << 20],
+        ..event("a", &[])
+    };
+    let mut events: Vec<_> = (0..).map(large).take(6).collect();
+    events.push(event("b", &[k()]));
+    store.append_dcb_events("c", None, None, None, events).await.unwrap();
+    assert_eq!(sourced(&store, k(), 0, 10).await, (LARGE + 1, bodies(&[(LARGE, "b")])));
+
+    for position in 0..LARGE {
+        other.add_dcb_tags("c", None, position, &[k()]).await.unwrap();
+    }
+    let (tagged, mut from, mut found) = (by_tag(k()), 0, Vec::new());
+    loop {
+        let read = store.read_dcb_head_and_events("c", from, &tagged, 10, false).await;
+        let page = read.unwrap().1;
+        let bytes: usize = page.events.iter().map(|event| event.body.len()).sum();
+        assert!(bytes <= 4 << 20, "{bytes} bytes from {from}");
+        found.extend(page.events.iter().map(|event| event.position));
+        if !page.more {
+            break;
+        }
+        from = found.last().unwrap() + 1;
+    }
+    assert_eq!(found, (0..=LARGE).collect::<Vec<_>>());
+    assert!(store.event_cache_usage().missed > 0);
+}
+
 /// How many events [`rows_read_under_a_plan_made_on_empty_tables`] stores.
 const MANY: i64 = 20_000;
 
@@ -3423,8 +3467,9 @@ enum Reading {
 }
 
 /// Reads the events that match `criteria` on a connection that first did so often enough,
-/// while the tables were empty, to have kept its plan, and returns how many rows of events
-/// and tags the database read for it. Each event has a body of `size` bytes.
+/// while the tables were empty, or held one event if it is a large one, to have kept its plan.
+/// Returns how many rows of events and tags the database read for it. Each event has a body of
+/// `size` bytes.
 ///
 /// Uses a database of its own, `name`, on the server at `server`, whose statistics of the
 /// tables are never refreshed: refreshing them has PostgreSQL plan the statement anew.
@@ -3478,12 +3523,29 @@ async fn rows_read_under_a_plan_made_on_empty_tables(
         }
     };
 
+    let every = MANY / MATCHES;
+    // Large bodies are read by a statement of their own, which is sent only if there is one.
+    let large = size > 16 << 10;
+    if large {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO dcb_events (context_id, sequence, timestamp, name, body) \
+             VALUES (1, 7, 7, 'wanted', convert_to(repeat('x', {size}), 'UTF8')); \
+             INSERT INTO dcb_tags (context_id, sequence, key, value) VALUES (1, 7, 'entity', '7'); \
+             UPDATE contexts SET next_token = 8 WHERE id = 1"
+        ))
+        .execute(&mut database)
+        .await
+        .unwrap();
+    }
     // PostgreSQL plans a statement for the values at hand five times before it may keep one
     // plan for all.
     for _ in 0..8 {
-        assert_eq!(read().await, []);
+        assert_eq!(read().await.len(), usize::from(large));
     }
-    let every = MANY / MATCHES;
+    sqlx::raw_sql("DELETE FROM dcb_events; DELETE FROM dcb_tags")
+        .execute(&mut database)
+        .await
+        .unwrap();
     sqlx::raw_sql(&format!(
         "INSERT INTO dcb_events (context_id, sequence, timestamp, name, body) \
          SELECT 1, g, g, CASE g % {every} WHEN 7 THEN 'wanted' ELSE 'other' END, convert_to(repeat('x', {size}), 'UTF8') \
@@ -3555,9 +3617,8 @@ async fn postgres_reads_by_criteria_look_events_up_by_key_however_empty_the_tabl
         .iter()
         .filter(|(_, reading, _)| matches!(reading, Reading::WithHead))
         .map(|(name, reading, criteria)| (format!("{name}_uncached"), *reading, criteria.clone(), Some(0), 4));
-    // Large bodies are read by a statement of their own.
+    // Not with the bodies in memory, where the statement for large ones is sent once.
     let large = [
-        ("large_with_head", Reading::WithHead, None),
         ("large_with_head_uncached", Reading::WithHead, Some(0)),
         ("large_in_a_range", Reading::Range, None),
     ];

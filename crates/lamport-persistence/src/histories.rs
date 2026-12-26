@@ -14,8 +14,10 @@
 //! read covered, and the bodies of the matches in it. A read that continues one asks the
 //! database for bodies from the end of that range only ([`Reading::bodies_from`]), takes the
 //! others from the history ([`Reading::resolve`]), reads by position what is missing after
-//! all (an event tagged since), and keeps the result ([`Reading::finish`]). A history is
-//! held whole or not at all, so a read is never short of bodies because memory ran out.
+//! all (an event tagged since, and a body too large to come with its position), and keeps the
+//! result ([`Reading::finish`]). A history is held whole or not at all, so when memory ran out
+//! only bodies of more than [`SENT_ALONG`](crate::page::SENT_ALONG) bytes cost a read a second
+//! statement.
 //!
 //! Nothing here does I/O. The engine that reads through it runs the statements.
 
