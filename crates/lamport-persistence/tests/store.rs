@@ -2234,6 +2234,41 @@ async fn handlers_are_known_to_the_other_nodes_while_their_node_lives(subject: S
     assert_eq!(next_change(&mut changes).await, Change::Handlers("one".to_owned()));
 }
 
+/// A container made anew has a new name, so the names of those before it would pile up.
+async fn a_node_gone_for_long_is_forgotten_with_its_handlers(subject: Subject) {
+    let store = subject.open().await;
+    let place = |connection: &str| handler(connection, HandlerKind::Command, "place", 100);
+    for node in ["gone", "here", "left"] {
+        store.register_node(node, "localhost", 8124, 9024).await.unwrap();
+        store
+            .publish_handlers(node, "http://node", &[place(node)])
+            .await
+            .unwrap();
+    }
+    // One that stopped takes its registration with it, but may fail to take its handlers.
+    store.remove_node("left").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    store.register_node("here", "localhost", 8124, 9024).await.unwrap();
+
+    assert_eq!(store.forget_nodes(Duration::from_secs(600)).await.unwrap(), 0);
+    let connections = |handlers: Vec<HandlerElsewhere>| {
+        let connections = handlers.into_iter().map(|handler| handler.handler.connection);
+        connections.collect::<Vec<_>>()
+    };
+    let known = connections(store.handlers_elsewhere("asking").await.unwrap());
+    assert_eq!(known, ["gone", "here"]);
+
+    assert_eq!(store.forget_nodes(Duration::from_secs(1)).await.unwrap(), 1);
+    let nodes: Vec<_> = store.nodes().await.unwrap().into_iter().map(|node| node.name).collect();
+    assert_eq!(nodes, ["here"]);
+    // Nodes of these names have none of the handlers that were there before.
+    for node in ["gone", "left"] {
+        store.register_node(node, "localhost", 8124, 9024).await.unwrap();
+    }
+    let known = connections(store.handlers_elsewhere("asking").await.unwrap());
+    assert_eq!(known, ["here"]);
+}
+
 /// Taking a living node for gone costs a client nothing, as another node takes it, but loses
 /// the commands at its handlers. So its clients go elsewhere sooner than its handlers do.
 async fn a_node_that_stopped_refreshing_gets_no_clients_but_keeps_its_handlers(subject: Subject) {
@@ -2275,6 +2310,7 @@ async fn a_node_that_stopped_refreshing_gets_no_clients_but_keeps_its_handlers(s
 
 on_every_engine!(
     a_node_that_stopped_refreshing_gets_no_clients_but_keeps_its_handlers,
+    a_node_gone_for_long_is_forgotten_with_its_handlers,
     handlers_are_known_to_the_other_nodes_while_their_node_lives,
     events_matching_criteria_are_read_newest_first,
     a_context_stands_where_its_last_append_left_it,

@@ -1484,12 +1484,25 @@ impl Store {
         self.engine.nodes().await
     }
 
+    /// Removes the nodes that did not refresh their registration for `age`, with their
+    /// handlers, and the handlers of nodes that are not registered. Returns how many nodes
+    /// there were.
+    ///
+    /// A node that lives after all registers again, and publishes its handlers again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn forget_nodes(&self, age: Duration) -> Result<u64> {
+        self.engine.forget_nodes(age).await
+    }
+
     /// Makes `handlers` the handlers connected to `node`, which other nodes reach at
     /// `endpoint`, and announces it if that changes anything.
     ///
     /// They replace what the node published before, so publishing the same again is safe,
     /// and restores what a database failover lost. No two of them have the same
-    /// connection, kind, and name. Handlers of nodes that have long been gone are removed.
+    /// connection, kind, and name.
     ///
     /// # Errors
     ///

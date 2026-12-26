@@ -1,12 +1,13 @@
 //! Change notifications and the node registry on Turso. Changes are sent on the process's
 //! channel by the transaction that made them, once it commits.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::cluster::{
-    ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_FORGOTTEN_SECONDS, NODE_TIMEOUT_SECONDS,
-    NodeRecord,
+    ChangeFeed, HandlerElsewhere, HandlerKind, HandlerRecord, Heard, NODE_TIMEOUT_SECONDS, NodeRecord,
 };
 use crate::engine::Cluster;
 use crate::turso::sql::{Row, Sql};
@@ -112,6 +113,19 @@ impl Cluster for Turso {
         nodes(&self.db).await
     }
 
+    async fn forget_nodes(&self, age: Duration) -> Result<u64> {
+        let tx = self.db.begin().await?;
+        let forgotten = tx
+            .execute(Sql::new("DELETE FROM nodes WHERE seen_at < ").bind(now() - age.as_secs_f64()))
+            .await?;
+        tx.execute(&Sql::new(
+            "DELETE FROM request_handlers WHERE node NOT IN (SELECT name FROM nodes)",
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(forgotten)
+    }
+
     async fn publish_handlers(&self, node: &str, endpoint: &str, handlers: &[HandlerRecord]) -> Result<()> {
         let mut tx = self.db.begin().await?;
         let published = tx
@@ -162,14 +176,6 @@ impl Cluster for Turso {
             }
             tx.notify(Change::Handlers(node.to_owned()));
         }
-        tx.execute(
-            Sql::new("DELETE FROM request_handlers WHERE node <> ")
-                .bind(node)
-                .push(" AND node IN (SELECT name FROM nodes WHERE seen_at < ")
-                .bind(now() - NODE_FORGOTTEN_SECONDS)
-                .push(")"),
-        )
-        .await?;
         tx.commit().await
     }
 

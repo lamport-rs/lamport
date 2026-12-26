@@ -20,10 +20,6 @@ pub(crate) const NODE_TIMEOUT_SECONDS: f64 = 10.0;
 /// clients for a moment.
 pub(crate) const NODE_SERVING_SECONDS: f64 = 5.0;
 
-/// Seconds without a refreshed registration after which what a node published is removed by
-/// the others. A node that was away this long publishes its handlers again.
-pub(crate) const NODE_FORGOTTEN_SECONDS: f64 = 600.0;
-
 /// Something another connection, possibly on another node, did to a context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
