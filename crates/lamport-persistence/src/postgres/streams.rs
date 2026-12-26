@@ -74,9 +74,11 @@ async fn divide(tx: &mut Session, context: &str, stream_id: &str, segments: i32)
 }
 
 /// Refreshes the connection `$1`, and returns whether it did so for `$3` seconds without a gap
-/// of more than `$2`.
+/// of more than `$2`. It begins anew also if it did since a time that is yet to come, as when the
+/// clock of the database was set back.
 const REFRESH: &str = "UPDATE persistent_stream_connections SET seen_at = now(), \
-     steady_since = CASE WHEN seen_at < now() - make_interval(secs => $2) THEN now() ELSE steady_since END \
+     steady_since = CASE WHEN seen_at < now() - make_interval(secs => $2) OR steady_since > now() \
+     THEN now() ELSE steady_since END \
      WHERE id = $1 RETURNING steady_since < now() - make_interval(secs => $3)";
 
 /// Replaces the segments of a stream with `segments` unowned ones like `like`.

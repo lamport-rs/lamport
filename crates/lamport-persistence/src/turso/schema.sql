@@ -139,7 +139,8 @@ CREATE TABLE nodes (
     host_name TEXT    NOT NULL,
     grpc_port INTEGER NOT NULL,
     http_port INTEGER NOT NULL,
-    seen_at   REAL    NOT NULL
+    seen_at   REAL    NOT NULL,
+    steady_since REAL NOT NULL
 );
 
 CREATE TABLE platform_clients (

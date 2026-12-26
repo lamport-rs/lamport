@@ -11,6 +11,7 @@ use std::time::Duration;
 use lamport_tests as common;
 
 use common::commands::{command, dispatch, handler_of};
+use common::log::Log;
 use common::queries::{Handler as QueryHandler, ask, query};
 use common::{EVENTUALLY, Fixture, Proxy, QUIET, native};
 use lamport_eventstore::{EventStore, Node};
@@ -785,4 +786,38 @@ async fn the_handlers_of_other_nodes_stay_known_until_a_database_that_crashed_ha
     }
     let written = fixture.in_database("SELECT count(*) FROM request_handlers").await;
     assert_eq!(written, "2", "the node of the handlers has written them again");
+}
+
+/// While the database stays away there is nothing left to let go of, and a line about it every few
+/// seconds hides the others.
+#[tokio::test]
+async fn a_node_says_once_that_it_lets_go_of_a_database_that_went_silent() {
+    let log = Log::collect();
+    let node = Behind::start().await;
+    node.relay.stall();
+    let given_up = || log.named("store.database.given_up").len();
+    tokio::time::timeout(NOTICED, async {
+        while given_up() == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the node notices");
+    let said = given_up();
+
+    // Long enough for two more tries, each of which is given up.
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert_eq!(given_up(), said);
+
+    node.relay.enable();
+    node.listens().await;
+    node.store.contexts().await.unwrap();
+    node.relay.stall();
+    tokio::time::timeout(NOTICED, async {
+        while given_up() == said {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the node says so the next time");
 }

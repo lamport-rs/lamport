@@ -47,6 +47,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Prometheus metrics and OpenTelemetry export. Counters and durations name only methods the node serves,
   contexts there are, and error codes of the protocol
 - Health checks for containers
+- Settings that cannot be meant refused at the start: a `LAMPORT_LOG_LEVEL` there is not, and a replica of
+  the database of another Lamport, unless one is a copy of the other. A node that cannot reach its replica
+  says which it is, and why. A variable set to nothing counts as not set, and so does a port that Kubernetes
+  set to the address of a Service
 - A node whose background work or listener fails stops with an error, instead of running on without it
 - A node that stops refuses connections while it waits for its clients to leave, so that they go to
   another node at once
@@ -63,7 +67,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   statement, by the events' `causationId` or the request metadata `lamport-command-id`
 - Durable commands, turned on per context (`PUT /api/v1/contexts/{context}/commands`): stored before
   they are handled, kept until a handler connects, given to another handler or node when one dies,
-  answered from their record when sent again
+  answered from their record when sent again. After the database was away, every node keeps the
+  commands it has under way
 - Query bus: queries to one handler per application, whose instances take turns for each query name,
   streamed responses with permits, subscription queries. A handler that connects later, to any node, is
   told of the subscription queries that are open

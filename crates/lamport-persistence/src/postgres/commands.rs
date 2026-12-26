@@ -7,13 +7,37 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::Row as _;
 
-use crate::cluster::NODE_TIMEOUT_SECONDS;
+use crate::cluster::{NODE_GAP_SECONDS, NODE_TIMEOUT_SECONDS};
 use crate::engine::{Commands, as_millis, counted, from_millis, from_seconds};
 use crate::postgres::Postgres;
 use crate::{
     AcceptedCommand, AcceptedCount, AcceptedState, CommandLookup, CommandRecord, Error, HeldCommand, OpenCommand,
     OpenCommands, Result,
 };
+
+/// SQL that is true if the node `a.node` is taken for gone by the one named `judge`, a
+/// parameter: its registration is old, and that of the judge is not and has been refreshed
+/// without a gap for as long as makes a node gone. `gap` and `timeout` are the parameters for
+/// [`NODE_GAP_SECONDS`] and [`NODE_TIMEOUT_SECONDS`].
+///
+/// The judge's own row is read in the same statement, because one that was sent before the
+/// database went away may be the first to reach it after.
+macro_rules! gone {
+    ($judge:literal, $gap:literal, $timeout:literal) => {
+        concat!(
+            "(NOT EXISTS (SELECT 1 FROM nodes n WHERE n.name = a.node AND n.seen_at > now() - make_interval(secs => ",
+            $timeout,
+            ")) ",
+            "AND EXISTS (SELECT 1 FROM nodes j WHERE j.name = ",
+            $judge,
+            " AND j.seen_at > now() - make_interval(secs => ",
+            $gap,
+            ") AND j.steady_since < now() - make_interval(secs => ",
+            $timeout,
+            ")))"
+        )
+    };
+}
 
 #[async_trait]
 impl Commands for Postgres {
@@ -86,20 +110,21 @@ impl Commands for Postgres {
         body: &[u8],
         deadline: Duration,
     ) -> Result<Option<(i64, Duration)>> {
-        let row = sqlx::query(
+        let row = sqlx::query(concat!(
             "WITH c AS (SELECT id FROM contexts WHERE name = $1), taken AS ( \
                INSERT INTO accepted_commands AS a (context_id, id, name, body, node, hold, deadline_at) \
                SELECT c.id, $2, $3, $4, $5, nextval('accepted_command_holds'), now() + make_interval(secs => $6) \
                FROM c \
                ON CONFLICT (context_id, id) DO UPDATE SET node = EXCLUDED.node, hold = EXCLUDED.hold, deadline_at = \
                  CASE WHEN a.deadline_at > now() THEN a.deadline_at ELSE EXCLUDED.deadline_at END \
-               WHERE a.node IS NULL OR a.node = EXCLUDED.node OR NOT EXISTS ( \
-                 SELECT 1 FROM nodes n WHERE n.name = a.node AND n.seen_at > now() - make_interval(secs => $7)) \
+               WHERE a.node IS NULL OR a.node = EXCLUDED.node OR ",
+            gone!("$5", "$8", "$7"),
+            " \
                RETURNING a.hold, a.deadline_at \
              ) \
              SELECT (SELECT hold FROM taken), \
-               extract(epoch FROM (SELECT deadline_at FROM taken) - now())::float8 FROM c",
-        )
+               extract(epoch FROM (SELECT deadline_at FROM taken) - now())::float8 FROM c"
+        ))
         .bind(context)
         .bind(id)
         .bind(name)
@@ -107,6 +132,7 @@ impl Commands for Postgres {
         .bind(node)
         .bind(deadline.as_secs_f64())
         .bind(NODE_TIMEOUT_SECONDS)
+        .bind(NODE_GAP_SECONDS)
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| Error::UnknownContext(context.to_owned()))?;
@@ -291,13 +317,14 @@ impl Commands for Postgres {
         handlers: &[(String, String)],
         limit: i64,
     ) -> Result<Vec<AcceptedCommand>> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "WITH free AS ( \
                SELECT a.context_id, a.id, c.name AS context FROM accepted_commands a \
                  JOIN contexts c ON c.id = a.context_id \
                WHERE (c.name, a.name) IN (SELECT * FROM unnest($2::text[], $3::text[])) AND a.deadline_at > now() \
-                 AND (a.node IS NULL OR a.node <> $1 AND NOT EXISTS ( \
-                   SELECT 1 FROM nodes n WHERE n.name = a.node AND n.seen_at > now() - make_interval(secs => $5))) \
+                 AND (a.node IS NULL OR a.node <> $1 AND ",
+            gone!("$1", "$6", "$5"),
+            ") \
                ORDER BY a.accepted_at LIMIT $4 FOR UPDATE OF a SKIP LOCKED \
              ), claimed AS ( \
                UPDATE accepted_commands a SET node = $1, hold = nextval('accepted_command_holds') FROM free f \
@@ -305,13 +332,14 @@ impl Commands for Postgres {
                RETURNING f.context, a.id, a.name, a.body, a.deadline_at, a.accepted_at, a.hold \
              ) \
              SELECT context, id, name, body, extract(epoch FROM deadline_at - now())::float8, hold \
-             FROM claimed ORDER BY accepted_at",
-        )
+             FROM claimed ORDER BY accepted_at"
+        ))
         .bind(node)
         .bind(handlers.iter().map(|(context, _)| context.as_str()).collect::<Vec<_>>())
         .bind(handlers.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>())
         .bind(limit)
         .bind(NODE_TIMEOUT_SECONDS)
+        .bind(NODE_GAP_SECONDS)
         .fetch_all(&self.pool)
         .await?;
         rows.iter()
@@ -328,16 +356,19 @@ impl Commands for Postgres {
             .collect()
     }
 
-    async fn prune_accepted_commands(&self, rows: i64) -> Result<u64> {
-        let removed = sqlx::query(
+    async fn prune_accepted_commands(&self, node: &str, rows: i64) -> Result<u64> {
+        let removed = sqlx::query(concat!(
             "DELETE FROM accepted_commands WHERE (context_id, id) IN \
              (SELECT a.context_id, a.id FROM accepted_commands a WHERE a.deadline_at <= now() \
-              AND (a.node IS NULL OR NOT EXISTS ( \
-                SELECT 1 FROM nodes n WHERE n.name = a.node AND n.seen_at > now() - make_interval(secs => $2))) \
-              ORDER BY a.deadline_at LIMIT $1 FOR UPDATE SKIP LOCKED)",
-        )
+              AND (a.node IS NULL OR ",
+            gone!("$3", "$4", "$2"),
+            ") \
+              ORDER BY a.deadline_at LIMIT $1 FOR UPDATE SKIP LOCKED)"
+        ))
         .bind(rows)
         .bind(NODE_TIMEOUT_SECONDS)
+        .bind(node)
+        .bind(NODE_GAP_SECONDS)
         .execute(&self.pool)
         .await?;
         Ok(removed.rows_affected())

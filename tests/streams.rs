@@ -3,7 +3,8 @@
 use lamport_tests as common;
 
 use common::{
-    ContextChannel, EVENTUALLY, Fixture, Proxy, QUIET, assert_ends, assert_quiet, domain_event, drain, event, next,
+    ContextChannel, DEATH_NOTICED, EVENTUALLY, Fixture, Proxy, QUIET, assert_ends, assert_quiet, domain_event, drain,
+    event, next,
 };
 use lamport_frontend::proto::grpc::event::Event;
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
@@ -1260,6 +1261,29 @@ async fn connections_outlast_a_database_that_was_away() {
     assert_eq!(fixture.in_database(there).await, "2");
     assert_quiet(&mut first.signals).await;
     assert_quiet(&mut second.signals).await;
+}
+
+/// A clock that ran ahead and was set right leaves times that are yet to come.
+#[tokio::test]
+async fn a_vanished_connection_is_removed_after_the_clock_of_the_database_went_back() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(properties(1, PER_AGGREGATE, 0))).await;
+    connection.opened(1, 0).await;
+    let ahead = "UPDATE persistent_stream_connections SET seen_at = seen_at + interval '1 h', \
+         steady_since = steady_since + interval '1 h'";
+    assert_eq!(fixture.in_database(ahead).await, "UPDATE 1");
+    let vanished = "INSERT INTO persistent_stream_connections (id, context, stream_id, client_id, seen_at) \
+         SELECT 'vanished', context, stream_id, client_id, now() - interval '1 h' FROM persistent_stream_connections";
+    assert_eq!(fixture.in_database(vanished).await, "INSERT 0 1");
+
+    let there = "SELECT count(*) FROM persistent_stream_connections WHERE id = 'vanished'";
+    let removed = tokio::time::timeout(DEATH_NOTICED, async {
+        while fixture.in_database(there).await != "0" {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    removed.await.expect("the living connection takes it for gone");
 }
 
 /// A connection that ends while the database is away cannot leave its stream then. The client that

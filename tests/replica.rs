@@ -14,7 +14,7 @@ use lamport_frontend::proto::grpc::event::dcb::{
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::event::{GetAggregateEventsRequest, GetEventsRequest, GetLastTokenRequest};
 use lamport_frontend_native::proto::{AppendRequest, FindRequest, Next, ReadReply, ReadRequest, find_request};
-use lamport_persistence::Store;
+use lamport_persistence::{Database, Store};
 use tokio_stream::StreamExt as _;
 use tonic::{Code, Streaming};
 
@@ -347,4 +347,62 @@ async fn a_context_the_replica_does_not_show_yet_can_be_followed() {
     };
     reader.append(request).await.unwrap();
     assert_eq!(shown(&next(&mut replies).await), (vec![0], Some(1)));
+}
+
+/// Opens the store of the fixture's database with the replica at `url`, and returns why not.
+async fn refused_with_replica(fixture: &Fixture, url: String) -> String {
+    Store::open(&Database::Postgres {
+        url: fixture.database_url().to_owned(),
+        replica_url: Some(url),
+        connections: None,
+        event_cache: None,
+    })
+    .await
+    .expect_err("the replica is refused")
+    .to_string()
+}
+
+/// Streams would deliver the events of that database, and event processors handle them.
+#[tokio::test]
+async fn a_replica_of_the_database_of_another_lamport_is_refused() {
+    let fixture = Fixture::without_servers("node", lamport_server::Access::open()).await;
+    assert_eq!(fixture.in_database("CREATE DATABASE another").await, "CREATE DATABASE");
+    let (server, _) = fixture.database_url().rsplit_once('/').unwrap();
+    let another = format!("{server}/another");
+    Store::connect(&another).await.unwrap();
+
+    let refusal = refused_with_replica(&fixture, another).await;
+    assert!(refusal.contains("shows another database"), "{refusal}");
+}
+
+/// Whoever reads why a node does not start has to know which of its databases is meant.
+#[tokio::test]
+async fn a_node_that_does_not_reach_its_replica_says_which_and_that_it_starts_without() {
+    let fixture = Fixture::without_servers("node", lamport_server::Access::open()).await;
+    let away = "postgres://postgres:secret@replica.invalid:5433/postgres";
+
+    let refusal = refused_with_replica(&fixture, away.to_owned()).await;
+    assert!(refusal.contains("the replica at replica.invalid:5433"), "{refusal}");
+    assert!(refusal.contains("Without a replica the node starts"), "{refusal}");
+    assert!(!refusal.contains("secret"), "{refusal}");
+
+    let refusal = refused_with_replica(&fixture, "replica".to_owned()).await;
+    assert!(refusal.contains("the replica"), "{refusal}");
+
+    let socket = "postgres:///postgres?host=/nowhere/replica";
+    let refusal = refused_with_replica(&fixture, socket.to_owned()).await;
+    assert!(refusal.contains("the replica at /nowhere/replica"), "{refusal}");
+}
+
+/// The pool tries again for 30 seconds, and then says no more than that its time is up.
+#[tokio::test]
+async fn a_node_whose_replica_is_stopped_says_that_it_takes_no_connection() {
+    let fixture = Fixture::without_servers("node", lamport_server::Access::open()).await;
+
+    // Nothing listens on that port.
+    let stopped = "postgres://postgres:secret@127.0.0.1:1/postgres";
+    let refusal = refused_with_replica(&fixture, stopped.to_owned()).await;
+    assert!(refusal.contains("the replica at 127.0.0.1:1:"), "{refusal}");
+    assert!(refusal.contains("refused"), "{refusal}");
+    assert!(!refusal.contains("pool"), "{refusal}");
 }
