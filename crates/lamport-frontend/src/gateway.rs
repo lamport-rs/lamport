@@ -12,6 +12,7 @@
 //! the others, it keeps the handlers it knew of those that have none in the table ([`Others`]).
 
 use std::collections::HashSet;
+use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,8 @@ use crate::queries::Queries;
 /// How often the handlers are written and read when nothing is known to have changed.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
-/// How long the handlers of a node that is missing in the registry stay known once this node
-/// hears of changes again.
+/// How long the handlers of a node that is missing in the registry stay known, from the first
+/// look at the registry after this node lost sight of its changes or hears of them again.
 ///
 /// Every node writes its handlers within [`REFRESH_INTERVAL`], if its first try works. It is
 /// also what a node that died is given while the database is there.
@@ -145,6 +146,7 @@ impl Gateway {
                         queries.know(for_queries);
                     }
                     Err(error) => {
+                        others.unread = true;
                         tracing::warn!(name: "handlers.read.failed", error = %error, "cannot read the handlers connected to the other nodes");
                     }
                 }
@@ -235,9 +237,13 @@ struct Others {
     handlers: Vec<HandlerElsewhere>,
     /// Since when this node heard of changes when it last read the registry.
     listening_since: Option<Instant>,
+    /// Whether the registry could not be read since.
+    unread: bool,
     /// The nodes whose handlers were known before this node lost sight of the others, and that
     /// have had none in the registry since.
     awaited: HashSet<String>,
+    /// Until when they are awaited.
+    awaited_until: Option<Instant>,
 }
 
 impl Others {
@@ -246,13 +252,17 @@ impl Others {
     ///
     /// A node writes all its handlers at once, so one that has some in the registry has all, and
     /// its word counts from then on: when they are gone, they have left. A node that has had
-    /// none for [`KEPT_FOR`] by then has none, or is gone.
+    /// none for [`KEPT_FOR`] has none, or is gone.
     fn take(&mut self, read: Vec<HandlerElsewhere>, listening_since: Option<Instant>, now: Instant) {
-        if listening_since.is_none() || listening_since != self.listening_since {
+        // A database that crashes ends the way changes are heard of. While there is none, only
+        // looks that fail can tell that it crashed again.
+        let unread = mem::take(&mut self.unread) && listening_since.is_none();
+        if unread || listening_since != self.listening_since {
             self.awaited = self.handlers.iter().map(|handler| handler.node.clone()).collect();
+            self.awaited_until = Some(now + KEPT_FOR);
             self.listening_since = listening_since;
         }
-        if listening_since.is_some_and(|since| now.saturating_duration_since(since) >= KEPT_FOR) {
+        if self.awaited_until.is_some_and(|until| now >= until) {
             self.awaited.clear();
         }
         for handler in &read {
@@ -348,6 +358,33 @@ mod tests {
         assert_eq!(connections(&others), ["two-1"]);
         // By now the other would have written as well.
         others.take(Vec::new(), Some(back), back + KEPT_FOR);
+        assert_eq!(connections(&others), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn handlers_that_leave_are_forgotten_also_while_this_node_hears_of_no_changes() {
+        let started = Instant::now();
+        let mut others = Others::default();
+        others.take(
+            vec![handler("one", "one-1"), handler("two", "two-1")],
+            Some(started),
+            started,
+        );
+
+        // The database is back, and has no connection to spare for the changes.
+        let back = started + Duration::from_secs(60);
+        others.take(vec![handler("one", "one-1")], None, back);
+        assert_eq!(connections(&others), ["one-1", "two-1"]);
+        others.take(Vec::new(), None, back + KEPT_FOR / 2);
+        assert_eq!(connections(&others), ["two-1"]);
+        others.take(vec![handler("one", "one-2")], None, back + KEPT_FOR);
+        assert_eq!(connections(&others), ["one-2"]);
+
+        // It is away once more, and may have crashed.
+        others.unread = true;
+        others.take(Vec::new(), None, back + KEPT_FOR * 2);
+        assert_eq!(connections(&others), ["one-2"]);
+        others.take(Vec::new(), None, back + KEPT_FOR * 3);
         assert_eq!(connections(&others), Vec::<&str>::new());
     }
 

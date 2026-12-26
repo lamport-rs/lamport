@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tracing::Dispatch;
 use tracing::field::{Field, Visit};
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::layer::{Context, SubscriberExt as _};
@@ -48,6 +49,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Collector {
 /// one, so this is their log and no other test's.
 pub struct Log {
     lines: Lines,
+    /// Whether an event is wanted is asked once and remembered for all threads. While there is
+    /// one collector, only the thread that logs the event first is asked, and that may be
+    /// another test's, which collects nothing. With two, both are.
+    _second: Dispatch,
     _collecting: DefaultGuard,
 }
 
@@ -58,6 +63,7 @@ impl Log {
         let collector = tracing_subscriber::registry().with(Collector(Arc::clone(&lines)));
         Self {
             lines,
+            _second: Dispatch::new(tracing_subscriber::registry()),
             _collecting: tracing::subscriber::set_default(collector),
         }
     }

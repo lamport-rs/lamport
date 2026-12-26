@@ -1221,14 +1221,19 @@ async fn a_subscription_query_that_is_brought_again_early_is_neither_told_twice_
     // Handlers come and go, so the subscriber's node looks for the ones it goes on without. An
     // update that gets through says that it brought the subscription again.
     let brought = async {
-        for number in 1.. {
-            let other = format!("queries.other-{number}");
+        let mut sent = 0;
+        let mut update = loop {
+            sent += 1;
+            let other = format!("queries.other-{sent}");
             let _passing = Handler::of(&channels[1], "handler-2", "app", &other).await;
-            handler.publish(handler.update("s-1", number)).await;
+            handler.publish(handler.update("s-1", sent)).await;
             if let Some(update) = subscriber.updates.next_within(MOMENT).await {
-                assert_eq!(update, handler.update("s-1", number));
-                break;
+                break update;
             }
+        };
+        // On a slow machine more than one is under way by then.
+        while update != handler.update("s-1", sent) {
+            update = subscriber.updates.next().await;
         }
     };
     tokio::time::timeout(DEATH_NOTICED, brought)
@@ -1261,7 +1266,7 @@ async fn a_subscription_query_older_than_its_token_goes_on_without_the_handlers_
     let mut before = Handler::of(&there, "handler-1", "app", name).await;
     introduce(&here, name, &mut [&mut before]).await;
 
-    let lifetime = 3;
+    let lifetime = 6;
     let brief = issuer.sign(&serde_json::json!({
         "sub": "orders-service", "exp": common::identity::now() + lifetime, "permissions": ["orders:write"],
     }));

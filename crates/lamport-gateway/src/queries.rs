@@ -54,6 +54,13 @@ const FIRST_RESPONSES: u64 = 32;
 /// many more.
 const MORE_RESPONSES: u64 = 16;
 
+/// How long a node that refused a subscription query is not brought it again.
+///
+/// An expired token is refused for good, and costs one call in this time. But nodes read the
+/// keys of an identity provider each at its own time, about once a minute, so one may refuse a
+/// token that it takes a moment later.
+const REFUSED_FOR: Duration = Duration::from_secs(60);
+
 /// A query on its way to its handlers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query<Q> {
@@ -439,9 +446,10 @@ enum Subscriber<Q, R, S, U> {
         context: String,
         /// The name of the query.
         name: String,
-        /// `None` once another node let the subscriber in no longer, after which no handler
-        /// elsewhere is told of the subscription.
-        carrier: Option<Carrier<Q, R, S, U>>,
+        /// Takes the relays to the handlers on other nodes.
+        carrier: Carrier<Q, R, S, U>,
+        /// When a node last refused the subscription, by the endpoint of the node.
+        refusals: HashMap<String, Instant>,
     },
     /// The bus of another node, which chose the handler itself, counts permits itself, and is
     /// to hear when the handler leaves.
@@ -724,14 +732,15 @@ impl<Q, R, S, U> State<Q, R, S, U> {
         same
     }
 
-    /// Returns the subscription queries that go on without a handler on another node, each with
-    /// those handlers.
-    fn missed(&self) -> Vec<Missed<Q, R, S, U>> {
+    /// Returns the subscription queries that go on `now` without a handler on another node, each
+    /// with those handlers. Those of a node that refused the subscription lately are left out.
+    fn missed(&self, now: Instant) -> Vec<Missed<Q, R, S, U>> {
         let missed = |(watch, watching): (&u64, &Watching<Q, R, S, U>)| {
             let Subscriber::Here {
                 context,
                 name,
-                carrier: Some(carrier),
+                carrier,
+                refusals,
             } = &watching.subscriber
             else {
                 return None;
@@ -745,9 +754,14 @@ impl<Q, R, S, U> State<Q, R, S, U> {
                 handler.relay.as_deref()
             });
             let relayed: HashSet<&str> = relays.collect();
+            let refused = |endpoint: &str| {
+                let refusal = refusals.get(endpoint);
+                refusal.is_some_and(|at| now.saturating_duration_since(*at) < REFUSED_FOR)
+            };
             let handlers: Vec<_> = there
                 .iter()
                 .filter(|handler| !relayed.contains(handler.subscription.connection.as_str()))
+                .filter(|handler| !refused(&handler.endpoint))
                 .map(|handler| Chosen::There(handler.clone()))
                 .collect();
             (!handlers.is_empty()).then(|| Missed {
@@ -783,6 +797,27 @@ impl<Q, R, S, U> State<Q, R, S, U> {
         missed.sort_unstable();
         for watch in missed {
             self.hold(connection, watch, false);
+        }
+    }
+
+    /// Forgets what the handler `connection`, which was of `context`, was subscribed to and what
+    /// it was told of.
+    fn forget(&mut self, context: &str, connection: u64) {
+        if let Some(names) = self.subscribers.get_mut(context) {
+            names.retain(|_, subscribed| {
+                subscribed.retain(|subscriber| *subscriber != connection);
+                !subscribed.is_empty()
+            });
+            if names.is_empty() {
+                self.subscribers.remove(context);
+            }
+        }
+        self.forget_turns();
+        for watching in self.watches.values_mut() {
+            watching.handlers.retain(|handler| *handler != connection);
+            if matches!(watching.subscriber, Subscriber::There { .. }) && watching.handlers.is_empty() {
+                watching.updates = None;
+            }
         }
     }
 
@@ -1061,7 +1096,8 @@ impl<Q, R, S, U> Queries<Q, R, S, U> {
         let subscriber = Subscriber::Here {
             context: context.to_owned(),
             name: name.to_owned(),
-            carrier: Some(Arc::clone(&carrier)),
+            carrier: Arc::clone(&carrier),
+            refusals: HashMap::new(),
         };
         let (number, read) = state.begin(id, subscribe, unsubscribe, subscriber);
         for connection in connections {
@@ -1191,7 +1227,7 @@ impl<Q, R, S, U> Queries<Q, R, S, U> {
         state.elsewhere = elsewhere;
         state.forget_turns();
         let mut carried = Vec::new();
-        for missed in state.missed() {
+        for missed in state.missed(Instant::now()) {
             let (connections, relays) = self.connect_chosen(&mut state, &missed.context, missed.handlers);
             for connection in connections {
                 state.hold(connection, missed.watch, false);
@@ -1473,23 +1509,25 @@ impl<Q, R, S, U> QueryHandler<Q, R, S, U> {
         }
     }
 
-    /// Records that the handler's own node does not let the subscriber of the subscription
-    /// query `id` in, as when its token has expired.
+    /// Records that the handler's own node, which is at `endpoint`, does not let the subscriber
+    /// of the subscription query `id` in, as when its token has expired. Returns whether that
+    /// node had not refused the subscription before.
     ///
-    /// No other node would, so the subscription goes on with the handlers it has and those that
-    /// subscribe on this node, and is given no relay any more.
-    pub fn refused(&self, id: &str) {
+    /// The subscription is given no relay to that node for a minute.
+    #[must_use]
+    pub fn refused(&self, id: &str, endpoint: &str) -> bool {
         let mut state = self.bus.state();
         let watching = state
             .watched(self.connection, id)
             .and_then(|watch| state.watches.get_mut(&watch));
-        if let Some(Watching {
-            subscriber: Subscriber::Here { carrier, .. },
+        let Some(Watching {
+            subscriber: Subscriber::Here { refusals, .. },
             ..
         }) = watching
-        {
-            *carrier = None;
-        }
+        else {
+            return false;
+        };
+        refusals.insert(endpoint.to_owned(), Instant::now()).is_none()
     }
 }
 
@@ -1502,24 +1540,17 @@ impl<Q, R, S, U> Drop for QueryHandler<Q, R, S, U> {
         let Some(handler) = state.handlers.remove(&self.connection) else {
             return;
         };
-        if let Some(names) = state.subscribers.get_mut(&handler.context) {
-            names.retain(|_, subscribed| {
-                subscribed.retain(|connection| *connection != self.connection);
-                !subscribed.is_empty()
-            });
-            if names.is_empty() {
-                state.subscribers.remove(&handler.context);
+        if handler.relay.is_some() {
+            // A relay is subscribed to no name, and holds only what it was made for. One comes
+            // and goes with each query, and for each subscription every few seconds while its
+            // node cannot be reached, so its end must not look at all the others.
+            for watch in handler.watched.values() {
+                if let Some(watching) = state.watches.get_mut(watch) {
+                    watching.handlers.retain(|connection| *connection != self.connection);
+                }
             }
-        }
-        // A relay comes and goes with each query, and is subscribed to nothing.
-        if handler.relay.is_none() {
-            state.forget_turns();
-        }
-        for watching in state.watches.values_mut() {
-            watching.handlers.retain(|connection| *connection != self.connection);
-            if matches!(watching.subscriber, Subscriber::There { .. }) && watching.handlers.is_empty() {
-                watching.updates = None;
-            }
+        } else {
+            state.forget(&handler.context, self.connection);
         }
         let held = handler
             .open
@@ -1759,12 +1790,13 @@ impl<Q, R, S: Clone, U> Drop for Watch<Q, R, S, U> {
 mod tests {
     use std::sync::{Arc, mpsc};
     use std::task::{Context, Poll, Waker};
+    use std::time::Instant;
 
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::{
         Asked, Delivery, Elsewhere, FIRST_RESPONSES, MAX_WAITING, MORE_RESPONSES, Queries, Query, QueryHandler,
-        QuerySubscription, Queue, Relay, Reply, Told, Unread, Watch,
+        QuerySubscription, Queue, REFUSED_FOR, Relay, Reply, Told, Unread, Watch,
     };
 
     type Bus = Queries<&'static str, &'static str, &'static str, &'static str>;
@@ -2729,7 +2761,7 @@ mod tests {
     }
 
     #[test]
-    fn a_subscription_query_that_another_node_refused_is_brought_to_no_other_node_again() {
+    fn a_subscription_query_that_another_node_refused_is_brought_there_again_only_after_a_while() {
         let (here, there) = (Arc::new(Bus::new()), Arc::new(Bus::new()));
         let (_kept, _) = handler(&there, "a-1", "a", "name", 0);
         here.know(at("there", &there));
@@ -2739,18 +2771,30 @@ mod tests {
         let (_late, _) = handler(&there, "a-2", "a", "name", 0);
         here.know(at("there", &there));
         let refused = come(&relayed).1.remove(0);
-        refused.handler.refused("s-1");
+        assert!(refused.handler.refused("s-1", "there"));
+        assert!(!refused.handler.refused("s-1", "there"), "it is known by now");
         drop(refused);
 
         here.know(at("there", &there));
         assert_eq!(come(&relayed).0, Vec::<String>::new());
+        // That node may take the token later, once it has read the keys of the identity provider.
+        let missed = |now| here.state().missed(now).len();
+        assert_eq!(missed(Instant::now()), 0);
+        assert_eq!(missed(Instant::now() + REFUSED_FOR), 1);
+        // The others take it as before.
+        let third = Arc::new(Bus::new());
+        let (_third, _) = handler(&third, "a-4", "a", "name", 0);
+        let everywhere = [at("there", &there), at("third", &third)].concat();
+        here.know(everywhere);
+        let (names, _relays) = come(&relayed);
+        assert_eq!(names, ["a-4"]);
         // It goes on with those it had, and with who comes to its own node.
         assert!(kept.handler.update("s-1", "from a-1"));
         let (_own, mut own_sent) = handler(&here, "a-3", "a", "name", 0);
         assert_eq!(sent(&mut own_sent), ["subscription subscribe"]);
         // Another subscriber's token may be good.
         let (_subscriber, relayed) = watch_everywhere(&here, "s-2");
-        assert_eq!(come(&relayed).0, ["a-1", "a-2"]);
+        assert_eq!(come(&relayed).0, ["a-1", "a-2", "a-4"]);
     }
 
     #[test]

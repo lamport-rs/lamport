@@ -558,9 +558,8 @@ impl Line {
                 })
                 .await
                 .inspect_err(|error| {
-                    if !route::broke(error) {
+                    if !route::broke(error) && handler.refused(&subscribed.subscription_identifier, &endpoint) {
                         Self::unanswered(&endpoint, error);
-                        handler.refused(&subscribed.subscription_identifier);
                     }
                 })
                 .ok()?;
