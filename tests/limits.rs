@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use lamport_tests as common;
 
+use common::log::Log;
 use common::{ContextChannel, Fixture, QUIET, commands, drain, event, native, queries};
 use lamport_frontend::proto::compat::{APPEND_TOO_LARGE_CODE, ERROR_CODE_METADATA_KEY, OTHER_ERROR_CODE};
 use lamport_frontend::proto::grpc::FlowControl;
@@ -409,6 +410,7 @@ async fn appends_that_wait_for_the_database_take_no_more_than_the_limit() {
     if common::embedded() {
         return;
     }
+    let log = Log::collect();
     let mut fixture = Fixture::without_servers("node", Access::open()).await;
     fixture.limit_clients(Limits {
         waiting_append_bytes: 10_000,
@@ -451,7 +453,7 @@ async fn appends_that_wait_for_the_database_take_no_more_than_the_limit() {
         .expect_err("there is no room for the append");
     assert_eq!(
         refusal(&refused),
-        (Code::Cancelled, Some(OTHER_ERROR_CODE)),
+        (Code::ResourceExhausted, Some(OTHER_ERROR_CODE)),
         "{refused:?}"
     );
     let refused = native::client(&fixture, 0, "orders")
@@ -468,6 +470,9 @@ async fn appends_that_wait_for_the_database_take_no_more_than_the_limit() {
     assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
     // The limit is the node's, and one that fits is written.
     append(&invoices, ["y".repeat(2_000)]).await.unwrap_err();
+    let full = log.named("persistence.appends.full");
+    assert_eq!(full.len(), 1, "one line for all three: {full:?}");
+    assert_eq!(full[0].field("limit"), "10000");
     append(&invoices, ["small".to_owned()]).await.unwrap();
 
     sqlx::raw_sql("ROLLBACK").execute(&mut holder).await.unwrap();

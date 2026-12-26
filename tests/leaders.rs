@@ -1108,7 +1108,10 @@ async fn an_append_is_refused_when_no_leader_takes_it_in_time() {
         .unwrap_err();
 
     assert_eq!(refusal.code(), Code::NotFound);
-    assert_eq!(refusal.message(), "no node leads the context orders");
+    assert_eq!(
+        refusal.message(),
+        "squatter, which leads the context orders, cannot be reached"
+    );
     assert_eq!(refusal.metadata().get(ERROR_CODE_METADATA_KEY).unwrap(), NO_LEADER_CODE);
     assert_eq!(store.next_position("orders").await.unwrap(), 0);
 
@@ -2177,6 +2180,101 @@ async fn nodes_that_even_out_end_up_leading_the_same_number_of_contexts() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// The nodes that remain still count the one that stops, so each has its share and leaves the
+/// groups to the other. They must not do that for a whole election interval.
+#[tokio::test]
+async fn the_groups_of_a_node_that_stops_are_led_again_long_before_the_next_election() {
+    let settings = || LeaderSettings {
+        balance: true,
+        election_interval: Duration::from_secs(3),
+        ..Fixture::leader_settings()
+    };
+    let mut fixture = Fixture::without_servers("courteous", Access::open()).await;
+    for _ in 0..3 {
+        fixture.add_server_with(settings(), None).await;
+    }
+    // Every node has looked at which nodes there are.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let store = store(&fixture).await;
+    let contexts = ["a", "b", "c", "d", "e", "f"];
+    for context in contexts {
+        fixture.context(context).await;
+        any_leader(&store, context).await;
+    }
+    let led_by = |leaders: &[ContextLeader], server: usize| {
+        let node = format!("courteous-{server}");
+        leaders
+            .iter()
+            .filter(|leader| leader.node.as_deref() == Some(&node))
+            .count()
+    };
+    let leaders = store.context_leaders().await.unwrap();
+    assert_eq!([0, 1, 2].map(|server| led_by(&leaders, server)), [2, 2, 2]);
+
+    fixture.stop(2).await;
+
+    let stopped = tokio::time::Instant::now();
+    loop {
+        let leaders = store.context_leaders().await.unwrap();
+        if led_by(&leaders, 0) + led_by(&leaders, 1) == contexts.len() {
+            break;
+        }
+        assert!(
+            stopped.elapsed() < Duration::from_secs(1),
+            "every context is led again soon: {leaders:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A node announces that it gave a group up, and lets go of its lock a moment later. Whoever
+/// hears of it first may be too early, and must not leave it at that.
+#[tokio::test]
+async fn a_group_whose_lock_is_let_go_after_the_announcement_is_not_left_to_the_next_election() {
+    let mut fixture = Fixture::without_servers("early", Access::open()).await;
+    let store = store(&fixture).await;
+    let groups = ["a", "b", "c", "d", "e"];
+    let mut resigning = Vec::new();
+    for group in groups {
+        assert!(store.create_context(group).await.unwrap());
+        let mut session = store.leader_session("resigning", SESSION_TIMEOUT).await.unwrap();
+        session.try_lead(group, "http://127.0.0.1:1").await.unwrap().unwrap();
+        resigning.push(session);
+    }
+    let settings = LeaderSettings {
+        election_interval: Duration::from_secs(30),
+        ..Fixture::leader_settings()
+    };
+    fixture.add_server_with(settings, None).await;
+
+    let mut connection = connection(&fixture).await;
+    for (group, session) in groups.into_iter().zip(resigning) {
+        sqlx::raw_sql(&format!(
+            "BEGIN; \
+             UPDATE replication_groups SET epoch = nextval('replication_group_epochs'), \
+                 node_id = NULL, endpoint = NULL WHERE name = '{group}'; \
+             UPDATE contexts SET leader_epoch = (SELECT epoch FROM replication_groups WHERE name = '{group}') \
+                 WHERE name = '{group}'; \
+             SELECT pg_notify('lamport_leaders', '{group}'); \
+             COMMIT",
+        ))
+        .execute(&mut connection)
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(session);
+    }
+
+    // Not all: on a busy machine a lock may be let go too late.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let leaders = store.context_leaders().await.unwrap();
+    let led = leaders
+        .iter()
+        .filter(|leader| leader.node.as_deref() == Some("early-0"))
+        .count();
+    assert!(led >= 3, "{leaders:?}");
 }
 
 /// A node serves and registers without a leader session, but cannot take what it is given.

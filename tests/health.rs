@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use lamport_persistence::{Database, Store};
-use lamport_tests::Fixture;
+use lamport_tests::{Fixture, Proxy};
 use serde_json::Value;
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_check_response::ServingStatus;
@@ -177,4 +177,27 @@ async fn the_actuator_endpoints_that_clients_wait_on_report_health_and_the_versi
     assert_eq!(answer.status().as_u16(), 200);
     let info: Value = answer.json().await.expect("the actuator info is JSON");
     assert_eq!(info["app"]["version"], env!("CARGO_PKG_VERSION"), "{info}");
+}
+
+/// A check of a database that does not answer takes two seconds. A node that is asked to stop
+/// has only a few, and does not wait for one it no longer needs.
+#[tokio::test]
+async fn a_node_stops_without_waiting_for_the_answer_of_its_database() {
+    let mut fixture = Fixture::without_servers("impatient", lamport_server::Access::open()).await;
+    let (credentials, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let (host, name) = address.split_once('/').unwrap();
+    let relay = Proxy::start(&format!("http://{host}")).await;
+    let relayed = format!("{credentials}@127.0.0.1:{}/{name}", relay.port());
+    fixture.reach_database_at(relayed);
+    fixture.add_server().await;
+
+    relay.stall();
+    // One check a second: the first of those without an answer is under way, and has 800 ms left
+    // at least.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let asked = tokio::time::Instant::now();
+    fixture.stop(0).await;
+
+    // The second that its clients and its background work get.
+    assert!(asked.elapsed() < Duration::from_millis(1_500), "{:?}", asked.elapsed());
 }

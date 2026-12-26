@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -84,6 +84,8 @@ impl Write {
 pub(crate) struct Room {
     limit: AtomicUsize,
     taken: AtomicUsize,
+    /// Whether an append was refused since nothing waited last.
+    refused: AtomicBool,
 }
 
 impl Default for Room {
@@ -91,6 +93,7 @@ impl Default for Room {
         Self {
             limit: AtomicUsize::new(usize::MAX),
             taken: AtomicUsize::new(0),
+            refused: AtomicBool::new(false),
         }
     }
 }
@@ -103,14 +106,25 @@ impl Room {
 
     /// Takes room for an append of `bytes`, if there is enough. One append is taken whatever
     /// its size when nothing else waits.
+    ///
+    /// The first append there is no room for is logged, and then none until nothing waited.
     fn take(self: &Arc<Self>, bytes: usize) -> Option<Taken> {
         let limit = self.limit.load(Ordering::Relaxed);
-        self.taken
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
-                let with_it = taken.saturating_add(bytes);
-                (taken == 0 || with_it <= limit).then_some(with_it)
-            })
-            .ok()?;
+        let taken = self.taken.try_update(Ordering::Relaxed, Ordering::Relaxed, |taken| {
+            let with_it = taken.saturating_add(bytes);
+            (taken == 0 || with_it <= limit).then_some(with_it)
+        });
+        if let Err(waiting) = taken {
+            if !self.refused.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    name: "persistence.appends.full",
+                    waiting,
+                    limit,
+                    "refusing appends: those that wait for the database take {{waiting}} bytes, of {{limit}} at most",
+                );
+            }
+            return None;
+        }
         Some(Taken {
             room: Arc::clone(self),
             bytes,
@@ -127,7 +141,9 @@ struct Taken {
 
 impl Drop for Taken {
     fn drop(&mut self) {
-        self.room.taken.fetch_sub(self.bytes, Ordering::Relaxed);
+        if self.room.taken.fetch_sub(self.bytes, Ordering::Relaxed) == self.bytes {
+            self.room.refused.store(false, Ordering::Relaxed);
+        }
     }
 }
 

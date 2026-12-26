@@ -249,6 +249,10 @@ const WRITES_FORWARDED: &str = "lamport_writes_forwarded_total";
 /// or back, by context.
 const WRITES_RESENT: &str = "lamport_writes_resent_total";
 
+/// Counter: writes whose leader this node could not reach, at first or at any time while they
+/// waited, by context.
+const WRITES_UNREACHED: &str = "lamport_writes_unreached_total";
+
 /// Counter: writes the database refused because this node's term as leader had ended, by
 /// context.
 const WRITES_FENCED: &str = "lamport_writes_fenced_total";
@@ -381,6 +385,7 @@ fn describe_leadership() {
         WRITES_RESENT,
         "Writes this node sent on again because the call failed on its way to the leader or back"
     );
+    describe_counter!(WRITES_UNREACHED, "Writes whose leader this node could not reach");
     describe_counter!(
         APPEND_CONFLICTS,
         "Appends over Lamport's own protocol refused because a condition did not hold"
@@ -742,6 +747,12 @@ pub(crate) fn forwarded(node: &str, context: &str) {
 pub(crate) fn resent(node: &str, context: &str) {
     ready();
     counter!(WRITES_RESENT, &labels(node, context)).increment(1);
+}
+
+/// Records that `node` could not reach the leader of `context` for a write.
+pub(crate) fn unreached(node: &str, context: &str) {
+    ready();
+    counter!(WRITES_UNREACHED, &labels(node, context)).increment(1);
 }
 
 /// Records that the database refused a write of `node` to `context` because the node's
