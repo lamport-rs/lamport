@@ -249,7 +249,12 @@ impl Fixture {
 
     /// Has the servers started from now on keep the answer of a command for `retention`.
     pub fn remember_commands_for(&mut self, retention: Duration) {
-        self.commands = CommandSettings { retention };
+        self.commands.retention = retention;
+    }
+
+    /// Has the servers started from now on answer a command within `timeout`.
+    pub fn answer_commands_within(&mut self, timeout: Duration) {
+        self.commands.timeout = timeout;
     }
 
     /// Has the servers started from now on refuse a client that sends more than `limits` allow.

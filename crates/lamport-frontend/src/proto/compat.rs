@@ -120,6 +120,9 @@ pub const NO_HANDLER_FOR_COMMAND_START: &str = "No Handler for command: ";
 /// Error code of the answer to a command whose handler disconnected before answering it.
 pub const COMMAND_HANDLER_LOST_CODE: &str = "AXONIQ-4001";
 
+/// Error code of the answer to a command that failed at its handler, or was not answered in time.
+pub const COMMAND_EXECUTION_ERROR_CODE: &str = "AXONIQ-4002";
+
 /// Error code of the answer to a command that could not be given to a handler.
 pub const COMMAND_DISPATCH_ERROR_CODE: &str = "AXONIQ-4003";
 

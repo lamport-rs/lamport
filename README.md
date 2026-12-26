@@ -133,6 +133,17 @@ Every node picks the same handler for a routing key.
   expired, handlers that connect to its own node are still told, and those on other nodes are not
 - **Ports**: nodes reach each other at `LAMPORT_INTERNAL_HOST_NAME` and `LAMPORT_INTERNAL_GRPC_PORT`
 
+### Time limit of a command
+
+A command may take 5 minutes (`LAMPORT_COMMAND_TIMEOUT_MS`), counted from when the node its sender is
+connected to receives it. Then the sender is answered with `AXONIQ-4002`:
+
+- **Command still waiting for a permit**: taken back, its handler never gets it
+- **Command already with its handler**: the handler goes on, and a success is still kept. The same
+  command sent again gets that answer, or waits for it, with a time limit of its own
+
+Axon Server has the same limit, but still sends a command that waited to its handler afterwards.
+
 ### Commands sent twice
 
 A command is named by its message identifier. Once a handler has answered it with success, Lamport

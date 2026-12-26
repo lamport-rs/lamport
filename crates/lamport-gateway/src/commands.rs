@@ -222,7 +222,7 @@ struct Place {
     /// No two commands of a bus have the same, and it stays when the command moves to
     /// another handler.
     turn: Turn,
-    /// When the command is taken back if it still waits.
+    /// When the command is taken back if it still waits, unless it was sent already.
     sent_by: Option<Instant>,
 }
 
@@ -247,6 +247,12 @@ impl<C, R> Connected<C, R> {
                 continue;
             }
             let Waiting { command, moves, reply } = next;
+            // Its sender may have been told by now that nobody was sent it.
+            if command.sent_by.is_some_and(|sent_by| sent_by <= Instant::now()) {
+                let client = self.client.clone();
+                let _gone = reply.send(Given::Over(Outcome::Unsent { client }));
+                continue;
+            }
             if let Err(mpsc::error::SendError(body)) = self.deliveries.send(command.body) {
                 // The connection is going away. The command waits on, for the handler's side
                 // to be dropped.
@@ -406,14 +412,18 @@ impl<C, R> State<C, R> {
         moves: bool,
         reply: oneshot::Sender<Given<C, R>>,
     ) -> Place {
-        let place = Place {
-            turn: (Reverse(command.priority), self.next_command),
-            sent_by: command.sent_by,
-        };
+        let turn = (Reverse(command.priority), self.next_command);
+        let sent_by = command.sent_by;
         self.next_command += 1;
-        self.place(connection, place.turn, Waiting { command, moves, reply });
+        self.place(connection, turn, Waiting { command, moves, reply });
         self.deliver(connection);
-        place
+        let handler = self.handlers.get(&connection);
+        let waits = handler.is_some_and(|handler| handler.waiting.contains_key(&turn));
+        Place {
+            turn,
+            // Most commands are sent at once, and need nobody to look at the time.
+            sent_by: sent_by.filter(|_| waits),
+        }
     }
 
     /// Chooses again for the commands that waited for a handler of `context` that left, and
@@ -1012,6 +1022,46 @@ mod tests {
         assert!(started(last.as_mut()).is_pending());
         handler.answer("c-4", "late");
         assert_eq!(last.await, Outcome::Answered("late"));
+    }
+
+    /// Its sender may have been told by then that nobody was sent it.
+    #[tokio::test(start_paused = true)]
+    async fn a_command_whose_time_has_passed_is_not_sent_whatever_permits_there_are() {
+        let bus = Arc::new(Bus::new());
+        let (handler, mut commands) = handler(&bus, "here", "name", 1);
+        let late = Command {
+            sent_by: Some(Instant::now()),
+            ..command("c-1", "name")
+        };
+        let unsent = Outcome::Unsent {
+            client: "here".to_owned(),
+        };
+        let mut late = pin!(dispatch(&bus, "context", late));
+        assert_eq!(started(late.as_mut()), Poll::Ready(unsent.clone()));
+
+        // Nor when its handler gives a permit before anybody has looked at the time.
+        let mut sent = pin!(dispatch(&bus, "context", command("c-2", "name")));
+        assert!(started(sent.as_mut()).is_pending());
+        assert_eq!(commands.try_recv(), Ok("body"));
+        let second = Duration::from_secs(1);
+        let mut waits = pin!(dispatch(
+            &bus,
+            "context",
+            Command {
+                sent_by: Some(Instant::now() + second),
+                ..command("c-3", "name")
+            }
+        ));
+        assert!(started(waits.as_mut()).is_pending());
+        tokio::time::advance(second).await;
+        handler.permit(1);
+        assert_eq!(timeout(second, waits).await, Ok(unsent));
+        assert!(commands.try_recv().is_err(), "a command was sent after its time");
+
+        // The permit is there for the next.
+        let mut next = pin!(dispatch(&bus, "context", command("c-4", "name")));
+        assert!(started(next.as_mut()).is_pending());
+        assert_eq!(commands.try_recv(), Ok("body"));
     }
 
     #[tokio::test]
