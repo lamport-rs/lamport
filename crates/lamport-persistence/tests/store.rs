@@ -3323,6 +3323,56 @@ async fn postgres_what_another_node_appends_is_read_once_for_every_stream() {
     }
 }
 
+/// Small events say nothing of the size of the next ones, so a page is no larger for them.
+#[tokio::test]
+async fn postgres_a_burst_of_large_events_after_small_ones_is_read_in_small_pages() {
+    const SMALL: usize = 300;
+    const LARGE: usize = 20;
+    let subject = Subject::postgres().await;
+    let (store, mut changes, other) = sharing(&subject, vec![event("a", &[])]).await;
+    let stream = store.following("c");
+
+    append(&other, vec![event("a", &[]); SMALL]).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    assert!(filled(&store).await > 1);
+    let first = store.in_shared_memory("c").unwrap().end;
+
+    let large = |index: usize| NewDcbEvent {
+        body: vec![u8::try_from(index).unwrap(); 1 << 20],
+        ..event("b", &[tag("k", "1")])
+    };
+    append(&other, (0..LARGE).map(large).collect()).await;
+    assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
+    let ends = std::sync::Mutex::new(vec![first]);
+    let shared = &store;
+    store
+        .fill("c", || {
+            ends.lock().unwrap().push(shared.in_shared_memory("c").unwrap().end);
+        })
+        .await;
+    let ends = ends.into_inner().unwrap();
+    assert_eq!(ends.last(), Some(&(first + i64::try_from(LARGE).unwrap())));
+    let pages: Vec<i64> = ends.windows(2).map(|ends| ends[1] - ends[0]).collect();
+    assert!(
+        pages.iter().all(|events| (1..=4).contains(events)),
+        "events of 1 MiB in each page: {pages:?}"
+    );
+
+    // The last ones are in memory, whole.
+    let held = store.in_shared_memory("c").unwrap();
+    assert!(!held.is_empty());
+    let read = stream.read_dcb_events_tagged(held.start, &[], 256).await.unwrap();
+    assert_eq!(read.events.len(), usize::try_from(held.end - held.start).unwrap());
+    for found in read.events {
+        let appended = large(usize::try_from(found.position - first).unwrap());
+        assert!(
+            found.body == appended.body && found.tags == Some(appended.tags),
+            "{}",
+            found.position
+        );
+    }
+}
+
 /// Memory is forgotten whenever it may hold something else than the database, or end before
 /// it, and nobody would tell the streams.
 #[tokio::test]
@@ -3588,7 +3638,7 @@ async fn postgres_the_read_for_all_is_not_compiled() {
     client.execute("SELECT count(*) FROM dcb_events").await.unwrap();
     for (query, expected) in [
         ("'SELECT count(*) FROM dcb_events'", true),
-        ("'%e.timestamp, e.name, e.body%'", false),
+        ("'%e.tag_values, e.timestamp, e.name%'", false),
     ] {
         let sessions: Vec<bool> = sqlx::query_scalar(&format!("{compiles}{query}"))
             .fetch_all(&mut root)
@@ -3615,7 +3665,13 @@ async fn postgres_events_are_read_for_all_by_key_however_empty_the_tables_were()
         sqlx::raw_sql(&kept).execute(&mut root).await.unwrap();
     }
     let (store, mut changes, other) = sharing(&subject, vec![event("a", &[])]).await;
-    append(&other, vec![event("a", &[]); usize::try_from(MANY).unwrap()]).await;
+    // Large bodies are read by a statement of their own.
+    let size = |index: i64| if index % 50 == 0 { 17_000 } else { 4 };
+    let events = (0..MANY).map(|index| NewDcbEvent {
+        body: vec![7; size(index)],
+        ..event("a", &[])
+    });
+    append(&other, events.collect()).await;
     assert_eq!(next_change(&mut changes).await, Change::Shared("c".to_owned()));
     let pages = filled(&store).await;
     assert!(pages > 50, "{pages} pages");

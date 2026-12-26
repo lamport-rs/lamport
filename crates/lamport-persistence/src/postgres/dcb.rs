@@ -11,9 +11,9 @@ use crate::engine::{Contexts as _, Events, Snapshots};
 use crate::page::{Body, Draft, Found, SENT_ALONG};
 use crate::postgres::cluster::TAGGED_CHANNEL;
 use crate::postgres::connections::Session;
-use crate::postgres::{FENCED, Postgres, PushContext as _, check_term, stored, tags_of};
+use crate::postgres::{Connections, FENCED, Postgres, PushContext as _, check_term, stored, tags_of};
 use crate::shared::Page;
-use crate::{Criterion, EventPage, NewDcbEvent, Result, Stored, Tag};
+use crate::{Criterion, EventPage, Result, Stored, Tag};
 
 /// How a query refers to the context it reads.
 #[derive(Debug, Clone, Copy)]
@@ -282,43 +282,9 @@ impl Postgres {
         drop(rows);
         let mut draft = Draft::of(events, limit);
         if let Some(of) = of {
-            self.complete(of, &mut draft).await?;
+            complete(&self.reads, of, &mut draft).await?;
         }
         whole(context, draft)
-    }
-
-    /// Ends `draft` by its size, and reads the bodies it is still without. Its events are of the
-    /// context with the identifier `of`, never of one that was made anew under its name since.
-    async fn complete(&self, of: i64, draft: &mut Draft) -> Result<()> {
-        let missing = draft.missing();
-        if !missing.is_empty() {
-            draft.fill(self.bodies(of, &missing, SENT_ALONG).await?);
-        }
-        draft.cut();
-        let left_out = draft.left_out();
-        if !left_out.is_empty() {
-            draft.fill(self.bodies(of, &left_out, usize::MAX).await?);
-        }
-        Ok(())
-    }
-
-    /// Reads the bodies of up to `size` bytes of the events at `positions`, and the sizes of
-    /// larger ones. Each is looked up by itself, as [`push_read`] does and for the same reason.
-    async fn bodies(&self, of: i64, positions: &[i64], size: usize) -> Result<Vec<(i64, Body)>> {
-        let rows = sqlx::query(
-            "SELECT p.sequence, CASE WHEN e.size <= $3 THEN e.body END, e.size FROM UNNEST($2) p (sequence) \
-             CROSS JOIN LATERAL (SELECT e.body, octet_length(e.body) AS size FROM dcb_events e \
-                                 WHERE e.context_id = $1 AND e.sequence = p.sequence LIMIT 1) e",
-        )
-        .bind(of)
-        .bind(positions)
-        .bind(i32::try_from(size).unwrap_or(i32::MAX))
-        .fetch_all(&self.reads)
-        .await?;
-        let events = rows.iter().map(|row| found(row, None)).filter_map(Result::transpose);
-        events
-            .map(|event| event.map(|event| (event.position, event.body)))
-            .collect()
     }
 
     /// What [`Events::read_dcb_head_and_events`] returns without tags, with the bodies this
@@ -354,11 +320,45 @@ impl Postgres {
         drop(answer);
         let mut draft = Draft::of(events, range.limit.unwrap_or(i64::MAX));
         reading.resolve((id, revision), &mut draft.found);
-        self.complete(id, &mut draft).await?;
+        complete(&self.reads, id, &mut draft).await?;
         let page = whole(context, draft)?;
         reading.finish(head, &page);
         Ok((head, page))
     }
+}
+
+/// Ends `draft` by its size, and reads the bodies it is still without. Its events are of the
+/// context with the identifier `of`, never of one that was made anew under its name since.
+async fn complete(reads: &Connections, of: i64, draft: &mut Draft) -> Result<()> {
+    let missing = draft.missing();
+    if !missing.is_empty() {
+        draft.fill(bodies(reads, of, &missing, SENT_ALONG).await?);
+    }
+    draft.cut();
+    let left_out = draft.left_out();
+    if !left_out.is_empty() {
+        draft.fill(bodies(reads, of, &left_out, usize::MAX).await?);
+    }
+    Ok(())
+}
+
+/// Reads the bodies of up to `size` bytes of the events at `positions`, and the sizes of
+/// larger ones. Each is looked up by itself, as [`push_read`] does and for the same reason.
+async fn bodies(reads: &Connections, of: i64, positions: &[i64], size: usize) -> Result<Vec<(i64, Body)>> {
+    let rows = sqlx::query(
+        "SELECT p.sequence, CASE WHEN e.size <= $3 THEN e.body END, e.size FROM UNNEST($2) p (sequence) \
+         CROSS JOIN LATERAL (SELECT e.body, octet_length(e.body) AS size FROM dcb_events e \
+                             WHERE e.context_id = $1 AND e.sequence = p.sequence LIMIT 1) e",
+    )
+    .bind(of)
+    .bind(positions)
+    .bind(i32::try_from(size).unwrap_or(i32::MAX))
+    .fetch_all(reads)
+    .await?;
+    let events = rows.iter().map(|row| found(row, None)).filter_map(Result::transpose);
+    events
+        .map(|event| event.map(|event| (event.position, event.body)))
+        .collect()
 }
 
 /// The page `draft` came to, whose bodies are all read. An event that matched a moment ago and is
@@ -444,37 +444,37 @@ impl Events for Postgres {
     /// Planned once, as it is made for each append, where planning it anew costs several times what
     /// running it does.
     async fn read_dcb_page(&self, context: &str, from: Option<i64>, limit: i64) -> Result<Page> {
-        let rows = sqlx::query(
+        let query = format!(
             "WITH head AS (SELECT id, revision, next_token FROM contexts WHERE name = $1) \
-             SELECT head.id, head.revision, head.next_token, r.* FROM head LEFT JOIN LATERAL ( \
-                 SELECT e.sequence, e.timestamp, e.name, e.body, e.tag_keys, e.tag_values \
+             SELECT r.*, head.id, head.revision, head.next_token FROM head LEFT JOIN LATERAL ( \
+                 SELECT e.sequence, {body}, {TAGS}, e.timestamp, e.name \
                  FROM dcb_events e WHERE e.context_id = head.id AND e.sequence >= $2 \
                  ORDER BY e.sequence LIMIT $3 \
              ) r ON true ORDER BY r.sequence",
-        )
-        .bind(context)
-        .bind(from.unwrap_or(i64::MAX))
-        .bind(if from.is_some() { limit } else { 0 })
-        .fetch_all(&self.follow_pool)
-        .await?;
+            body = body()
+        );
+        let rows = sqlx::query(&query)
+            .bind(context)
+            .bind(from.unwrap_or(i64::MAX))
+            .bind(if from.is_some() { limit } else { 0 })
+            .fetch_all(&self.follow_pool)
+            .await?;
         let Some(first) = rows.first() else {
             return Err(crate::Error::UnknownContext(context.to_owned()));
         };
-        let (of, head) = ((first.try_get(0)?, first.try_get(1)?), first.try_get(2)?);
-        let mut events = Vec::with_capacity(rows.len());
+        let (of, head) = ((first.try_get(7)?, first.try_get(8)?), first.try_get(9)?);
+        let (mut events, mut rest) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
         for row in &rows {
-            // Without events one row holds the rest.
-            if let Some(position) = row.try_get::<Option<i64>, _>(3)? {
-                let event = NewDcbEvent {
-                    timestamp: row.try_get(4)?,
-                    name: row.try_get(5)?,
-                    body: row.try_get(6)?,
-                    tags: tags_of(row, 7)?,
-                };
-                events.push((position, event));
+            // Without events one row holds the head.
+            if let Some(event) = found(row, Some(3))? {
+                events.push(event);
+                rest.push((row.try_get(5)?, row.try_get(6)?));
             }
         }
-        Ok(Page { of, head, events })
+        drop(rows);
+        let mut draft = Draft::of(events, limit);
+        complete(&self.follow_pool, of.0, &mut draft).await?;
+        Ok(Page::of(of, head, whole(context, draft)?, rest))
     }
 
     async fn read_dcb_events_backward(

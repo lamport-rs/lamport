@@ -133,8 +133,8 @@ pub(crate) trait Events {
         limit: i64,
         tags: bool,
     ) -> Result<(i64, EventPage)>;
-    /// The events of a context from `from` on, `limit` at most, whole and with their tags, with
-    /// the head they lie below; without `from`, the head alone.
+    /// A page of the events of a context from `from` on, `limit` at most, whole and with their
+    /// tags, with the head they lie below; without `from`, the head alone.
     async fn read_dcb_page(&self, context: &str, from: Option<i64>, limit: i64) -> Result<Page>;
     async fn read_dcb_events_backward(
         &self,

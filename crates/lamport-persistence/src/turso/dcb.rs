@@ -26,7 +26,7 @@ use ::turso::Connection;
 use crate::page::{Body, Draft, Found, SENT_ALONG};
 use crate::turso::sql::{self, Rows, Sql};
 use crate::turso::{Db, Turso, Tx, now};
-use crate::{Change, Criterion, DatabaseError, Error, EventPage, NewDcbEvent, Result, Stored, Tag};
+use crate::{Change, Criterion, DatabaseError, Error, EventPage, Result, Stored, Tag};
 
 /// Most values bound in one `IN` list.
 const IN_LIST: usize = 500;
@@ -231,7 +231,7 @@ async fn tags_of(connection: &Connection, context: &str, sequences: &[i64]) -> R
 /// so the events and their tags are read as they were at one moment.
 async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion], tags: bool) -> Result<EventPage> {
     let connection = db.connection().await?;
-    let mut events = if selects_everything(criteria) {
+    let events = if selects_everything(criteria) {
         let mut sql = Sql::new(&format!(
             "SELECT e.sequence, {} FROM dcb_events e WHERE e.context = ",
             body("e")
@@ -264,23 +264,36 @@ async fn read_events(db: &Db, context: &str, range: Range, criteria: &[Criterion
             matched.into_values().take(limit).collect()
         }
     };
+    page(&connection, context, events, range.limit.unwrap_or(i64::MAX), tags).await
+}
+
+/// Makes a page of the `events` that a read of up to `limit` found, in the order it found them.
+/// Reads their tags if `tags` is set, and the bodies that were left out.
+async fn page(
+    connection: &Connection,
+    context: &str,
+    mut events: Vec<Found>,
+    limit: i64,
+    tags: bool,
+) -> Result<EventPage> {
     if tags {
-        let sequences: Vec<i64> = events.iter().map(|event| event.position).collect();
+        let mut sequences: Vec<i64> = events.iter().map(|event| event.position).collect();
+        sequences.sort_unstable();
         let mut tags: HashMap<i64, Vec<Tag>> = HashMap::new();
-        for (sequence, tag) in tags_of(&connection, context, &sequences).await? {
+        for (sequence, tag) in tags_of(connection, context, &sequences).await? {
             tags.entry(sequence).or_default().push(tag);
         }
         for event in &mut events {
             event.tags = Some(tags.remove(&event.position).unwrap_or_default());
         }
     }
-    let mut draft = Draft::of(events, range.limit.unwrap_or(i64::MAX));
+    let mut draft = Draft::of(events, limit);
     draft.cut();
     let mut bodies = Vec::new();
     for position in draft.left_out() {
-        let mut sql = Sql::new("SELECT body FROM dcb_events WHERE context = ");
+        let mut sql = Sql::new("SELECT body FROM dcb_events INDEXED BY sqlite_autoindex_dcb_events_1 WHERE context = ");
         sql.bind(context).push(" AND sequence = ").bind(position);
-        if let Some(row) = sql::query(&connection, &sql).await?.first() {
+        if let Some(row) = sql::query(connection, &sql).await?.first() {
             bodies.push((position, Body::Read(row.blob(0)?)));
         }
     }
@@ -544,42 +557,26 @@ impl Events for Turso {
         .first()
         .ok_or_else(|| Error::UnknownContext(context.to_owned()))?
         .int(0)?;
-        let mut page = Page {
-            of: (0, 0),
-            head,
-            events: Vec::new(),
-        };
         let Some(from) = from else {
-            return Ok(page);
+            return Ok(Page::of((0, 0), head, EventPage::default(), Vec::new()));
         };
         let rows = sql::query(
             &connection,
-            Sql::new("SELECT sequence, timestamp, name, body FROM dcb_events WHERE context = ")
-                .bind(context)
-                .push(" AND sequence >= ")
-                .bind(from)
-                .push(" ORDER BY sequence LIMIT ")
-                .bind(limit),
+            Sql::new(&format!(
+                "SELECT e.sequence, {}, e.timestamp, e.name FROM dcb_events e WHERE e.context = ",
+                body("e")
+            ))
+            .bind(context)
+            .push(" AND e.sequence >= ")
+            .bind(from)
+            .push(" ORDER BY e.sequence LIMIT ")
+            .bind(limit),
         )
         .await?;
-        for row in rows.iter() {
-            let event = NewDcbEvent {
-                timestamp: row.int(1)?,
-                name: row.text(2)?,
-                tags: Vec::new(),
-                body: row.blob(3)?,
-            };
-            page.events.push((row.int(0)?, event));
-        }
-        let positions: Vec<i64> = page.events.iter().map(|(position, _)| *position).collect();
-        let mut events = page.events.iter_mut().peekable();
-        for (position, tag) in tags_of(&connection, context, &positions).await? {
-            while events.next_if(|(of, _)| *of < position).is_some() {}
-            if let Some((_, event)) = events.peek_mut() {
-                event.tags.push(tag);
-            }
-        }
-        Ok(page)
+        let rest = rows.iter().map(|row| Ok((row.int(3)?, row.text(4)?)));
+        let rest = rest.collect::<Result<_>>()?;
+        let page = page(&connection, context, found(&rows)?, limit, true).await?;
+        Ok(Page::of((0, 0), head, page, rest))
     }
 
     async fn read_dcb_events_backward(

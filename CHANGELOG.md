@@ -46,6 +46,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   that wait), an instruction by its acknowledgement, and a query ends with `AXONIQ-5002`. The first append
   refused because too many wait is logged
 - Long replies read and sent in pages: the events of an aggregate and its snapshots
+- Events read at most 4 MiB at a time, or one larger event, over both protocols. A client that reads large
+  events slowly costs a node a few MiB, not up to 256 events whatever their size
 - Prometheus metrics and OpenTelemetry export. Counters and durations name only methods the node serves,
   contexts there are, and error codes of the protocol
 - Health checks for containers
