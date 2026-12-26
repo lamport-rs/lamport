@@ -172,6 +172,17 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether the database refused what the operation was to store, as it will every time: data
+    /// it cannot hold, or more than it takes.
+    #[must_use]
+    pub fn is_refusal_of_data(&self) -> bool {
+        match self {
+            Self::Database(error) => error.0.downcast_ref().is_some_and(postgres::is_refusal_of_data),
+            Self::SharedTransaction(error) => error.is_refusal_of_data(),
+            _ => false,
+        }
+    }
+
     /// Whether the database answered that it refuses the operation, so nothing of it was stored.
     ///
     /// Any other failure of the database leaves that open: the answer may have been lost, and

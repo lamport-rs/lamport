@@ -695,6 +695,27 @@ async fn a_command_is_handled_again_once_its_answer_is_older_than_the_retention(
     assert_eq!(answer_of(pending).await, first);
 }
 
+/// PostgreSQL takes no key that long. The node must not try to record it for ever.
+#[tokio::test]
+async fn a_command_whose_identifier_is_too_long_to_keep_is_handled_as_often_as_it_is_sent() {
+    let target = Target::start().await;
+    if !target.in_process() || common::embedded() {
+        return;
+    }
+    let channel = target.channel().await;
+    let mut handler = handler_of(&channel, "commands.long").await;
+    // Nothing repeats in it, or the database would make it short enough.
+    let id: String = (0..300).map(|_| uuid::Uuid::new_v4().simple().to_string()).collect();
+    let first = handled_by(&mut handler, &channel, &id, "commands.long").await;
+    assert_eq!(first.error_code, "");
+    tokio::time::sleep(SETTLE).await;
+
+    let pending = start(&channel, command(&id, "commands.long"));
+    let received = handler.command_soon().await.expect("the command is handled again");
+    handler.answer(&received).await;
+    assert_eq!(answer_of(pending).await.error_code, "");
+}
+
 #[tokio::test]
 async fn commands_are_handled_as_often_as_they_are_sent_where_none_is_remembered() {
     let (_fixture, channel, mut handler) = remembering_for(Duration::ZERO, "commands.repeated").await;
@@ -1181,6 +1202,18 @@ async fn a_command_whose_sender_is_cut_off_from_its_handler_keeps_its_answer() {
     assert_eq!(text_of(again.payload.as_ref()), "handler-1", "{again:?}");
 }
 
+/// Waits until the answer of the command `c-1` is in the database.
+async fn until_recorded(fixture: &Fixture) {
+    let recorded = "SELECT count(*) FROM commands WHERE id = 'c-1' AND answer IS NOT NULL";
+    tokio::time::timeout(common::EVENTUALLY, async {
+        while fixture.in_database(recorded).await != "1" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the answer is recorded");
+}
+
 /// Nobody else has that answer: whoever sent the command was told that its handler is lost.
 #[tokio::test]
 async fn an_answer_nobody_waits_for_is_recorded_once_the_database_takes_it() {
@@ -1204,14 +1237,7 @@ async fn an_answer_nobody_waits_for_is_recorded_once_the_database_takes_it() {
         .in_database("ALTER TABLE commands RENAME COLUMN not_there TO answer")
         .await;
 
-    let recorded = "SELECT count(*) FROM commands WHERE id = 'c-1' AND answer IS NOT NULL";
-    tokio::time::timeout(common::EVENTUALLY, async {
-        while fixture.in_database(recorded).await != "1" {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the answer is recorded");
+    until_recorded(&fixture).await;
     let again = dispatch(&handling, command("c-1", "commands.unwritten")).await;
     assert_eq!(text_of(again.payload.as_ref()), "handler-1", "{again:?}");
 }
@@ -1232,8 +1258,13 @@ async fn hundreds_of_commands_are_under_way_at_once_between_two_nodes() {
     have_many_under_way(&sending, &mut handler, "commands.many").await;
 }
 
+// ---- The time limit of a command ----------------------------------------------------------
+//
+// Axon Server ends a command after 5 minutes, too long to wait for here. These start Lamport
+// nodes of their own with a short limit.
+
 /// The limit of the servers that [`limited`] starts.
-const LIMIT: Duration = Duration::from_secs(1);
+const LIMIT: Duration = Duration::from_secs(2);
 
 /// Starts nodes that give a command [`LIMIT`] and remember answers for `retention`: one to
 /// send commands to, and the one the handlers are connected to, which is the same if `servers`
@@ -1301,6 +1332,38 @@ async fn a_success_after_the_limit_is_what_the_command_sent_again_is_answered_wi
     }
 }
 
+/// Nobody else has that answer: the sender was told that the time was up.
+#[tokio::test]
+async fn a_success_after_the_limit_is_recorded_once_the_database_takes_it() {
+    if common::embedded() {
+        return;
+    }
+    let Some((fixture, [channel, _])) = limited("late-unwritten", 1, REMEMBERED).await else {
+        return;
+    };
+    let mut handler = handler_of(&channel, "commands.outage").await;
+    let pending = start(&channel, command("c-1", "commands.outage"));
+    let received = handler.command().await;
+    assert_timed_out(&answer_of(pending).await, "c-1");
+
+    fixture
+        .in_database("ALTER TABLE commands RENAME COLUMN answer TO not_there")
+        .await;
+    handler.answer(&received).await;
+    tokio::time::sleep(SETTLE).await;
+    // The node has the answer, so whoever asks for it meanwhile need not wait for the database.
+    let meanwhile = dispatch(&channel, command("c-1", "commands.outage")).await;
+    fixture
+        .in_database("ALTER TABLE commands RENAME COLUMN not_there TO answer")
+        .await;
+    assert_eq!(meanwhile.error_code, "", "{meanwhile:?}");
+    assert_eq!(text_of(meanwhile.payload.as_ref()), "handler-1");
+
+    until_recorded(&fixture).await;
+    assert_eq!(dispatch(&channel, command("c-1", "commands.outage")).await, meanwhile);
+    assert_eq!(handler.command_soon().await, None, "it was sent the command twice");
+}
+
 #[tokio::test]
 async fn a_command_without_a_permit_at_the_limit_never_reaches_its_handler() {
     for (servers, retention) in [
@@ -1366,7 +1429,7 @@ async fn a_command_sent_again_while_it_runs_has_a_limit_of_its_own() {
     let mut handler = handler_of(&channel, "commands.copied").await;
     let first = start(&channel, command("c-1", "commands.copied"));
     let received = handler.command().await;
-    tokio::time::sleep(LIMIT / 2).await;
+    tokio::time::sleep(LIMIT * 3 / 4).await;
     let second = start(&channel, command("c-1", "commands.copied"));
 
     assert_timed_out(&answer_of(first).await, "c-1");

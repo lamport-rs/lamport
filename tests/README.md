@@ -77,7 +77,8 @@ LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 cargo test -p la
 The tests under "Commands that are remembered" and "Commands whose events are appended once" are
 Lamport's own, and return at once against Axon Server, which handles a command each time it is
 sent. Those under "Commands between nodes" start Lamport nodes of their own whatever server is
-named, and return at once on Turso, which serves one node.
+named, and return at once on Turso, which serves one node. So do those under "The time limit of a
+command", with a limit of 2 seconds, but on Turso they run their parts with one node.
 
 That a command's events are stored once is also shown with an Axon Framework 5 application in place
 of a played client, outside this repository.

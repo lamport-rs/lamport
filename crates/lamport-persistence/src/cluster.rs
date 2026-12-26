@@ -6,11 +6,11 @@ use async_trait::async_trait;
 
 use crate::tail::Tail;
 
-/// Seconds without a refreshed registration after which a node is taken for gone: its
-/// handlers get no more requests, and others take what it had under way.
+/// Seconds without a refreshed registration after which a node is taken for gone: the others
+/// send its handlers no more requests.
 ///
-/// Doing that to a node that lives loses or repeats work, so it waits longer than
-/// [`NODE_SERVING_SECONDS`].
+/// Doing that to a node that lives keeps requests from handlers that could answer them, so it
+/// waits longer than [`NODE_SERVING_SECONDS`].
 pub(crate) const NODE_TIMEOUT_SECONDS: f64 = 10.0;
 
 /// Seconds without a refreshed registration after which no more clients are sent to a node.

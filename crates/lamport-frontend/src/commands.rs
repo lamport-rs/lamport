@@ -197,12 +197,17 @@ impl Memory {
     }
 
     /// Records `answer` as that of the command `key`, a command named `name`, and tries again
-    /// until the database takes it or the node stops.
+    /// until the database takes it or the node stops. An answer that the database can never take
+    /// is given up.
     async fn recorded_at_last(&self, key: &Key, name: &str, answer: &[u8]) {
         let (context, id) = key;
         let mut stopping = self.events.stopping();
         let mut pause = RECORD_PAUSE;
         while let Err(error) = self.events.store().record_command(context, id, name, answer).await {
+            if error.is_refusal_of_data() {
+                tracing::warn!(name: "commands.record.refused", context, error = %error, "the database cannot keep a command's answer");
+                return;
+            }
             tracing::warn!(name: "commands.record.unwritten", context, error = %error, "cannot record a command's answer, and tries again");
             tokio::select! {
                 _stopped = stopping.wait_for(Option::is_some) => return,
@@ -522,7 +527,7 @@ struct Remembered {
 impl Remembered {
     /// Answers `command` and tells whoever waits for it.
     async fn run(self, command: Command, done: watch::Sender<Option<CommandResponse>>) {
-        let response = self.answer(command).await;
+        let response = self.answer(command, &done).await;
         // Under way no longer, now that its record is written: whoever sends the command
         // from here on finds the record.
         drop(self);
@@ -530,8 +535,9 @@ impl Remembered {
     }
 
     /// Returns the recorded answer of `command`, or has it handled and records the answer
-    /// if it reports success.
-    async fn answer(&self, command: Command) -> CommandResponse {
+    /// if it reports success. An answer the database does not take at once is in `done` before
+    /// it is recorded.
+    async fn answer(&self, command: Command, done: &watch::Sender<Option<CommandResponse>>) -> CommandResponse {
         let (context, id) = &self.key;
         let record = match self.memory.events.store().command(context, id).await {
             Ok(record) => record,
@@ -542,7 +548,7 @@ impl Remembered {
             }
         };
         let Some(record) = record else {
-            return self.handled_once(command).await;
+            return self.handled_once(command, done).await;
         };
         if let CommandRecord::Answered { name: other, .. } = &record
             && *other != command.name
@@ -555,17 +561,20 @@ impl Remembered {
     }
 
     /// Gives `command` to one handler, once, and records its answer if it reports success.
-    async fn handled_once(&self, command: Command) -> CommandResponse {
+    async fn handled_once(&self, command: Command, done: &watch::Sender<Option<CommandResponse>>) -> CommandResponse {
         let (context, id) = &self.key;
         let store = self.memory.events.store();
         let name = command.name.clone();
         let response = self.handling.handled(context, &self.call, command).await;
         if response.error_code.is_empty() {
-            let recorded = store
-                .record_command(context, id, &name, &response.encode_to_vec())
-                .await;
-            if let Err(error) = recorded {
+            let answer = response.encode_to_vec();
+            if let Err(error) = store.record_command(context, id, &name, &answer).await {
                 tracing::warn!(name: "commands.record.unwritten", context, error = %error, "cannot record a command's answer");
+                // Whoever waits needs no record. Its sender may have been told by now that the time
+                // was up, so the command stays under way until the record is there: sent again, it
+                // is answered and not handled again.
+                done.send_replace(Some(response.clone()));
+                self.memory.recorded_at_last(&self.key, &name, &answer).await;
             }
         } else if response.error_code == COMMAND_HANDLER_LOST_CODE
             && matches!(store.command(context, id).await, Ok(Some(CommandRecord::Appended)))

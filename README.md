@@ -140,7 +140,9 @@ connected to receives it. Then the sender is answered with `AXONIQ-4002`:
 
 - **Command still waiting for a permit**: taken back, its handler never gets it
 - **Command already with its handler**: the handler goes on, and a success is still kept. The same
-  command sent again gets that answer, or waits for it, with a time limit of its own
+  command sent again gets that answer. While the handler is still at it, a copy sent to the same node
+  waits, with a time limit of its own. One sent to another node is handled a second time, and only its
+  events are stored once
 
 Axon Server has the same limit, but still sends a command that waited to its handler afterwards.
 
@@ -149,11 +151,12 @@ Axon Server has the same limit, but still sends a command that waited to its han
 A command is named by its message identifier. Once a handler has answered it with success, Lamport
 keeps the answer for 24 hours (`LAMPORT_COMMAND_RETENTION_MS`). The same command sent again in that
 time gets the kept answer and is not handled again, so a sender that stopped waiting can send it
-again and find its answer. A second copy that arrives while the first still runs waits for the
-first one's answer.
+again and find its answer. A second copy that arrives at the same node while the first still runs
+waits for the first one's answer.
 
-An identifier belongs to one command. A command with another name under it is refused with
-`AXONIQ-4005` and reaches no handler. Lamport compares the names, not the payloads.
+An identifier belongs to one command. Once its success is kept, and on the node where it still runs, a
+command with another name under it is refused with `AXONIQ-4005` and reaches no handler. Lamport compares
+the names, not the payloads.
 
 The events a handler appends while it handles a command belong to that command. The statement that
 stores them records the command, so events and record are stored together or not at all:
@@ -163,9 +166,9 @@ stores them records the command, so events and record are stored together or not
 - **A second append under the same command**: refused with `ALREADY_EXISTS`, nothing stored
 - **One command, one append**: a handler that appends in several calls has only the first accepted
 
-A command whose handler stored no events under it can run again if Lamport couldn't record its answer: the
-node its sender is connected to stopped, lost the connection to the handler's node, or didn't reach the
-database.
+A command whose handler stored no events under it can run again if it is sent again before its answer is
+recorded: to another node, or after the node its sender is connected to stopped or lost the connection to
+the handler's node. While the database is away, a node keeps the answers it has and records them later.
 
 Lamport learns which command an append belongs to in two ways:
 
@@ -178,7 +181,7 @@ A command that failed is not kept, and runs again when it is sent again. Axon Fr
 send a new identifier, so this covers a sender that repeats a message, not one that builds it anew.
 
 Axon Server handles a command each time it is sent. Set the retention to `0` for that: nothing is
-recorded then, by an answer or by an append.
+recorded then, by an answer or by an append, and no command is refused for its identifier.
 
 ### Queries
 

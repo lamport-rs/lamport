@@ -299,6 +299,11 @@ pub(crate) fn is_refusal(error: &sqlx::Error) -> bool {
     fault(error) != Refusal::Unknown
 }
 
+/// Whether PostgreSQL refused a statement for what it was to store, as it will every time.
+pub(crate) fn is_refusal_of_data(error: &sqlx::Error) -> bool {
+    fault(error) == Refusal::Append
+}
+
 /// Returns whose fault `error` is.
 fn fault(error: &sqlx::Error) -> Refusal {
     match error {

@@ -68,7 +68,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   same answer and is not handled again (`LAMPORT_COMMAND_RETENTION_MS`, 24 hours). A command of another
   name under that identifier is refused with `AXONIQ-4005`
 - A time limit for commands (`LAMPORT_COMMAND_TIMEOUT_MS`, 5 minutes): the sender is answered with
-  `AXONIQ-4002` then. A command no handler was sent by then is never sent, and the success of one that
+  `AXONIQ-4002` then. A command no handler was sent by then is taken back, and the success of one that
   was is still remembered
 - A command's events appended once: the append a handler makes records its command in the same
   statement, by the events' `causationId` or the request metadata `lamport-command-id`
