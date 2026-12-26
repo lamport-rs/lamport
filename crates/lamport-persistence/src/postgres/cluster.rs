@@ -138,7 +138,7 @@ async fn listen(pool: &PgPool) -> sqlx::Result<PgListener> {
 ///
 /// A pool doesn't tell: it tries again until its time is up, less and less often, and so
 /// misses a database that is there again.
-async fn admitted(options: &PgConnectOptions) -> sqlx::Result<()> {
+pub(super) async fn admitted(options: &PgConnectOptions) -> sqlx::Result<()> {
     match PgConnection::connect_with(options).await {
         Ok(connection) => connection.close().await,
         // How a database that stops refuses the connections it had not accepted yet.
@@ -235,7 +235,8 @@ impl Cluster for Postgres {
             "INSERT INTO nodes (name, host_name, grpc_port, http_port) VALUES ($1, $2, $3, $4) \
              ON CONFLICT (name) DO UPDATE SET host_name = EXCLUDED.host_name, grpc_port = EXCLUDED.grpc_port, \
              http_port = EXCLUDED.http_port, seen_at = now(), steady_since = \
-             CASE WHEN nodes.seen_at < now() - make_interval(secs => $5) THEN now() ELSE nodes.steady_since END",
+             CASE WHEN nodes.seen_at < now() - make_interval(secs => $5) OR nodes.steady_since > now() \
+             THEN now() ELSE nodes.steady_since END",
         )
         .bind(name)
         .bind(host_name)

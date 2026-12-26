@@ -747,6 +747,7 @@ async fn commands_are_taken_from_a_silent_node_only_by_one_that_was_not_silent_i
     };
 
     tokio::time::sleep(Duration::from_secs(11)).await;
+    let back = Instant::now();
     // What a node asks for may reach the database before its registration does.
     nothing_is_taken("before the node is there again").await;
     register("two").await;
@@ -755,7 +756,6 @@ async fn commands_are_taken_from_a_silent_node_only_by_one_that_was_not_silent_i
     assert_eq!(state(&store, "b", sent_again).await, AcceptedState::Held);
 
     // The other does not come back, and is gone once it had the time to.
-    let back = Instant::now();
     let claimed = loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         register("two").await;
@@ -772,6 +772,23 @@ async fn commands_are_taken_from_a_silent_node_only_by_one_that_was_not_silent_i
     assert_eq!(claimed[0].id, "a");
     assert_eq!(state(&store, "a", under_way).await, AcceptedState::Gone);
     assert!(matches!(accept(&store, "two", "b", hour).await, Accepted::Here { .. }));
+    assert_eq!(store.prune_accepted_commands("two", 10).await.unwrap(), 1);
+
+    // It takes nothing from a node that lives, however long it was there itself.
+    register("three").await;
+    let living = held(&store, "three", "c", hour).await;
+    held(&store, "three", "past", Duration::ZERO).await;
+    assert_eq!(store.claim_commands("two", &book, 10).await.unwrap(), []);
+    assert_eq!(accept(&store, "two", "c", hour).await, Accepted::Elsewhere);
+    assert_eq!(store.prune_accepted_commands("two", 10).await.unwrap(), 0);
+    assert_eq!(state(&store, "c", living).await, AcceptedState::Held);
+    // One that is not registered any more is gone.
+    store.remove_node("three").await.unwrap();
+    let claimed = store.claim_commands("two", &book, 10).await.unwrap();
+    assert_eq!(
+        claimed.iter().map(|command| command.id.as_str()).collect::<Vec<_>>(),
+        ["c"]
+    );
     assert_eq!(store.prune_accepted_commands("two", 10).await.unwrap(), 1);
 }
 

@@ -569,6 +569,36 @@ async fn a_command_whose_node_dies_is_finished_by_another() {
     assert_eq!(events_stored(&living).await, 1);
 }
 
+/// A clock that ran ahead and was set right leaves times that are yet to come.
+#[tokio::test]
+async fn a_command_is_finished_by_another_node_after_the_clock_of_the_database_went_back() {
+    let Some(mut fixture) = nodes_accepting("durable-clock", 2).await else {
+        return;
+    };
+    let dying = fixture.channel_to(1, "default").await;
+    let living = fixture.channel_to(0, "default").await;
+    let _unanswered = start(&dying, command("c-1", "durable.clock"));
+    until_accepted(&fixture, "c-1").await;
+    let ahead = "UPDATE nodes SET seen_at = seen_at + interval '1 h', steady_since = steady_since + interval '1 h'";
+    assert_eq!(fixture.in_database(ahead).await, "UPDATE 2");
+    let refreshed = "SELECT count(*) FROM nodes WHERE seen_at <= now()";
+    tokio::time::timeout(EVENTUALLY, async {
+        while fixture.in_database(refreshed).await != "2" {}
+    })
+    .await
+    .expect("both nodes say again that they are there");
+
+    fixture.crash(1);
+    let mut handler = handler_of(&living, "durable.clock").await;
+
+    let received = tokio::time::timeout(DEATH_NOTICED, handler.command_or_wait())
+        .await
+        .expect("the command is claimed once its node is known to be gone");
+    assert_eq!(received, command("c-1", "durable.clock"));
+    handler.answer(&received).await;
+    until_finished(&fixture, "c-1").await;
+}
+
 #[tokio::test]
 async fn a_node_that_stops_gives_its_commands_back() {
     let Some(mut fixture) = nodes_accepting("durable-stops", 2).await else {

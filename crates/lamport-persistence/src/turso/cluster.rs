@@ -102,7 +102,10 @@ impl Cluster for Turso {
                          steady_since = CASE WHEN nodes.seen_at < ",
                     )
                     .bind(at - NODE_GAP_SECONDS)
-                    .push(" THEN excluded.seen_at ELSE nodes.steady_since END"),
+                    .push(
+                        " OR nodes.steady_since > excluded.seen_at \
+                         THEN excluded.seen_at ELSE nodes.steady_since END",
+                    ),
             )
             .await?;
         Ok(())
