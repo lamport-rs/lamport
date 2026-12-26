@@ -41,6 +41,8 @@ struct Revoked {
     until: Instant,
     /// Whether the consumer said it is done.
     released: bool,
+    /// Whether the database waits for the consumer too, and is to be told that it is done.
+    closing: bool,
 }
 
 /// A position to store for a grant.
@@ -78,6 +80,8 @@ pub(super) struct Grants {
     division: Option<(i32, i64)>,
     /// Whether the subscription has another selection than the consumer opened.
     changed: bool,
+    /// Whether the node stops, and the consumer is given nothing more.
+    leaving: bool,
 }
 
 impl Grants {
@@ -89,6 +93,7 @@ impl Grants {
             turn: 0,
             division: None,
             changed: false,
+            leaving: false,
         }
     }
 
@@ -148,6 +153,7 @@ impl Grants {
                 reason,
                 until,
                 released: false,
+                closing: true,
             });
             said.push(Said::Revoking {
                 grant: *number,
@@ -156,7 +162,7 @@ impl Grants {
             });
             true
         });
-        if self.changed {
+        if self.changed || self.leaving {
             return said;
         }
         let source = Source {
@@ -179,6 +185,77 @@ impl Grants {
             self.given.insert(self.last, grant);
         }
         said
+    }
+
+    /// Takes back every segment, because the node stops: the consumer may finish what it is at
+    /// until `until`, or until earlier if it was told so. Returns what there is to tell it, which
+    /// is once more that a segment is to go if there is less time for that now.
+    ///
+    /// Nobody else is given a segment before the consumer is gone from the database, or its
+    /// time to wait is over there. That begins after `now` at the earliest.
+    pub(super) fn leave(&mut self, now: Instant, until: Instant) -> Vec<Said> {
+        self.leaving = true;
+        let until = until.min(now + CLOSE_TIMEOUT);
+        let reason = Reason::Moved;
+        let mut said = Vec::new();
+        self.given.retain(|number, grant| {
+            if let Some(revoked) = &mut grant.revoked {
+                if until < revoked.until {
+                    revoked.until = until;
+                    said.push(Said::Revoking {
+                        grant: *number,
+                        reason: revoked.reason,
+                        until,
+                    });
+                }
+                return true;
+            }
+            if grant.waiting.is_empty() {
+                said.push(Said::Ended { grant: *number, reason });
+                return false;
+            }
+            grant.revoked = Some(Revoked {
+                reason,
+                until,
+                released: false,
+                closing: false,
+            });
+            said.push(Said::Revoking {
+                grant: *number,
+                reason,
+                until,
+            });
+            true
+        });
+        said
+    }
+
+    /// Takes in that the consumer was not sent the events of `grant` from the position `from` on,
+    /// and is not going to be: the grant is being revoked, and waits for the others only.
+    pub(super) fn withdraw(&mut self, grant: i64, from: i64) {
+        let Some(grant) = self.given.get_mut(&grant) else {
+            return;
+        };
+        while grant.waiting.back().is_some_and(|position| *position >= from) {
+            grant.waiting.pop_back();
+        }
+        grant.next = grant.next.min(from);
+        grant.sent = grant.sent.min(from);
+    }
+
+    /// Whether a grant can end without waiting for anything.
+    pub(super) fn is_any_done(&self) -> bool {
+        self.given.values().any(Grant::is_done)
+    }
+
+    /// Whether the segments were taken back because the node stops.
+    pub(super) fn is_leaving(&self) -> bool {
+        self.leaving
+    }
+
+    /// Whether the consumer is done with everything it had when the node was stopped.
+    pub(super) fn has_left(&self) -> bool {
+        self.leaving && self.given.is_empty()
     }
 
     /// Whether the consumer has nothing left of a subscription that changed.
@@ -302,14 +379,18 @@ impl Grants {
     }
 
     /// Ends a grant that is over at `now`: the consumer is done with it, or its time is up.
-    /// Returns its segment and what there is to tell the consumer.
-    pub(super) fn end(&mut self, now: Instant) -> Option<(i32, Said)> {
-        let (number, reason) = self.given.iter().find_map(|(number, grant)| {
+    /// Returns its segment, if the database waits for that, and what there is to tell the consumer.
+    pub(super) fn end(&mut self, now: Instant) -> Option<(Option<i32>, Said)> {
+        let (number, revoked) = self.given.iter().find_map(|(number, grant)| {
             let revoked = grant.revoked?;
-            (grant.is_done() || revoked.until <= now).then_some((*number, revoked.reason))
+            (grant.is_done() || revoked.until <= now).then_some((*number, revoked))
         })?;
         let grant = self.given.remove(&number)?;
-        Some((grant.segment, Said::Ended { grant: number, reason }))
+        let ended = Said::Ended {
+            grant: number,
+            reason: revoked.reason,
+        };
+        Some((revoked.closing.then_some(grant.segment), ended))
     }
 
     /// Takes note that more may have been stored.
@@ -646,7 +727,7 @@ mod tests {
                 grant: 1,
                 reason: Reason::Moved,
             };
-            assert_eq!(grants.end(now), Some((0, ended)));
+            assert_eq!(grants.end(now), Some((Some(0), ended)));
             assert_eq!((grants.end(now), grants.deadline()), (None, None));
         }
     }
@@ -666,7 +747,7 @@ mod tests {
         assert_eq!(
             grants.end(Instant::now()),
             Some((
-                0,
+                Some(0),
                 Said::Ended {
                     grant: 1,
                     reason: restarted
@@ -741,6 +822,81 @@ mod tests {
         let mut late = Grants::new(1);
         assert_eq!(late.take(&changed, SELECTION, Instant::now()), []);
         assert!(late.is_over());
+    }
+
+    #[test]
+    fn a_node_that_stops_waits_for_those_at_work_and_no_longer_than_they_were_told() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(1);
+        let mut grants = at_work();
+        grants.take(&assignment(&[claim(0, -1, 4), claim(1, -1, 0)]), SELECTION, now);
+        let reason = Reason::Moved;
+        let told = [
+            Said::Revoking {
+                grant: 1,
+                reason,
+                until,
+            },
+            Said::Ended { grant: 2, reason },
+        ];
+        assert_eq!(grants.leave(now, until), told);
+        assert!(!grants.wants_any() && !grants.has_left());
+        assert_eq!(grants.deadline(), Some(until));
+        // The database is asked on, or nobody would notice that it lost the events at work. It
+        // knows nothing of the stop, and gives the segment that is free again.
+        assert_eq!(grants.read().len(), 1);
+        let held = assignment(&[claim(0, -1, 4), claim(1, -1, 0)]);
+        assert_eq!(grants.take(&held, SELECTION, now), []);
+        grants.confirm(1, 3).unwrap();
+        assert_eq!(grants.settle(1), Some(storing(3)), "it counts");
+        let ended = Said::Ended { grant: 1, reason };
+        assert_eq!(grants.end(now), Some((None, ended)), "nothing waits for it");
+        assert!(grants.has_left());
+
+        // The others wait no longer than that, however long the node does.
+        let mut grants = at_work();
+        grants.leave(now, now + CLOSE_TIMEOUT * 2);
+        assert_eq!(grants.deadline(), Some(now + CLOSE_TIMEOUT));
+
+        // One that is to go already hears it again if it has less time, and never gets more.
+        let half = Duration::from_millis(500);
+        for (told, expected) in [(now, until), (now + half - CLOSE_TIMEOUT, now + half)] {
+            let mut grants = at_work();
+            grants.take(&assignment(&[]), SELECTION, told);
+            let again = Said::Revoking {
+                grant: 1,
+                reason,
+                until,
+            };
+            let again = if expected == until { vec![again] } else { Vec::new() };
+            assert_eq!(grants.leave(now, until), again);
+            assert_eq!(grants.deadline(), Some(expected));
+            let ended = Said::Ended { grant: 1, reason };
+            assert_eq!(grants.end(expected), Some((Some(0), ended)), "the database waits");
+        }
+    }
+
+    #[test]
+    fn a_segment_that_goes_does_not_wait_for_events_the_consumer_was_not_sent() {
+        // Events 1 and 2 are still here, and 0 is at the consumer.
+        let mut grants = at_work();
+        grants.take(&assignment(&[]), SELECTION, Instant::now());
+        grants.withdraw(1, 1);
+        assert!(!grants.is_any_done());
+        assert_eq!(grants.confirm(1, 2), Err(Misuse::Beyond { next: 2, sent: 1 }));
+        grants.confirm(1, 1).unwrap();
+        assert_eq!(
+            grants.settle(1),
+            Some(storing(1)),
+            "and not what was looked at after it"
+        );
+        assert!(grants.is_any_done());
+
+        let mut grants = at_work();
+        grants.take(&assignment(&[]), SELECTION, Instant::now());
+        grants.withdraw(1, 0);
+        assert!(grants.is_any_done());
+        grants.withdraw(2, 0);
     }
 
     #[test]

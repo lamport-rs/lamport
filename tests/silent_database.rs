@@ -114,7 +114,7 @@ impl Behind {
                 grpc_port: 1,
                 http_port: 1,
             };
-            running.run(&node, pending()).await;
+            running.run(&node, pending(), Duration::ZERO).await;
         });
         let behind = Self {
             events,
