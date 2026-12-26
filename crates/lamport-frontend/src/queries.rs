@@ -1261,9 +1261,12 @@ mod tests {
         if done {
             handler.complete("q-1");
         }
+        // A sleep is never over at its first look, however short it is.
+        let mut limit = Limit::of(Duration::ZERO);
+        limit.over.as_mut().await;
         let responses = Responses {
             asked,
-            limit: Some(Limit::of(Duration::ZERO)),
+            limit: Some(limit),
             streams,
             timed_out: None,
             id: "q-1".to_owned(),

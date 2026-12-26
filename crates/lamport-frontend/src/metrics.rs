@@ -139,7 +139,7 @@ pub const COMMAND: Family = Family {
 };
 
 /// Queries asked of this node, by name, as commands are. A query lasts until its handlers
-/// have completed it, or its sender left after a response.
+/// have completed it, its time limit ended it, or its sender left after a response.
 pub const QUERY: Family = Family {
     duration: Some("lamport_queries_duration_seconds"),
     active: "lamport_queries_active",

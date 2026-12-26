@@ -126,8 +126,8 @@ pub enum Reply<R> {
         client: String,
     },
     /// A handler sent more than the bus holds for a sender that does not read it, and was told
-    /// that the query is over. Always the last reply, whatever other handlers answered: the
-    /// sender did not get all there was.
+    /// that the query is over. The last reply, whatever other handlers answered, because the
+    /// sender did not get all there was. Dropped only if the query is ended first ([`Asked::end`]).
     Unread {
         /// The handler, as it named itself.
         client: String,
@@ -403,7 +403,7 @@ struct Open<R> {
     sent: Vec<u64>,
     /// The latest failure, with the handler it came from. It is kept back until the query
     /// ends, and dropped when a handler answers after it. That what a handler sent was left out
-    /// ([`Reply::Unread`]) stays, whatever comes after it.
+    /// ([`Reply::Unread`]) stays, whatever a handler sends after it.
     failure: Option<(u64, Reply<R>)>,
     /// Whether the sender is the bus of another node, which keeps failures back and allows
     /// responses itself.

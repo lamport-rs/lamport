@@ -207,18 +207,19 @@ back to the sender, as Axon Server's clients know it:
 - **Who is asked**: one handler of each application. Its instances take turns for each query name.
   A query for one result (`NR_OF_RESULTS` of 1) is asked of one handler in all
 - **Permits**: a query waits until its handler has a permit, and is not sent once its sender gave up
-- **End of a query**: when every handler asked has completed it. A sender that leaves earlier has
-  the query cancelled at its handlers
+- **End of a query**: when every handler asked has completed it, or at the
+  [time limit](#time-limit-of-a-query). A sender that leaves earlier has the query cancelled at its handlers
 - **Errors**: kept back until the query ends, and dropped when a handler answers after them. Of
-  several the latest is passed on. A handler that disconnects counts as one (`AXONIQ-4001`)
+  several the latest is passed on. A handler that disconnects counts as one (`AXONIQ-4001`).
+  At the time limit `AXONIQ-5006` takes their place
 - **Nobody handles it**: one response with `AXONIQ-5000`
 - **Streamed responses**: a handler is allowed 32 responses to a query, and more as the sender
   takes them
 - **Subscription queries**: told to every handler, also to those that connect later. Each update
   costs the subscriber a permit, and without one the subscription ends with `CANCELLED`
 
-Nothing about a query is stored. Lamport does not end a query when its time is up: it tells the
-handler how much time is left, and the sender decides how long to wait.
+Nothing about a query is stored. A sender can say how long it waits. Lamport tells the handler how much
+of that time is left, and doesn't end the query when it is up: it ends one only at its own time limit.
 
 ## Limits
 

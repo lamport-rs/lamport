@@ -2,7 +2,8 @@
 //! and a query reaches one handler of each application that handles its name and is
 //! answered through the server. Every test asserts what Axon Server answers, as recorded
 //! from it; run them against Axon Server with `LAMPORT_TEST_SERVER`.
-//! The tests under "Queries between nodes" hold several nodes of Lamport to the same.
+//! The tests under "Queries between nodes" hold several nodes of Lamport to the same. Those under
+//! "The time limit of a query" are of Lamport only, which ends queries that Axon Server leaves open.
 //!
 //! The connector's query tests are run unchanged against Lamport's image.
 
@@ -1447,7 +1448,8 @@ async fn assert_timed_out(responses: &mut Subscription<QueryResponse>, id: &str)
     assert_eq!(last.error_code, TIMED_OUT, "{last:?}");
     assert_eq!(last.request_identifier, id);
     assert!(last.payload.is_none(), "{last:?}");
-    assert_ended(responses).await;
+    let after = responses.drain().await;
+    assert!(after.is_empty(), "{after:?}");
 }
 
 #[tokio::test]

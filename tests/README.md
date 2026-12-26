@@ -100,7 +100,9 @@ LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 cargo test -p la
 ```
 
 The tests under "Queries between nodes" start Lamport nodes of their own whatever server is named,
-and return at once on Turso, which serves one node.
+and return at once on Turso, which serves one node. Those under "The time limit of a query" start nodes
+of their own too, with a limit of 2 seconds, and only one on Turso. They say nothing about Axon Server,
+which never ends a query whose sender takes streamed responses.
 
 Where the order of two messages decides the outcome (an error before or after another handler's
 answer), a test waits between them, because Axon Server passes messages of two streams on in
