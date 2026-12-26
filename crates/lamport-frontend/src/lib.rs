@@ -31,6 +31,7 @@ mod platform;
 mod processor_api;
 mod processors;
 mod queries;
+mod reach;
 mod record;
 mod route;
 mod streams;
@@ -324,9 +325,12 @@ fn status(error: Error) -> Status {
         Error::UnknownContext(_) => coded(Status::not_found(error.to_string()), OTHER_ERROR_CODE),
         Error::NotLeader { context, .. } => no_leader(context),
         Error::CommandRecorded { .. } => coded(Status::already_exists(error.to_string()), OTHER_ERROR_CODE),
-        Error::UnknownStream(_) | Error::StreamConflict { .. } | Error::StartAhead { .. } | Error::TooManyAppends => {
+        Error::UnknownStream(_) | Error::StreamConflict { .. } | Error::StartAhead { .. } => {
             coded(Status::cancelled(error.to_string()), OTHER_ERROR_CODE)
         }
+        // Not as the other limits, which are about one client: this is the node's, and what
+        // counts failed appends takes `CANCELLED` for a condition that did not hold.
+        Error::TooManyAppends => coded(Status::resource_exhausted(error.to_string()), OTHER_ERROR_CODE),
         Error::Database(_) | Error::SharedTransaction(_) | Error::Migration(_) => {
             tracing::error!(name: "frontend.storage.failed", error = %error, "storage operation failed");
             coded(Status::internal("storage operation failed"), OTHER_ERROR_CODE)

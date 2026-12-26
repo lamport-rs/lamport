@@ -99,7 +99,8 @@ One node at a time writes a context, and the others send their writes on to it.
 - **Node's process stands still** for more than 5 seconds (`LAMPORT_LEADER_SESSION_TIMEOUT_MS`): the same.
   What it still tries to write once it goes on is refused
 - **No node takes over** within 8 seconds (`LAMPORT_LEADER_WAIT_MS`): the write is refused with
-  `NOT_FOUND` and `AXONIQ-2100`
+  `NOT_FOUND` and `AXONIQ-2100`. One that was on its way to the failed node is answered with `UNAVAILABLE`
+  and `AXONIQ-0001` instead, because it may be stored
 - **Clients of the failed node** connect to another one. For up to 5 seconds a client that asks where to
   connect may still be sent to the node that failed
 

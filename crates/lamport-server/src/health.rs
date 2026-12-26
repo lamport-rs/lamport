@@ -110,15 +110,19 @@ pub(crate) async fn report_until_stopped(
     let asked = async move {
         let _ignored = stopping.wait_for(|stop| *stop).await;
     };
-    tokio::pin!(asked);
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                let state = health.check().await.state;
-                reporter.set_service_status(WHOLE_NODE, serving(state)).await;
-            }
-            () = &mut asked => break,
+    let report = async {
+        loop {
+            tick.tick().await;
+            let state = health.check().await.state;
+            reporter.set_service_status(WHOLE_NODE, serving(state)).await;
         }
+    };
+    // A check that is under way is left. While the database is silent each takes seconds, and
+    // the next is due when it ends.
+    tokio::select! {
+        biased;
+        () = asked => {}
+        () = report => {}
     }
     health.stop();
     reporter.set_service_status(WHOLE_NODE, ServingStatus::NotServing).await;

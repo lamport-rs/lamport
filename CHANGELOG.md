@@ -31,8 +31,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and conditions of a filter, the tags and names a read or a condition asks for, the events and bytes of an
   append, the bytes of the appends that wait to be written, the names a handler subscribes to, the reports of
   an application's event processors, and what handlers send for a query while its sender does not read. More
-  is refused as `CANCELLED` (`RESOURCE_EXHAUSTED` over Lamport's own protocol), an instruction by its
-  acknowledgement, and a query ends with `AXONIQ-5002`
+  is refused as `CANCELLED` (`RESOURCE_EXHAUSTED` over Lamport's own protocol, and over both for the bytes
+  that wait), an instruction by its acknowledgement, and a query ends with `AXONIQ-5002`. The first append
+  refused because too many wait is logged
 - Long replies read and sent in pages: the events of an aggregate, its snapshots, and
   `GET /api/v1/contexts/{context}/aggregates/{id}` (`from`, `limit`, `next`)
 - Prometheus metrics and OpenTelemetry export. Counters and durations name only methods the node serves,
@@ -41,7 +42,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A node whose background work or listener fails stops with an error, instead of running on without it
 - A node that stops refuses connections while it waits for its clients to leave, so that they go to
   another node at once
-- A node that waits for its database at the start stops when it is asked to
+- A node that waits for its database at the start stops when it is asked to. One whose database does not
+  answer stops without waiting for the health check under way
 - As many connections to a node as its hard limit of open files allows, not its soft one. A node that
   reached the limit logs so once a second
 - A node whose reads hold all their connections to the main database still serves, and still counts as there
@@ -58,9 +60,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   streamed responses with permits, subscription queries
 - Clients that go silent without closing their connection are given up after 15 seconds: the commands and
   queries they were sent are answered with `AXONIQ-4001`, and their segments go to others
-- Leaders spread over the nodes that can lead. One without a session for it is left no group
+- Leaders spread over the nodes that can lead. One without a session for it is left no group. The groups of
+  a node that stops are led again within some 200 ms
 - Writes that wait for the next leader when a node's host vanishes or its process stands still, up to 8
   seconds (`LAMPORT_LEADER_WAIT_MS`), and are refused then, also if the database does not answer
+- A node that others cannot reach, or whose address leads to another node, named in their log with its
+  address and the cause, about once a minute, and once more when it answers again, by each kind of call.
+  Writes to a context it leads are refused with that reason, and counted (`lamport_writes_unreached_total`)
+- An append whose call to the leader broke answered as `UNAVAILABLE` with `AXONIQ-0001`, however it broke.
+  It may be stored, which `CANCELLED` rules out
+- Calls between nodes over TLS or not at all where a node has a certificate: one that is registered
+  without TLS is sent nothing. A `LAMPORT_TLS_INTERNODE_SERVER_NAME` that no certificate can carry is
+  refused at the start
 - Appends answered together when the database cannot be reached, after 30 seconds at most, instead of one
   after another. An append whose caller left while it waited is not stored
 - A database host that vanishes in the middle of a statement noticed within some 10 seconds, on the database

@@ -414,7 +414,7 @@ impl Line {
         let connection = match self.nodes.connection(endpoint).await {
             Ok(connection) => connection,
             Err(error) => {
-                self.broken(endpoint, None, &*error);
+                Self::unanswered(endpoint, &*error);
                 return None;
             }
         };
@@ -423,7 +423,7 @@ impl Line {
         match connection.call(call).await {
             Ok(replies) => Some((replies.into_inner(), connection)),
             Err(error) => {
-                self.broken(endpoint, Some(&connection), &error);
+                self.broken(&connection, endpoint, &error);
                 None
             }
         }
@@ -437,22 +437,20 @@ impl Line {
         )
     }
 
-    /// Notes that a call to the node at `endpoint` failed, on `connection` if one was made.
-    fn broken(
-        &self,
-        endpoint: &str,
-        connection: Option<&route::Connection>,
-        error: &(dyn std::error::Error + 'static),
-    ) {
+    /// Notes that a call on `connection`, to the node at `endpoint`, failed.
+    fn broken(&self, connection: &route::Connection, endpoint: &str, error: &Status) {
+        self.nodes.disconnect(connection, error);
+        Self::unanswered(endpoint, error);
+    }
+
+    /// Notes that a call to the node at `endpoint` failed.
+    fn unanswered(endpoint: &str, error: &(dyn std::error::Error + 'static)) {
         tracing::warn!(
             name: "queries.node.unanswered",
             endpoint,
             error,
             "the node at {{endpoint}} did not answer for its handler",
         );
-        if let Some(connection) = connection {
-            self.nodes.disconnect(endpoint, connection);
-        }
     }
 
     /// Carries a query between `relay` and the handler it stands for, until the handler is
@@ -493,7 +491,7 @@ impl Line {
                     Ok(Some(reply)) => reply.reply?,
                     Ok(None) => break,
                     Err(error) => {
-                        self.broken(&endpoint, Some(&connection), &error);
+                        self.broken(&connection, &endpoint, &error);
                         return None;
                     }
                 };
@@ -570,7 +568,7 @@ impl Line {
                     }
                     Ok(None) => return Some(()),
                     Err(error) => {
-                        self.broken(&endpoint, Some(&connection), &error);
+                        self.broken(&connection, &endpoint, &error);
                         return None;
                     }
                 }
