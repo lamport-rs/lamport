@@ -118,7 +118,7 @@ What a client can count on:
 
 - **Every event at least once**. One that was handled and not confirmed comes again, perhaps to another consumer
 - **In order** within a segment, so all events with one value of the tag are. An event with several values goes by the first
-- **One consumer at a time** for a segment, as long as a client answers `Revoking` within 30 seconds. After that the segment goes to the next one, and what the first confirms does not count
+- **One consumer at a time** for a segment, as long as a client answers `Revoking` in time: 30 seconds, less when the node stops. After that the segment goes to the next one, and what the first confirms does not count
 - **No event passed over by a change** of the criteria. A consumer of the old version confirms nothing after the change, and those events come to the new one
 - **`source`** with a grant tells an event that comes again (the same) from one to be handled anew after a reset (another). Keep it with the event's `identifier`, not with its position: after the database lost its last events, others have theirs
 
@@ -130,6 +130,7 @@ What a client has to do:
 - **Take messages of more than 1 MiB**: a delivery has at most that, unless one event is larger
 - **Stop** by confirming what is done and ending its side of the stream. Its segments are free at once, not after 10 seconds
 - **Open again after a pause** when a stream ends without `Closed`, on any node
+- **Go by `milliseconds_left`** in the last `Revoking` of a grant, not by 30 seconds. A node that stops waits for handlers at work for three quarters of `LAMPORT_SHUTDOWN_DRAIN_MS`, which is 750 milliseconds by default, and for 30 seconds at most. Set it to more if handlers take longer
 
 Two consumers can be at the same events all the same, so a handler has to bear an event that comes twice:
 
@@ -139,7 +140,7 @@ Two consumers can be at the same events all the same, so a handler has to bear a
 | Network cut | Until the client's own ping notices. The segments move after up to 15 seconds |
 | Node without its database for 10 seconds | Until the node reaches it again |
 | New number of segments | Until the handlers are done |
-| Handler slower than 30 seconds after `Revoking` | Until it is done |
+| Handler slower than `Revoking` allows | Until it is done |
 
 An event is delivered as it is when its segment comes to it. One that starts to match later, or whose tag for the `order` is added or removed later, may be behind the segment it is for, and is not delivered then.
 

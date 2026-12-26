@@ -130,8 +130,9 @@ pub struct EventStore {
     deletions: Notify,
     /// Whose the name of this node is, as far as it knows.
     name: watch::Sender<Name>,
-    /// Set once this node no longer hears of changes because it stops.
-    stopping: watch::Sender<bool>,
+    /// Set as soon as this node stops: until when the consumers of subscriptions have time to
+    /// finish what they are at.
+    stopping: watch::Sender<Option<tokio::time::Instant>>,
 }
 
 impl EventStore {
@@ -157,7 +158,7 @@ impl EventStore {
             registered_at: Mutex::new(None),
             deletions: Notify::new(),
             name: watch::Sender::new(Name::Unsure),
-            stopping: watch::Sender::new(false),
+            stopping: watch::Sender::new(None),
         }
     }
 
@@ -444,14 +445,29 @@ impl EventStore {
     /// registration is removed on the way out, unless it may be another node's by then.
     ///
     /// All of it runs side by side, so that none waits while another waits for the database.
-    pub async fn run(&self, node: &Node, shutdown: impl Future<Output = ()>) {
+    ///
+    /// `drain` is how long the node goes on after `shutdown` for its clients to leave. The
+    /// consumers of subscriptions have most of it to finish what they are at.
+    pub async fn run(&self, node: &Node, shutdown: impl Future<Output = ()>, drain: Duration) {
+        let mut told = self.stopping.subscribe();
+        // Beside the registration, which may wait for the database: the time is counted from now.
+        let stopped = async {
+            shutdown.await;
+            // The rest is for giving the segments back.
+            let until = tokio::time::Instant::now() + drain * 3 / 4;
+            self.stopping.send_replace(Some(until));
+            std::future::pending::<()>().await;
+        };
+        let registered = self.keep_registered(node, async {
+            let _told = told.wait_for(Option::is_some).await;
+        });
         tokio::select! {
             () = self.listen() => {}
             () = self.follow_replica() => {}
             () = self.end_deleted() => {}
-            () = self.keep_registered(node, shutdown) => {}
+            () = stopped => {}
+            () = registered => {}
         }
-        self.stopping.send_replace(true);
         if !self.has_name() {
             return;
         }

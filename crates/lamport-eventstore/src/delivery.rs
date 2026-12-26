@@ -18,6 +18,7 @@
 
 mod grants;
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -48,8 +49,8 @@ const PAGE: i64 = 256;
 /// Events read at first, when nothing is known of their size.
 const FIRST_PAGE: i64 = 32;
 
-/// About how many bytes a page is to have, however large the events are. Pages wait in memory
-/// for a client that is slow, and what it is told of its segments waits behind them.
+/// About how many bytes a page is to have, however large the events are. A page waits in memory
+/// for a client that is slow, and what it is told of its segments waits behind it.
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The most messages of a consumer that are taken in before what it confirmed is stored.
@@ -165,7 +166,7 @@ pub enum Said {
 /// Why a consumer loses a segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// Another consumer gets it. What is confirmed until then counts.
+    /// Another consumer gets it, or the node stops. What is confirmed until then counts.
     Moved,
     /// The subscription was reset or divided anew, or the database lost its last events. What is
     /// confirmed does not count.
@@ -263,7 +264,8 @@ pub fn stable_hash(bytes: &[u8]) -> u64 {
 ///
 /// It is told what happens over `replies`, and what it sends comes over `requests`, whose end is
 /// how a consumer stops: what it confirmed before is still answered. By the time this returns its
-/// segments are free for others, or are as soon as the database is back.
+/// segments are free for others, or are as soon as the database is back. If the node stops, that is
+/// once the consumer is done with the events it has, or its time for that is up.
 ///
 /// `taking` says by when the consumer is to have taken what it was given last, and nothing while
 /// it waits for something. Only the caller knows: what the consumer left may fit into `replies`.
@@ -274,6 +276,9 @@ pub async fn consume<E>(
     replies: mpsc::Sender<Said>,
     taking: watch::Receiver<Option<Instant>>,
 ) -> End<E> {
+    if store.stopping.borrow().is_some() {
+        return End::Stopping;
+    }
     let (context, name) = (consumer.context.clone(), consumer.subscription.clone());
     // Heard before the first look, or what happens in between would go unnoticed.
     let appended = store.watch(&context);
@@ -301,11 +306,13 @@ pub async fn consume<E>(
         page: FIRST_PAGE,
         renewed: Instant::now(),
         stored_passed: Instant::now(),
+        untold: VecDeque::new(),
         replies,
         taking,
     };
     let Err(end) = service.serve(requests, appended, changed).await;
     store.leave_stream(&context, &name, &service.connection).await;
+    service.part().await;
     end
 }
 
@@ -322,6 +329,9 @@ struct Service {
     renewed: Instant,
     /// When positions were last stored of segments that events were passed over for.
     stored_passed: Instant,
+    /// What the consumer is to be told, and there was no room for yet. No events are read
+    /// meanwhile, so this is a page of them at most, and little else.
+    untold: VecDeque<Said>,
     replies: mpsc::Sender<Said>,
     /// By when the consumer is to have taken what it was given last.
     taking: watch::Receiver<Option<Instant>>,
@@ -340,7 +350,8 @@ impl Service {
     /// Serves the consumer until something ends that.
     ///
     /// A turn reads one page of events at most, and then what the consumer sent, what became of
-    /// the subscription and the claim on the segments have theirs.
+    /// the subscription and the claim on the segments have theirs. They have it also while the
+    /// consumer takes nothing: what it confirms counts, and it hears of its segments in time.
     async fn serve<E>(
         &mut self,
         mut requests: impl Stream<Item = Result<Asked, E>> + Unpin,
@@ -348,17 +359,30 @@ impl Service {
         mut changed: watch::Receiver<u64>,
     ) -> Result<std::convert::Infallible, End<E>> {
         let first = self.claims().await?;
-        self.say(Said::Opened).await?;
-        self.tell(first).await?;
+        self.say(Said::Opened)?;
+        self.tell(first)?;
         let store = Arc::clone(&self.store);
         let mut stopping = store.stopping.subscribe();
         let mut refresh = tokio::time::interval(REFRESH);
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            // Before any events are read: there is no time to lose.
+            let stop = *stopping.borrow_and_update();
+            if let Some(until) = stop
+                && !self.grants.is_leaving()
+            {
+                self.leave(until)?;
+            }
+            if self.grants.is_any_done() {
+                self.settle().await?;
+            }
             if self.grants.is_over() {
                 return Err(End::Changed);
             }
-            let more = self.deliver(&appended).await?;
+            if self.grants.has_left() {
+                return Err(End::Stopping);
+            }
+            let more = self.untold.is_empty() && self.deliver(&appended).await?;
             let deadline = until(self.grants.deadline());
             tokio::select! {
                 asked = next(&mut requests) => self.hear(asked, &mut requests).await?,
@@ -379,14 +403,40 @@ impl Service {
                     }
                 }
                 () = tokio::time::sleep_until(deadline) => self.settle().await?,
+                () = room(&self.replies), if !self.untold.is_empty() => self.hand_over()?,
                 () = self.replies.closed() => return Err(End::Left),
-                () = stopped(&mut stopping) => {
-                    self.settle().await?;
-                    self.store_passed().await?;
-                    return Err(End::Stopping);
-                }
+                () = stopped(&mut stopping), if !self.grants.is_leaving() => {}
                 // Is not ready at once, so whatever else is goes first.
                 () = tokio::task::yield_now(), if more => {}
+            }
+        }
+    }
+
+    /// Asks for the segments back, because the node stops. Nothing here waits: the time that the
+    /// consumer has is running.
+    ///
+    /// How far events were passed over is not stored. The next consumer looks at them again.
+    fn leave<E>(&mut self, until: Instant) -> Result<(), End<E>> {
+        let said = self.grants.leave(Instant::now(), until);
+        self.withdraw(&said);
+        self.tell(said)
+    }
+
+    /// Takes back the events there was no room for yet, of the segments that `said` says are to
+    /// go. Whoever gets the segment gets them, and the consumer hears sooner that it is to go.
+    fn withdraw(&mut self, said: &[Said]) {
+        for said in said {
+            let Said::Revoking { grant, .. } = said else { continue };
+            let mut from = None;
+            self.untold.retain(|untold| match untold {
+                Said::Events { grant: of, events } if of == grant => {
+                    from = from.or_else(|| events.first().map(|event| event.position));
+                    false
+                }
+                _ => true,
+            });
+            if let Some(from) = from {
+                self.grants.withdraw(*grant, from);
             }
         }
     }
@@ -397,7 +447,7 @@ impl Service {
     }
 
     /// Waits for `work`, and renews the claim on the segments meanwhile: a consumer that waits
-    /// for the database is not gone, nor one that is slow to take what it is sent.
+    /// for the database is not gone.
     ///
     /// The two run side by side, because both may need a connection to the database, and `work`
     /// may have the last. A renewal that has begun is waited for, also when `work` is done: given
@@ -448,23 +498,44 @@ impl Service {
         }
     }
 
-    /// Tells the consumer something, as soon as it leaves room for that.
-    async fn say<E>(&mut self, said: Said) -> Result<(), End<E>> {
-        let said = match self.replies.try_send(said) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Closed(_)) => return Err(End::Left),
-            Err(TrySendError::Full(said)) => said,
-        };
-        let replies = self.replies.clone();
-        let sent = self.holding(replies.send(said)).await?;
-        sent.map_err(|_gone| End::Left)
+    /// Tells the consumer something, now or once it leaves room for that.
+    fn say<E>(&mut self, said: Said) -> Result<(), End<E>> {
+        add(&mut self.untold, said);
+        self.hand_over()
     }
 
-    async fn tell<E>(&mut self, said: Vec<Said>) -> Result<(), End<E>> {
+    fn tell<E>(&mut self, said: Vec<Said>) -> Result<(), End<E>> {
         for said in said {
-            self.say(said).await?;
+            self.say(said)?;
         }
         Ok(())
+    }
+
+    /// Hands over as much of what the consumer is to be told as there is room for.
+    fn hand_over<E>(&mut self) -> Result<(), End<E>> {
+        while let Some(said) = self.untold.pop_front() {
+            match self.replies.try_send(said) {
+                Ok(()) => {}
+                Err(TrySendError::Closed(_)) => return Err(End::Left),
+                Err(TrySendError::Full(said)) => {
+                    self.untold.push_front(said);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells the consumer the last of what there is to tell, for as long as it takes something.
+    /// Its segments are free by then, so it gets no more events.
+    async fn part(&mut self) {
+        self.untold.retain(|said| !matches!(said, Said::Events { .. }));
+        while self.hand_over::<()>().is_ok() && !self.untold.is_empty() && !self.is_stuck() {
+            tokio::select! {
+                () = room(&self.replies) => {}
+                () = tokio::time::sleep(REFRESH) => {}
+            }
+        }
     }
 
     /// Asks the database which segments the consumer has now, and returns what there is to tell.
@@ -499,8 +570,13 @@ impl Service {
     }
 
     async fn rebalance<E>(&mut self) -> Result<(), End<E>> {
+        if self.grants.has_left() {
+            // There is little time left, and nothing to learn.
+            return Ok(());
+        }
         let said = self.claims().await?;
-        self.tell(said).await
+        self.withdraw(&said);
+        self.tell(said)
     }
 
     /// Takes in what the consumer sent, with what it sent since, and stores what it confirmed.
@@ -558,11 +634,11 @@ impl Service {
         for grant in self.grants.unsettled() {
             match self.grants.settle(grant) {
                 None | Some(Settled::Void) => {}
-                Some(Settled::Known(next)) => self.say(Said::Confirmed { grant, next }).await?,
+                Some(Settled::Known(next)) => self.say(Said::Confirmed { grant, next })?,
                 Some(Settled::Store(storing)) => {
                     if self.store_position(storing).await? {
                         let next = storing.next;
-                        self.say(Said::Confirmed { grant, next }).await?;
+                        self.say(Said::Confirmed { grant, next })?;
                     } else {
                         // Something happened to the segment that was not heard of yet.
                         look |= self.grants.is_kept(grant);
@@ -571,15 +647,17 @@ impl Service {
             }
         }
         while let Some((segment, ended)) = self.grants.end(Instant::now()) {
-            self.stay().await?;
-            let Consumer {
-                context, subscription, ..
-            } = &*self.consumer;
-            self.store
-                .store()
-                .release_stream_segment(context, subscription, &self.connection, segment)
-                .await?;
-            self.say(ended).await?;
+            if let Some(segment) = segment {
+                self.stay().await?;
+                let Consumer {
+                    context, subscription, ..
+                } = &*self.consumer;
+                self.store
+                    .store()
+                    .release_stream_segment(context, subscription, &self.connection, segment)
+                    .await?;
+            }
+            self.say(ended)?;
             look = true;
         }
         if look { self.rebalance().await } else { Ok(()) }
@@ -641,7 +719,13 @@ impl Service {
         let reading = store
             .store()
             .read_dcb_head_and_events(context, from, criteria, limit, with_tags);
-        let read = self.holding(reading).await?;
+        let mut stopping = store.stopping.subscribe();
+        let read = tokio::select! {
+            biased;
+            // Whatever it finds is not for this consumer any more.
+            () = stopped(&mut stopping) => return Ok(false),
+            read = self.holding(reading) => read?,
+        };
         // What was found may be of a context made anew under the name.
         if appended.has_changed().is_err() {
             return Err(End::Deleted);
@@ -667,7 +751,7 @@ impl Service {
                 }
             }
         }
-        self.tell(said).await?;
+        self.tell(said)?;
         if head < from {
             // The database lost its last events, and the segments have to start again. That shows
             // only until as many others are stored.
@@ -693,10 +777,33 @@ fn next_page(page: i64, events: &[Stored]) -> i64 {
     fitting.min(page * 2).clamp(1, PAGE)
 }
 
+/// Adds `said` to what a consumer is to be told.
+///
+/// The last confirmation of a grant says what those before it do, so there is one of each at the
+/// most, however many are asked for by a consumer that takes nothing.
+fn add(untold: &mut VecDeque<Said>, said: Said) {
+    if let Said::Confirmed { grant, next } = said {
+        let before = untold.iter_mut().find_map(|untold| match untold {
+            Said::Confirmed { grant: of, next } if *of == grant => Some(next),
+            _ => None,
+        });
+        if let Some(before) = before {
+            *before = next.max(*before);
+            return;
+        }
+    }
+    untold.push_back(said);
+}
+
+/// Waits until there is room in `replies`, which nobody else takes, or nobody is there any more.
+async fn room(replies: &mpsc::Sender<Said>) {
+    let _room = replies.reserve().await;
+}
+
 /// Waits until the node stops.
-async fn stopped(stopping: &mut watch::Receiver<bool>) {
+async fn stopped(stopping: &mut watch::Receiver<Option<Instant>>) {
     // The store it is told by is held by whoever waits, so it is there.
-    let _told = stopping.wait_for(|stopping| *stopping).await;
+    let _told = stopping.wait_for(Option::is_some).await;
 }
 
 /// Waits for the next item of `stream`.
@@ -715,9 +822,11 @@ async fn ready<S: Stream + Unpin>(stream: &mut S) -> Option<Option<S::Item>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use lamport_persistence::{Stored, Tag};
 
-    use super::{FIRST_PAGE, Order, PAGE, PAGE_BYTES, next_page, segment_of, stable_hash};
+    use super::{FIRST_PAGE, Order, PAGE, PAGE_BYTES, Reason, Said, add, next_page, segment_of, stable_hash};
 
     fn event(tags: &[(&str, &str)]) -> Stored {
         let tags = tags.iter().map(|(key, value)| Tag {
@@ -746,6 +855,26 @@ mod tests {
         assert_eq!(next_page(2, &of(1, PAGE_BYTES * 3)), 1);
         assert_eq!(next_page(1, &of(1, 0)), 2);
         assert_eq!(next_page(7, &[]), 7);
+    }
+
+    #[test]
+    fn a_consumer_that_takes_nothing_is_kept_one_confirmation_of_each_grant() {
+        let confirmed = |grant, next| Said::Confirmed { grant, next };
+        let ended = Said::Ended {
+            grant: 1,
+            reason: Reason::Moved,
+        };
+        let mut untold = VecDeque::new();
+        for said in [
+            confirmed(1, 3),
+            confirmed(2, 9),
+            confirmed(1, 5),
+            ended.clone(),
+            confirmed(2, 9),
+        ] {
+            add(&mut untold, said);
+        }
+        assert_eq!(untold, [confirmed(1, 5), confirmed(2, 9), ended]);
     }
 
     #[test]

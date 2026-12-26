@@ -128,13 +128,15 @@ pub struct Fixture {
     commands: CommandSettings,
     /// How much a client of the servers started from now on may send.
     limits: Limits,
+    /// How long the servers started from now on wait for their clients to leave.
+    shutdown_drain: Duration,
     /// The replica of the database the servers started from now on read streams from.
     replica: Option<Replica>,
     /// Where the servers started from now on reach the database, if not at its own URL.
     relayed_url: Option<String>,
     /// How long the servers started from now on report that they do not serve once they are
-    /// asked to stop, and how long they wait for their clients and their work after that.
-    shutdown: (Duration, Duration),
+    /// asked to stop, before they stop taking calls.
+    shutdown_delay: Duration,
     /// The servers in the order they were started; `None` once stopped or crashed.
     servers: Vec<Option<Running>>,
     /// The gRPC, HTTP, and metrics addresses of every server that was started.
@@ -206,9 +208,10 @@ impl Fixture {
             },
             commands: CommandSettings::default(),
             limits: Limits::default(),
+            shutdown_drain: Duration::from_secs(1),
             replica: None,
             relayed_url: None,
-            shutdown: (Duration::ZERO, Duration::from_secs(1)),
+            shutdown_delay: Duration::ZERO,
             servers: Vec::new(),
             addresses: Vec::new(),
             postgres,
@@ -248,9 +251,9 @@ impl Fixture {
     }
 
     /// Has the servers started from now on report for `delay` that they do not serve once they
-    /// are asked to stop, and wait at most `drain` for their clients and their work after that.
-    pub fn stop_within(&mut self, delay: Duration, drain: Duration) {
-        self.shutdown = (delay, drain);
+    /// are asked to stop, before they stop taking calls.
+    pub fn delay_shutdown(&mut self, delay: Duration) {
+        self.shutdown_delay = delay;
     }
 
     /// Has the servers started from now on reach the database through `relay`, or at its own
@@ -387,6 +390,12 @@ impl Fixture {
         running.run_until(std::future::pending()).await
     }
 
+    /// Has the servers started from now on wait this long for their clients to leave when they
+    /// are stopped, instead of a second.
+    pub fn drain_for(&mut self, drain: Duration) {
+        self.shutdown_drain = drain;
+    }
+
     /// Has the web UI of the servers started from now on sign its users in as `sso` says.
     pub fn sign_in_with(&mut self, sso: SsoSettings) {
         self.sso = Some(sso);
@@ -452,8 +461,8 @@ impl Fixture {
             limits: self.limits,
             append_durability: append_durability(),
             reclaim: RECLAIM,
-            shutdown_delay: self.shutdown.0,
-            shutdown_drain: self.shutdown.1,
+            shutdown_delay: self.shutdown_delay,
+            shutdown_drain: self.shutdown_drain,
         };
         let server = lamport_server::start(config).await?;
         self.addresses

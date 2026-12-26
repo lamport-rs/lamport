@@ -21,6 +21,7 @@ use lamport_frontend_native::proto::{
     StoredEvent, Subscription, SubscriptionMessage, change_reply, closed, ended,
 };
 use lamport_server::Access;
+use sqlx::Connection as _;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -242,7 +243,11 @@ impl Consumer {
     }
 
     async fn quiet(&mut self) {
-        let message = tokio::time::timeout(QUIET, self.messages.message()).await;
+        self.nothing_within(QUIET).await;
+    }
+
+    async fn nothing_within(&mut self, wait: Duration) {
+        let message = tokio::time::timeout(wait, self.messages.message()).await;
         assert!(message.is_err(), "{message:?}");
     }
 }
@@ -253,8 +258,14 @@ const CHANGED: ended::Reason = ended::Reason::Changed;
 
 /// Two nodes where the database allows for it, and a client of each.
 async fn two_nodes() -> (Fixture, Subscriptions, Subscriptions) {
+    two_nodes_that_wait(Duration::from_secs(1)).await
+}
+
+/// The same, where the second node waits for its clients for `drain` when it stops.
+async fn two_nodes_that_wait(drain: Duration) -> (Fixture, Subscriptions, Subscriptions) {
     let mut fixture = Fixture::start().await;
     fixture.context("orders").await;
+    fixture.drain_for(drain);
     let second = if common::embedded() {
         0
     } else {
@@ -876,7 +887,7 @@ async fn large_events_come_in_messages_a_client_takes() {
 }
 
 /// Its connection lives, and what it was not sent yet fits into the server: a message on the way
-/// to it, and a second one that waits for the first.
+/// to it, and others that wait for that one.
 #[tokio::test]
 async fn a_client_that_takes_nothing_gives_up_its_segments_but_not_at_once() {
     let fixture = Fixture::start().await;
@@ -885,16 +896,18 @@ async fn a_client_that_takes_nothing_gives_up_its_segments_but_not_at_once() {
         payload: vec![7; 64 * 1_024],
         ..order_event("Placed", "1")
     };
-    append(&fixture, (0..20).map(large).collect()).await;
+    append(&fixture, (0..40).map(large).collect()).await;
     let mut client = subscriptions(&fixture, 0, "orders").await;
     let mails = everything(&mut client, "mails").await;
     let mut narrow = narrow_subscriptions(&fixture, "orders").await;
     let mut stuck = Consumer::open(&mut narrow, &mails, "stuck", 1_000).await;
+    stuck.granted().await;
+    // A segment that its consumer was sent nothing of would go to the other one at once.
+    let first = stuck.next().await;
+    assert!(matches!(first, Kind::Delivery(_)), "{first:?}");
     let since = Instant::now();
     let holder = async |client: &mut Subscriptions| listed(client, "mails").await.segments[0].consumer.clone();
-    while holder(&mut client).await != "stuck" {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert_eq!(holder(&mut client).await, "stuck");
 
     // Longer than a consumer counts that is not renewed, and than one looks for others.
     let mut other = Consumer::open(&mut client, &mails, "other", 1).await;
@@ -1312,13 +1325,84 @@ async fn what_replaces_events_the_database_lost_is_not_passed_over() {
     assert_eq!(shipped, (5..55).collect::<Vec<_>>());
 }
 
-/// The others need not wait until they take the consumers of the node for gone.
+/// Its handlers get the time that the node waits for its clients. Nobody else has their events
+/// meanwhile, and what they finish is not handled again.
+#[tokio::test]
+async fn a_node_that_stops_lets_handlers_finish_before_their_segment_moves() {
+    if common::embedded() {
+        return;
+    }
+    let (mut fixture, mut one, mut other) = two_nodes_that_wait(Duration::from_secs(12)).await;
+    append(&fixture, events("Placed", &["1", "2"])).await;
+    let mails = everything(&mut one, "mails").await;
+    let mut leaving = Consumer::open(&mut other, &mails, "leaving", 10).await;
+    leaving.granted().await;
+    leaving.delivered(1, 2).await;
+
+    let handled = async {
+        let (grant, reason, left) = leaving.revoking().await;
+        assert_eq!((grant, reason), (1, MOVED));
+        // Three quarters of 12 seconds.
+        assert!(
+            left > Duration::from_secs(5) && left <= Duration::from_secs(9),
+            "{left:?}"
+        );
+        let mut staying = Consumer::open(&mut one, &mails, "staying", 10).await;
+        staying.quiet().await;
+        leaving.confirm(1, 2).await;
+        assert_eq!(leaving.confirmed().await, (1, 2));
+        assert_eq!(leaving.ended().await, (1, MOVED));
+        assert_eq!(leaving.end().await.unwrap_err().code(), Code::Unavailable);
+        staying
+    };
+    let ((), mut staying) = tokio::join!(fixture.stop(1), handled);
+    assert_eq!(staying.granted().await.next, 2);
+}
+
+/// A stop is noticed while the database is slow to answer a read: the time that handlers have
+/// runs already.
+#[tokio::test]
+async fn a_node_that_stops_says_so_while_it_reads() {
+    if common::embedded() {
+        return;
+    }
+    let (mut fixture, mut one, mut other) = two_nodes_that_wait(Duration::from_secs(12)).await;
+    append(&fixture, events("Placed", &["1", "2", "3", "4", "5", "6"])).await;
+    let mails = create(&mut one, "mails", &[], by_order(), 2).await;
+    let mut consumer = Consumer::open(&mut other, &mails, "leaving", 1).await;
+    consumer.granted().await;
+    consumer.granted().await;
+    // It has as much of both as it may, and so has nothing to read.
+    let read = consumer.positions(1, 1).await[0];
+    consumer.delivered(2, 1).await;
+
+    let mut database = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+    let mut lock = database.begin().await.unwrap();
+    sqlx::query("LOCK TABLE dcb_events").execute(&mut *lock).await.unwrap();
+    consumer.confirm(1, read + 1).await;
+    consumer.confirmed().await;
+    consumer.quiet().await;
+    let told = async {
+        assert_eq!(consumer.ended().await, (1, MOVED));
+        let (grant, reason, left) = consumer.revoking().await;
+        assert_eq!((grant, reason), (2, MOVED));
+        assert!(left > Duration::from_secs(5), "{left:?}");
+        consumer.release(2).await;
+        assert_eq!(consumer.ended().await, (2, MOVED));
+        assert_eq!(consumer.end().await.unwrap_err().code(), Code::Unavailable);
+    };
+    tokio::join!(fixture.stop(1), told);
+    lock.rollback().await.unwrap();
+}
+
+/// The others need not wait until they take the consumers of the node for gone, also if one of
+/// them is not done in time.
 #[tokio::test]
 async fn a_node_that_stops_gives_its_segments_back() {
     if common::embedded() {
         return;
     }
-    let (mut fixture, mut one, mut other) = two_nodes().await;
+    let (mut fixture, mut one, mut other) = two_nodes_that_wait(Duration::from_secs(4)).await;
     append(&fixture, events("Placed", &["1", "2"])).await;
     let mails = everything(&mut one, "mails").await;
     let mut leaving = Consumer::open(&mut other, &mails, "leaving", 10).await;
@@ -1328,11 +1412,41 @@ async fn a_node_that_stops_gives_its_segments_back() {
     leaving.confirmed().await;
 
     fixture.stop(1).await;
-    assert_eq!(leaving.end().await.unwrap_err().code(), Code::Unavailable);
+    // By now the process would be gone.
     let left = listed(&mut one, "mails").await.segments.remove(0);
     assert_eq!((left.next, left.consumer.as_str()), (1, ""));
+    leaving.revoking().await;
+    assert_eq!(leaving.ended().await, (1, MOVED));
+    assert_eq!(leaving.end().await.unwrap_err().code(), Code::Unavailable);
     let mut staying = Consumer::open(&mut one, &mails, "staying", 10).await;
     assert_eq!(staying.granted().await.next, 1);
+}
+
+/// A client that reads slowly is heard all the same: what it confirmed does not come again if it
+/// then loses its segments.
+#[tokio::test]
+async fn what_a_client_confirms_counts_while_it_takes_nothing() {
+    let fixture = Fixture::start().await;
+    fixture.context("orders").await;
+    append(&fixture, events("Placed", &["1", "2"])).await;
+    let mut client = subscriptions(&fixture, 0, "orders").await;
+    let mails = everything(&mut client, "mails").await;
+    let mut narrow = narrow_subscriptions(&fixture, "orders").await;
+    let mut slow = Consumer::open(&mut narrow, &mails, "slow", 1_000).await;
+    slow.granted().await;
+    slow.delivered(1, 2).await;
+    // More than fits on the way to it and into the server, which has two pages of 4 MiB there.
+    let large = |_| Event {
+        payload: vec![7; 64 * 1_024],
+        ..order_event("Placed", "1")
+    };
+    for _ in 0..12 {
+        append(&fixture, (0..20).map(large).collect()).await;
+    }
+    tokio::time::sleep(QUIET).await;
+
+    slow.confirm(1, 2).await;
+    becomes(&mut client, "mails", |listed| listed.segments[0].next == 2).await;
 }
 
 /// A consumer that waits long for the database to answer a read is there all the same.

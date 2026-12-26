@@ -3483,7 +3483,7 @@ async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_kept_under_
     let mut fixture = Fixture::without_servers("frozen", Access::open()).await;
     let relay = Proxy::start(&fixture.database_address()).await;
     fixture.reach_database_through(Some(&relay));
-    fixture.stop_within(Duration::from_secs(60), Duration::from_secs(1));
+    fixture.delay_shutdown(Duration::from_secs(60));
     let frozen = fixture.add_server_with(soon_noticed(), None).await;
     fixture.context("orders").await;
     let store = store(&fixture).await;
@@ -3568,7 +3568,7 @@ async fn a_node_waits_for_its_own_last_session_to_end() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_that_stops_has_its_name_until_it_has_cleaned_up() {
     let mut fixture = Fixture::without_servers("stopping", Access::open()).await;
-    fixture.stop_within(Duration::ZERO, Duration::from_secs(20));
+    fixture.drain_for(Duration::from_secs(4));
     let server = fixture.add_server().await;
     let channel = fixture.context("orders").await;
     let _handler = handler_of(&channel, "stopping.handled").await;
