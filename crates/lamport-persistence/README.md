@@ -42,7 +42,7 @@ An append whose commit was on its way then may be stored or not, as with any bro
 
 ### Append receipts
 
-A node that sends an append on to the leader gives it an identifier, and the leader records it in `append_receipts` with the positions the append got, in the transaction that writes the events. If the call breaks on its way, the node sends the append again under the same identifier, and whoever leads by then answers with the recorded positions instead of writing the events again. Only appends that were sent on between nodes leave a row; the nodes remove rows older than ten minutes. The table is logged on purpose: a row must survive whatever made the append be sent again.
+A node that sends an append on to the leader gives it an identifier, unless the client named the append itself, and the leader records it in `append_receipts` with the positions the append got, in the transaction that writes the events. If the call breaks on its way, the node sends the append again under the same identifier, and whoever leads by then answers with the recorded positions instead of writing the events again. Only appends with an identifier leave a row; the nodes remove rows older than ten minutes. A row is keyed by the context's identifier, so the rows of a deleted context answer nothing in a later context of its name, and are removed when they are that old. The table is logged on purpose: a row must survive whatever made the append be sent again.
 
 ### When an append is confirmed
 

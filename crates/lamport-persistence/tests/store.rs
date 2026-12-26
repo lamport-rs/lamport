@@ -428,6 +428,26 @@ async fn an_append_made_again_is_answered_although_its_own_events_break_its_cond
     }
 }
 
+/// A context that is made anew under its name has none of the appends of the one before: an
+/// identifier used there is a new one here.
+async fn an_append_is_not_answered_from_a_deleted_context_of_the_name(subject: Subject) {
+    let store = subject.store().await;
+    let named = |events: usize| {
+        let events = vec![event("a", &[tag("k", "v")]); events];
+        store.append_dcb_events("c", None, Some("id"), Some((0, by_tag(tag("k", "v")))), events)
+    };
+    let before = named(3).await.unwrap();
+    assert_eq!((before.first_sequence, before.head), (0, 3));
+    assert!(store.delete_context("c").await.unwrap());
+    assert!(store.create_context("c").await.unwrap());
+
+    let first = named(1).await.unwrap();
+    assert_eq!((first.first_sequence, first.head), (0, 1));
+    // Sent again, it is answered from the receipt of the new context.
+    assert_eq!(named(1).await.unwrap(), first);
+    assert_eq!(store.next_position("c").await.unwrap(), 1);
+}
+
 /// Has `node` take the command `id` of the context `c`, a command named `book`.
 async fn accept(store: &Store, node: &str, id: &str, deadline: Duration) -> Accepted {
     store
@@ -2492,6 +2512,7 @@ on_every_engine!(
     concurrent_appends_to_one_context_never_share_a_position,
     an_append_made_again_under_its_receipt_is_answered_as_the_first_time,
     an_append_made_again_is_answered_although_its_own_events_break_its_condition,
+    an_append_is_not_answered_from_a_deleted_context_of_the_name,
     a_command_is_recorded_once_and_answered_from_its_record,
     an_accepted_command_is_one_nodes_until_it_ends,
     accepted_commands_are_counted_by_name_until_they_end,
@@ -2816,6 +2837,21 @@ async fn postgres_an_append_under_an_identifier_is_written_in_one_statement() {
     assert_eq!(store.prune_append_receipts(Duration::ZERO).await.unwrap(), 3);
 }
 
+/// PostgreSQL would check a reference once for each receipt, though all receipts of a
+/// transaction are of one context, and that is the dearest part of storing them.
+#[tokio::test]
+async fn postgres_receipts_refer_to_no_other_table() {
+    let subject = Subject::postgres().await;
+    drop(subject.open().await);
+    let references: Vec<String> = sqlx::query_scalar(
+        "SELECT conname::text FROM pg_constraint WHERE contype = 'f' AND conrelid = 'append_receipts'::regclass",
+    )
+    .fetch_all(&mut connection(&subject).await)
+    .await
+    .unwrap();
+    assert_eq!(references, Vec::<String>::new());
+}
+
 /// A named append that is refused for what others stored is refused without the lock, as one
 /// without an identifier is.
 #[tokio::test]
@@ -2862,7 +2898,8 @@ async fn postgres_an_append_another_node_made_under_its_identifier_is_stored_onc
         "BEGIN; UPDATE contexts SET next_token = 4 WHERE name = 'c'; \
          INSERT INTO dcb_events (context_id, sequence, timestamp, name, body) \
          SELECT id, 3, 0, 'a', 'a' FROM contexts WHERE name = 'c'; \
-         INSERT INTO append_receipts (context, id, first_position, next_position) VALUES ('c', 'under way', 3, 4)",
+         INSERT INTO append_receipts (context_id, id, first_position, next_position) \
+         SELECT id, 'under way', 3, 4 FROM contexts WHERE name = 'c'",
     )
     .execute(&mut under_way)
     .await

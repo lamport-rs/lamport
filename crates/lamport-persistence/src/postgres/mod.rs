@@ -508,7 +508,6 @@ impl Contexts for Postgres {
         // What refers to the context by name, which is little, goes now; what grows with it
         // stays for the reclaimer, keyed by its identifier.
         for statement in [
-            "DELETE FROM append_receipts WHERE context = $1",
             "DELETE FROM persistent_streams WHERE context = $1",
             "DELETE FROM processor_balancing WHERE context = $1",
         ] {

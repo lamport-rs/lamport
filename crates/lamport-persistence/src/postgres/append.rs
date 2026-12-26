@@ -391,7 +391,8 @@ async fn written_before(
         return Ok(HashMap::new());
     }
     let rows = sqlx::query(
-        "SELECT id, first_position, next_position FROM append_receipts WHERE context = $1 AND id = ANY($2)",
+        "SELECT id, first_position, next_position FROM append_receipts \
+         WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND id = ANY($2)",
     )
     .bind(context)
     .bind(&ids)
@@ -417,7 +418,8 @@ async fn any_made_before(connection: &mut Session, context: &str, writes: &[&Wri
         return Ok(false);
     }
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM append_receipts WHERE context = $1 AND id = ANY($2)) \
+        "SELECT EXISTS (SELECT 1 FROM append_receipts WHERE context_id = (SELECT id FROM contexts WHERE name = $1) \
+         AND id = ANY($2)) \
          OR EXISTS (SELECT 1 FROM commands WHERE context_id = (SELECT id FROM contexts WHERE name = $1) \
          AND id = ANY($3))",
     )
@@ -516,7 +518,7 @@ async fn store(
     let moved = sqlx::query(
         "WITH moved AS (UPDATE contexts SET next_token = $12, revision = $22 WHERE name = $1 \
          AND ($13::bigint IS NULL OR (next_token = $13 AND leader_epoch = $14 AND revision = $22 \
-         AND NOT EXISTS (SELECT 1 FROM append_receipts r WHERE r.context = contexts.name AND r.id = ANY($9::text[])) \
+         AND NOT EXISTS (SELECT 1 FROM append_receipts r WHERE r.context_id = contexts.id AND r.id = ANY($9::text[])) \
          AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.context_id = contexts.id AND c.id = ANY($21::text[])))) \
          AND NOT EXISTS (SELECT 1 FROM UNNEST($16::bigint[], $17::bytea[], $18::bytea[]) w (marker, key, value) \
          WHERE EXISTS (SELECT 1 FROM dcb_tags t WHERE t.context_id = contexts.id AND t.key = w.key \
@@ -528,8 +530,8 @@ async fn store(
          $19::int[], $20::int[]) u (sequence, timestamp, name, body, first, last)), \
          tags AS (INSERT INTO dcb_tags (context_id, sequence, key, value) \
          SELECT moved.id, u.* FROM moved, UNNEST($6::bigint[], $7::bytea[], $8::bytea[]) u), \
-         receipts AS (INSERT INTO append_receipts (context, id, first_position, next_position) \
-         SELECT $1, u.* FROM moved, UNNEST($9::text[], $10::bigint[], $11::bigint[]) u), \
+         receipts AS (INSERT INTO append_receipts (context_id, id, first_position, next_position) \
+         SELECT moved.id, u.* FROM moved, UNNEST($9::text[], $10::bigint[], $11::bigint[]) u), \
          named AS (INSERT INTO commands (context_id, id) \
          SELECT moved.id, u.id FROM moved, UNNEST($21::text[]) u (id) ON CONFLICT (context_id, id) DO NOTHING) \
          SELECT name, CASE WHEN $15 THEN set_config('synchronous_commit', 'off', true) END FROM moved",

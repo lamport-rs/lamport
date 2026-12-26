@@ -3147,12 +3147,12 @@ async fn an_append_made_again_under_its_identifier_is_answered_as_the_first_time
     assert_eq!(append(new, "id-3", "late").await.unwrap().first_sequence, 45);
     assert_eq!(store.next_position("orders").await.unwrap(), 47);
 
-    // The records go when they are old, and with their context.
+    // The records go when they are old, those of a deleted context as well.
     assert_eq!(store.prune_append_receipts(Duration::from_secs(600)).await.unwrap(), 0);
     assert_eq!(store.prune_append_receipts(Duration::ZERO).await.unwrap(), 43);
     assert_eq!(append(new, "id-1", "first").await.unwrap().first_sequence, 47);
     assert!(store.delete_context("orders").await.unwrap());
-    assert_eq!(store.prune_append_receipts(Duration::ZERO).await.unwrap(), 0);
+    assert_eq!(store.prune_append_receipts(Duration::ZERO).await.unwrap(), 1);
 }
 
 #[tokio::test]

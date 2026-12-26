@@ -109,9 +109,6 @@ CREATE TABLE dcb_snapshots (
     PRIMARY KEY (context_id, key, sequence)
 );
 
--- What follows refers to a context by name and is small: it goes in the transaction that
--- deletes the context.
-
 -- What became of the appends one node sent on to another, or a client named.
 --
 -- An append that may be sent again carries an identifier. The leader stores it with the
@@ -120,13 +117,18 @@ CREATE TABLE dcb_snapshots (
 -- the events. Rows are needed for as long as an append may be sent again, which is seconds;
 -- the nodes remove them after some minutes. The table is logged: a row has to survive
 -- whatever made the append be sent again, a failover of the database included.
+--
+-- Rows grow with a context's appends, so they are keyed by the context's identifier. They
+-- refer to it by no foreign key, which PostgreSQL would check for each row. The rows of a
+-- deleted context go as all others do, some minutes later: nothing finds them before, as
+-- every statement looks the context up by its name.
 CREATE TABLE append_receipts (
-    context        text        NOT NULL REFERENCES contexts (name) ON DELETE CASCADE,
+    context_id     bigint      NOT NULL,
     id             text        NOT NULL,
     first_position bigint      NOT NULL,
     next_position  bigint      NOT NULL,
     written_at     timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (context, id)
+    PRIMARY KEY (context_id, id)
 );
 CREATE INDEX append_receipts_written_at ON append_receipts (written_at);
 
@@ -210,6 +212,9 @@ CREATE TABLE nodes (
 );
 
 -- ---- Persistent streams -----------------------------------------------------------------
+
+-- These, and the balancing of event processors, refer to a context by name and are small:
+-- they go in the transaction that deletes the context.
 
 -- A named subscription whose progress the server tracks per segment.
 CREATE TABLE persistent_streams (
