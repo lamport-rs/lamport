@@ -1804,6 +1804,44 @@ async fn instructions_reach_their_connection_and_answers_come_back(subject: Subj
     assert_eq!(store.balancing_strategies(None).await.unwrap().len(), 1);
 }
 
+/// One client's failure ends an operation. What the other connections have not taken by then still
+/// reaches their clients.
+async fn an_instruction_not_taken_yet_outlives_its_operation(subject: Subject) {
+    let store = subject.store().await;
+    for id in ["answering", "waited for", "told only"] {
+        let client = PlatformClient {
+            id,
+            context: "c",
+            client_id: id,
+            component: "app",
+            version: "1",
+            node: "node",
+        };
+        store.register_platform_client(&client).await.unwrap();
+    }
+    let instruction = |stream_id: &str, awaited| NewInstruction {
+        instruction_id: "i".to_owned(),
+        stream_id: stream_id.to_owned(),
+        body: Vec::new(),
+        awaited,
+    };
+    store
+        .send_instructions(&[
+            instruction("answering", true),
+            instruction("waited for", true),
+            instruction("told only", false),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(store.take_instructions("answering").await.unwrap().len(), 1);
+
+    store.forget_instruction("i").await.unwrap();
+
+    for id in ["waited for", "told only"] {
+        assert_eq!(store.take_instructions(id).await.unwrap().len(), 1, "{id}");
+    }
+}
+
 /// Tags are read by the sequences of their events, whether those lie close together, as a
 /// stream reads them, or far apart, as an aggregate's do.
 async fn the_tags_of_events_far_apart_and_close_together_are_read(subject: Subject) {
@@ -2344,6 +2382,7 @@ on_every_engine!(
     a_claim_says_which_stream_it_is_of_and_how_often_that_was_reset,
     a_stream_with_a_selection_starts_no_later_than_at_the_head,
     instructions_reach_their_connection_and_answers_come_back,
+    an_instruction_not_taken_yet_outlives_its_operation,
     a_rebalancing_run_that_is_not_finished_is_due_again,
     the_tags_of_events_far_apart_and_close_together_are_read,
     a_store_that_does_not_wait_for_the_disk_stores_and_reads_as_ever,

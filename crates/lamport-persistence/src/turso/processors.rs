@@ -397,7 +397,9 @@ impl Platform for Turso {
 
     async fn forget_instruction(&self, instruction_id: &str) -> Result<()> {
         self.db
-            .execute(Sql::new("DELETE FROM processor_instructions WHERE instruction_id = ").bind(instruction_id))
+            .execute(
+                Sql::new("DELETE FROM processor_instructions WHERE sent AND instruction_id = ").bind(instruction_id),
+            )
             .await?;
         Ok(())
     }

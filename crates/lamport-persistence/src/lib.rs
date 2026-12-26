@@ -1379,6 +1379,9 @@ impl Store {
 
     /// Removes the rows of an instruction, once nobody waits for it any more.
     ///
+    /// Those that their connection has not taken yet stay, and it still takes them: an operation
+    /// ends with the first failure, and does not wait for every client it instructs.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database fails.
