@@ -1088,8 +1088,6 @@ async fn events_are_found_by_name_and_tags_and_read_with_their_tags(subject: Sub
     let in_rows = matches!(subject.database, Database::Postgres { .. });
     let tags = in_rows.then(|| vec![tag("k", "1"), tag("l", "1")]);
     assert_eq!(everything[0].tags, tags);
-    let newest = store.read_dcb_newest("c", 4, 2).await.unwrap().events;
-    assert_eq!(positions(newest), [3, 2]);
     let (head, from_head) = store
         .read_dcb_head_and_events("c", 1, &[criterion(&[], vec![tag("k", "1")])], 10, true)
         .await

@@ -461,19 +461,6 @@ impl Events for Postgres {
         Ok(EventPage::of(events, limit))
     }
 
-    async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<EventPage> {
-        let rows = sqlx::query(
-            "SELECT sequence, body FROM dcb_events WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND sequence < $2 \
-             ORDER BY sequence DESC LIMIT $3",
-        )
-        .bind(context)
-        .bind(before)
-        .bind(limit)
-        .fetch_all(&self.reads)
-        .await?;
-        Ok(EventPage::of(stored(&rows)?, limit))
-    }
-
     async fn dcb_tags_of(&self, context: &str, sequences: &[i64]) -> Result<Vec<(i64, Tag)>> {
         let rows = sqlx::query(
             "SELECT sequence, tag_keys, tag_values FROM dcb_events WHERE context_id = (SELECT id FROM contexts WHERE name = $1) AND sequence = ANY($2) \

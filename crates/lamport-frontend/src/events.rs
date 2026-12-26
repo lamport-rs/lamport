@@ -422,7 +422,7 @@ async fn query_first(
         let mut before = last_match.map_or(0, |last| last + 1);
         while !rows.complete() {
             let batch = reads
-                .read_dcb_newest(context, before, READ_BATCH)
+                .read_dcb_events_backward(context, before, &[], READ_BATCH, true)
                 .await
                 .map_err(status)?
                 .events;
@@ -474,7 +474,7 @@ async fn run_query(
     let mut before = head;
     loop {
         let batch = reads
-            .read_dcb_newest(&context, before, READ_BATCH)
+            .read_dcb_events_backward(&context, before, &[], READ_BATCH, true)
             .await
             .map_err(status)?
             .events;

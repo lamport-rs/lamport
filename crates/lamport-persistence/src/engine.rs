@@ -144,7 +144,6 @@ pub(crate) trait Events {
         limit: i64,
         tags: bool,
     ) -> Result<EventPage>;
-    async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<EventPage>;
     async fn dcb_tags_of(&self, context: &str, sequences: &[i64]) -> Result<Vec<(i64, Tag)>>;
     async fn dcb_sequence_at(&self, context: &str, timestamp: i64) -> Result<i64>;
     async fn dcb_tags(&self, context: &str, sequence: i64) -> Result<Vec<Tag>>;

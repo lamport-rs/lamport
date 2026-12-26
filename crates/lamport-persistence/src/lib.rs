@@ -880,16 +880,6 @@ impl Store {
             .await
     }
 
-    /// Reads up to `limit` tagged events with a sequence below `before`, newest first,
-    /// without their tags, for the reason given at [`Store::read_dcb_events_tagged`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database fails.
-    pub async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<EventPage> {
-        self.engine.read_dcb_newest(context, before, limit).await
-    }
-
     /// Returns the tags of the events at `sequences`, as `(sequence, tag)` pairs.
     ///
     /// # Errors

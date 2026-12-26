@@ -564,27 +564,6 @@ impl Events for Turso {
         read_events(&self.db, context, range, criteria, tags).await
     }
 
-    async fn read_dcb_newest(&self, context: &str, before: i64, limit: i64) -> Result<EventPage> {
-        let connection = self.db.connection().await?;
-        let mut sql = Sql::new("SELECT e.sequence, e.body FROM dcb_events e WHERE e.context = ");
-        sql.bind(context)
-            .push(" AND e.sequence < ")
-            .bind(before)
-            .push(" ORDER BY e.sequence DESC LIMIT ")
-            .bind(limit);
-        let mut events = stored(&sql::query(&connection, &sql).await?)?;
-        // Newest first; the tags are read lowest first.
-        let sequences: Vec<i64> = events.iter().rev().map(|event| event.position).collect();
-        let mut tags: HashMap<i64, Vec<Tag>> = HashMap::new();
-        for (sequence, tag) in tags_of(&connection, context, &sequences).await? {
-            tags.entry(sequence).or_default().push(tag);
-        }
-        for event in &mut events {
-            event.tags = Some(tags.remove(&event.position).unwrap_or_default());
-        }
-        Ok(EventPage::of(events, limit))
-    }
-
     async fn dcb_tags_of(&self, context: &str, sequences: &[i64]) -> Result<Vec<(i64, Tag)>> {
         let mut sorted = sequences.to_vec();
         sorted.sort_unstable();
