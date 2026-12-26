@@ -430,8 +430,7 @@ async fn a_database_that_takes_connections_again_ends_no_statement() {
     waiting.await.unwrap().expect("the statement is answered");
 }
 
-/// Others take the handlers of a node whose registration is old for gone, and run the commands
-/// it accepted.
+/// Others take the handlers of a node whose registration is old for gone.
 #[tokio::test]
 async fn a_node_whose_reads_hold_every_connection_still_serves() {
     let fixture = Fixture::start().await;

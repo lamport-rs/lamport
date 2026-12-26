@@ -77,7 +77,8 @@ LAMPORT_TEST_SERVER=http://localhost:8124,http://localhost:8024 cargo test -p la
 The tests under "Commands that are remembered" and "Commands whose events are appended once" are
 Lamport's own, and return at once against Axon Server, which handles a command each time it is
 sent. Those under "Commands between nodes" start Lamport nodes of their own whatever server is
-named, and return at once on Turso, which serves one node.
+named, and return at once on Turso, which serves one node. So do those under "The time limit of a
+command", with a limit of 2 seconds, but on Turso they run their parts with one node.
 
 That a command's events are stored once is also shown with an Axon Framework 5 application in place
 of a played client, outside this repository.
@@ -85,12 +86,6 @@ of a played client, outside this repository.
 The connector's `CommandChannelIntegrationTest` is not rewritten here scenario for scenario: most
 of it tests how the connector itself reconnects. It is run unchanged against Lamport's image, and
 the tests here name the scenarios a server takes part in.
-
-`durable_commands.rs` holds what Lamport does in a context that accepts commands, which Axon Server
-has nothing like: it always starts Lamport nodes of its own. The tests of a node that died wait up to
-25 seconds for the others to notice. Where a test needs what no client can bring about, it writes to
-the database itself: a record made behind a node's back, a command that is a node's by its row only,
-and claims that fail because a column has another name for six seconds.
 
 What the test files of commands share, a handler and a sender as a test drives them, is in
 `support/commands.rs`.

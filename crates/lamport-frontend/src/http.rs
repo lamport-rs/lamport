@@ -160,7 +160,6 @@ async fn prometheus(
         ),
         commands: commands.bus().queues(),
         queries: queries.bus().queues(),
-        accepted: store.store().accepted_command_counts().await?,
     };
     let body = crate::metrics::render(&node, &snapshot);
     Ok((

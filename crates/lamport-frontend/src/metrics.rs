@@ -24,7 +24,6 @@ use std::time::{Duration, Instant};
 
 use lamport_eventstore::Leaders;
 use lamport_gateway::Queue;
-use lamport_persistence::AcceptedCount;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 
 use crate::proto::compat::is_error_code;
@@ -152,8 +151,7 @@ pub const QUERY: Family = Family {
 ///
 /// It is empty for a name that has no handler: only the names of handlers are labels, so that
 /// senders cannot make up series. The context of such a request is empty too if there is no
-/// such context, except on the gauge of those in progress, which ages out. [`COMMANDS_ACCEPTED`] alone names commands without a handler, which is what
-/// it is there to show.
+/// such context, except on the gauge of those in progress, which ages out.
 pub const NAME_LABEL: &str = "name";
 
 /// Label carrying the error code of a command or a query, or `other` for a code that is not
@@ -163,9 +161,6 @@ pub const CODE_LABEL: &str = "code";
 /// Counter: commands answered from the record of the time they were answered before, by
 /// context and name. They are among the commands answered.
 pub const COMMANDS_RECALLED: &str = "lamport_commands_recalled_total";
-
-/// Gauge: accepted commands that have not ended, on any node, by context and name.
-pub const COMMANDS_ACCEPTED: &str = "lamport_commands_accepted";
 
 /// Gauge: handlers of commands connected to this node, by context and name.
 pub const COMMAND_HANDLERS: &str = "lamport_command_handlers";
@@ -377,7 +372,6 @@ fn describe_requests() {
         COMMANDS_RECALLED,
         "Commands answered from the record of the time they were answered before"
     );
-    describe_gauge!(COMMANDS_ACCEPTED, "Accepted commands that have not ended, on any node");
     describe_gauge!(COMMAND_HANDLERS, "Handlers of commands connected to this node");
     describe_gauge!(
         COMMANDS_WAITING,
@@ -827,8 +821,6 @@ pub(crate) struct Snapshot {
     /// The commands and the queries at the handlers connected to this node.
     pub(crate) commands: Vec<Queue>,
     pub(crate) queries: Vec<Queue>,
-    /// The accepted commands of every node.
-    pub(crate) accepted: Vec<AcceptedCount>,
 }
 
 /// A gauge of a node by context and name: the gauge, the node, the context, and the name.
@@ -872,12 +864,6 @@ fn set_requests(node: &str, snapshot: &Snapshot) {
             values.insert(of(handlers, &queue.context, &queue.name), queue.handlers as f64);
             values.insert(of(waiting, &queue.context, &queue.name), queue.waiting as f64);
         }
-    }
-    for accepted in &snapshot.accepted {
-        values.insert(
-            of(COMMANDS_ACCEPTED, &accepted.context, &accepted.name),
-            accepted.commands as f64,
-        );
     }
     set_named(node, values);
 }

@@ -13,14 +13,15 @@
 //! recorded and sending it again runs it again. The records are rows of the database, which
 //! every node reads, and are removed once they are older than the retention.
 //!
-//! A context can have its commands accepted before they are handled, which makes them
-//! durable: see [`accepted`].
+//! An identifier is one command's. Another one, told by its name, is refused under it.
+//!
+//! A command has a time limit, from when its node receives it. It ends the wait of the sender
+//! and never the work of a handler: a command that still waits for a permit is taken back then,
+//! and one that is with its handler goes on, so that a success that comes later is recorded.
 //!
 //! The handler may be connected to another node. The command is sent there in Lamport's own
 //! protocol (`lamport_gateway::proto`), which that node serves here as well, and is under
 //! way on both: the events its handler appends are named after it on the handler's node.
-
-mod accepted;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -35,7 +36,7 @@ use lamport_gateway::proto::{self as between, CommandCall, CommandOutcome, comma
 use lamport_gateway::{Elsewhere, Given, Handler, Outcome};
 use lamport_persistence::CommandRecord;
 use prost::Message as _;
-use tokio::sync::{OnceCell, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tonic::metadata::MetadataMap;
 use tonic::transport::ClientTlsConfig;
@@ -47,8 +48,8 @@ use crate::gateway::{MAX_BETWEEN_NODES, acknowledgement, unknown_instruction};
 use crate::limits::{Limits, Names};
 use crate::metrics::{COMMAND, Operation};
 use crate::proto::compat::{
-    COMMAND_DISPATCH_ERROR_CODE, COMMAND_HANDLER_LOST_CODE, ERROR_CODE_METADATA_KEY, INVALID_TOKEN_CODE,
-    NO_HANDLER_FOR_COMMAND_CODE, NO_HANDLER_FOR_COMMAND_START,
+    COMMAND_DISPATCH_ERROR_CODE, COMMAND_DUPLICATED_CODE, COMMAND_EXECUTION_ERROR_CODE, COMMAND_HANDLER_LOST_CODE,
+    ERROR_CODE_METADATA_KEY, INVALID_TOKEN_CODE, NO_HANDLER_FOR_COMMAND_CODE, NO_HANDLER_FOR_COMMAND_START,
 };
 use crate::proto::grpc::command::command_provider_inbound::Request as ToHandler;
 use crate::proto::grpc::command::command_provider_outbound::Request as FromHandler;
@@ -76,19 +77,30 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a node waits after a failure to remove command records before it tries again.
 const PRUNE_AFTER_FAILURE: Duration = Duration::from_secs(5);
 
-/// How commands are remembered.
+/// Pause before an answer that could not be recorded is recorded again. It doubles each time.
+const RECORD_PAUSE: Duration = Duration::from_millis(100);
+
+/// The longest that pause gets.
+const LONGEST_RECORD_PAUSE: Duration = Duration::from_secs(2);
+
+/// How long commands may take, and how they are remembered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandSettings {
     /// How long the answer of a command is kept at least, for the command to be answered
     /// with when it is sent again. With zero, commands are not remembered: each is handled
     /// as often as it is sent.
     pub retention: Duration,
+    /// How long a command may take from when a node receives it. Its sender is answered then at
+    /// the latest, and it is given to no handler that has not been sent it. One that has can go
+    /// on, and its success is still recorded.
+    pub timeout: Duration,
 }
 
 impl Default for CommandSettings {
     fn default() -> Self {
         Self {
             retention: Duration::from_hours(24),
+            timeout: Duration::from_mins(5),
         }
     }
 }
@@ -96,9 +108,17 @@ impl Default for CommandSettings {
 /// A command as it is remembered: its context and its message identifier.
 type Key = (String, String);
 
-/// The remembered commands that are under way on this node, each with where its answer
-/// will be.
-type Running = Mutex<HashMap<Key, watch::Receiver<Option<CommandResponse>>>>;
+/// The remembered commands that are under way on this node.
+type Running = Mutex<HashMap<Key, UnderWay>>;
+
+/// A remembered command that is under way on this node.
+#[derive(Debug)]
+struct UnderWay {
+    /// The name of the command.
+    name: String,
+    /// Where its answer will be.
+    answer: watch::Receiver<Option<CommandResponse>>,
+}
 
 /// The commands other nodes sent to handlers connected to this one, each with how many of
 /// them are under way.
@@ -116,39 +136,31 @@ struct Handling {
     nodes: Nodes,
 }
 
-/// Who may handle a command, and on whose behalf.
-enum Reach {
-    /// A handler connected to any node, on behalf of the call that sent the command.
-    Everywhere(Call),
-    /// A handler connected to this node only: the command was claimed, and the call that
-    /// sent it went to a node that is gone.
-    Here,
-}
-
-impl Reach {
-    /// Returns whether another node refused the command because it takes the token of the
-    /// call that sent it no longer.
-    fn refused(&self) -> bool {
-        matches!(self, Self::Everywhere(call) if call.refused.load(Ordering::Acquire))
-    }
-}
-
 /// The call that sent a command, as far as the nodes the command is sent on to see it.
 struct Call {
     /// The metadata of the call. It goes with the command to another node, which looks at
     /// who sends it as this node did.
     metadata: MetadataMap,
+    /// When the time of the command is up, unless that is beyond what the clock can tell.
+    deadline: Option<Instant>,
     /// Set when another node did not take the call's token. A token that was good when the
     /// command was sent expires while the command waits for a handler.
     refused: AtomicBool,
 }
 
 impl Call {
-    fn new(metadata: MetadataMap) -> Self {
+    fn new(metadata: MetadataMap, deadline: Option<Instant>) -> Self {
         Self {
             metadata,
+            deadline,
             refused: AtomicBool::new(false),
         }
+    }
+
+    /// Returns whether another node refused the command because it takes the token of this
+    /// call no longer.
+    fn is_refused(&self) -> bool {
+        self.refused.load(Ordering::Acquire)
     }
 }
 
@@ -169,31 +181,12 @@ impl Unreached {
 /// What a node knows of the commands that are remembered.
 #[derive(Debug)]
 struct Memory {
-    /// The name of this node, which the commands it accepts are stored under.
-    node: Arc<str>,
     events: Arc<EventStore>,
     running: Running,
     visiting: Visiting,
-    /// Set when the node stops: commands are given to no more handlers from then on.
-    stopping: watch::Sender<bool>,
-    /// Set once the commands an earlier run of this node had are free to be claimed.
-    freed: OnceCell<()>,
-    /// Until when this node may have commands by their rows that it does not see through.
-    strays: Mutex<Option<Instant>>,
 }
 
 impl Memory {
-    /// Gives back, once, the commands that this node had when it last ran.
-    ///
-    /// The other nodes see a node of this name live, so they would leave them to it. This
-    /// has to come before this node accepts or claims its first command.
-    async fn free_earlier(&self) -> lamport_persistence::Result<()> {
-        self.freed
-            .get_or_try_init(|| self.events.store().release_commands(&self.node))
-            .await?;
-        Ok(())
-    }
-
     /// Returns whether another node sent the command `key` to a handler connected to this
     /// one, and it is under way.
     fn visited(&self, key: &Key) -> bool {
@@ -203,16 +196,25 @@ impl Memory {
             .contains_key(key)
     }
 
-    /// Returns whether the node stops.
-    fn stops(&self) -> bool {
-        *self.stopping.borrow()
-    }
-
-    /// Completes when the node stops.
-    async fn stopped(&self) {
-        // The sender lives as long as this does.
-        let mut stopping = self.stopping.subscribe();
-        let _stopped = stopping.wait_for(|stopping| *stopping).await;
+    /// Records `answer` as that of the command `key`, a command named `name`, and tries again
+    /// until the database takes it or the node stops. An answer that the database can never take
+    /// is given up.
+    async fn recorded_at_last(&self, key: &Key, name: &str, answer: &[u8]) {
+        let (context, id) = key;
+        let mut stopping = self.events.stopping();
+        let mut pause = RECORD_PAUSE;
+        while let Err(error) = self.events.store().record_command(context, id, name, answer).await {
+            if error.is_refusal_of_data() {
+                tracing::warn!(name: "commands.record.refused", context, error = %error, "the database cannot keep a command's answer");
+                return;
+            }
+            tracing::warn!(name: "commands.record.unwritten", context, error = %error, "cannot record a command's answer, and tries again");
+            tokio::select! {
+                _stopped = stopping.wait_for(Option::is_some) => return,
+                () = tokio::time::sleep(pause) => {}
+            }
+            pause = (pause * 2).min(LONGEST_RECORD_PAUSE);
+        }
     }
 }
 
@@ -226,8 +228,6 @@ pub(crate) struct Commands {
     memory: Arc<Memory>,
     settings: CommandSettings,
     limits: Limits,
-    /// The commands this node may still claim.
-    claimed: Arc<Semaphore>,
 }
 
 impl Commands {
@@ -242,26 +242,21 @@ impl Commands {
         settings: CommandSettings,
         limits: Limits,
     ) -> Self {
-        let node: Arc<str> = Arc::from(leaders.node());
+        let node = Arc::from(leaders.node());
         Self {
             leaders,
             handling: Arc::new(Handling {
                 bus: Arc::new(Bus::new()),
-                node: Arc::clone(&node),
+                node,
                 nodes: Nodes::new(internode, None),
             }),
             memory: Arc::new(Memory {
-                node,
                 events,
                 running: Running::default(),
                 visiting: Visiting::default(),
-                stopping: watch::Sender::new(false),
-                freed: OnceCell::new(),
-                strays: Mutex::default(),
             }),
             settings,
             limits,
-            claimed: Arc::new(Semaphore::new(accepted::MAX_CLAIMED)),
         }
     }
 
@@ -288,9 +283,8 @@ impl Commands {
             || self.memory.visited(&key)
     }
 
-    /// Removes the records of commands that are older than the retention, and the accepted
-    /// commands nobody ended by their deadline, a bounded number at a time, until `shutdown`
-    /// completes.
+    /// Removes the records of commands that are older than the retention, a bounded number at a
+    /// time, until `shutdown` completes.
     ///
     /// Every node does this. Nodes that look at the same time remove different records.
     pub(crate) async fn prune(&self, shutdown: impl Future<Output = ()>) {
@@ -325,10 +319,7 @@ impl Commands {
     async fn prune_some(&self) -> lamport_persistence::Result<bool> {
         let store = self.memory.events.store();
         let records = store.prune_commands(self.settings.retention, PRUNE_BATCH_ROWS).await?;
-        let accepted = store
-            .prune_accepted_commands(&self.memory.node, PRUNE_BATCH_ROWS)
-            .await?;
-        Ok(records.max(accepted) >= PRUNE_BATCH_ROWS.unsigned_abs())
+        Ok(records >= PRUNE_BATCH_ROWS.unsigned_abs())
     }
 }
 
@@ -339,31 +330,11 @@ impl Handling {
         if self.bus.handles(context, name) { name } else { "" }
     }
 
-    /// Gives `command`, which is stored until it ends, to one handler of its name within
-    /// `reach` and returns what became of it. It is taken back from a handler that has not been
-    /// sent it by `deadline`, and returned if its handler leaves before it was sent it. The
-    /// handlers on other nodes that returned it are kept in `gone`, and not chosen.
-    async fn offered(
-        &self,
-        gone: &mut Vec<String>,
-        context: &str,
-        reach: &Reach,
-        command: Command,
-        deadline: Instant,
-    ) -> Given<Command, CommandResponse> {
-        let command = routed(command, Some(deadline));
-        match reach {
-            Reach::Everywhere(call) => {
-                self.bus
-                    .offer(gone, context, command, |handler, command| {
-                        // Who returns it is left out for as long as the command is there, which
-                        // is no way to treat a node that cannot be reached for a moment.
-                        self.sent_on(handler, call, None, command)
-                    })
-                    .await
-            }
-            Reach::Here => self.bus.offer_here(context, command).await,
-        }
+    /// Builds the answer to the command `id` named `name` whose identifier is that of a command
+    /// named `other`. It is given to no handler, and must not have the other's answer.
+    fn another(&self, id: String, name: &str, other: &str) -> CommandResponse {
+        let message = format!("the command {name} was sent under the identifier of the command {other}");
+        failed(id, COMMAND_DUPLICATED_CODE, message, &self.node)
     }
 
     /// Returns the answer to the command `id` named `name` for what became of it: its
@@ -391,9 +362,9 @@ impl Handling {
             ),
             Outcome::Unsent { client } => failed(
                 id,
-                COMMAND_DISPATCH_ERROR_CODE,
+                COMMAND_EXECUTION_ERROR_CODE,
                 format!(
-                    "{} took no more commands before the deadline of the command {name}",
+                    "{} took no more commands before the time of the command {name} was up",
                     named(&client)
                 ),
                 &self.node,
@@ -401,25 +372,21 @@ impl Handling {
         }
     }
 
-    /// Gives `command` to a handler of its name and returns the answer to it.
-    async fn handled(&self, context: &str, reach: &Reach, command: Command) -> CommandResponse {
+    /// Gives `command`, which `call` sent, to a handler of its name and returns the answer to it.
+    ///
+    /// The command is taken back from a handler that has not been sent it by the deadline of the
+    /// call. One that has is waited for.
+    async fn handled(&self, context: &str, call: &Call, command: Command) -> CommandResponse {
         let (id, name) = (command.message_identifier.clone(), command.name.clone());
-        let command = routed(command, None);
+        let command = routed(command, call.deadline);
         let unreached = Unreached::default();
-        let outcome = match reach {
-            Reach::Everywhere(call) => {
-                self.bus
-                    .dispatch(context, command, |handler, command| {
-                        self.sent_on(handler, call, Some(&unreached), command)
-                    })
-                    .await
-            }
-            Reach::Here => match self.bus.offer_here(context, command).await {
-                Given::Over(outcome) => outcome,
-                Given::Returned(_) => Outcome::NoHandler,
-            },
-        };
-        if matches!(outcome, Outcome::NoHandler) && reach.refused() {
+        let outcome = self
+            .bus
+            .dispatch(context, command, |handler, command| {
+                self.sent_on(handler, call, &unreached, command)
+            })
+            .await;
+        if matches!(outcome, Outcome::NoHandler) && call.is_refused() {
             return failed(
                 id,
                 COMMAND_DISPATCH_ERROR_CODE,
@@ -448,20 +415,16 @@ impl Handling {
     /// token then.
     ///
     /// Without a connection nothing was sent. The command is returned then, and the node
-    /// noted in `unreached`, where it is found if another handler there is chosen next. If that
-    /// is `None`, the handler counts as lost.
-    ///
-    /// A command that names a time to be sent by is an accepted one. The other node is told
-    /// so, and how long the handler has to take it.
+    /// noted in `unreached`, where it is found if another handler there is chosen next.
     async fn sent_on(
         &self,
         handler: Elsewhere,
         call: &Call,
-        unreached: Option<&Unreached>,
+        unreached: &Unreached,
         command: lamport_gateway::Command<Command>,
     ) -> Given<Command, CommandResponse> {
         let Elsewhere { endpoint, subscription } = handler;
-        if call.refused.load(Ordering::Acquire) || unreached.is_some_and(|there| there.nodes().contains(&endpoint)) {
+        if call.is_refused() || unreached.nodes().contains(&endpoint) {
             return Given::Returned(command);
         }
         let lost = || {
@@ -470,23 +433,24 @@ impl Handling {
             })
         };
         // That the node cannot be reached is logged where the connections are made.
-        let not_sent = |command| match unreached {
-            Some(unreached) => {
-                unreached.nodes().push(endpoint.clone());
-                Given::Returned(command)
-            }
-            None => lost(),
+        let not_sent = |command| {
+            unreached.nodes().push(endpoint.clone());
+            Given::Returned(command)
         };
         let Ok(connection) = self.nodes.connection(&endpoint).await else {
             return not_sent(command);
         };
+        if command.sent_by.is_some_and(|sent_by| sent_by <= Instant::now()) {
+            return Given::Over(Outcome::Unsent {
+                client: subscription.client.clone(),
+            });
+        }
         let sent = CommandCall {
             connection: subscription.connection.clone(),
             id: command.id.clone(),
             name: command.name.clone(),
             priority: command.priority,
             body: command.body.encode_to_vec(),
-            accepted: command.sent_by.is_some(),
             sent_within_ms: command.sent_by.map_or(0, |sent_by| {
                 let left = sent_by.saturating_duration_since(Instant::now());
                 // Zero would say that there is no limit.
@@ -556,38 +520,14 @@ fn done_without_result(id: &str) -> CommandResponse {
 struct Remembered {
     handling: Arc<Handling>,
     memory: Arc<Memory>,
-    reach: Reach,
+    call: Call,
     key: Key,
-    /// Set once the command is under way on this node no longer.
-    left: AtomicBool,
 }
 
 impl Remembered {
-    /// Returns the command `key`, which the caller has put under way on the node.
-    fn new(handling: &Arc<Handling>, memory: &Arc<Memory>, reach: Reach, key: Key) -> Self {
-        Self {
-            handling: Arc::clone(handling),
-            memory: Arc::clone(memory),
-            reach,
-            key,
-            left: AtomicBool::new(false),
-        }
-    }
-
-    /// Takes the command off what is under way on this node, once.
-    fn leave(&self) {
-        if !self.left.swap(true, Ordering::AcqRel) {
-            self.memory
-                .running
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&self.key);
-        }
-    }
-
     /// Answers `command` and tells whoever waits for it.
     async fn run(self, command: Command, done: watch::Sender<Option<CommandResponse>>) {
-        let response = self.answer(command).await;
+        let response = self.answer(command, &done).await;
         // Under way no longer, now that its record is written: whoever sends the command
         // from here on finds the record.
         drop(self);
@@ -595,44 +535,49 @@ impl Remembered {
     }
 
     /// Returns the recorded answer of `command`, or has it handled and records the answer
-    /// if it reports success. Where its context accepts commands, it is accepted first.
-    async fn answer(&self, command: Command) -> CommandResponse {
+    /// if it reports success. An answer the database does not take at once is in `done` before
+    /// it is recorded.
+    async fn answer(&self, command: Command, done: &watch::Sender<Option<CommandResponse>>) -> CommandResponse {
         let (context, id) = &self.key;
-        let known = match self.memory.events.store().command(context, id).await {
-            Ok(known) => known,
+        let record = match self.memory.events.store().command(context, id).await {
+            Ok(record) => record,
             Err(error) => {
                 // Handling it now could handle it a second time.
                 tracing::warn!(name: "commands.record.unread", context, error = %error, "cannot tell whether a command was answered before");
                 return self.unknown(id, "the database does not say whether it was answered before");
             }
         };
-        match (known.record, known.deadline) {
-            (Some(record), _) => {
-                let name = self.handling.shown(context, &command.name);
-                crate::metrics::recalled(&self.handling.node, context, name);
-                self.recorded(record)
-            }
-            (None, Some(deadline)) => self.see_through(command, deadline).await,
-            (None, None) => self.handled_once(command).await,
+        let Some(record) = record else {
+            return self.handled_once(command, done).await;
+        };
+        if let CommandRecord::Answered { name: other, .. } = &record
+            && *other != command.name
+        {
+            return self.handling.another(id.clone(), &command.name, other);
         }
+        let name = self.handling.shown(context, &command.name);
+        crate::metrics::recalled(&self.handling.node, context, name);
+        self.recorded(record)
     }
 
     /// Gives `command` to one handler, once, and records its answer if it reports success.
-    async fn handled_once(&self, command: Command) -> CommandResponse {
+    async fn handled_once(&self, command: Command, done: &watch::Sender<Option<CommandResponse>>) -> CommandResponse {
         let (context, id) = &self.key;
         let store = self.memory.events.store();
         let name = command.name.clone();
-        let response = self.handling.handled(context, &self.reach, command).await;
+        let response = self.handling.handled(context, &self.call, command).await;
         if response.error_code.is_empty() {
-            let recorded = store
-                .record_command(context, id, &name, &response.encode_to_vec())
-                .await;
-            if let Err(error) = recorded {
+            let answer = response.encode_to_vec();
+            if let Err(error) = store.record_command(context, id, &name, &answer).await {
                 tracing::warn!(name: "commands.record.unwritten", context, error = %error, "cannot record a command's answer");
+                // Whoever waits needs no record. Its sender may have been told by now that the time
+                // was up, so the command stays under way until the record is there: sent again, it
+                // is answered and not handled again.
+                done.send_replace(Some(response.clone()));
+                self.memory.recorded_at_last(&self.key, &name, &answer).await;
             }
         } else if response.error_code == COMMAND_HANDLER_LOST_CODE
-            && let Ok(known) = store.command(context, id).await
-            && matches!(known.record, Some(CommandRecord::Appended))
+            && matches!(store.command(context, id).await, Ok(Some(CommandRecord::Appended)))
         {
             // Its handler stopped after it had appended.
             return done_without_result(id);
@@ -648,7 +593,7 @@ impl Remembered {
         let (context, id) = &self.key;
         match record {
             CommandRecord::Appended => done_without_result(id),
-            CommandRecord::Answered(recorded) => CommandResponse::decode(recorded.as_slice()).unwrap_or_else(|error| {
+            CommandRecord::Answered { answer, .. } => CommandResponse::decode(answer.as_slice()).unwrap_or_else(|error| {
                 tracing::error!(name: "commands.record.unreadable", context, error = %error, "a command's recorded answer cannot be read");
                 self.unknown(id, "its recorded answer cannot be read")
             }),
@@ -668,8 +613,13 @@ impl Remembered {
 }
 
 impl Drop for Remembered {
+    /// Takes the command off what is under way on this node.
     fn drop(&mut self) {
-        self.leave();
+        self.memory
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
     }
 }
 
@@ -773,7 +723,8 @@ impl CommandService for Commands {
     /// answer recorded for the command if it was answered with success before.
     ///
     /// A command nobody handles, one whose handler left after it was sent it, and one whose
-    /// handler has too many waiting are answered with an error code. So is one of which the database does not
+    /// handler has too many waiting are answered with an error code. So is one that was not
+    /// answered in time, and one of which the database does not
     /// say whether it was answered before.
     async fn dispatch(&self, request: Request<Command>) -> Result<Response<CommandResponse>, Status> {
         let context = context_of(&request);
@@ -794,57 +745,97 @@ impl CommandService for Commands {
 }
 
 impl Commands {
-    /// Returns the answer to `command`, which was sent in `context` by a call with `metadata`.
+    /// Returns the answer to `command`, which was sent in `context` by a call with `metadata`,
+    /// or that its time is up.
     async fn answered(&self, context: String, metadata: MetadataMap, command: Command) -> CommandResponse {
+        let (id, name) = (command.message_identifier.clone(), command.name.clone());
+        let timeout = self.settings.timeout;
+        // A time beyond what the clock can tell is as good as none.
+        let deadline = Instant::now().checked_add(timeout);
+        let answer = self.answer(context, metadata, deadline, command);
+        let Some(deadline) = deadline else {
+            return answer.await;
+        };
+        tokio::time::timeout_at(deadline, answer).await.unwrap_or_else(|_| {
+            failed(
+                id,
+                COMMAND_EXECUTION_ERROR_CODE,
+                format!("the command {name} was not answered within {} ms", timeout.as_millis()),
+                &self.handling.node,
+            )
+        })
+    }
+
+    /// Returns the answer to `command` as [`Commands::answered`] does, however long that takes.
+    /// It goes to no handler after `deadline`.
+    ///
+    /// A remembered command goes on if this is dropped, and any other is given up.
+    async fn answer(
+        &self,
+        context: String,
+        metadata: MetadataMap,
+        deadline: Option<Instant>,
+        command: Command,
+    ) -> CommandResponse {
+        let call = Call::new(metadata, deadline);
         if !self.remembers() || command.message_identifier.is_empty() {
-            let reach = Reach::Everywhere(Call::new(metadata));
-            return self.handling.handled(&context, &reach, command).await;
+            return self.handling.handled(&context, &call, command).await;
         }
         let id = command.message_identifier.clone();
-        let key = (context, id.clone());
-        let mut call = Some((metadata, command));
-        loop {
-            let mut answer = self.under_way_or_started(&key, &mut call);
-            if let Ok(answered) = answer.wait_for(Option::is_some).await
-                && let Some(response) = answered.clone()
-            {
-                return response;
-            }
-            // A command claimed from another node may be given back before it ends. It is this
-            // call's to see through then.
-            if call.is_none() {
-                return failed(
-                    id,
-                    COMMAND_DISPATCH_ERROR_CODE,
-                    "the command was given up before it was answered".to_owned(),
-                    &self.handling.node,
-                );
-            }
-        }
+        let name = command.name.clone();
+        let mut answer = match self.under_way_or_started((context, id.clone()), call, command) {
+            Ok(answer) => answer,
+            Err(other) => return self.handling.another(id, &name, &other),
+        };
+        let answered = answer.wait_for(Option::is_some).await;
+        answered.ok().and_then(|answered| answered.clone()).unwrap_or_else(|| {
+            failed(
+                id,
+                COMMAND_DISPATCH_ERROR_CODE,
+                "the command was given up before it was answered".to_owned(),
+                &self.handling.node,
+            )
+        })
     }
 
     /// Returns where the answer of the command `key` will be. If the command is not under way
-    /// on this node, it is started as `call` has it, which is taken then.
+    /// on this node, it is started: `command`, sent by `call`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the name of the command that is under way under `key` if it is another one.
     fn under_way_or_started(
         &self,
-        key: &Key,
-        call: &mut Option<(MetadataMap, Command)>,
-    ) -> watch::Receiver<Option<CommandResponse>> {
+        key: Key,
+        call: Call,
+        command: Command,
+    ) -> Result<watch::Receiver<Option<CommandResponse>>, String> {
         let mut running = self.memory.running.lock().unwrap_or_else(PoisonError::into_inner);
         match running.entry(key.clone()) {
-            Entry::Occupied(running) => running.get().clone(),
+            Entry::Occupied(running) => {
+                let UnderWay { name, answer } = running.get();
+                if *name == command.name {
+                    Ok(answer.clone())
+                } else {
+                    Err(name.clone())
+                }
+            }
             Entry::Vacant(free) => {
                 let (done, answer) = watch::channel(None);
-                let Some((metadata, command)) = call.take() else {
-                    return answer;
+                free.insert(UnderWay {
+                    name: command.name.clone(),
+                    answer: answer.clone(),
+                });
+                let remembered = Remembered {
+                    handling: Arc::clone(&self.handling),
+                    memory: Arc::clone(&self.memory),
+                    call,
+                    key,
                 };
-                free.insert(answer.clone());
-                let reach = Reach::Everywhere(Call::new(metadata));
-                let remembered = Remembered::new(&self.handling, &self.memory, reach, key.clone());
                 // The task ends when the command is answered, which it is at the latest when
-                // the node stops: that ends its handler's stream, and the wait for another.
+                // the node stops: that ends its handler's stream.
                 tokio::spawn(remembered.run(command, done).in_current_span());
-                answer
+                Ok(answer)
             }
         }
     }
@@ -910,9 +901,8 @@ impl CommandHandlers for Commands {
     /// Gives a command that another node was sent to the handler that node chose for it.
     ///
     /// A command that is remembered stays with its handler if the other node goes away: its
-    /// events must still be named after it, and its answer is recorded here then. The answer
-    /// of an accepted command is recorded here in any case, before it is returned. Such a
-    /// command is taken back when the handler has no permit for it in the time the call names.
+    /// events must still be named after it, and its answer is recorded here then. A command is
+    /// taken back when the handler has no permit for it in the time the call names.
     async fn handle_command(&self, request: Request<CommandCall>) -> Result<Response<CommandOutcome>, Status> {
         let context = context_of(&request);
         let call = request.into_inner();
@@ -925,7 +915,9 @@ impl CommandHandlers for Commands {
             routing_key: None,
             priority: call.priority,
             body,
-            sent_by: (call.sent_within_ms > 0).then(|| Instant::now() + Duration::from_millis(call.sent_within_ms)),
+            sent_by: (call.sent_within_ms > 0)
+                .then(|| Instant::now().checked_add(Duration::from_millis(call.sent_within_ms)))
+                .flatten(),
         };
         if !self.remembers() || id.is_empty() {
             let given = self.handling.bus.deliver(&context, &call.connection, command).await;
@@ -945,19 +937,11 @@ impl CommandHandlers for Commands {
                     }
                     _ => None,
                 };
-                let memory = &visit.memory;
-                if call.accepted {
-                    // Before the other node hears of it: that node may be gone without this
-                    // one knowing, and the command would be handled again. It ends with it.
-                    if let Some(answer) = &success {
-                        memory.finished(&visit.key, &name, answer).await;
-                    }
-                    let _gone = reply.send(given);
-                } else if reply.send(given).is_err()
+                if reply.send(given).is_err()
                     && let Some(answer) = &success
                 {
                     // The other node is gone, and with it whoever would record the answer.
-                    memory.finished(&visit.key, &name, answer).await;
+                    visit.memory.recorded_at_last(&visit.key, &name, answer).await;
                 }
             }
             .in_current_span(),
@@ -1071,13 +1055,11 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
-    use lamport_gateway::{Elsewhere, Given, Outcome, Subscription};
-    use tokio::time::Instant;
+    use lamport_gateway::{Elsewhere, Subscription};
     use tonic::metadata::MetadataMap;
 
-    use super::{Bus, Call, Handling, Reach, priority, routing_key};
+    use super::{Bus, Call, Handling, priority, routing_key};
     use crate::proto::compat::COMMAND_HANDLER_LOST_CODE;
     use crate::proto::grpc::command::{Command, CommandResponse};
     use crate::proto::grpc::meta_data_value::Data;
@@ -1115,8 +1097,8 @@ mod tests {
         }
     }
 
-    fn everywhere() -> Reach {
-        Reach::Everywhere(Call::new(MetadataMap::new()))
+    fn call() -> Call {
+        Call::new(MetadataMap::new(), None)
     }
 
     #[tokio::test]
@@ -1136,7 +1118,7 @@ mod tests {
         });
 
         for id in ["c-1", "c-2", "c-3"] {
-            let answer = handling.handled("orders", &everywhere(), placed(id)).await;
+            let answer = handling.handled("orders", &call(), placed(id)).await;
             assert_eq!(answer.error_code, "", "{answer:?}");
             assert_eq!(answer.request_identifier, id);
         }
@@ -1146,24 +1128,8 @@ mod tests {
     async fn a_command_no_other_handler_can_take_is_answered_as_lost() {
         let handling = beside_a_node_that_is_gone();
         // There are handlers, so it would be wrong to say that there is none.
-        let answer = handling.handled("orders", &everywhere(), placed("c-1")).await;
+        let answer = handling.handled("orders", &call(), placed("c-1")).await;
         assert_eq!(answer.error_code, COMMAND_HANDLER_LOST_CODE, "{answer:?}");
-    }
-
-    /// It is offered for as long as its deadline allows, and leaves out for all that time who
-    /// returned it. A node that cannot be reached for a moment must not be left out for hours.
-    #[tokio::test]
-    async fn an_accepted_command_leaves_out_no_handler_whose_node_cannot_be_reached() {
-        let handling = beside_a_node_that_is_gone();
-        let (mut gone, deadline) = (Vec::new(), Instant::now() + Duration::from_secs(60));
-        let offered = handling
-            .offered(&mut gone, "orders", &everywhere(), placed("c-1"), deadline)
-            .await;
-        assert!(
-            matches!(offered, Given::Over(Outcome::HandlerLost { .. })),
-            "{offered:?}"
-        );
-        assert_eq!(gone, Vec::<String>::new());
     }
 
     fn with(instructions: Vec<(ProcessingKey, Data)>) -> Command {

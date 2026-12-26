@@ -95,10 +95,6 @@ name = "commands"
 path = "commands.rs"
 
 [[test]]
-name = "durable_commands"
-path = "durable_commands.rs"
-
-[[test]]
 name = "queries"
 path = "queries.rs"
 

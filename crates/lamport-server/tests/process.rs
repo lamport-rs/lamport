@@ -172,6 +172,21 @@ fn a_server_that_is_told_a_level_there_is_not_ends() {
     assert_eq!(server.ended().code(), Some(1));
 }
 
+/// Every command would have ended before it was sent to its handler.
+#[test]
+fn a_server_that_gives_commands_no_time_ends() {
+    let mut server = Server::start(
+        Command::new(env!("CARGO_BIN_EXE_lamport"))
+            .arg("start-dev")
+            .env("LAMPORT_COMMAND_TIMEOUT_MS", "0")
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_HTTP_PORT", free_port().to_string())
+            .env("LAMPORT_METRICS_PORT", free_port().to_string()),
+    );
+    server.logs("Error: LAMPORT_COMMAND_TIMEOUT_MS is not ");
+    assert_eq!(server.ended().code(), Some(1));
+}
+
 /// An empty value is what a variable gets that stands for another one that is not set.
 #[test]
 fn an_empty_setting_is_none() {

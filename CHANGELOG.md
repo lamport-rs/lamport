@@ -67,13 +67,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Command bus: subscription, routing by key and load factor, permits, priorities. A command that waits
   for a handler that leaves goes to another, on any node
 - Commands remembered by their identifier: a command answered with success and sent again gets the
-  same answer and is not handled again (`LAMPORT_COMMAND_RETENTION_MS`, 24 hours)
+  same answer and is not handled again (`LAMPORT_COMMAND_RETENTION_MS`, 24 hours). A command of another
+  name under that identifier is refused with `AXONIQ-4005`
+- A time limit for commands (`LAMPORT_COMMAND_TIMEOUT_MS`, 5 minutes): the sender is answered with
+  `AXONIQ-4002` then. A command no handler was sent by then is taken back, and the success of one that
+  was is still remembered
 - A command's events appended once: the append a handler makes records its command in the same
   statement, by the events' `causationId` or the request metadata `lamport-command-id`
-- Durable commands, turned on per context (`PUT /api/v1/contexts/{context}/commands`): stored before
-  they are handled, kept until a handler connects, given to another handler or node when one dies,
-  answered from their record when sent again. After the database was away, every node keeps the
-  commands it has under way
 - Query bus: queries to one handler per application, whose instances take turns for each query name,
   streamed responses with permits, subscription queries. A handler that connects later, to any node, is
   told of the subscription queries that are open
@@ -115,5 +115,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   changes of leader
 - Commands and queries across nodes: handlers reached whichever node they are connected to, also while a
   database that crashed is told of them again. One that never got to its handler, because there is no way
-  to its node or the handler had left, goes to another, except a durable command, which waits for the way.
-  So does the request for the initial result of a subscription query
+  to its node or the handler had left, goes to another. So does the request for the initial result of a
+  subscription query

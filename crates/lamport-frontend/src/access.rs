@@ -300,14 +300,12 @@ pub(crate) fn http_need(method: &Method, uri: &Uri) -> HttpNeed {
             "v1",
             "contexts",
             context,
-            "events" | "streams" | "processors" | "commands" | "handlers",
+            "events" | "streams" | "processors" | "handlers",
             ..,
         ] if get => on(READ, context),
         ["api", "v1", "contexts", context, "streams", _] if delete => on(CHANGE, context),
         ["api", "v1", "contexts", context, "streams", _, "reset"] if post => on(CHANGE, context),
-        ["api", "v1", "contexts", context, "commands"] | ["api", "v1", "contexts", context, "processors", _, ..] => {
-            on(ADMINISTER, context)
-        }
+        ["api", "v1", "contexts", context, "processors", _, ..] => on(ADMINISTER, context),
         ["v1", "components", _, "processors"] if get => queried(READ),
         ["v1", "components", _, "processors", _, "pause" | "start"]
         | ["v1", "components", _, "processors", _, "segments", "split" | "merge"]
@@ -530,15 +528,9 @@ mod tests {
         };
         assert_eq!((need.level, context.as_str()), (Level::Admin, "orders"));
         assert_eq!(
-            http_need(&Method::PUT, "/api/v1/contexts/orders/commands"),
-            on(super::ADMINISTER, "orders")
+            http_need(&Method::GET, "/api/v1/contexts/orders/handlers"),
+            on(READ, "orders")
         );
-        for listed in ["commands", "handlers"] {
-            assert_eq!(
-                http_need(&Method::GET, &format!("/api/v1/contexts/orders/{listed}")),
-                on(READ, "orders")
-            );
-        }
         assert_eq!(
             http_need(&Method::DELETE, "/v1/context/orders"),
             HttpNeed::Level(super::ADMINISTER, Some("orders".to_owned()))

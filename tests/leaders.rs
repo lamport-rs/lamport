@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::commands::{command, handler_of, start};
+use common::commands::handler_of;
 use common::{ContextChannel, ELECTION_INTERVAL, EVENTUALLY, Fixture, Proxy, domain_event, event, subscribe};
 use lamport_frontend::metrics::{APPEND, CONTEXT_LABEL, NODE_LABEL};
 use lamport_frontend::proto::WRITE_ID_METADATA_KEY;
@@ -3494,9 +3494,6 @@ async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_kept_under_
     fixture.context("orders").await;
     let store = store(&fixture).await;
     let before = any_leader(&store, "orders").await;
-    fixture
-        .in_database("UPDATE contexts SET command_deadline_ms = 3600000")
-        .await;
 
     relay.stall();
     fixture.reach_database_through(None);
@@ -3504,11 +3501,8 @@ async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_kept_under_
     leader(&store, "orders", |leader| leader.epoch > before.epoch).await;
     let channel = fixture.channel_to(next, "orders").await;
     let _handler = handler_of(&channel, "frozen.handled").await;
-    let _waits = start(&channel, command("c-1", "frozen.waits"));
-    let held = "SELECT node, hold FROM accepted_commands WHERE id = 'c-1'";
     let handlers = "SELECT node, name FROM request_handlers";
-    until_stored(&fixture, "SELECT node FROM accepted_commands", "frozen-0").await;
-    let hold = fixture.in_database(held).await;
+    until_stored(&fixture, handlers, "frozen-0|frozen.handled").await;
 
     relay.enable();
     let ended = tokio::time::timeout(EVENTUALLY, fixture.ended(frozen))
@@ -3521,7 +3515,6 @@ async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_kept_under_
     );
     let names: Vec<String> = registered(&store).await.into_iter().map(|(name, _)| name).collect();
     assert_eq!(names, ["frozen-0"]);
-    assert_eq!(fixture.in_database(held).await, hold);
     // What the node wrote before it found out is made good by the next refresh.
     until_stored(&fixture, handlers, "frozen-0|frozen.handled").await;
     let ports = "SELECT name, grpc_port FROM nodes";
@@ -3530,7 +3523,7 @@ async fn a_node_whose_name_another_has_taken_ends_and_leaves_what_is_kept_under_
 }
 
 /// Settings under which a node uses its leader session every 40 seconds only, so that it does not
-/// learn of its loss before that. It looks for commands to give back every 30.
+/// learn of its loss before that.
 fn unaware() -> LeaderSettings {
     LeaderSettings {
         election_interval: Duration::from_secs(120),
@@ -3539,8 +3532,8 @@ fn unaware() -> LeaderSettings {
     }
 }
 
-/// Takes the name of the only node of `fixture` from it, as another process does, and accepts the
-/// command `c-1` under it. The node is told nothing. Returns the session that has the name.
+/// Takes the name of the only node of `fixture` from it, as another process does. The node is
+/// told nothing. Returns the session that has the name.
 async fn replaced(fixture: &Fixture) -> LeaderSession {
     fixture.context("orders").await;
     let store = store(fixture).await;
@@ -3550,7 +3543,7 @@ async fn replaced(fixture: &Fixture) -> LeaderSession {
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '{LEADER_SESSION_PREFIX}{node}'"
     );
     assert_eq!(fixture.in_database(&ended).await, "t");
-    let session = tokio::time::timeout(EVENTUALLY, async {
+    tokio::time::timeout(EVENTUALLY, async {
         loop {
             if let Ok(session) = store.leader_session(&node, Duration::from_secs(120)).await {
                 return session;
@@ -3558,29 +3551,7 @@ async fn replaced(fixture: &Fixture) -> LeaderSession {
         }
     })
     .await
-    .expect("the name is free");
-    let accepted = format!(
-        "INSERT INTO accepted_commands (context_id, id, name, body, node, hold, deadline_at) \
-         SELECT id, 'c-1', 'replaced.runs', '', '{node}', nextval('accepted_command_holds'), \
-           now() + interval '1 hour' FROM contexts WHERE name = 'orders'"
-    );
-    fixture.in_database(&accepted).await;
-    session
-}
-
-/// A node learns that another took its name when it next uses its leader session. Until then it
-/// takes what the other accepted for commands of its own that nobody sees through.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_whose_name_another_has_taken_does_not_give_back_the_commands_of_that_one() {
-    let mut fixture = Fixture::without_servers("unaware", Access::open()).await;
-    let started = tokio::time::Instant::now();
-    fixture.add_server_with(unaware(), None).await;
-    let _name = replaced(&fixture).await;
-
-    // It has looked for such commands by then, and after that at its session.
-    tokio::time::sleep_until(started + Duration::from_secs(43)).await;
-    let held = "SELECT node FROM accepted_commands WHERE id = 'c-1'";
-    assert_eq!(fixture.in_database(held).await, "unaware-0");
+    .expect("the name is free")
 }
 
 /// A process that stood still may be asked to stop before anything else, as when the host it was
@@ -3600,9 +3571,8 @@ async fn a_node_whose_name_another_has_taken_removes_nothing_of_that_one_as_it_s
 
     fixture.stop(server).await;
 
-    let kept = "SELECT (SELECT node FROM accepted_commands), (SELECT name FROM nodes), \
-         (SELECT node FROM request_handlers)";
-    assert_eq!(fixture.in_database(kept).await, "late-0|late-0|late-0");
+    let kept = "SELECT (SELECT name FROM nodes), (SELECT node FROM request_handlers)";
+    assert_eq!(fixture.in_database(kept).await, "late-0|late-0");
 }
 
 /// The database may keep a session for a while that its node has given up. That one is no

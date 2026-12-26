@@ -120,8 +120,7 @@ Every node picks the same handler for a routing key.
   application, on a node that can be reached. `AXONIQ-4001` if there is none. Those meant for a host that
   vanished wait up to 2 seconds each first, until the other nodes forget its handlers after about 15. If
   the network is cut, they do so for as long as the cut lasts, and commands with the same routing key can
-  reach different handlers meanwhile, depending on the node they are sent to.
-  [Durable commands](#durable-commands) wait for the same handler instead
+  reach different handlers meanwhile, depending on the node they are sent to
 - **Handler's node stands still**, its host still there: commands and queries for its handlers are answered
   with `AXONIQ-4001` after up to 10 seconds each, until the other nodes forget those handlers after about 15
 - **Handler goes silent**, its connection still open: taken for one that left, 10 to 15 seconds after it
@@ -134,13 +133,30 @@ Every node picks the same handler for a routing key.
   expired, handlers that connect to its own node are still told, and those on other nodes are not
 - **Ports**: nodes reach each other at `LAMPORT_INTERNAL_HOST_NAME` and `LAMPORT_INTERNAL_GRPC_PORT`
 
+### Time limit of a command
+
+A command may take 5 minutes (`LAMPORT_COMMAND_TIMEOUT_MS`), counted from when the node its sender is
+connected to receives it. Then the sender is answered with `AXONIQ-4002`:
+
+- **Command still waiting for a permit**: taken back, its handler never gets it
+- **Command already with its handler**: the handler goes on, and a success is still kept. The same
+  command sent again gets that answer. While the handler is still at it, a copy sent to the same node
+  waits, with a time limit of its own. One sent to another node is handled a second time, and only its
+  events are stored once
+
+Axon Server has the same limit, but still sends a command that waited to its handler afterwards.
+
 ### Commands sent twice
 
 A command is named by its message identifier. Once a handler has answered it with success, Lamport
 keeps the answer for 24 hours (`LAMPORT_COMMAND_RETENTION_MS`). The same command sent again in that
 time gets the kept answer and is not handled again, so a sender that stopped waiting can send it
-again and find its answer. A second copy that arrives while the first still runs waits for the
-first one's answer.
+again and find its answer. A second copy that arrives at the same node while the first still runs
+waits for the first one's answer.
+
+An identifier belongs to one command. Once its success is kept, and on the node where it still runs, a
+command with another name under it is refused with `AXONIQ-4005` and reaches no handler. Lamport compares
+the names, not the payloads.
 
 The events a handler appends while it handles a command belong to that command. The statement that
 stores them records the command, so events and record are stored together or not at all:
@@ -150,9 +166,9 @@ stores them records the command, so events and record are stored together or not
 - **A second append under the same command**: refused with `ALREADY_EXISTS`, nothing stored
 - **One command, one append**: a handler that appends in several calls has only the first accepted
 
-A command whose handler stored no events under it can run again if Lamport couldn't record its answer: the
-node its sender is connected to stopped, lost the connection to the handler's node, or didn't reach the
-database.
+A command whose handler stored no events under it can run again if it is sent again before its answer is
+recorded: to another node, or after the node its sender is connected to stopped or lost the connection to
+the handler's node. While the database is away, a node keeps the answers it has and records them later.
 
 Lamport learns which command an append belongs to in two ways:
 
@@ -165,48 +181,7 @@ A command that failed is not kept, and runs again when it is sent again. Axon Fr
 send a new identifier, so this covers a sender that repeats a message, not one that builds it anew.
 
 Axon Server handles a command each time it is sent. Set the retention to `0` for that: nothing is
-recorded then, by an answer or by an append.
-
-### Durable commands
-
-A context can accept commands before they are handled. A command sent there is stored first and then
-given to handlers until one answers it, so neither a missing handler nor a handler or node that dies
-loses it. Off unless you turn it on for a context, with the time a command is tried for:
-
-```bash
-curl -X PUT http://localhost:9024/api/v1/contexts/default/commands \
-  -H 'content-type: application/json' -d '{"deadlineMs": 3600000}'     # null turns it off
-```
-
-| What happens | Ordinary context | Context that accepts commands |
-| --- | --- | --- |
-| No handler | `AXONIQ-4000` at once | Waits for a handler |
-| Handler gives no permit | Waits for one | Waits until the deadline, then `AXONIQ-4003`, command over |
-| Handler dies with the command | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
-| Handler dies before it was sent the command | Another handler gets it at once. `AXONIQ-4000` if there is none | Another handler gets it at once, or the next to subscribe |
-| Handler's node dies | `AXONIQ-4001` | Another handler gets it, after 1 second, then 2, up to 60 |
-| No way to the handler's node | Another handler gets it at once. `AXONIQ-4001` if there is none | Same handler tried again, after 1 second, then 2, up to 60, until the way is back or its node is forgotten |
-| Sender's node dies | Command sent again by the sender | Another node with a handler finishes it, about 15 seconds later |
-| Sender's node stops | Command sent again by the sender | Another node with a handler finishes it, within 5 seconds. `AXONIQ-4003` to the sender of a command that waits |
-| Sender leaves | Runs if a handler has it | Runs |
-| Handler answers with an error | Error, command over | Error, command over. Success if the command's events are stored |
-| Deadline passes | None | Last failure, command over. Success if the command's events are stored. A handler at work is waited for |
-| Context deleted | None | Waiting commands end, given to nobody |
-
-- **Answer not caught**: send the command again under its identifier and get the kept answer, or wait
-  for the one under way, on any node
-- **Handled at least once**: a handler that died may have done part of its work. Its events are stored
-  once however often the command is handled; anything else it does (an email, a call) has to stand
-  being repeated
-- **Senders wait longer**: a command nobody handles is answered at its deadline, not at once. Choose
-  the deadline with that in mind, or have senders stop waiting and ask again
-- **`AXONIQ-4003` from a context that accepts commands**: the command is still accepted, or was
-  never sent to a handler. Send it again. A node that stops answers so, and so does a node that
-  cannot bring a command to a handler on another node because the sender's token expired while the
-  command waited: that node takes the command over
-- **Cost**: one more write and one more read for each command. One more write when the handler is
-  connected to another node than the sender
-- **Needs**: a message identifier, and a retention above `0`
+recorded then, by an answer or by an append, and no command is refused for its identifier.
 
 ### Queries
 
@@ -233,7 +208,8 @@ handler how much time is left, and the sender decides how long to wait.
 
 - **Upgrades**: none before the first beta
 - **Commands**: passed from node to node in memory. Answers are kept in the database, which every
-  node reads, and so are the commands of a context that accepts them
+  node reads. A command that has no handler, or whose handler is lost, is not kept: its sender is told, and
+  sends it again
 - **Queries**: passed from node to node in memory
 - **Event scheduling**: not supported
 - **Contexts**: DCB only

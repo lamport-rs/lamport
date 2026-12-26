@@ -15,7 +15,7 @@ mod sql;
 mod streams;
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,7 +25,7 @@ use tokio::sync::{Mutex, MutexGuard, broadcast};
 
 use crate::append::{self, Appends, Batch, Durability, Failure, Locked, Room, Write, Written};
 use crate::cluster::Heard;
-use crate::engine::{Contexts, Engine, Health, from_millis};
+use crate::engine::{Contexts, Engine, Health};
 use crate::tail::Tail;
 use crate::turso::sql::{Rows, Sql};
 use crate::{Change, ContextHead, ContextSummary, DatabaseError, Error, Reclaimed, Result};
@@ -54,9 +54,6 @@ pub(crate) struct Db {
     deferred: AtomicBool,
     deferred_applied: AtomicBool,
     changes: broadcast::Sender<Heard>,
-    /// The number the next hold on an accepted command gets. It starts at the time the
-    /// database was opened, so that no number of an earlier run comes again.
-    holds: AtomicI64,
     /// The replication groups whose lock a leader session of this process holds.
     locks: SyncMutex<std::collections::HashSet<String>>,
     /// The file whose exclusive lock keeps every other process away from a database in a
@@ -65,11 +62,6 @@ pub(crate) struct Db {
 }
 
 impl Db {
-    /// Returns the number of a new hold on an accepted command.
-    fn hold(&self) -> i64 {
-        self.holds.fetch_add(1, Ordering::Relaxed)
-    }
-
     /// Takes the connection, once whatever an abandoned transaction left is rolled back.
     async fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
         let connection = self.connection.lock().await;
@@ -222,8 +214,6 @@ impl Turso {
             deferred: AtomicBool::new(false),
             deferred_applied: AtomicBool::new(false),
             changes: broadcast::channel(CHANGE_BUFFER).0,
-            #[expect(clippy::cast_possible_truncation, reason = "microseconds since the epoch fit")]
-            holds: AtomicI64::new((now() * 1e6) as i64),
             locks: SyncMutex::default(),
             _owner: owner,
         });
@@ -386,7 +376,6 @@ impl Contexts for Turso {
             "dcb_snapshots",
             "append_receipts",
             "commands",
-            "accepted_commands",
             "persistent_streams",
             "persistent_stream_connections",
             "persistent_stream_segments",
@@ -433,7 +422,7 @@ impl Contexts for Turso {
         self.db
             .query(&Sql::new(
                 "SELECT c.name, c.replication_group, c.next_token, \
-                 (SELECT COUNT(*) FROM dcb_snapshots s WHERE s.context = c.name), c.command_deadline_ms \
+                 (SELECT COUNT(*) FROM dcb_snapshots s WHERE s.context = c.name) \
                  FROM contexts c ORDER BY c.name",
             ))
             .await?
@@ -444,7 +433,6 @@ impl Contexts for Turso {
                     group: row.text(1)?,
                     events: row.int(2)?,
                     snapshots: row.int(3)?,
-                    command_deadline: row.opt_int(4)?.map(from_millis),
                 })
             })
             .collect()
