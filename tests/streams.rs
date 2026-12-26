@@ -2,7 +2,9 @@
 
 use lamport_tests as common;
 
-use common::{ContextChannel, EVENTUALLY, Fixture, QUIET, assert_ends, assert_quiet, domain_event, drain, event, next};
+use common::{
+    ContextChannel, EVENTUALLY, Fixture, Proxy, QUIET, assert_ends, assert_quiet, domain_event, drain, event, next,
+};
 use lamport_frontend::proto::grpc::event::Event;
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_frontend::proto::grpc::streams::persistent_stream_service_client::PersistentStreamServiceClient;
@@ -15,6 +17,7 @@ use lamport_frontend::proto::grpc::streams::{
     StreamRequest, StreamSignal, StreamStatus, UpdateStreamRequest,
 };
 use lamport_persistence::{Store, StreamDefinition};
+use lamport_server::Access;
 use serde_json::json;
 use sqlx::Connection as _;
 use std::time::Duration;
@@ -811,6 +814,80 @@ async fn connections_outlast_a_database_that_was_away() {
     assert_eq!(fixture.in_database(there).await, "2");
     assert_quiet(&mut first.signals).await;
     assert_quiet(&mut second.signals).await;
+}
+
+/// A connection that ends while the database is away cannot leave its stream then. The client that
+/// opens the stream again is not to wait until the others take that connection for gone.
+#[tokio::test]
+async fn a_connection_that_ended_while_the_database_was_away_keeps_no_segment() {
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    let (_, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let (address, database) = address.split_once('/').unwrap();
+    let relay = Proxy::start(address).await;
+    let relayed = format!("postgres://postgres:postgres@127.0.0.1:{}/{database}", relay.port());
+    fixture.reach_database_at(relayed);
+    fixture.add_server().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(properties(1, PER_AGGREGATE, 0))).await;
+    connection.opened(1, 0).await;
+
+    relay.disable();
+    connection.confirm(0, 0).await;
+    let ended = tokio::time::timeout(EVENTUALLY, async {
+        while connection.signals.message().await.is_ok() {}
+    });
+    ended.await.expect("the call ends with an error");
+    // Longer than a connection to the database may be idle and still be used without being asked.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    relay.enable();
+
+    let mut again = Connection::open(&mut client, "s", "worker", None).await;
+    let opened = tokio::time::timeout(Duration::from_secs(5), again.opened(1, 0)).await;
+    assert_eq!(
+        opened.ok(),
+        Some(vec![0]),
+        "the segment is free soon after the database is back"
+    );
+}
+
+/// Nothing is there to remove, and a database that refuses one refuses the other, for as long as
+/// it takes no writes.
+#[tokio::test]
+async fn a_connection_that_the_database_refused_is_not_removed() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(properties(1, PER_AGGREGATE, 0))).await;
+    connection.opened(1, 0).await;
+    connection.hang_up();
+    let there = "SELECT count(*) FROM persistent_stream_connections";
+    tokio::time::timeout(EVENTUALLY, async {
+        while fixture.in_database(there).await != "0" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the connection leaves");
+    let mut database = sqlx::PgConnection::connect(fixture.database_url()).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE removals (); \
+         CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN RAISE EXCEPTION 'no writes' USING ERRCODE = 'read_only_sql_transaction'; END $$; \
+         CREATE FUNCTION count_removal() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN INSERT INTO removals DEFAULT VALUES; RETURN NULL; END $$; \
+         CREATE TRIGGER refuse BEFORE INSERT ON persistent_stream_connections EXECUTE FUNCTION refuse(); \
+         CREATE TRIGGER removal AFTER DELETE ON persistent_stream_connections EXECUTE FUNCTION count_removal()",
+    )
+    .execute(&mut database)
+    .await
+    .unwrap();
+
+    let mut refused = Connection::open(&mut client, "s", "worker", None).await;
+    let refusal = tokio::time::timeout(EVENTUALLY, refused.signals.message())
+        .await
+        .unwrap();
+    refusal.expect_err("the database refused");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fixture.in_database("SELECT count(*) FROM removals").await, "0");
 }
 
 /// Whatever changes the segments of a stream holds the stream's row, or two would wait for each

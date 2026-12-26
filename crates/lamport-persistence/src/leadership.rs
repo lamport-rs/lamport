@@ -29,8 +29,8 @@ pub struct ContextLeader {
     pub context: String,
     /// Name of the replication group the context belongs to.
     pub group: String,
-    /// Epoch of the group's current term, or 0 if it never had a leader. A later term has
-    /// a higher epoch.
+    /// Epoch of the group's current term. A later term has a higher epoch, unless the database
+    /// went back in between, in a failover that lost its last commits or by a restore.
     pub epoch: i64,
     /// Name of the leading node, or `None` while the group has no leader.
     pub node: Option<String>,

@@ -99,13 +99,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let signs_in = sso.is_some();
     let router = lamport_ui::standalone_with(&upstream, sso, &upstream_tls)?;
 
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await?;
+    let mut stop = Box::pin(stop_signal());
+    let listener = tokio::select! {
+        // First, so that it listens for the signal before anybody can tell that it is there.
+        biased;
+        () = &mut stop => return Ok(()),
+        listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) => listener?,
+    };
     tracing::info!(name: "ui.started", port, upstream = %upstream, signs_in, "serving the UI on {{port}} for {{upstream}}");
     match key_pair("LAMPORT_UI_TLS_CERT", "LAMPORT_UI_TLS_KEY")? {
         None => {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(stop_signal())
-                .await?;
+            axum::serve(listener, router).with_graceful_shutdown(stop).await?;
         }
         Some(identity) => {
             let tls = ServerTls {
@@ -114,9 +118,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 require_client_auth: false,
             };
             let listener = TlsListener::new(listener, tls.config(&[b"http/1.1"])?)?;
-            axum::serve(listener, router)
-                .with_graceful_shutdown(stop_signal())
-                .await?;
+            axum::serve(listener, router).with_graceful_shutdown(stop).await?;
         }
     }
     Ok(())

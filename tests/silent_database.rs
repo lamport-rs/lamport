@@ -345,14 +345,14 @@ async fn a_subscription_that_was_closed_ends_no_statement() {
 #[tokio::test]
 async fn a_database_that_takes_no_connection_ends_no_statement() {
     let fixture = Fixture::without_servers("node", Access::open()).await;
-    let (relay, relayed) = relay_to(&fixture).await;
+    let (mut relay, relayed) = relay_to(&fixture).await;
     let store = Store::connect(&relayed).await.unwrap();
     let mut lock = Lock::on(&fixture, "contexts").await;
     let reading = store.clone();
     let waiting = tokio::spawn(async move { reading.contexts().await });
     lock.holds_up(1).await;
 
-    relay.refuse();
+    relay.refuse().await;
     store.changes().await.map(|_feed| ()).unwrap_err();
     lock.release().await;
     let contexts = waiting.await.unwrap().expect("the statement is answered");
@@ -412,14 +412,14 @@ async fn a_database_that_takes_connections_again_ends_no_statement() {
     let waiting = tokio::spawn(async move { reading.contexts().await });
     lock.holds_up(1).await;
 
-    relay.refuse();
+    relay.refuse().await;
     let subscribing = tokio::spawn(async move {
         while store.changes().await.is_err() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
     tokio::time::sleep(Duration::from_millis(3_500)).await;
-    relay.admit().await;
+    relay.admit();
     tokio::time::timeout(NOTICED, subscribing)
         .await
         .expect("the node subscribes again")
@@ -649,6 +649,41 @@ async fn a_stream_from_the_replica_does_not_wait_for_what_the_database_lost() {
         .await
         .expect("the replica shows all there is")
         .unwrap();
+}
+
+/// What waits for a connection to a database that is away asks for one less and less often. Once the
+/// node hears of changes again, the database is back, and nothing is to wait for its next turn.
+#[tokio::test]
+async fn what_waited_for_the_database_goes_on_as_soon_as_it_is_back() {
+    let mut node = Behind::start().await;
+    node.store.create_context("orders").await.unwrap();
+    // As a database that is not there: nothing takes a connection, and those there are end.
+    node.relay.refuse().await;
+    node.relay.disable();
+    tokio::time::sleep(QUIET).await;
+    let mut waiting = tokio::task::JoinSet::new();
+    let store = node.store.clone();
+    waiting.spawn(async move { store.contexts().await.map(|_| "rows") });
+    let store = node.store.clone();
+    waiting.spawn(async move { store.next_position("orders").await.map(|_| "a row") });
+    let store = node.store.clone();
+    waiting.spawn(async move { store.create_context("invoices").await.map(|_| "a transaction") });
+    // They ask after 5.1 seconds, and then not before 10.2.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    assert!(waiting.try_join_next().is_none(), "all of them wait");
+
+    node.relay.enable();
+    node.relay.admit();
+    // The node asks for a subscription once a second.
+    let answered = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut answered = Vec::new();
+        while let Some(answer) = waiting.join_next().await {
+            answered.push(answer.unwrap().unwrap());
+        }
+        answered.sort_unstable();
+        answered
+    });
+    assert_eq!(answered.await.ok(), Some(vec!["a row", "a transaction", "rows"]));
 }
 
 /// A PostgreSQL that is stopped ends its connections, and is not there until it was started

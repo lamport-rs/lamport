@@ -134,7 +134,7 @@ async fn a_node_that_is_cut_off_is_logged_once_and_once_more_when_it_is_back() {
     assert!(log.named(SILENT).is_empty() && log.named(BACK).is_empty());
 
     for times in 1..=2 {
-        relay.refuse();
+        relay.refuse().await;
         relay.disable();
         for _ in 0..2 {
             assert_unreached(&append(&fixture, second).await.unwrap_err(), "cutoff-0");
@@ -143,7 +143,7 @@ async fn a_node_that_is_cut_off_is_logged_once_and_once_more_when_it_is_back() {
         assert_eq!(log.named(BACK).len(), times - 1);
 
         relay.enable();
-        relay.admit().await;
+        relay.admit();
         // A refusal is an answer: the node is back.
         let mut client = EventStoreClient::new(fixture.channel_to(second, "orders").await);
         let unmet = domain_event("payload", "order", 40);
@@ -330,7 +330,7 @@ fn assert_may_be_stored(broken: &Status) {
 #[tokio::test]
 async fn an_append_whose_call_broke_is_answered_as_one_that_may_be_stored() {
     let broken = append_whose_answer_is_lost("broke", LEADER_WAIT, async |_, relay| {
-        relay.refuse();
+        relay.refuse().await;
         relay.disable();
     })
     .await;
@@ -359,7 +359,7 @@ async fn a_database_that_fails_as_well_does_not_hide_that_the_append_may_be_stor
     let broken = append_whose_answer_is_lost("both", EVENTUALLY, async |fixture, relay| {
         let sql = "ALTER TABLE replication_groups RENAME TO gone";
         assert_eq!(fixture.in_database(sql).await, "ALTER TABLE");
-        relay.refuse();
+        relay.refuse().await;
         relay.disable();
     })
     .await;

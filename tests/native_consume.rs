@@ -11,7 +11,7 @@ use common::identity::Issuer;
 use common::native::{
     Subscriptions, client, criterion, narrow_subscriptions, order_event, order_tag, subscriptions, subscriptions_with,
 };
-use common::{EVENTUALLY, Fixture, QUIET};
+use common::{EVENTUALLY, Fixture, Proxy, QUIET};
 use lamport_frontend_native::proto::consumer_message::Kind as Sent;
 use lamport_frontend_native::proto::order::By;
 use lamport_frontend_native::proto::subscription_message::Kind;
@@ -20,6 +20,7 @@ use lamport_frontend_native::proto::{
     DeleteRequest, Ended, Event, Everything, Failed, Granted, ListRequest, Open, Opened, Order, Release, ResetRequest,
     StoredEvent, Subscription, SubscriptionMessage, change_reply, closed, ended,
 };
+use lamport_server::Access;
 use sqlx::Connection as _;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -1177,6 +1178,41 @@ async fn an_idle_consumer_outlasts_a_database_that_was_away() {
         assert_eq!(again.granted().await.next, 1);
         assert_eq!(again.positions(1, 1).await, [1]);
     }
+}
+
+/// A consumer whose stream ended with the database cannot be removed until that is back. Left
+/// there, it would keep its segments for 10 seconds from then on.
+#[tokio::test]
+async fn a_consumer_that_ended_while_the_database_was_away_keeps_no_segment() {
+    if common::embedded() {
+        return;
+    }
+    let mut fixture = Fixture::without_servers("node", Access::open()).await;
+    let (_, address) = fixture.database_url().rsplit_once('@').unwrap();
+    let (address, database) = address.split_once('/').unwrap();
+    let relay = Proxy::start(address).await;
+    let relayed = format!("postgres://postgres:postgres@127.0.0.1:{}/{database}", relay.port());
+    fixture.reach_database_at(relayed);
+    fixture.add_server().await;
+    fixture.context("orders").await;
+    let mut client = subscriptions(&fixture, 0, "orders").await;
+    append(&fixture, events("Placed", &["1"])).await;
+    let mails = everything(&mut client, "mails").await;
+    let mut first = Consumer::open(&mut client, &mails, "first", 10).await;
+    first.granted().await;
+    first.delivered(1, 1).await;
+
+    relay.disable();
+    first.confirm(1, 1).await;
+    first.end().await.expect_err("the database is away");
+    // Longer than a connection to the database may be idle and still be used without being asked.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    relay.enable();
+
+    let mut again = Consumer::open(&mut client, &mails, "again", 10).await;
+    let granted = tokio::time::timeout(Duration::from_secs(5), again.granted()).await;
+    let granted = granted.expect("the segment is free soon after the database is back");
+    assert_eq!(granted.next, 0);
 }
 
 /// A position is stored for what was looked at, so a replica that stands still, or shows another

@@ -427,7 +427,8 @@ pub(crate) fn passed_on(inbound: &MetadataMap) -> MetadataMap {
 struct Leader<'a> {
     node: &'a str,
     endpoint: &'a str,
-    epoch: i64,
+    /// The term it leads in, as this node knows it.
+    term: &'a Located,
 }
 
 /// Sends writes where they are made.
@@ -482,7 +483,7 @@ impl Routing {
         R: Fn(Channel, MetadataMap) -> RF,
         RF: Future<Output = Result<T, Status>>,
     {
-        let succeeded = self.leaders.succeeded(context, leader.epoch);
+        let succeeded = self.leaders.succeeded(context, leader.term);
         tokio::pin!(succeeded);
         let connected = tokio::select! {
             biased;
@@ -602,16 +603,16 @@ impl Routing {
                     Err(Error::TooManyAppends) if forwarded => return (Err(no_room(node)), Written::Here),
                     outcome => return (outcome.map_err(status), Written::Here),
                 },
-                Located::There {
+                term @ Located::There {
                     node: leading,
                     endpoint,
-                    epoch,
+                    ..
                 } if !forwarded => {
                     let began = Instant::now();
                     let leader = Leader {
                         node: leading,
                         endpoint,
-                        epoch: *epoch,
+                        term,
                     };
                     match self.send_on(context, inbound, &mut id, leader, &remote).await {
                         Sent::Answered(Ok(reply)) => {
