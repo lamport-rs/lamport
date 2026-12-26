@@ -94,4 +94,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   commits or a restore, and other events were stored in their place
 - Writes that find their leader through every node, also after a failover or a restore that lost the last
   changes of leader
-- Commands and queries across nodes: handlers reached whichever node they are connected to
+- Commands and queries across nodes: handlers reached whichever node they are connected to, also while a
+  database that crashed is told of them again
