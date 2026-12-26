@@ -9,7 +9,7 @@ use lamport_tests as common;
 
 use common::log::{Line, Log};
 use common::pki::Pki;
-use common::{EVENTUALLY, Fixture, Proxy, event};
+use common::{EVENTUALLY, Fixture, Proxy, domain_event, event};
 use lamport_frontend::proto::compat::{ERROR_CODE_METADATA_KEY, NO_LEADER_CODE, OTHER_ERROR_CODE};
 use lamport_frontend::proto::grpc::event::event_store_client::EventStoreClient;
 use lamport_persistence::{LeaderSession, Store};
@@ -144,6 +144,15 @@ async fn a_node_that_is_cut_off_is_logged_once_and_once_more_when_it_is_back() {
 
         relay.enable();
         relay.admit().await;
+        // A refusal is an answer: the node is back.
+        let mut client = EventStoreClient::new(fixture.channel_to(second, "orders").await);
+        let unmet = domain_event("payload", "order", 40);
+        let refused = client.append_event(tokio_stream::iter(vec![unmet])).await.unwrap_err();
+        assert_eq!(
+            refused.metadata().get(ERROR_CODE_METADATA_KEY).unwrap(),
+            OTHER_ERROR_CODE
+        );
+        assert_eq!(log.named(BACK).len(), times);
         for _ in 0..2 {
             append(&fixture, second).await.unwrap();
         }
@@ -169,6 +178,10 @@ async fn a_leader_whose_address_leads_back_to_the_node_is_logged_with_the_settin
     for _ in 0..2 {
         assert_unreached(&append(&fixture, second).await.unwrap_err(), "astray-0");
     }
+
+    // The address is asked anew each time, so the leader is found once it is right.
+    relay.forward_to(&fixture.grpc(first));
+    append(&fixture, second).await.unwrap();
 
     let line = only(&log, ASTRAY);
     assert!(
@@ -235,20 +248,58 @@ async fn a_leader_whose_certificate_is_not_trusted_is_logged_with_that() {
     assert!(line.field("cause").contains("certificate"), "{line:?}");
 }
 
-/// The leader may have made the append, so its client must not take the answer for a refusal:
-/// those are `CANCELLED`, or carry the code for a context without a leader.
+/// A node takes a connection and says nothing, as one that froze or sits behind a firewall. Its
+/// callers may all have left by the time that is known.
 #[tokio::test]
-async fn an_append_whose_call_broke_is_answered_as_one_that_may_be_stored() {
-    let relay = Proxy::unbound().await;
-    let mut fixture = Fixture::without_servers("broke", Access::open()).await;
+async fn a_silent_node_is_logged_although_every_caller_left_before() {
+    let log = Log::collect();
+    let pki = Pki::new();
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("https://{}", silent.local_addr().unwrap());
+    let mut fixture = Fixture::without_servers("impatient", Access::open()).await;
+    fixture.speak_tls(pki.server(false), pki.grpc_client(false), pki.http_client());
+    let _leading = led_at(&fixture, &endpoint).await;
+    fixture
+        .add_server_with(
+            LeaderSettings {
+                leader_wait: Duration::from_secs(8),
+                ..settings()
+            },
+            None,
+        )
+        .await;
+
+    // One more than the handshake may take.
+    let began = tokio::time::Instant::now();
+    while log.named(SILENT).is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(9), "the silence is logged");
+        let left = tokio::time::timeout(Duration::from_millis(500), append(&fixture, 0)).await;
+        assert!(left.is_err(), "nobody answers: {left:?}");
+    }
+    assert_eq!(only(&log, SILENT).field("endpoint"), endpoint);
+}
+
+/// Two servers: the second reaches the first, which leads `orders`, through a relay. Its next
+/// append is made by the leader, and the answer is lost: `afterwards` runs then, before the
+/// call breaks. Returns what the second server answers.
+async fn append_whose_answer_is_lost(
+    prefix: &str,
+    wait: Duration,
+    afterwards: impl AsyncFnOnce(&Fixture, &mut Proxy),
+) -> Status {
+    let mut relay = Proxy::unbound().await;
+    let mut fixture = Fixture::without_servers(prefix, Access::open()).await;
     let first = fixture.add_server_with(settings(), Some(relay.port())).await;
     relay.forward_to(&fixture.grpc(first));
     fixture.context("orders").await;
     until_led_by(&fixture, first).await;
-    let second = fixture.add_server_with(settings(), None).await;
+    let waiting = LeaderSettings {
+        leader_wait: wait,
+        ..settings()
+    };
+    let second = fixture.add_server_with(waiting, None).await;
     append(&fixture, second).await.unwrap();
 
-    // The leader gets the append and makes it, and its answer is lost.
     relay.mute();
     let (answer, ()) = tokio::join!(append(&fixture, second), async {
         let store = store(&fixture).await;
@@ -257,11 +308,12 @@ async fn an_append_whose_call_broke_is_answered_as_one_that_may_be_stored() {
             assert!(asked.elapsed() < EVENTUALLY, "the leader makes the append");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        relay.refuse();
-        relay.disable();
+        afterwards(&fixture, &mut relay).await;
     });
+    answer.expect_err("the answer is lost")
+}
 
-    let broken = answer.unwrap_err();
+fn assert_may_be_stored(broken: &Status) {
     assert_eq!(broken.code(), Code::Unavailable, "{broken:?}");
     assert_eq!(
         broken.metadata().get(ERROR_CODE_METADATA_KEY).unwrap(),
@@ -271,4 +323,45 @@ async fn an_append_whose_call_broke_is_answered_as_one_that_may_be_stored() {
         broken.message(),
         "the leader of the context orders did not answer: the write may be stored"
     );
+}
+
+/// The leader may have made the append, so its client must not take the answer for a refusal:
+/// those are `CANCELLED`, or carry the code for a context without a leader.
+#[tokio::test]
+async fn an_append_whose_call_broke_is_answered_as_one_that_may_be_stored() {
+    let broken = append_whose_answer_is_lost("broke", LEADER_WAIT, async |_, relay| {
+        relay.refuse();
+        relay.disable();
+    })
+    .await;
+    assert_may_be_stored(&broken);
+}
+
+/// The caller's token may expire before the append is sent again. That refusal is about the
+/// second call only: it is made before anybody looks whether the append is stored.
+#[tokio::test]
+async fn a_token_refused_the_second_time_does_not_hide_that_the_append_may_be_stored() {
+    let guarded = Fixture::start_as("guarded", Access::restricted("app-token", "admin-token")).await;
+    let broken = append_whose_answer_is_lost("expired", EVENTUALLY, async |_, relay| {
+        // What answers from now on wants a token.
+        relay.forward_to(&guarded.grpc(0));
+        relay.disable();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        relay.enable();
+    })
+    .await;
+    assert_may_be_stored(&broken);
+}
+
+/// The database may fail with the leader, and then nothing says who is next.
+#[tokio::test]
+async fn a_database_that_fails_as_well_does_not_hide_that_the_append_may_be_stored() {
+    let broken = append_whose_answer_is_lost("both", EVENTUALLY, async |fixture, relay| {
+        let sql = "ALTER TABLE replication_groups RENAME TO gone";
+        assert_eq!(fixture.in_database(sql).await, "ALTER TABLE");
+        relay.refuse();
+        relay.disable();
+    })
+    .await;
+    assert_may_be_stored(&broken);
 }

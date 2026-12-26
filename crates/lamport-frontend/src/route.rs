@@ -210,7 +210,8 @@ impl Connection {
             answer = call => answer,
             () = lost => Err(Status::unavailable("the connection between the nodes ended before the call was answered")),
         };
-        if answer.is_ok() {
+        // A refusal is an answer as well.
+        if !matches!(&answer, Err(failure) if broke(failure)) {
             self.reach.answered(&self.endpoint);
         }
         answer
@@ -271,21 +272,29 @@ type Attempt = Arc<OnceCell<Result<Connection, Arc<tonic::transport::Error>>>>;
 /// Connections to other nodes, by endpoint.
 #[derive(Debug)]
 pub(crate) struct Nodes {
+    dialer: Arc<Dialer>,
+    connections: Mutex<HashMap<String, Attempt>>,
+}
+
+/// Makes the connections to other nodes.
+#[derive(Debug)]
+struct Dialer {
     /// How calls to other nodes speak TLS, if they do.
     tls: Option<ClientTlsConfig>,
     /// How long a call may take, if that is limited.
     call_timeout: Option<Duration>,
-    connections: Mutex<HashMap<String, Attempt>>,
     reach: Arc<Reach>,
 }
 
 impl Nodes {
     pub(crate) fn new(tls: Option<ClientTlsConfig>, call_timeout: Option<Duration>) -> Self {
         Self {
-            tls,
-            call_timeout,
+            dialer: Arc::new(Dialer {
+                tls,
+                call_timeout,
+                reach: Arc::default(),
+            }),
             connections: Mutex::new(HashMap::new()),
-            reach: Arc::default(),
         }
     }
 
@@ -297,8 +306,9 @@ impl Nodes {
     ///
     /// Calls that find none at the same time wait for one attempt and share what comes of
     /// it, a failure too: each on its own, they would make a connection each, or wait for a
-    /// silent node one after another. A caller that is dropped while it connects leaves that
-    /// to the next one, which starts anew.
+    /// silent node one after another. The attempt goes on without a caller that is dropped:
+    /// where each leaves sooner than a silent node is given up, none would ever learn, or log,
+    /// that it is silent.
     pub(crate) async fn connection(&self, endpoint: &str) -> Result<Connection, Arc<tonic::transport::Error>> {
         let attempt = {
             let mut attempts = self.attempts();
@@ -310,15 +320,49 @@ impl Nodes {
             }
             Arc::clone(attempt)
         };
-        attempt
-            .get_or_init(|| async {
-                self.connect(endpoint).await.map_err(|failure| {
-                    self.reach.silent(endpoint, &failure);
-                    Arc::new(failure)
-                })
-            })
-            .await
-            .clone()
+        if let Some(made) = attempt.get() {
+            return made.clone();
+        }
+        let _made_or_ended = tokio::spawn({
+            let (attempt, dialer, endpoint) = (Arc::clone(&attempt), Arc::clone(&self.dialer), endpoint.to_owned());
+            async move {
+                attempt.get_or_init(|| dialer.attempt(&endpoint)).await;
+            }
+        })
+        .await;
+        // It is made by now, unless the task was ended with the runtime.
+        attempt.get_or_init(|| self.dialer.attempt(endpoint)).await.clone()
+    }
+
+    /// Has the next call to the node that `connection` was made to make a new one, because a
+    /// call on it ended with `failure`. One made since then stays.
+    pub(crate) fn disconnect(&self, connection: &Connection, failure: &Status) {
+        // A connection that ended while nobody used it says nothing about the node.
+        if self.forget(connection) && broke(failure) && !never_sent(failure) {
+            self.dialer.reach.silent(&connection.endpoint, failure);
+        }
+    }
+
+    /// Has the next call to the node that `connection` was made to make a new one, unless
+    /// there is a newer one already. Returns whether there was none.
+    fn forget(&self, connection: &Connection) -> bool {
+        let mut attempts = self.attempts();
+        let current = attempts.get(&*connection.endpoint).and_then(|attempt| attempt.get());
+        let is_current = matches!(current, Some(Ok(current)) if current.open.same_channel(&connection.open));
+        if is_current {
+            attempts.remove(&*connection.endpoint);
+        }
+        is_current
+    }
+}
+
+impl Dialer {
+    /// Connects to the node at `endpoint`, and reports it if that fails.
+    async fn attempt(&self, endpoint: &str) -> Result<Connection, Arc<tonic::transport::Error>> {
+        self.connect(endpoint).await.map_err(|failure| {
+            self.reach.silent(endpoint, &failure);
+            Arc::new(failure)
+        })
     }
 
     /// Connects to the node at `endpoint`.
@@ -362,23 +406,6 @@ impl Nodes {
             endpoint: Arc::from(endpoint),
             reach: Arc::clone(&self.reach),
         })
-    }
-
-    /// Has the next call to the node that `connection` was made to make a new one, because a
-    /// call on it ended with `failure`. One made since then stays.
-    pub(crate) fn disconnect(&self, connection: &Connection, failure: &Status) {
-        let endpoint = &*connection.endpoint;
-        let mut attempts = self.attempts();
-        let current = attempts.get(endpoint).and_then(|attempt| attempt.get());
-        if !matches!(current, Some(Ok(current)) if current.open.same_channel(&connection.open)) {
-            return;
-        }
-        attempts.remove(endpoint);
-        drop(attempts);
-        // A connection that ended while nobody used it says nothing about the node.
-        if broke(failure) && !never_sent(failure) {
-            self.reach.silent(endpoint, failure);
-        }
     }
 }
 
@@ -480,9 +507,11 @@ impl Routing {
             if answered == leader.node {
                 return Sent::Untaken;
             }
-            // As when every node calls itself `localhost`: the call came back here.
+            // As when every node calls itself `localhost`: the call came back here. The address
+            // is asked anew next time, because it may lead elsewhere by then.
+            self.nodes.forget(&connection);
             let answered = answered.to_str().unwrap_or_default();
-            self.nodes.reach.astray(leader.endpoint, leader.node, answered);
+            self.nodes.dialer.reach.astray(leader.endpoint, leader.node, answered);
             return Sent::Unreached;
         }
         match answer {
@@ -591,7 +620,7 @@ impl Routing {
                         }
                         Sent::Answered(Err(answer))
                             if unanswered.is_some() && answer.metadata().contains_key(NO_ROOM_KEY) => {}
-                        Sent::Answered(Err(answer)) => return (Err(relayed(&answer)), Written::There),
+                        Sent::Answered(Err(answer)) => return refused(&answer, unanswered),
                         Sent::Untaken => {}
                         Sent::Unreached => {
                             if !std::mem::replace(&mut missed, true) {
@@ -623,7 +652,11 @@ impl Routing {
                 biased;
                 looked = self.leaders.refresh(context) => match looked {
                     Ok(located) => located,
-                    Err(error) => return (Err(status(error)), Written::Here),
+                    Err(error) => {
+                        // `status` logs it, whatever the client is told.
+                        let failed = status(error);
+                        return (Err(unanswered.unwrap_or(failed)), Written::Here);
+                    }
                 },
                 // The node may hear of the next leader while it looks, on another connection.
                 heard = self.leaders.heard_within(context, &located, left) => match heard {
@@ -645,6 +678,20 @@ fn may_be_stored(context: &str) -> Status {
         )),
         OTHER_ERROR_CODE,
     )
+}
+
+/// What a write comes to that the leader refused with `answer`, after an earlier call of it
+/// broke if there is an `unanswered`.
+///
+/// The caller's token may have expired since that call. It is refused before anybody looks
+/// whether the write is stored, so then the refusal says nothing of the earlier call.
+fn refused<T>(answer: &Status, unanswered: Option<Status>) -> (Result<T, Status>, Written) {
+    match unanswered {
+        Some(unanswered) if matches!(answer.code(), Code::PermissionDenied | Code::Unauthenticated) => {
+            (Err(unanswered), Written::Here)
+        }
+        _ => (Err(relayed(answer)), Written::There),
+    }
 }
 
 /// The status of a write to `context` that no leader answered in time.

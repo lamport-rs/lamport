@@ -2,7 +2,8 @@
 //!
 //! A write asks its leader several times a second while it waits, and there are many writes. So
 //! a node is reported when it does not answer, about once a minute for as long as that lasts,
-//! and once when it answers again.
+//! and once when it answers again. Writes of either protocol, commands and queries have
+//! connections of their own to the other nodes, and each kind reports what it sees.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -56,8 +57,9 @@ impl Reach {
                 endpoint,
                 leader,
                 answered,
-                "{{endpoint}}, the address {{leader}} gives the other nodes, leads to {{answered}}: \
-                 set LAMPORT_INTERNAL_HOST_NAME there to a name that leads the others to it",
+                "{{endpoint}}, the address {{leader}} gives the other nodes, leads to {{answered}}. \
+                 Unless that just took its place, set LAMPORT_INTERNAL_HOST_NAME there to a name that leads \
+                 the others to it",
             );
         }
     }
