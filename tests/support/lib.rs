@@ -26,7 +26,7 @@ use std::fmt::Debug;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use lamport_frontend::proto::compat::{CONTEXT_METADATA_KEY, SINGLE_NODE_NAME};
+use lamport_frontend::proto::compat::{ACCESS_TOKEN_METADATA_KEY, CONTEXT_METADATA_KEY, SINGLE_NODE_NAME};
 use lamport_frontend::proto::grpc::SerializedObject;
 use lamport_frontend::proto::grpc::event::Event;
 use lamport_server::{
@@ -82,13 +82,20 @@ pub const RECLAIM: ReclaimSettings = ReclaimSettings {
 /// Name of the network the container runtime puts the database on.
 const DATABASE_NETWORK: &str = "bridge";
 
-/// Adds the context every call must name.
+/// Adds the context every call must name, and the token of who makes it, if there is one.
 #[derive(Debug, Clone)]
-pub struct InContext(MetadataValue<tonic::metadata::Ascii>);
+pub struct InContext {
+    context: MetadataValue<tonic::metadata::Ascii>,
+    token: Option<MetadataValue<tonic::metadata::Ascii>>,
+}
 
 impl Interceptor for InContext {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
-        request.metadata_mut().insert(CONTEXT_METADATA_KEY, self.0.clone());
+        let metadata = request.metadata_mut();
+        metadata.insert(CONTEXT_METADATA_KEY, self.context.clone());
+        if let Some(token) = &self.token {
+            metadata.insert(ACCESS_TOKEN_METADATA_KEY, token.clone());
+        }
         Ok(request)
     }
 }
@@ -677,6 +684,18 @@ impl Fixture {
         self.channel_through(&self.grpc(server), context).await
     }
 
+    /// Returns a channel to a server whose calls apply to `context` and present `token` in the
+    /// client protocol's token header.
+    pub async fn channel_presenting(&self, server: usize, context: &str, token: &str) -> ContextChannel {
+        let context = MetadataValue::try_from(context).expect("context is ASCII");
+        let token = MetadataValue::try_from(token).expect("a token is ASCII");
+        let interceptor = InContext {
+            context,
+            token: Some(token),
+        };
+        InterceptedService::new(self.connect(&self.grpc(server)).await, interceptor)
+    }
+
     /// Returns a channel through `endpoint`, such as a [`Proxy`] in front of a server, whose
     /// calls apply to `context`.
     pub async fn channel_through(&self, endpoint: &str, context: &str) -> ContextChannel {
@@ -697,7 +716,7 @@ impl Fixture {
     async fn connect_in(&self, endpoint: Endpoint, context: &str) -> ContextChannel {
         let channel = self.open(endpoint).await;
         let context = MetadataValue::try_from(context).expect("context is ASCII");
-        InterceptedService::new(channel, InContext(context))
+        InterceptedService::new(channel, InContext { context, token: None })
     }
 
     /// Connects to `endpoint` as this fixture's clients do, over TLS if they speak it.
@@ -1006,7 +1025,7 @@ impl Target {
             .await
             .expect("server accepts");
         let context = MetadataValue::try_from(SCENARIO_CONTEXT).expect("context is ASCII");
-        InterceptedService::new(channel, InContext(context))
+        InterceptedService::new(channel, InContext { context, token: None })
     }
 
     /// Returns a channel whose calls apply to the scenario context.

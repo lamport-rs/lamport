@@ -122,8 +122,8 @@ pub struct EventStore {
     handler_changes: watch::Sender<()>,
     /// Times the subscription to other nodes' changes was lost since this node started.
     interruptions: AtomicU64,
-    /// Whether there is a subscription to other nodes' changes.
-    listening: AtomicBool,
+    /// Since when there is a subscription to other nodes' changes, if there is one.
+    listening: Mutex<Option<Instant>>,
     /// When this node last refreshed its registration.
     registered_at: Mutex<Option<Instant>>,
     /// Told when a context is deleted, here or on another node, for the reclaimer.
@@ -156,7 +156,7 @@ impl EventStore {
             context_changes: broadcast::channel(ANNOUNCEMENT_BUFFER).0,
             handler_changes: watch::Sender::new(()),
             interruptions: AtomicU64::new(0),
-            listening: AtomicBool::new(false),
+            listening: Mutex::new(None),
             registered_at: Mutex::new(None),
             deletions: Notify::new(),
             name: watch::Sender::new(Name::Unsure),
@@ -194,7 +194,18 @@ impl EventStore {
     /// Returns whether this node hears the changes made on other nodes.
     #[must_use]
     pub fn listening(&self) -> bool {
-        self.listening.load(Ordering::Relaxed)
+        self.listening_since().is_some()
+    }
+
+    /// Returns since when this node has heard the changes made on other nodes without a gap, or
+    /// `None` if it does not hear them now.
+    #[must_use]
+    pub fn listening_since(&self) -> Option<Instant> {
+        *self.listening.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_listening(&self, since: Option<Instant>) {
+        *self.listening.lock().unwrap_or_else(PoisonError::into_inner) = since;
     }
 
     /// Returns how long ago this node last refreshed its registration, or `None` if it has
@@ -553,7 +564,7 @@ impl EventStore {
                     continue;
                 }
             };
-            self.listening.store(true, Ordering::Relaxed);
+            self.set_listening(Some(Instant::now()));
             self.changed_everywhere();
             self.subscribed.notify_one();
             loop {
@@ -562,7 +573,7 @@ impl EventStore {
                     change => self.relay(change),
                 }
             }
-            self.listening.store(false, Ordering::Relaxed);
+            self.set_listening(None);
             self.interruptions.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(name: "eventstore.subscription.interrupted", "lost the change subscription; subscribing again");
         }
