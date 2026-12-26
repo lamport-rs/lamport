@@ -1047,6 +1047,29 @@ async fn set_strategy(admin: &mut Admin, strategy: &str) -> Result<(), Status> {
     Ok(())
 }
 
+/// Waits until what `clients` reported of `invoices` can no longer have it rebalanced by a strategy
+/// that is set from now on.
+///
+/// A node stores a report, which lists it, and looks for a strategy after that. It does both before
+/// it stores what the client reports next, so another processor that is listed says that it has looked.
+async fn settled(admin: &mut Admin, clients: &[&Client]) {
+    listed_by(admin, "invoices", clients.len()).await;
+    for client in clients {
+        client.report(processor("settled", &[])).await;
+    }
+    listed_by(admin, "settled", clients.len()).await;
+}
+
+/// Waits until the processor `name` is listed with `instances` clients that run it.
+async fn listed_by(admin: &mut Admin, name: &str, instances: usize) {
+    listed_until(admin, |processors| {
+        clients(processors)
+            .iter()
+            .any(|(listed, by)| listed == name && by.len() == instances)
+    })
+    .await;
+}
+
 /// Expects the server to ask for the status of `invoices` and answers with `status`.
 async fn report_when_asked(client: &mut Client, status: EventProcessorInfo) {
     let request = client.next_instruction().await;
@@ -1129,7 +1152,7 @@ async fn a_joining_instance_is_given_segments_after_the_delay() {
     let mut loaded = Client::connect(fixture.channel_to(0, "orders").await, "billing-1", "billing").await;
     let held = processor("invoices", &[(0, 4), (1, 4), (2, 4), (3, 4)]);
     loaded.report(held.clone()).await;
-    listed_until(&mut admin, |processors| !processors.is_empty()).await;
+    settled(&mut admin, &[&loaded]).await;
     set_strategy(&mut admin, "threadNumber").await.unwrap();
     loaded.assert_no_instruction().await;
 
@@ -1154,7 +1177,7 @@ async fn a_rebalancing_run_that_an_instance_did_not_answer_is_made_again() {
     let mut loaded = Client::connect(fixture.channel("orders").await, "billing-1", "billing").await;
     let held = processor("invoices", &[(0, 4), (1, 4), (2, 4), (3, 4)]);
     loaded.report(held.clone()).await;
-    listed_until(&mut admin, |processors| !processors.is_empty()).await;
+    settled(&mut admin, &[&loaded]).await;
     set_strategy(&mut admin, "threadNumber").await.unwrap();
     let mut joining = Client::connect(fixture.channel("orders").await, "billing-2", "billing").await;
     joining.report(processor("invoices", &[])).await;
@@ -1194,7 +1217,7 @@ async fn processors_are_rebalanced_after_the_database_lost_what_was_reported() {
     let mut client = Client::connect(fixture.channel("orders").await, "billing-1", "billing").await;
     let held = processor("invoices", &[(0, 2), (1, 2)]);
     client.report(held.clone()).await;
-    listed_until(&mut admin, |processors| !processors.is_empty()).await;
+    settled(&mut admin, &[&client]).await;
     set_strategy(&mut admin, "threadNumber").await.unwrap();
     client.assert_no_instruction().await;
 
@@ -1210,7 +1233,7 @@ async fn a_change_the_database_did_not_take_is_rebalanced_later() {
     let mut loaded = Client::connect(fixture.channel("orders").await, "billing-1", "billing").await;
     let held = processor("invoices", &[(0, 4), (1, 4), (2, 4), (3, 4)]);
     loaded.report(held.clone()).await;
-    listed_until(&mut admin, |processors| !processors.is_empty()).await;
+    settled(&mut admin, &[&loaded]).await;
     set_strategy(&mut admin, "threadNumber").await.unwrap();
 
     let renamed = fixture.in_database("ALTER TABLE processor_balancing RENAME TO away");
@@ -1218,7 +1241,7 @@ async fn a_change_the_database_did_not_take_is_rebalanced_later() {
     let mut joining = Client::connect(fixture.channel("orders").await, "billing-2", "billing").await;
     joining.report(processor("invoices", &[])).await;
     tokio::time::timeout(EVENTUALLY, async {
-        let reported = "SELECT count(*) FROM processor_instances";
+        let reported = "SELECT count(*) FROM processor_instances WHERE processor = 'invoices'";
         while fixture.in_database(reported).await != "2" {
             tokio::time::sleep(QUIET).await;
         }
@@ -1244,10 +1267,7 @@ async fn one_that_cannot_help(fixture: &Fixture, status: EventProcessorInfo) -> 
         .report(processor("invoices", &[(0, 4), (1, 4), (2, 4), (3, 4)]))
         .await;
     idle.report(status).await;
-    listed_until(&mut admin, |processors| {
-        processors.len() == 1 && processors[0].client_instance.len() == 2
-    })
-    .await;
+    settled(&mut admin, &[&loaded, &idle]).await;
     set_strategy(&mut admin, "threadNumber").await.unwrap();
     tokio::time::sleep(common::AUTO_BALANCE_DELAY).await;
     loaded.assert_no_instruction().await;
@@ -1295,10 +1315,7 @@ async fn segments_are_rebalanced_when_a_client_leaves() {
     let mut resting = processor("invoices", &[]);
     resting.available_threads = 0;
     idle.report(resting).await;
-    listed_until(&mut admin, |processors| {
-        processors.len() == 1 && processors[0].client_instance.len() == 3
-    })
-    .await;
+    settled(&mut admin, &[&staying, &leaving, &idle]).await;
 
     // Setting a strategy moves nothing by itself, and here nothing could move anyway.
     set_strategy(&mut admin, "threadNumber").await.unwrap();
