@@ -18,7 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   or starts again after a reset, once its client is done with them, or after 30 seconds. A client that
   reads slowly keeps its segments, and one that takes nothing for 30 seconds loses them. After a failover
   that lost the last commits, a stream goes on with the events there are. A stream that an interruption of
-  the database ended goes on as soon as its client opens it again
+  the database ended goes on as soon as its client opens it again. A call whose stream is still there
+  never ends without an error, because clients would take that for the end of the stream
 - Open streams hear of every append on every node, also after a failure of the database or of the leader
 - Event processor administration. Rebalancing by a stored strategy is made again until it is done
 - Web UI

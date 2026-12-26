@@ -366,6 +366,15 @@ enum Unfinished {
     Late,
 }
 
+/// How a connection that did not fail came to its end.
+enum End {
+    /// Its client is done with it, or gone.
+    Left,
+    /// It lost its claim on the segments, or its client took nothing any more, or the stream
+    /// is gone.
+    Cut,
+}
+
 /// One client connection to a persistent stream.
 struct Connection {
     store: Arc<EventStore>,
@@ -669,7 +678,7 @@ impl Connection {
     /// However far behind its segments are, a turn reads about a batch of events, and then
     /// what the client sent, what became of the stream, and the claim on the segments have
     /// theirs. Others take the segments of a connection that does not renew its claim.
-    async fn serve(&mut self, mut inbound: Streaming<StreamRequest>) -> Result<(), Status> {
+    async fn serve(&mut self, mut inbound: Streaming<StreamRequest>) -> Result<End, Status> {
         let stream_id = self.definition.stream_id.clone();
         let mut events = self.store.watch_reads(&self.context, false);
         let mut stream = self.store.watch_stream(&self.context, &stream_id);
@@ -677,7 +686,7 @@ impl Connection {
         let mut deliver = true;
         loop {
             if deliver && !self.deliver().await? {
-                return Ok(());
+                return Ok(End::Cut);
             }
             deliver = true;
             let more = self.held.values().any(Held::wants);
@@ -688,21 +697,21 @@ impl Connection {
                     Ok(Some(request)) => match self.handle(request.request).await? {
                         Next::Deliver => {}
                         Next::Wait => deliver = false,
-                        Next::Rebalance => if !self.rebalance().await? { return Ok(()) },
+                        Next::Rebalance => if !self.rebalance().await? { return Ok(End::Cut) },
                     },
-                    Ok(None) | Err(_) => return Ok(()),
+                    Ok(None) | Err(_) => return Ok(End::Left),
                 },
                 appended = events.changed() => {
                     if appended.is_err() {
-                        return Ok(());
+                        return Ok(End::Cut);
                     }
                     for held in self.held.values_mut() {
                         held.caught_up = false;
                     }
                 }
-                _ = stream.changed() => if !self.rebalance().await? { return Ok(()) },
-                _ = refresh.tick() => if !self.rebalance().await? { return Ok(()) },
-                () = self.replies.closed() => return Ok(()),
+                _ = stream.changed() => if !self.rebalance().await? { return Ok(End::Cut) },
+                _ = refresh.tick() => if !self.rebalance().await? { return Ok(End::Cut) },
+                () = self.replies.closed() => return Ok(End::Left),
                 // Is not ready at once, so whatever else is goes first.
                 () = tokio::task::yield_now(), if more => {}
             }
@@ -769,6 +778,25 @@ impl Connection {
             .map_err(status)?;
         Ok(Next::Rebalance)
     }
+
+    /// Returns what a client is told whose connection ended without its doing.
+    ///
+    /// Only a stream that is gone ends without an error. A client takes such an end for the end
+    /// of the stream, and never opens it again.
+    async fn cut(&self) -> Result<(), Status> {
+        let stream_id = &self.definition.stream_id;
+        let stream = self.store.store().stream(&self.context, stream_id).await;
+        match stream.map_err(status)? {
+            Some(_) => Err(coded(
+                Status::unavailable(format!(
+                    "the connection to persistent stream {}/{stream_id} has ended; open it again",
+                    self.context
+                )),
+                OTHER_ERROR_CODE,
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Runs one connection from its opening request to its cleanup.
@@ -831,13 +859,17 @@ async fn run_connection(
 
     let served = match connection.rebalance().await {
         Ok(true) => connection.serve(inbound).await,
-        Ok(false) => Ok(()),
+        Ok(false) => Ok(End::Cut),
         Err(error) => Err(error),
     };
     // Before the client is told, who may take long to read it: the segments are free by now,
     // unless the database is away.
     let stream_id = &connection.definition.stream_id;
     store.leave_stream(&connection.context, stream_id, &connection.id).await;
+    let served = match served {
+        Ok(End::Cut) => connection.cut().await,
+        served => served.map(|_| ()),
+    };
     for segment in connection.held.keys() {
         let closed = StreamSignal {
             segment: *segment,

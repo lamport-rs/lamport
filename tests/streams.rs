@@ -168,6 +168,21 @@ impl Connection {
         segments
     }
 
+    /// Reads on until the call ends, and returns its error if it ends with one.
+    async fn ended(&mut self) -> Option<tonic::Status> {
+        tokio::time::timeout(EVENTUALLY, async {
+            loop {
+                match self.signals.message().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return None,
+                    Err(error) => return Some(error),
+                }
+            }
+        })
+        .await
+        .expect("the call ends")
+    }
+
     async fn confirm(&self, segment: i32, position: i64) {
         self.send(Action::AcknowledgeProgress(ProgressAcknowledgement {
             segment,
@@ -793,6 +808,25 @@ async fn a_client_that_takes_nothing_gives_up_its_segments() {
     tokio::time::timeout(Duration::from_secs(40), taken_over)
         .await
         .expect("the other client has the segments");
+    let end = stuck.ended().await.expect("the stream is still there");
+    assert_eq!(end.code(), Code::Unavailable);
+}
+
+/// A client takes a call that ends without an error for the end of its stream, and never opens
+/// it again.
+#[tokio::test]
+async fn a_connection_that_was_taken_for_gone_ends_with_an_error() {
+    let fixture = Fixture::start().await;
+    let mut client = PersistentStreamServiceClient::new(fixture.context("orders").await);
+    let mut connection = Connection::open(&mut client, "s", "worker", Some(properties(1, PER_AGGREGATE, 0))).await;
+    connection.opened(1, 0).await;
+
+    fixture.in_database("DELETE FROM persistent_stream_connections").await;
+    let end = connection.ended().await.expect("the stream is still there");
+    assert_eq!(end.code(), Code::Unavailable);
+
+    let mut again = Connection::open(&mut client, "s", "worker", None).await;
+    assert_eq!(again.opened(1, 0).await, [0]);
 }
 
 /// While the database is away, no connection can say that it is there.
@@ -1184,7 +1218,7 @@ async fn a_connection_that_was_taken_for_gone_while_it_read_sends_nothing() {
 
     assert_eq!(first.closed(1).await, [0]);
     let end = tokio::time::timeout(EVENTUALLY, first.signals.message()).await.unwrap();
-    assert_eq!(end.unwrap(), None);
+    assert_eq!(end.unwrap_err().code(), Code::Unavailable);
 }
 
 /// The segment is not the one it read for any more, and may be another client's.
