@@ -300,7 +300,7 @@ pub(crate) fn http_need(method: &Method, uri: &Uri) -> HttpNeed {
             "v1",
             "contexts",
             context,
-            "events" | "aggregates" | "streams" | "processors" | "commands" | "handlers",
+            "events" | "streams" | "processors" | "commands" | "handlers",
             ..,
         ] if get => on(READ, context),
         ["api", "v1", "contexts", context, "streams", _] if delete => on(CHANGE, context),
