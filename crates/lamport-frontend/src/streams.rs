@@ -324,11 +324,14 @@ impl Closing {
         self.until > now
     }
 
-    /// Takes note that the segment is to go to another connection. From the first time on the
-    /// database waits as long as for one that was open, so this connection does as well: until
-    /// it says that its client is done, the segment is nobody's.
-    fn give_up(&mut self, now: Instant) {
-        if !self.given_up {
+    /// Takes note that the segment is to go to another connection, as a look that began at
+    /// `look` found out. From the first time on the database waits as long as for one that was
+    /// open, so this connection does as well: until it says that its client is done, the
+    /// segment is nobody's.
+    ///
+    /// The database was not asked to wait for a client whose time was up by then.
+    fn give_up(&mut self, look: Instant, now: Instant) {
+        if !self.given_up && self.is_awaited(look) {
             self.given_up = true;
             self.until = now + CLOSE_TIMEOUT;
         }
@@ -389,8 +392,8 @@ enum Unfinished {
 enum End {
     /// Its client is done with it, or gone.
     Left,
-    /// It lost its claim on the segments, its client took nothing any more, the node stops, or
-    /// the stream is gone.
+    /// It lost its claim on the segments, its client took nothing any more or was late with a
+    /// segment that came back, the node stops, or the stream is gone.
     Cut,
 }
 
@@ -414,7 +417,7 @@ struct Connection {
     untold: VecDeque<StreamSignal>,
     /// Since when there is no room for what the client is sent, if there is none.
     full_since: Option<Instant>,
-    /// Whether the client was told that all its segments are closed, because the node stops.
+    /// Whether the client was told that all its segments are closed, because the call is to end.
     leaving: bool,
     replies: mpsc::Sender<Result<StreamSignal, Status>>,
 }
@@ -459,6 +462,21 @@ impl Connection {
         }
     }
 
+    /// Renews the claim on the segments if it is time to. For between the statements of
+    /// something that may take many.
+    ///
+    /// A claim that is lost shows at the next look, and so does what keeps the database from
+    /// answering. It is not noted as renewed then, or events would be sent without that look.
+    async fn renew_if_due(&mut self) {
+        if self.renewed.elapsed() < REFRESH_INTERVAL {
+            return;
+        }
+        let began = Instant::now();
+        if let Ok(true) = self.store.store().renew_stream_connection(&self.id).await {
+            self.renewed = began;
+        }
+    }
+
     /// Tells the client what became of a segment, once there is room for it: a connection that
     /// waited for a client to read would not hear what the client says.
     fn tell(&mut self, segment: i32, signal: Signal) {
@@ -492,10 +510,12 @@ impl Connection {
 
     /// Recomputes this connection's segments and tells the client what changed.
     ///
-    /// Returns `false` when the connection has to end: the stream is gone, the others took this
-    /// connection for gone, or it was given a segment again that its client never said it was
-    /// done with. What the client may still say of the segment as it was could not be told
-    /// from what it says of it now.
+    /// If it was given a segment again that its client never said it was done with, the call is
+    /// to end ([`Self::leave`]): what the client may still say of the segment as it was could
+    /// not be told from what it says of it now.
+    ///
+    /// Returns `false` when the connection has to end at once, because the stream is gone or the
+    /// others took this connection for gone.
     async fn rebalance(&mut self) -> Result<bool, Status> {
         let now = Instant::now();
         self.renewed = now;
@@ -528,7 +548,7 @@ impl Connection {
         let given_up = |segment: i32| !assignment.held.iter().any(|claimed| claimed.segment == segment);
         for (segment, closing) in &mut self.closing {
             if given_up(*segment) {
-                closing.give_up(Instant::now());
+                closing.give_up(now, Instant::now());
             }
         }
         let lost: Vec<i32> = self
@@ -562,10 +582,11 @@ impl Connection {
                 continue;
             }
             if let Some(closing) = self.closing.get(&segment) {
-                if closing.is_awaited(now) {
-                    continue;
+                if !closing.is_awaited(now) {
+                    // It may still be at the events of the others.
+                    self.leave(Instant::now() + CLOSE_TIMEOUT);
                 }
-                return Ok(false);
+                continue;
             }
             self.held.insert(
                 segment,
@@ -585,8 +606,8 @@ impl Connection {
         Ok(true)
     }
 
-    /// Tells the client that its segments are closed, because the node stops, and gives it until
-    /// `until` to be done with what it was sent.
+    /// Tells the client that its segments are closed, because the call is to end, and gives it
+    /// until `until` to be done with what it was sent. A later call can only shorten that time.
     ///
     /// All of them stay this connection's for that long, also those the client has nothing of:
     /// the database would give a free one to this connection again.
@@ -754,9 +775,7 @@ impl Connection {
         let mut deliver = true;
         loop {
             let stop = *stopping.borrow_and_update();
-            if let Some(until) = stop
-                && !self.leaving
-            {
+            if let Some(until) = stop {
                 self.leave(until);
             }
             let awaited = self.closing.values().map(|closing| closing.until).max();
@@ -792,18 +811,19 @@ impl Connection {
                     // many confirmations would wait for as many batches.
                     deliver = heard.asked || heard.done;
                 },
-                () = async { drop(self.replies.reserve().await) }, if full => {
+                // Looks for room before the time, which may be up by the first look.
+                room = async { tokio::time::timeout_at(stuck, self.replies.reserve()).await.is_ok() }, if full => {
+                    if !room {
+                        tracing::warn!(
+                            name: "streams.client.stuck",
+                            stream = %self.definition.stream_id,
+                            context = %self.context,
+                            "a client of {{stream}} in {{context}} takes nothing any more; giving up its segments",
+                        );
+                        return Ok(End::Cut);
+                    }
                     self.full_since = None;
                     self.tell_rest();
-                }
-                () = tokio::time::sleep_until(stuck), if full => {
-                    tracing::warn!(
-                        name: "streams.client.stuck",
-                        stream = %self.definition.stream_id,
-                        context = %self.context,
-                        "a client of {{stream}} in {{context}} takes nothing any more; giving up its segments",
-                    );
-                    return Ok(End::Cut);
                 }
                 appended = events.changed() => {
                     if appended.is_err() {
@@ -826,6 +846,8 @@ impl Connection {
 
     /// Takes in `message` and what else the client has sent by now, so that a client that
     /// confirms each event costs the database as little as one that confirms the last of many.
+    ///
+    /// Fails with what is wrong with a message that cannot be read. Its client is still there.
     async fn take_in(
         &mut self,
         mut message: Result<Option<StreamRequest>, Status>,
@@ -835,9 +857,16 @@ impl Connection {
         let mut confirmed = BTreeMap::new();
         let mut taken = 0;
         loop {
-            let Ok(Some(request)) = message else {
-                heard.left = true;
-                break;
+            let request = match message {
+                Ok(Some(request)) => request,
+                Ok(None) => {
+                    heard.left = true;
+                    break;
+                }
+                Err(error) => {
+                    self.store_confirmed(confirmed).await?;
+                    return Err(error);
+                }
             };
             match request.request {
                 Some(Inbound::Requests(requests)) => {
@@ -853,6 +882,7 @@ impl Connection {
                     // In turn, because a confirmation takes the error before it off the segment.
                     heard.done |= self.store_confirmed(std::mem::take(&mut confirmed)).await?;
                     if let Some(epoch) = self.epoch(error.segment) {
+                        self.renew_if_due().await;
                         let stream_id = &self.definition.stream_id;
                         self.store
                             .store()
@@ -909,10 +939,10 @@ impl Connection {
     /// Stores what the client confirmed, once for each segment, and frees the segments that it
     /// is done with. Returns whether there are any.
     async fn store_confirmed(&mut self, confirmed: BTreeMap<i32, Confirmed>) -> Result<bool, Status> {
-        let stream_id = &self.definition.stream_id;
         let mut done = false;
         for (segment, confirmed) in confirmed {
-            let store = self.store.store();
+            self.renew_if_due().await;
+            let (store, stream_id) = (self.store.store(), &self.definition.stream_id);
             if let Some(position) = confirmed.position {
                 store
                     .confirm_stream_position(&self.context, stream_id, &self.id, segment, confirmed.epoch, position)
@@ -1198,9 +1228,25 @@ mod tests {
         let mut closing = Closing::since(reset, &held, false);
         assert_eq!(closing.until, reset + CLOSE_TIMEOUT);
         let taken = reset + Duration::from_secs(25);
-        closing.give_up(taken);
+        closing.give_up(taken, taken);
         assert_eq!(closing.until, taken + CLOSE_TIMEOUT);
-        closing.give_up(taken + Duration::from_secs(2));
+        let later = taken + Duration::from_secs(2);
+        closing.give_up(later, later);
         assert_eq!(closing.until, taken + CLOSE_TIMEOUT, "it counts from the first time on");
+    }
+
+    /// The database was not asked to wait for that client, and gave the segment away at once.
+    #[test]
+    fn a_client_whose_time_is_up_is_not_waited_for_again() {
+        let reset = Instant::now();
+        let mut closing = Closing {
+            epoch: 0,
+            sent: 5,
+            until: reset + CLOSE_TIMEOUT,
+            given_up: false,
+        };
+        let look = reset + CLOSE_TIMEOUT + Duration::from_millis(500);
+        closing.give_up(look, look);
+        assert!(!closing.is_awaited(look));
     }
 }
