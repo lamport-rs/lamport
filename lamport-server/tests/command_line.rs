@@ -80,6 +80,7 @@ fn serves_until_it_is_asked_to_stop() {
             assert_ne!(log.read_line(&mut start).unwrap(), 0, "the server ended: {start}");
         }
         assert!(start.contains(&format!("0.0.0.0:{port}")), "{start}");
+        assert!(!start.contains('\u{1b}'), "colors outside a terminal: {start:?}");
         std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
 
         let id = server.id().to_string();
