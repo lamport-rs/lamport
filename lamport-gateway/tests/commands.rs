@@ -777,6 +777,24 @@ async fn a_command_past_its_timeout_is_not_delivered() {
     assert_eq!(received(&handler).as_deref(), Some("c-3"));
 }
 
+/// The stream waits already, so nothing else wakes it for the second command.
+#[tokio::test(start_paused = true)]
+async fn a_command_behind_one_past_its_timeout_is_delivered() {
+    let bus = bus();
+    let handler = Arc::new(handler(&bus, "one", "name", 0));
+    let _expired = send(&bus, command("expired", "name"));
+    let mut live = std::pin::pin!(bus.dispatch("context", command("live", "name"), TIMEOUT * 6));
+    assert!(poll(live.as_mut()).is_pending());
+    let waiting = tokio::spawn({
+        let handler = Arc::clone(&handler);
+        async move { handler.next().await.body }
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(TIMEOUT).await;
+    handler.permit(1).unwrap();
+    assert_eq!(woken(waiting).await, "live");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_longest_timeout_can_be_longer_than_the_clock_can_count() {
     let bus = Arc::new(Bus::new(Limits {
