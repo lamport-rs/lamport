@@ -94,6 +94,7 @@ impl Server {
     /// Returns an error if the server ends before `stop` completes, or fails while it shuts down.
     pub async fn run(self, stop: impl Future<Output = ()>) -> Result<(), Error> {
         let Config {
+            connections,
             limits,
             drain,
             keepalive,
@@ -102,6 +103,10 @@ impl Server {
             ..
         } = self.config;
         let frontend = Frontend::new(limits, receive, sending_bytes);
+        let accept = listener::Limits {
+            connections,
+            timeout: keepalive.timeout,
+        };
         // Two signals: the library tells clients to make no further calls once it shuts down, but the
         // handlers of a node that closed its listener can still make them.
         let (close, leave) = (CancellationToken::new(), CancellationToken::new());
@@ -113,7 +118,7 @@ impl Server {
                 .http2_keepalive_timeout(Some(keepalive.timeout))
                 .add_routes(frontend.routes())
                 .serve_with_incoming_shutdown(
-                    listener::connections(self.listener, close.clone()),
+                    listener::connections(self.listener, accept, close.clone()),
                     leave.clone().cancelled_owned(),
                 )
         );

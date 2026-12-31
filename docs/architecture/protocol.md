@@ -58,8 +58,9 @@ command](./commands.md#repeating-a-command).
 ## Client keepalive
 
 A node pings a client connection after 5 seconds without traffic and closes the connection if no response arrives within
-10 seconds. The pings start after the HTTP/2 handshake. A client that pauses for that long, for example in a debugger or
-during garbage collection, loses its calls.
+10 seconds. The pings start after the HTTP/2 handshake, which a client must begin within 10 seconds. The node also
+closes a connection that accepts no data for 10 seconds. A client that pauses for that long, for example in a debugger
+or during garbage collection, loses its calls.
 
 The client of a command handler must send its own ping after at most 10 seconds without traffic. Otherwise, the client
 doesn't detect a lost connection, and the handler waits for commands that can't arrive.

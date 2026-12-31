@@ -3,6 +3,24 @@
 Flow control prevents a single client from exhausting the memory of a node or the capacity of the database. Lamport
 limits all client input of variable number or size, and the large messages that a client leaves unread.
 
+## Limits on connections
+
+| Limit | Default | When the limit is exceeded |
+| --- | ---: | --- |
+| Open connections | 1000 (`LAMPORT_LIMIT_CONNECTIONS`) | New connection closed immediately |
+| Time from the connection to the start of HTTP/2 | 10 seconds, fixed | Connection closed |
+| Time in which a client accepts no data | 10 seconds, fixed | Connection closed |
+| Calls at once per connection, open streams included | 1000, fixed | Call waits in the client library until another call ends |
+
+- **All clients together**: the node has no limit per client, and keeps an idle connection open while the client answers
+  the [pings](./protocol.md#client-keepalive). A single client can therefore use all connections.
+- **Refused client**: the node sends no gRPC status. The client library reports a status of its own for each call, such
+  as `CANCELLED` or `UNKNOWN`. The client can't distinguish the refusal from a lost connection.
+- **Log**: the node writes the warning `server.connections.refused` at most once per minute. The warning contains the
+  number of refused connections since the previous warning. The first warning always reports 1.
+- **Open files**: each connection uses an open file. The operating system must allow the process more open files than
+  this limit. Otherwise, the node writes the error `server.accept.failed`, and new connections wait.
+
 ## Limits on a request
 
 | Limit | Default | Setting |
@@ -19,15 +37,14 @@ limits all client input of variable number or size, and the large messages that 
 | Bytes per handler name | 255 | Fixed |
 | Characters per command identifier | 128 | Fixed |
 | Characters per context name | 255 | Fixed |
-| Calls at once per connection | 1000, open streams included | Fixed |
 
 A small request can decode to a much larger structure in memory: two bytes on the wire can become an event of 176 bytes.
 The node therefore checks the limits of an append, and the bytes and fields of a message for commands, before decoding
 the request. It checks the other limits for commands after decoding. The limits of an append are checked while the
 request arrives, and an oversized append is rejected before the node has buffered all of it.
 
-A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). A call above the limit of its connection
-waits in the client library until another call ends. All other limits in this table return `REQUEST_TOO_LARGE`.
+A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). All other limits in this table
+return `REQUEST_TOO_LARGE`.
 
 ## Limits on incomplete requests
 
@@ -69,13 +86,14 @@ The node keeps a large answer or a large command in memory until its receiver ha
   `INTERNAL`.
 - **Dropped command**: the node ends the handler stream with `LEFT_UNREAD`. The stream's unanswered commands have an
   unknown outcome. A client that has received a part of the command can report `INTERNAL` instead.
-- **Log**: the node writes the warning `frontend.unread.dropped` with the number of dropped messages and their bytes, at
-  most once per minute.
+- **Log**: the node writes the warning `frontend.unread.dropped` at most once per minute. The warning contains the
+  number of messages dropped since the previous warning, and their bytes.
 
 > [!WARNING]
 > The unread memory of a node has no total limit. The 1000 calls of one connection can hold up to about 190 MiB that is
-> not counted, and the number of connections is not limited. A call can hold up to 32 KiB of a small answer, 64 KiB of a
-> large message, or about 190 KiB of small commands on a handler stream.
+> not counted. The limit on connections doesn't protect the memory from clients that leave messages unread. A call can
+> hold up to 32 KiB of a small answer, 64 KiB of a large message, or about 190 KiB of small commands on a handler
+> stream.
 
 ## Limits on a command handler
 
@@ -106,6 +124,12 @@ calls on the connection fail.
 - **Reason**: a limit on the size of a request isn't sufficient, because a small request can decode to a much larger
   structure in memory.
 - **Cost**: every new repeated field requires a check and a test.
+
+### Connections above the limit closed
+
+- **Reason**: a client that is refused immediately can connect to another node. A client whose connection waits detects
+  the problem only after its own timeout.
+- **Cost**: a client that connects again without a pause causes load on the node.
 
 ### Fixed limits in the contract
 
