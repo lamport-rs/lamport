@@ -1,7 +1,7 @@
 # Flow control
 
 Flow control prevents a single client from exhausting the memory of a node or the capacity of the database. Lamport
-limits all client input of variable number or size, and all data that a client leaves unread.
+limits all client input of variable number or size, and the large messages that a client leaves unread.
 
 ## Limits on a request
 
@@ -63,10 +63,19 @@ The node keeps a large answer or a large command in memory until its receiver ha
 | Bytes of unread answers and commands, of all clients | 256 MiB (`LAMPORT_LIMIT_SENDING_BYTES`, at least 4 MiB) | Message whose receiver has read nothing for the longest time dropped |
 
 - **Up to 32 KiB**: not counted and never dropped.
+- **Many large messages at once**: count together, also if every client reads. More than about 65 answers of 4 MiB in
+  transit exceed the default limit. A sender must limit how many commands with large answers it runs at once.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
   `INTERNAL`.
 - **Dropped command**: the node ends the handler stream with `LEFT_UNREAD`. The stream's unanswered commands have an
   unknown outcome. A client that has received a part of the command can report `INTERNAL` instead.
+- **Log**: the node writes the warning `frontend.unread.dropped` with the number of dropped messages and their bytes, at
+  most once per minute.
+
+> [!WARNING]
+> The unread memory of a node has no total limit. The 1000 calls of one connection can hold up to about 190 MiB that is
+> not counted, and the number of connections is not limited. A call can hold up to 32 KiB of a small answer, 64 KiB of a
+> large message, or about 190 KiB of small commands on a handler stream.
 
 ## Limits on a command handler
 
@@ -133,8 +142,8 @@ calls on the connection fail.
 
 - **Reason**: a new message usually belongs to a client that reads. If the node dropped the newest message, clients that
   don't read could block all large answers.
-- **Cost**: a sender with a slow connection can lose the answer of an executed command while other clients leave large
-  messages unread.
+- **Cost**: a sender can lose the answer of an executed command while too many large messages are in transit, also if it
+  reads without a pause. A slow connection makes this more likely.
 
 ## Related reading
 

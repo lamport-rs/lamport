@@ -442,6 +442,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-types",
+ "tracing",
 ]
 
 [[package]]

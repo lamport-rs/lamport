@@ -49,7 +49,7 @@ of the call has passed.
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
-| `INTERNAL` | `INTERNAL` | Failure of the server |
+| `INTERNAL` | `INTERNAL` | Failure of the server, or [large answer dropped](./flow-control.md#limits-on-unread-messages) before the client had read it |
 
 After some failures, the client can't determine whether an append was stored. For safe
 retries, see [Append receipts](./event-store.md#append-receipts). For commands, see [Repeating a

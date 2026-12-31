@@ -13,6 +13,7 @@ use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::http::HeaderMap;
@@ -20,6 +21,7 @@ use futures_util::{Stream, StreamExt as _};
 use http_body::Frame;
 use prost::Message;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tokio_util::sync::PollSemaphore;
 use tonic::{Response, Status};
 
@@ -30,8 +32,15 @@ use crate::proto::common::ErrorReason;
 /// Bytes that are passed on at once of a large message: the largest frame of HTTP/2 by default.
 const PIECE_BYTES: usize = 16 * 1024;
 
-/// Bytes up to which messages are passed on in one piece, and not counted.
-const FREE_BYTES: usize = 2 * PIECE_BYTES;
+/// Bytes before each message: whether it is compressed, and its length.
+const PREFIX_BYTES: usize = 5;
+
+/// Bytes up to which messages are passed on in one piece, and not counted. A message of 32 KiB fits, also
+/// after the small ones that it is sent with.
+const FREE_BYTES: usize = PIECE_BYTES + PREFIX_BYTES + 32 * 1024;
+
+/// Least time between two warnings about dropped messages.
+const WARNING_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Pieces of a call that can wait for the network.
 const PIECES: usize = 4;
@@ -51,17 +60,35 @@ struct Unread {
     last: u64,
     /// By the turn in which each made progress, so the first one has made none for the longest time.
     messages: BTreeMap<u64, Large>,
+    dropped: Dropped,
+}
+
+/// The messages that were dropped since the last warning.
+#[derive(Debug, Default)]
+struct Dropped {
+    messages: u64,
+    bytes: usize,
+    warned: Option<Instant>,
 }
 
 #[derive(Debug)]
 struct Large {
     bytes: usize,
+    /// The number of the message in its call.
+    number: u64,
     call: Arc<dyn Discard>,
+}
+
+impl Large {
+    fn discard(self) {
+        self.call.discard(self.number);
+    }
 }
 
 /// A call whose messages can be dropped.
 trait Discard: Send + Sync + std::fmt::Debug {
-    fn discard(&self);
+    /// Drops the messages, unless the one with `number` was passed on completely.
+    fn discard(&self, number: u64);
 }
 
 impl Sending {
@@ -78,23 +105,35 @@ impl Sending {
     }
 
     /// Counts a message of `call`, and returns its turn. Drops other messages if there are too many bytes.
-    fn add(&self, bytes: usize, call: Arc<dyn Discard>) -> u64 {
+    fn add(&self, large: Large) -> u64 {
         let mut dropped = Vec::new();
         let mut unread = self.unread();
-        unread.bytes += bytes;
-        let turn = unread.insert(Large { bytes, call });
+        unread.bytes += large.bytes;
+        let turn = unread.insert(large);
         // The new message is the last one, so it stays.
         while unread.bytes > self.limit && unread.messages.len() > 1 {
             let Some((_, large)) = unread.messages.pop_first() else {
                 break;
             };
             unread.bytes -= large.bytes;
-            dropped.push(large.call);
+            unread.dropped.messages += 1;
+            unread.dropped.bytes += large.bytes;
+            dropped.push(large);
         }
+        let warning = unread.dropped.warning();
         drop(unread);
+        if let Some((messages, bytes)) = warning {
+            tracing::warn!(
+                name: "frontend.unread.dropped",
+                messages,
+                bytes,
+                limit = self.limit,
+                "dropped large messages that clients had not read, because of LAMPORT_LIMIT_SENDING_BYTES",
+            );
+        }
         // Without the lock, because the end of a call can take other locks.
-        for call in dropped {
-            call.discard();
+        for large in dropped {
+            large.discard();
         }
         turn
     }
@@ -111,6 +150,22 @@ impl Sending {
         if let Some(large) = unread.messages.remove(&turn) {
             unread.bytes -= large.bytes;
         }
+    }
+}
+
+impl Dropped {
+    /// Returns the number of messages and their bytes, if it is time for a warning.
+    fn warning(&mut self) -> Option<(u64, usize)> {
+        let now = Instant::now();
+        if self.messages == 0 || self.warned.is_some_and(|warned| now - warned < WARNING_INTERVAL) {
+            return None;
+        }
+        let dropped = (self.messages, self.bytes);
+        *self = Self {
+            warned: Some(now),
+            ..Self::default()
+        };
+        Some(dropped)
     }
 }
 
@@ -156,6 +211,8 @@ struct State<S> {
     ready: Vec<u8>,
     /// Bytes of `ready` that were passed on.
     passed: usize,
+    /// How many times `ready` was passed on completely.
+    number: u64,
     /// How the call ends after `ready`.
     end: Option<Status>,
 }
@@ -173,8 +230,9 @@ impl<S> Call<S> {
 }
 
 impl<S: Send> Discard for Call<S> {
-    fn discard(&self) {
-        let state = self.state().take();
+    fn discard(&self, number: u64) {
+        // After its last piece, the call can wait for the next message, and nothing would wake it.
+        let state = self.state().take_if(|state| state.number == number);
         // Without the lock, because this ends the stream of a handler.
         drop(state);
     }
@@ -190,6 +248,7 @@ impl<S> Messages<S> {
                 messages,
                 ready: Vec::new(),
                 passed: 0,
+                number: 0,
                 end: None,
             })))),
             turn: None,
@@ -226,7 +285,7 @@ where
 fn encode(message: &impl Message, ready: &mut Vec<u8>) -> Option<()> {
     let length = message.encoded_len();
     let prefix = u32::try_from(length).ok()?.to_be_bytes();
-    ready.reserve(1 + prefix.len() + length);
+    ready.reserve(PREFIX_BYTES + length);
     // Not compressed.
     ready.push(0);
     ready.extend_from_slice(&prefix);
@@ -262,7 +321,7 @@ where
         if state.ready.is_empty() {
             ready!(state.poll_ready(cx));
         }
-        let (length, first) = (state.ready.len(), state.passed == 0);
+        let (length, first, number) = (state.ready.len(), state.passed == 0, state.number);
         let bytes = if length == 0 {
             this.ended = true;
             let end = state.end.take().unwrap_or_else(|| Status::ok(""));
@@ -279,6 +338,7 @@ where
         let last = state.passed == state.ready.len();
         if last {
             (state.ready, state.passed) = (Vec::new(), 0);
+            state.number += 1;
         }
         // `Sending` locks calls, so this one must not be locked here.
         drop(call);
@@ -287,7 +347,11 @@ where
                 this.sending.remove(turn);
             }
         } else if first {
-            this.turn = Some(this.sending.add(length, Arc::clone(&this.call) as Arc<dyn Discard>));
+            this.turn = Some(this.sending.add(Large {
+                bytes: length,
+                number,
+                call: Arc::clone(&this.call) as Arc<dyn Discard>,
+            }));
         } else {
             this.turn = this.turn.and_then(|turn| this.sending.progress(turn));
         }
@@ -329,13 +393,14 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::Poll;
+    use std::time::Duration;
 
     use axum::body::{Bytes, HttpBody as _};
     use futures_util::FutureExt as _;
     use futures_util::stream::{self, BoxStream, StreamExt as _};
     use tonic::{Code, Status};
 
-    use super::{Messages, Sending};
+    use super::{Dropped, Messages, Sending};
     use crate::failure::invalid;
     use crate::proto::common::ErrorReason;
 
@@ -492,6 +557,48 @@ mod tests {
         for call in [&mut first, &mut third] {
             assert_eq!(read(call).2, Code::Ok);
         }
+        assert_eq!(unread(&sending), (0, 0));
+    }
+
+    /// A message is chosen under one lock and dropped under another. Its last piece can be sent in between.
+    #[test]
+    fn a_message_that_was_sent_in_the_meantime_is_not_dropped() {
+        let sending = Arc::new(Sending::new(LARGE * 3));
+        let messages = [Ok(vec![7; LARGE]), Ok(vec![8; LARGE])];
+        let mut call = messages_of(&sending, stream::iter(messages).chain(stream::pending()).boxed());
+        data(&mut call);
+        let (_, chosen) = sending.unread().messages.pop_first().unwrap();
+        // The rest of the first message, and the start of the second one.
+        for _ in 0..7 {
+            data(&mut call);
+        }
+        chosen.discard();
+        while let Next::Data(_) = next(&mut call) {}
+        assert!(call.call.state().is_some(), "the call goes on");
+        assert!(matches!(next(&mut call), Next::Waits));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_warning_counts_the_messages_since_the_last_one() {
+        let mut dropped = Dropped::default();
+        assert_eq!(dropped.warning(), None);
+        (dropped.messages, dropped.bytes) = (1, 10);
+        assert_eq!(dropped.warning(), Some((1, 10)));
+        (dropped.messages, dropped.bytes) = (2, 20);
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert_eq!(dropped.warning(), None);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(dropped.warning(), Some((2, 20)));
+        tokio::time::advance(Duration::from_mins(2)).await;
+        assert_eq!(dropped.warning(), None);
+    }
+
+    #[test]
+    fn small_messages_that_are_sent_together_are_not_counted() {
+        let sending = Arc::new(Sending::new(LARGE));
+        // 32 KiB when encoded, after one byte less than a piece.
+        let mut call = call(&sending, [Ok(vec![1; 16_375]), Ok(vec![2; 32_764])]);
+        assert_eq!(data(&mut call).len(), 16_383 + 5 + 32_768);
         assert_eq!(unread(&sending), (0, 0));
     }
 

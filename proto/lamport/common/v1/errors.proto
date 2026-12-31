@@ -45,7 +45,8 @@ enum ErrorReason {
   // client can repeat the call on another node.
   NODE_STOPPING = 7;
 
-  // INTERNAL: the server failed. It can have executed the call.
+  // INTERNAL: the server failed, or it dropped a large answer that the client had not read completely. It
+  // can have executed the call.
   INTERNAL = 8;
 
   // UNIMPLEMENTED: the request is compressed in a way that the server doesn't support.

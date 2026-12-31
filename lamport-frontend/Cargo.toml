@@ -22,6 +22,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 tonic = { workspace = true, features = ["codegen", "router"] }
 tonic-prost = { workspace = true }
 tonic-types = { workspace = true }
+tracing = { workspace = true }
 
 lamport-gateway = { workspace = true }
 
