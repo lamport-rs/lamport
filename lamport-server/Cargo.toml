@@ -20,7 +20,7 @@ futures-util = { workspace = true }
 mimalloc = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { workspace = true }
 tonic = { workspace = true, features = ["server"] }
 tracing = { workspace = true }

@@ -16,6 +16,8 @@ const LONGEST_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 pub struct Config {
     /// The address for gRPC. Port 19780 on every interface by default.
     pub address: SocketAddr,
+    /// Connections that can be open at once. 1,000 by default.
+    pub connections: u32,
     /// The limits of the command bus.
     pub limits: Limits,
     /// The limits for messages that clients don't complete.
@@ -33,6 +35,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             address: SocketAddr::from(([0, 0, 0, 0], 19780)),
+            connections: 1_000,
             limits: Limits::default(),
             receive: ReceiveLimits::default(),
             sending_bytes: 256 * 1024 * 1024,
@@ -47,7 +50,7 @@ impl Default for Config {
 pub struct Keepalive {
     /// Time without traffic until the server sends a ping. 5 seconds by default.
     pub interval: Duration,
-    /// Time that the client has to respond. 10 seconds by default.
+    /// Time that the client has to respond, and to start HTTP/2 on a new connection. 10 seconds by default.
     pub timeout: Duration,
 }
 
@@ -95,6 +98,9 @@ impl Config {
         if let Some(port) = read("LAMPORT_GRPC_PORT", 1..=u16::MAX.into())? {
             config.address.set_port(u16::try_from(port).unwrap_or(u16::MAX));
         }
+        if let Some(connections) = read("LAMPORT_LIMIT_CONNECTIONS", 1..=u32::MAX.into())? {
+            config.connections = u32::try_from(connections).unwrap_or(u32::MAX);
+        }
         if let Some(ms) = read("LAMPORT_COMMAND_TIMEOUT_MS", 1..=LONGEST_MS)? {
             config.limits.timeout = Duration::from_millis(ms);
         }
@@ -141,6 +147,7 @@ mod tests {
     fn the_defaults_are_those_of_the_docs() {
         let config = read(&[]).unwrap();
         assert_eq!(config.address.to_string(), "0.0.0.0:19780");
+        assert_eq!(config.connections, 1_000);
         assert_eq!(config.limits.timeout, Duration::from_mins(5));
         assert_eq!(config.limits.queued_bytes, 256 * 1024 * 1024);
         assert_eq!(config.limits.subscriptions, 10_000);
@@ -156,6 +163,7 @@ mod tests {
     fn each_variable_sets_one_value() {
         let config = read(&[
             ("LAMPORT_GRPC_PORT", "65535"),
+            ("LAMPORT_LIMIT_CONNECTIONS", "4294967295"),
             ("LAMPORT_COMMAND_TIMEOUT_MS", "31536000000"),
             ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
             ("LAMPORT_LIMIT_WAITING_CALL_BYTES", "2"),
@@ -165,6 +173,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(config.address.port(), 65_535);
+        assert_eq!(config.connections, u32::MAX);
         assert_eq!(config.limits.timeout, Duration::from_hours(365 * 24));
         assert_eq!(config.drain, Duration::from_millis(1));
         assert_eq!(config.limits.queued_bytes, 2);
@@ -178,6 +187,7 @@ mod tests {
     fn rejects_values_that_are_no_number_or_out_of_range() {
         let names = [
             "LAMPORT_GRPC_PORT",
+            "LAMPORT_LIMIT_CONNECTIONS",
             "LAMPORT_COMMAND_TIMEOUT_MS",
             "LAMPORT_SHUTDOWN_DRAIN_MS",
             "LAMPORT_LIMIT_WAITING_CALL_BYTES",
@@ -196,6 +206,11 @@ mod tests {
                 "LAMPORT_GRPC_PORT",
                 "65536",
                 "LAMPORT_GRPC_PORT must be a whole number from 1 to 65535",
+            ),
+            (
+                "LAMPORT_LIMIT_CONNECTIONS",
+                "4294967296",
+                "LAMPORT_LIMIT_CONNECTIONS must be a whole number from 1 to 4294967295",
             ),
             (
                 "LAMPORT_COMMAND_TIMEOUT_MS",
