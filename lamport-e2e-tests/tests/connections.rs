@@ -113,6 +113,8 @@ async fn a_client_that_freezes_while_it_receives_gives_its_connection_back() {
             "the frozen handler answered"
         );
     }
-    soon(place(&node)).await;
+    // Longer than `soon`, because the last free bytes of the buffers can each take another timeout.
+    let place = tokio::time::timeout(Duration::from_secs(20), place(&node));
+    place.await.expect("the frozen client keeps its connection");
     runtime.shutdown_background();
 }

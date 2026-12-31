@@ -476,6 +476,7 @@ dependencies = [
  "lamport-frontend",
  "lamport-gateway",
  "mimalloc",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-util",

@@ -4,11 +4,12 @@ use std::convert::Infallible;
 use std::io::{self, ErrorKind, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use futures_util::Stream;
 use futures_util::stream::unfold;
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -117,7 +118,12 @@ impl Connection {
     ///
     /// After a ping without a response, HTTP/2 still writes the end of the connection, and waits without a
     /// limit until the client accepts it.
-    fn or_too_late(&mut self, cx: &mut Context<'_>, written: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+    fn or_too_late(
+        &mut self,
+        cx: &mut Context<'_>,
+        written: Poll<io::Result<usize>>,
+        write: impl FnOnce(SockRef<'_>) -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
         if written.is_ready() {
             self.blocked = None;
             return written;
@@ -125,7 +131,14 @@ impl Connection {
         let until = self
             .blocked
             .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.timeout)));
-        until.as_mut().poll(cx).map(|()| Err(ErrorKind::TimedOut.into()))
+        ready!(until.as_mut().poll(cx));
+        // Linux reports a client that accepts data only once about a third of the buffer is free, which takes
+        // longer than the timeout on a slow connection. Only a write shows whether the buffer is still full.
+        self.blocked = None;
+        Poll::Ready(write(SockRef::from(&self.stream)).map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock => ErrorKind::TimedOut.into(),
+            _ => error,
+        }))
     }
 }
 
@@ -149,7 +162,7 @@ impl AsyncRead for Connection {
 impl AsyncWrite for Connection {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let written = Pin::new(&mut self.stream).poll_write(cx, buf);
-        self.or_too_late(cx, written)
+        self.or_too_late(cx, written, |socket| socket.send(buf))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -166,7 +179,7 @@ impl AsyncWrite for Connection {
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let written = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
-        self.or_too_late(cx, written)
+        self.or_too_late(cx, written, |socket| socket.send_vectored(bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -210,11 +223,14 @@ fn is_about_the_client(error: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, Read as _};
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
+    use socket2::SockRef;
+    use tokio::io::AsyncWrite as _;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Semaphore;
 
@@ -241,23 +257,59 @@ mod tests {
             blocked: None,
             _place: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         };
+        let full = |_: SockRef<'_>| Err(ErrorKind::WouldBlock.into());
         tokio::time::pause();
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..3 {
-            assert!(connection.or_too_late(&mut cx, Poll::Pending).is_pending());
+            assert!(connection.or_too_late(&mut cx, Poll::Pending, full).is_pending());
             tokio::time::advance(Duration::from_secs(9)).await;
-            assert!(connection.or_too_late(&mut cx, Poll::Pending).is_pending());
+            assert!(connection.or_too_late(&mut cx, Poll::Pending, full).is_pending());
             assert!(matches!(
-                connection.or_too_late(&mut cx, Poll::Ready(Ok(1))),
+                connection.or_too_late(&mut cx, Poll::Ready(Ok(1)), full),
                 Poll::Ready(Ok(1))
             ));
         }
-        assert!(connection.or_too_late(&mut cx, Poll::Pending).is_pending());
+        assert!(connection.or_too_late(&mut cx, Poll::Pending, full).is_pending());
         tokio::time::advance(Duration::from_secs(11)).await;
-        let Poll::Ready(Err(error)) = connection.or_too_late(&mut cx, Poll::Pending) else {
+        let Poll::Ready(Err(error)) = connection.or_too_late(&mut cx, Poll::Pending, full) else {
             panic!("a frozen client keeps its connection");
         };
         assert_eq!(error.kind(), ErrorKind::TimedOut);
         drop(client);
+    }
+    /// The system can report a slow client as ready only long after it has accepted data. Linux waits until
+    /// about a third of its buffer is free.
+    #[tokio::test]
+    async fn a_client_that_accepted_data_without_a_report_of_the_system_stays_connected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut connection = Connection {
+            stream: super::accept(&listener).await,
+            starting: None,
+            timeout: Duration::from_secs(10),
+            blocked: None,
+            _place: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let bytes = vec![0; 64 * 1024];
+        tokio::time::pause();
+        let mut sent = 0;
+        // Until nothing more fits, because the system can make its buffers larger.
+        loop {
+            let before = sent;
+            while let Poll::Ready(written) = Pin::new(&mut connection).poll_write(&mut cx, &bytes) {
+                sent += written.unwrap();
+            }
+            if sent == before {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(5)).await;
+        }
+        tokio::time::advance(Duration::from_secs(6)).await;
+
+        // Without an await from here on, so that Tokio doesn't receive a report.
+        client.read_exact(&mut vec![0; sent]).unwrap();
+        let written = Pin::new(&mut connection).poll_write(&mut cx, &bytes);
+        assert!(matches!(written, Poll::Ready(Ok(1..))), "{written:?}");
     }
 }
