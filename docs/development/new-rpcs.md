@@ -8,8 +8,9 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    it.
 3. **Access**: declare the required role and its scope. Without a declaration, the server rejects the call.
 4. **Limits**: before the request is decoded, count the entries of every repeated field and reject a request that
-   exceeds the limit. Add a setting for each new limit. See [Flow control](../architecture/flow-control.md).
-5. **Outcomes and failures**: return expected outcomes in the reply. Assign each failure a reason from the contract.
+   exceeds the limit. Add a setting for a limit that operators may have to change. State a fixed limit in the contract.
+   List both kinds in [Flow control](../architecture/flow-control.md).
+5. **Outcomes and failures**: return expected outcomes in the response. Assign each failure a reason from the contract.
 6. **Leader**: send writes through leader [forwarding](../architecture/leadership.md#forwarding), and make them safe to
    retry.
 7. **Audit log**: write an entry if the RPC changes the configuration of the system, such as a context, a

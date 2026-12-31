@@ -36,7 +36,11 @@ service CommandsService {
   // was not delivered, and the sender can send it to another node.
   //
   // If the call ends without an outcome, the result is not known, as with `Unknown`. The exception is a
-  // status with a reason other than `INTERNAL`: the command was not delivered.
+  // status with a reason other than `INTERNAL`: the rejected call delivered nothing.
+  //
+  // To repeat a command whose result is not known, the sender uses the same identifier, and waits
+  // while the node returns `COMMAND_ID_TAKEN`. With a new identifier, neither the node nor the handler
+  // can detect the repetition.
   //
   // The deadline of the call must be at least one second longer than `timeout_ms`. Otherwise the call
   // can end before the outcome arrives.
@@ -55,11 +59,12 @@ service CommandsService {
   // stream ends in another way, the outcome of each unanswered delivery is `Unknown`.
   //
   // A handler that completes its side before it has unsubscribed from all names and answered all
-  // deliveries counts as disconnected. The server sends the
-  // confirmations that are left and ends the stream with `OK`.
+  // deliveries counts as disconnected. The server sends the confirmations that are left and ends the
+  // stream with `OK`.
   //
-  // While the node shuts down, it rejects a new call with `NODE_STOPPING`. After `Closing`, it still
-  // confirms `Subscribe` and `Unsubscribe` and accepts permits, but no delivery follows.
+  // Once the node has sent `Closing` to its handlers, it rejects a new `Handle` with `NODE_STOPPING`.
+  // On the open streams, it still confirms `Subscribe` and `Unsubscribe` and accepts permits, but no
+  // delivery follows.
   //
   // Subscriptions and permits belong to one stream. A new stream starts without them.
   //
@@ -77,8 +82,8 @@ service CommandsService {
   //     fields
   //
   // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread, and with
-  // `NODE_STOPPING` when the node shuts down. `FIELD_UNKNOWN`,
-  // `COMPRESSION_UNKNOWN` and `INTERNAL` can end it as well.
+  // `NODE_STOPPING` when the node shuts down. `FIELD_UNKNOWN`, `COMPRESSION_UNKNOWN` and `INTERNAL`
+  // can end it as well.
   //
   // A client must read the stream continuously, also while its handlers run. It must send a keepalive
   // ping after at most 10 seconds without traffic, because it doesn't detect a lost connection
@@ -304,8 +309,8 @@ message HandleResponse {
 // The server accepted the stream.
 message Opened {}
 
-// Confirms one `Subscribe`. The handler receives commands of its names from now on,
-// except after `Closing`.
+// Confirms one `Subscribe`. The handler receives commands of its names from now on, except after
+// `Closing`.
 message Subscribed {}
 
 // Confirms one `Unsubscribe`. No delivery of its names follows, unless the handler subscribes again.

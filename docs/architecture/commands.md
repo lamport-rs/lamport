@@ -35,14 +35,24 @@ handler with 100.
 | Not run | Not delivered to a handler |
 | Unknown | Delivered or possibly delivered, no result received |
 
+The outcomes "not run" and "unknown" have a reason:
+
+| Outcome | Reason | Cause |
+| --- | --- | --- |
+| Not run | `NO_HANDLER` | No handler of the context subscribed to the name |
+| Not run | `TOO_MANY_WAITING` | [Limit](./flow-control.md#limits-on-queued-data) on queued commands reached, for the handler or the node |
+| Not run | `NO_PERMIT_IN_TIME` | Command still queued at its timeout |
+| Unknown | `HANDLER_LOST` | Handler disconnected before it answered |
+| Unknown | `TIME_UP` | No answer before the timeout. The handler may still be working |
+
 ## Dispatch
 
 1. The sender's node selects a handler from the handlers of all nodes.
 2. If the handler is connected to another node, the sender's node forwards the command to that node. The second node
    delivers the command to the selected handler or returns it.
 3. The command is queued by priority until the handler has a permit.
-4. The handler returns a result, and the sender receives the outcome. A handler reports a command as done only
-   after its events are stored.
+4. The handler returns a result, and the sender receives the outcome. A handler reports a command as done only after
+   its events are stored.
 
 If a handler unsubscribes from a name, its queued commands of that name are routed to another handler, or not run if
 none is available. The handler finishes the delivered ones. If a handler disconnects, the outcome depends on whether the
@@ -61,7 +71,8 @@ with a new token:
 1. The node removes the handler from the [registry](./clustering.md#handler-registry), so the stream gets no new
    commands or queries.
 2. Commands and queries that are queued for this stream are routed to other handlers immediately.
-3. The handler finishes what it has already received, and the stream ends.
+3. The handler finishes what it has already received, and the stream ends. At a shutdown, the time for this is
+   [limited](./health.md#shutdown). Commands without an answer by then have an unknown outcome.
 
 If a command has no handler left because the node shuts down, the call fails with `NODE_STOPPING` in place of the
 outcome "not run". The command was not delivered, and the sender can send it to another node.
@@ -83,6 +94,17 @@ cancellation by the sender. It counts as running for at most `LAMPORT_COMMAND_TI
 
 Nodes don't share these identifiers. If the same command is sent to two nodes at once, it is handled twice, so handlers
 must tolerate duplicates.
+
+### Repeating a command
+
+| Result of the first call | Repeating the command |
+| --- | --- |
+| Not run, or a failure with a [reason](./protocol.md#answers-and-failures) other than `INTERNAL` | Safe. The rejected call delivered nothing |
+| Unknown, the reason `INTERNAL`, or a failure without a reason | Can run the command twice. Requires the same identifier |
+
+With the same identifier, the node returns `COMMAND_ID_TAKEN` while the first handler may still be working. The sender
+waits and tries again. With a new identifier, the node can't detect the repetition, and neither can an append whose
+write identifier is [derived from the command identifier](#commands-are-not-stored).
 
 ## Design decisions
 
@@ -112,8 +134,8 @@ must tolerate duplicates.
 ### Separate outcome for unknown results
 
 - **Reason**: when a handler is lost, the sender can't assume that the command failed.
-- **Cost**: after an unknown outcome, the sender must find out whether the events were stored before it repeats the
-  command.
+- **Cost**: after an unknown outcome, the sender must find out whether the events were stored, or [repeat the
+  command](#repeating-a-command) with the same identifier.
 
 ## Related reading
 

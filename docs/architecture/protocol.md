@@ -26,10 +26,11 @@ Without it, the context is `default`.
 
 ## Answers and failures
 
-Expected outcomes are returned in the response. Examples are a condition that doesn't hold and a command without a handler.
-Failures are returned as gRPC statuses with a reason that the contract defines. The details of each failure status that
-the server sends contain a `google.rpc.ErrorInfo` with the domain `lamport` and the reason. A status without `ErrorInfo`
-comes from the client library or a proxy, for example after a lost connection. The server can have executed the call.
+Expected outcomes are returned in the response. Examples are a condition that doesn't hold and a command without a
+handler. Failures are returned as gRPC statuses with a reason that the contract defines. The details of each failure
+status that the server sends contain a `google.rpc.ErrorInfo` with the domain `lamport` and the reason. A status without
+`ErrorInfo` comes from the client library or a proxy, for example after a lost connection. The server can have executed
+the call.
 
 | Reason | Status | Meaning |
 | --- | --- | --- |
@@ -44,13 +45,17 @@ comes from the client library or a proxy, for example after a lost connection. T
 | `INTERNAL` | `INTERNAL` | Failure of the server |
 
 After some failures, the client can't determine whether an append was stored. For safe
-retries, see [Append receipts](./event-store.md#append-receipts).
+retries, see [Append receipts](./event-store.md#append-receipts). For commands, see [Repeating a
+command](./commands.md#repeating-a-command).
 
 ## Client keepalive
 
 A node pings a client connection after 5 seconds without traffic and closes the connection if no response arrives
 within 10 seconds. A client that pauses for that long, for example in a debugger or during garbage collection, loses
 its calls.
+
+The client of a command handler must send its own ping after at most 10 seconds without traffic. Otherwise, the client
+doesn't detect a lost connection, and the handler waits for commands that can't arrive.
 
 ## Design decisions
 
