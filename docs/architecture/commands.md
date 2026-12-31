@@ -9,8 +9,9 @@ which can be connected to any node, and returns the outcome to the sender.
 
 A handler subscribes to command names and grants permits for the number of commands it accepts. Each delivered command
 uses one permit. Without a permit, commands are queued for the handler. A handler can add and remove subscriptions and
-grant permits at any time. A handler with 10,000 delivered commands that it hasn't answered receives no further command
-until it answers one.
+grant permits at any time. A handler with 10,000 delivered commands that it hasn't answered receives no further
+command. A delivered command can stop counting without an answer once `LAMPORT_COMMAND_TIMEOUT_MS` has passed since its
+arrival.
 
 Each instance of an application needs its own handler name. While a client replaces a stream, two streams have the same
 handler name. If both subscribe to the same command, the stream that subscribed last receives the commands.

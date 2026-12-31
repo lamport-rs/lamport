@@ -40,7 +40,8 @@ service CommandsService {
   //
   // The handler sends `Open` first, then subscribes to command names and grants permits, in any order
   // and at any time. It receives a command only if it has a subscription and a permit, and fewer than
-  // 10,000 deliveries without an answer.
+  // 10,000 deliveries without an answer. A delivery can stop counting without an answer once the longest
+  // timeout that the server allows has passed since the command arrived.
   //
   // To stop without losing a command, the handler unsubscribes from all its names, waits for
   // `Unsubscribed`, answers its deliveries, completes its side of the stream, and reads until the
@@ -165,7 +166,8 @@ message NotRun {
     // Too many commands are queued for the handler, or on the node.
     REASON_TOO_MANY_WAITING = 2;
 
-    // The handler had no permit for the command before the timeout.
+    // Until the timeout, the handler had no permit, no room on its stream, or 10,000 deliveries without
+    // an answer.
     REASON_NO_PERMIT_IN_TIME = 3;
   }
   Reason reason = 1;

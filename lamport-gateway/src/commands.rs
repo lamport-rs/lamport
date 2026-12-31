@@ -53,7 +53,8 @@ pub enum NotRun {
     NoHandler,
     /// Too many commands are queued for the handler, or on the node.
     TooManyWaiting,
-    /// The handler had no permit for the command, or no room on its stream, before the timeout.
+    /// Until the timeout, the handler had no permit, no room on its stream, or 10,000 deliveries without
+    /// an answer.
     NoPermitInTime,
 }
 
@@ -304,7 +305,8 @@ impl<C, R> Handler<C, R> {
 
     /// Receives the next command. It counts as delivered from now on, and uses one permit.
     ///
-    /// A handler with 10,000 deliveries that it has not answered receives no command until it answers one.
+    /// A handler with 10,000 deliveries that it has not answered receives no command. A delivery can stop
+    /// counting without an answer once [`Limits::timeout`] has passed since the command arrived.
     ///
     /// Call this only when the stream of the handler has room, and from one task at a time. No command is
     /// lost if the future is dropped before it completes.
@@ -418,10 +420,12 @@ impl<C> Connected<C> {
         self.permits > 0 && self.open.len() < MAX_UNANSWERED
     }
 
-    /// Has the stream ask for a command again.
+    /// Has the stream ask for a command again, if the handler can receive one.
     fn wake(&mut self) {
-        self.waits = false;
-        self.ready.notify_one();
+        if self.can_receive() {
+            self.waits = false;
+            self.ready.notify_one();
+        }
     }
 }
 
