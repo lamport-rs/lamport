@@ -86,6 +86,7 @@ Crates are located at the root of the repository.
 | `lamport-config` | Settings from a file and environment variables |
 | `lamport-telemetry` | Metrics, traces and logs |
 | `lamport-ui` | Web UI |
+| `lamport-e2e-tests` | Tests of the whole server through its clients. Not part of the product |
 
 ### Append sequence
 

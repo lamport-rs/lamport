@@ -29,11 +29,5 @@ tracing-subscriber = { workspace = true, features = ["ansi", "fmt"] }
 lamport-frontend = { workspace = true }
 lamport-gateway = { workspace = true }
 
-[dev-dependencies]
-axum = { workspace = true }
-prost = { workspace = true }
-tonic = { workspace = true, features = ["channel"] }
-tonic-types = { workspace = true }
-
 [lints]
 workspace = true

@@ -20,6 +20,6 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    subscription or leadership.
 8. **Metrics**: record the count and duration of the call. A test reads the RPCs from the contract and fails if an RPC
    has no metrics.
-9. **Tests**: write unit tests for the logic and a server test for all behavior visible to clients. Test each limit at
-   its maximum and just above it.
+9. **Tests**: write unit tests for the logic and an end-to-end test for all behavior visible to clients. Test each limit
+   at its maximum and just above it.
 10. **JSON API**: add the same operation to the JSON API if it is an administrative operation.
