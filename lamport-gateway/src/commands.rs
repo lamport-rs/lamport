@@ -8,12 +8,13 @@
 //! Every decision is made under one lock, without I/O.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use std::{fmt, mem};
 
 use tokio::sync::{Notify, oneshot};
+use tokio::time::Instant;
 
 use crate::routing;
 
@@ -85,6 +86,9 @@ pub enum Error {
 /// Number of unused permits that a handler can have.
 const MAX_PERMITS: u32 = 10_000;
 
+/// Number of commands that can be queued for one handler.
+const MAX_QUEUED: usize = 10_000;
+
 /// Load factor of a subscription without one.
 const DEFAULT_LOAD: u32 = 100;
 
@@ -92,7 +96,7 @@ const DEFAULT_LOAD: u32 = 100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Size of the commands that are queued on the node, in bytes. 256 MiB by default.
-    pub waiting_bytes: usize,
+    pub queued_bytes: usize,
     /// Number of names that one handler subscribes to. 10,000 by default.
     pub subscriptions: usize,
     /// Longest timeout of a command, and the longest time that it keeps its identifier. 5 minutes by
@@ -103,7 +107,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            waiting_bytes: 256 * 1024 * 1024,
+            queued_bytes: 256 * 1024 * 1024,
             subscriptions: 10_000,
             timeout: Duration::from_mins(5),
         }
@@ -138,6 +142,8 @@ impl<C, R> Commands<C, R> {
                 subscribers: HashMap::new(),
                 running: HashMap::new(),
                 identifiers: HashMap::new(),
+                given_up: BTreeSet::new(),
+                queued_bytes: 0,
                 last_number: 0,
             }),
         }
@@ -159,6 +165,7 @@ impl<C, R> Commands<C, R> {
                 subscriptions: HashSet::new(),
                 permits: 0,
                 queue: BTreeMap::new(),
+                waits: false,
                 delivered: 0,
                 open: HashMap::new(),
                 ready: Arc::clone(&ready),
@@ -173,19 +180,46 @@ impl<C, R> Commands<C, R> {
 
     /// Sends `command` to a handler of its name in `context`, and returns what became of it.
     ///
+    /// `timeout` is the time that the sender waits, and ends at [`Limits::timeout`]. If the future is
+    /// dropped before it completes, a queued command is removed from the queue. A delivered command
+    /// continues, and its answer is discarded. It keeps its identifier until it is answered.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::IdTaken`] if a command of the context with the same identifier is running.
-    pub async fn dispatch(&self, context: &str, command: Command<C>, _timeout: Duration) -> Result<Outcome<R>, Error> {
-        let (sender, outcome) = oneshot::channel();
-        self.state().accept(context, command, sender)?;
+    pub async fn dispatch(&self, context: &str, command: Command<C>, timeout: Duration) -> Result<Outcome<R>, Error> {
+        let (sender, mut outcome) = oneshot::channel();
+        let number = self.state().accept(context, command, sender, &self.limits)?;
+        let waiting = Waiting { bus: self, number };
+        let received = if let Ok(received) = tokio::time::timeout(timeout.min(self.limits.timeout), &mut outcome).await
+        {
+            // The command is over, so there is nothing to give up.
+            mem::forget(waiting);
+            received
+        } else {
+            // This decides the outcome, unless an answer came first.
+            drop(waiting);
+            outcome.await
+        };
         // The bus answers every command, so an error is not expected. The command may have been delivered.
-        Ok(outcome.await.unwrap_or(Outcome::Unknown(Unknown::HandlerLost)))
+        Ok(received.unwrap_or(Outcome::Unknown(Unknown::HandlerLost)))
     }
 
     fn state(&self) -> MutexGuard<'_, State<C, R>> {
         // A panic under the lock costs a command at most, which is no reason to stop the bus.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A sender that waits for the outcome of the command `number`. Dropping it gives the command up.
+struct Waiting<'a, C, R> {
+    bus: &'a Commands<C, R>,
+    number: u64,
+}
+
+impl<C, R> Drop for Waiting<'_, C, R> {
+    fn drop(&mut self) {
+        self.bus.state().give_up(self.number);
     }
 }
 
@@ -244,7 +278,9 @@ impl<C, R> Handler<C, R> {
             return Err(Error::TooManyPermits);
         }
         handler.permits = permits;
-        self.ready.notify_one();
+        if !handler.queue.is_empty() {
+            handler.wake();
+        }
         Ok(())
     }
 
@@ -299,6 +335,10 @@ struct State<C, R> {
     running: HashMap<u64, Running<R>>,
     /// The numbers of the same commands.
     identifiers: HashMap<Arc<Identifier>, u64>,
+    /// The delivered commands whose senders no longer wait, by the time at which they are over.
+    given_up: BTreeSet<(Instant, u64)>,
+    /// The size of all queued commands.
+    queued_bytes: usize,
     /// The last number that a connection or a command got.
     last_number: u64,
 }
@@ -315,6 +355,8 @@ struct Connected<C> {
     subscriptions: HashSet<String>,
     permits: u32,
     queue: BTreeMap<Turn, Command<C>>,
+    /// Whether the stream has room, asked for a command, and got none.
+    waits: bool,
     /// The number of its last delivery.
     delivered: u64,
     /// The commands that it has not answered, by delivery.
@@ -328,7 +370,10 @@ struct Running<R> {
     /// The handler that it is queued for or was delivered to.
     connection: u64,
     place: Place,
-    sender: oneshot::Sender<Outcome<R>>,
+    /// When the command is over at the latest.
+    until: Instant,
+    /// Absent once the sender no longer waits.
+    sender: Option<oneshot::Sender<Outcome<R>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -338,29 +383,57 @@ enum Place {
     Delivered(u64),
 }
 
+impl<C> Connected<C> {
+    /// Has the stream ask for a command again.
+    fn wake(&mut self) {
+        self.waits = false;
+        self.ready.notify_one();
+    }
+}
+
 impl<C, R> State<C, R> {
     fn number(&mut self) -> u64 {
         self.last_number += 1;
         self.last_number
     }
 
-    /// Queues `command` for its handler. `sender` is told what becomes of it.
-    fn accept(&mut self, context: &str, command: Command<C>, sender: oneshot::Sender<Outcome<R>>) -> Result<(), Error> {
+    /// Queues `command` for its handler, and returns its number. `sender` is told what becomes of it.
+    fn accept(
+        &mut self,
+        context: &str,
+        command: Command<C>,
+        sender: oneshot::Sender<Outcome<R>>,
+        limits: &Limits,
+    ) -> Result<u64, Error> {
+        let now = Instant::now();
+        while let Some(&(until, number)) = self.given_up.first()
+            && until <= now
+        {
+            self.given_up.pop_first();
+            self.finish(number, Outcome::Unknown(Unknown::TimeUp));
+        }
         let identifier = Arc::new((context.to_owned(), command.id.clone()));
         if self.identifiers.contains_key(&identifier) {
             return Err(Error::IdTaken);
         }
+        let number = self.number();
         let chosen = self.choose(context, &command);
         let Some((connection, handler)) = chosen.and_then(|chosen| Some((chosen, self.handlers.get_mut(&chosen)?)))
         else {
             let _gone = sender.send(Outcome::NotRun(NotRun::NoHandler));
-            return Ok(());
+            return Ok(number);
         };
-        self.last_number += 1;
-        let number = self.last_number;
+        // A handler that keeps up receives the command at once, so the queues of others don't matter to it.
+        let queues = !(handler.waits && handler.permits > 0 && handler.queue.is_empty());
+        let full = self.queued_bytes.saturating_add(command.size) > limits.queued_bytes;
+        if handler.queue.len() >= MAX_QUEUED || (queues && full) {
+            let _gone = sender.send(Outcome::NotRun(NotRun::TooManyWaiting));
+            return Ok(number);
+        }
+        self.queued_bytes += command.size;
         let turn = (Reverse(command.priority), number);
         handler.queue.insert(turn, command);
-        handler.ready.notify_one();
+        handler.wake();
         self.identifiers.insert(Arc::clone(&identifier), number);
         self.running.insert(
             number,
@@ -368,10 +441,11 @@ impl<C, R> State<C, R> {
                 identifier,
                 connection,
                 place: Place::Queued(turn),
-                sender,
+                until: now + limits.timeout,
+                sender: Some(sender),
             },
         );
-        Ok(())
+        Ok(number)
     }
 
     /// Returns the connection of the handler that `command` is for.
@@ -388,10 +462,12 @@ impl<C, R> State<C, R> {
     /// Takes the next command from the queue of `connection`, if the handler has a permit for it.
     fn deliver(&mut self, connection: u64) -> Option<Delivery<C>> {
         let handler = self.handlers.get_mut(&connection)?;
-        if handler.permits == 0 {
+        handler.waits = handler.permits == 0 || handler.queue.is_empty();
+        if handler.waits {
             return None;
         }
         let ((_, number), command) = handler.queue.pop_first()?;
+        self.queued_bytes -= command.size;
         handler.permits -= 1;
         handler.delivered += 1;
         handler.open.insert(handler.delivered, number);
@@ -404,23 +480,45 @@ impl<C, R> State<C, R> {
         })
     }
 
+    /// Ends the wait of the sender of the command `number`, unless the command is over.
+    ///
+    /// A queued command is over then. A delivered one goes on until its handler answers it.
+    fn give_up(&mut self, number: u64) {
+        let Some(running) = self.running.get_mut(&number) else {
+            return;
+        };
+        if let Place::Queued(_) = running.place {
+            self.finish(number, Outcome::NotRun(NotRun::NoPermitInTime));
+        } else {
+            self.given_up.insert((running.until, number));
+            if let Some(sender) = running.sender.take() {
+                let _gone = sender.send(Outcome::Unknown(Unknown::TimeUp));
+            }
+        }
+    }
+
     /// Ends the command `number`, and tells its sender the outcome.
     fn finish(&mut self, number: u64, outcome: Outcome<R>) {
         let Some(running) = self.running.remove(&number) else {
             return;
         };
         self.identifiers.remove(&running.identifier);
+        self.given_up.remove(&(running.until, number));
         if let Some(handler) = self.handlers.get_mut(&running.connection) {
             match running.place {
                 Place::Queued(turn) => {
-                    handler.queue.remove(&turn);
+                    if let Some(command) = handler.queue.remove(&turn) {
+                        self.queued_bytes -= command.size;
+                    }
                 }
                 Place::Delivered(delivery) => {
                     handler.open.remove(&delivery);
                 }
             }
         }
-        let _gone = running.sender.send(outcome);
+        if let Some(sender) = running.sender {
+            let _gone = sender.send(outcome);
+        }
     }
 
     fn subscribe(&mut self, connection: u64, names: HashMap<String, u32>, limit: usize) -> Result<(), Error> {
