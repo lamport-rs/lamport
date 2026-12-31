@@ -4,14 +4,14 @@ Each node exports metrics, traces and logs. The `lamport-telemetry` crate config
 
 | Signal | Prometheus | OpenTelemetry (OTLP) |
 | --- | --- | --- |
-| Metrics | `GET /metrics` on port 9124 (`LAMPORT_METRICS_PORT`), always enabled | Optional |
+| Metrics | `GET /metrics` on port 19782 (`LAMPORT_METRICS_PORT`), always enabled | Optional |
 | Traces | Not available | Optional |
 | Logs | Not available | Optional |
 
 OTLP export is enabled if `OTEL_EXPORTER_OTLP_ENDPOINT` or the endpoint variable of a single signal, such as
 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, is set. Any of these variables enables the export of all three signals.
 `OTEL_SDK_DISABLED=true` disables the export. The other standard `OTEL_*` variables configure it. Logs are also
-written to the console.
+written to the console, on the standard error stream. They have colors in a terminal, unless `NO_COLOR` is set.
 
 ## Metrics
 

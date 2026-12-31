@@ -10,6 +10,9 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
 4. **Limits**: before the request is decoded, count the entries of every repeated field and reject a request that
    exceeds the limit. Add a setting for a limit that operators may have to change. State a fixed limit in the contract.
    List both kinds in [Flow control](../architecture/flow-control.md).
+   - **Response**: return it with `send::respond`. The limit on unread messages doesn't apply to any other response.
+   - **Stream of a client**: take `Passed<Inbound>` from the extensions of the request. The `Streaming` of the gRPC
+     library is empty.
 5. **Outcomes and failures**: return expected outcomes in the response. Assign each failure a reason from the contract.
 6. **Leader**: send writes through leader [forwarding](../architecture/leadership.md#forwarding), and make them safe to
    retry.
@@ -17,6 +20,6 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    subscription or leadership.
 8. **Metrics**: record the count and duration of the call. A test reads the RPCs from the contract and fails if an RPC
    has no metrics.
-9. **Tests**: write unit tests for the logic and a server test for all behavior visible to clients. Test each limit at
-   its maximum and just above it.
+9. **Tests**: write unit tests for the logic and an end-to-end test for all behavior visible to clients. Test each limit
+   at its maximum and just above it.
 10. **JSON API**: add the same operation to the JSON API if it is an administrative operation.

@@ -843,3 +843,112 @@ async fn commands_that_move_are_shared_among_the_other_handlers_by_key() {
         }
     }
 }
+
+const STOPPING: Outcome<&str> = Outcome::NotRun(NotRun::Stopping);
+
+#[tokio::test]
+async fn a_stop_ends_queued_and_new_commands_and_lets_handlers_answer() {
+    let bus = Arc::new(Bus::new(Limits {
+        queued_bytes: 1,
+        ..Limits::default()
+    }));
+    let one = handler(&bus, "one", "name", 1);
+    let _two = handler(&bus, "two", "other", 0);
+    let delivered = send(&bus, command("c-1", "name"));
+    assert_eq!(received(&one).as_deref(), Some("c-1"));
+    let queued = send(&bus, command("c-2", "other"));
+
+    bus.stop();
+    assert_eq!(ended(queued), Ok(STOPPING));
+    assert_eq!(over(&bus, command("c-3", "name")), Ok(STOPPING));
+    assert_eq!(over(&bus, command("c-4", "nobody handles this")), Ok(STOPPING));
+    assert_eq!(over(&bus, command("c-1", "name")), Err(Error::IdTaken));
+
+    // A handler that arrives late changes nothing.
+    let late = handler(&bus, "three", "name", 1);
+    assert_eq!(over(&bus, command("c-5", "name")), Ok(STOPPING));
+    assert_eq!(received(&late), None);
+    one.answer(1, "done").unwrap();
+    assert_eq!(ended(delivered), Ok(Outcome::Answered("done")));
+}
+
+/// Whether `handler` has answered everything.
+fn settled(handler: &Connected) -> bool {
+    poll(pin!(handler.settled())).is_ready()
+}
+
+#[tokio::test]
+async fn a_handler_is_settled_once_it_answered_everything() {
+    let bus = bus();
+    let handler = Arc::new(handler(&bus, "one", "name", 2));
+    assert!(settled(&handler));
+    let _sent = ["c-1", "c-2"].map(|id| send(&bus, command(id, "name")));
+    assert!(settled(&handler), "a queued command is not a delivery");
+    assert_eq!(all_received(&handler).len(), 2);
+
+    let waiting = tokio::spawn({
+        let handler = Arc::clone(&handler);
+        async move {
+            handler.settled().await;
+            "settled".to_owned()
+        }
+    });
+    tokio::task::yield_now().await;
+    handler.answer(1, "done").unwrap();
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "one is not answered");
+    handler.answer(2, "done").unwrap();
+    assert_eq!(woken(waiting).await, "settled");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handler_is_settled_once_its_deliveries_are_past_the_longest_timeout() {
+    let timeout = TIMEOUT * 2;
+    let bus = Arc::new(Bus::new(Limits {
+        timeout,
+        ..Limits::default()
+    }));
+    let handler = handler(&bus, "one", "name", 1);
+    let start = tokio::time::Instant::now();
+    let sent = send(&bus, command("c-1", "name"));
+    assert_eq!(received(&handler).as_deref(), Some("c-1"));
+    assert_eq!(outcome(sent).await, Ok(time_up("one")));
+    handler.settled().await;
+    // The timer counts in milliseconds.
+    assert_eq!(start.elapsed().as_secs(), timeout.as_secs());
+}
+
+/// The task of the sender may not have run since its timeout.
+#[tokio::test(start_paused = true)]
+async fn a_handler_is_settled_even_if_the_timer_of_a_sender_is_late() {
+    let bus = Arc::new(Bus::new(Limits {
+        timeout: TIMEOUT,
+        ..Limits::default()
+    }));
+    let handler = handler(&bus, "one", "name", 1);
+    let sent = send(&bus, command("c-1", "name"));
+    assert_eq!(received(&handler).as_deref(), Some("c-1"));
+    tokio::time::advance(TIMEOUT).await;
+    assert!(settled(&handler));
+    assert_eq!(ended(sent), Ok(time_up("one")));
+}
+
+#[tokio::test]
+async fn a_handler_that_disconnects_receives_and_loses_nothing_more() {
+    let bus = bus();
+    let handler = handler(&bus, "one", "name", 5);
+    let sent = send(&bus, command("c-1", "name"));
+    assert_eq!(received(&handler).as_deref(), Some("c-1"));
+    handler.disconnect();
+    assert_eq!(ended(sent), Ok(handler_lost("one")));
+    assert_eq!(over(&bus, command("c-2", "name")), Ok(NO_HANDLER));
+    assert!(settled(&handler));
+
+    // Whatever comes after is ignored.
+    handler.subscribe([("name".to_owned(), 0)]).unwrap();
+    handler.permit(1).unwrap();
+    handler.answer(1, "late").unwrap();
+    handler.disconnect();
+    assert_eq!(received(&handler), None);
+    assert_eq!(over(&bus, command("c-3", "name")), Ok(NO_HANDLER));
+}

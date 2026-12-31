@@ -19,6 +19,9 @@ import "lamport/common/v1/values.proto";
 option java_multiple_files = true;
 
 // Routes each command to one handler and returns the outcome to the sender. Commands are not stored.
+//
+// A connection can have 1000 calls at once, including the streams of handlers. A further call waits in
+// the client library until another one ends.
 service CommandsService {
   // Sends a command and returns its outcome.
   //
@@ -38,6 +41,10 @@ service CommandsService {
   // If the call ends without an outcome, the result is not known, as with `Unknown`. The exception is a
   // status with a reason other than `INTERNAL`: the call delivered nothing. This says nothing about an
   // earlier call with the same command.
+  //
+  // The node can drop an answer above 32 KiB while too many large ones are on their way to clients. The call
+  // then fails with `INTERNAL`. The node drops first what a client has not read for the longest time, so
+  // the sender must read without a pause, and limit how many commands with large answers it runs at once.
   //
   // A command whose result is not known can run twice if it is repeated. The sender repeats it with the
   // same identifier, and waits while the node returns `COMMAND_ID_TAKEN`. Once the node accepts the
@@ -83,9 +90,11 @@ service CommandsService {
   //   - an answer above the size limit of `Answer`, or a message above 4 MiB or with more than 65,536
   //     fields
   //
-  // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread, and with
-  // `NODE_STOPPING` when the node shuts down. `FIELD_UNKNOWN`, `COMPRESSION_UNKNOWN` and `INTERNAL`
-  // can end it as well.
+  // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread, or if the client
+  // doesn't read a large command and the node needs its memory. It ends the stream with `NODE_STOPPING`
+  // when the node shuts down. `REQUEST_TOO_SLOW`, `NODE_BUSY`, `FIELD_UNKNOWN`, `COMPRESSION_UNKNOWN` and
+  // `INTERNAL` can end it as well. An answer that is lost with its stream can't be sent again on another
+  // one.
   //
   // A client must read the stream continuously, also while its handlers run. It must send a keepalive
   // ping after at most 10 seconds without traffic, because it doesn't detect a lost connection

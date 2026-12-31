@@ -1,7 +1,7 @@
 # Flow control
 
 Flow control prevents a single client from exhausting the memory of a node or the capacity of the database. Lamport
-limits all client input of variable number or size, and all data that a client leaves unread.
+limits all client input of variable number or size, and the large messages that a client leaves unread.
 
 ## Limits on a request
 
@@ -19,13 +19,29 @@ limits all client input of variable number or size, and all data that a client l
 | Bytes per handler name | 255 | Fixed |
 | Characters per command identifier | 128 | Fixed |
 | Characters per context name | 255 | Fixed |
+| Calls at once per connection | 1000, open streams included | Fixed |
 
-The node checks the limits on the encoded request before decoding it, because two bytes on the wire can decode to an
-event of 176 bytes in memory. The limits of an append are checked while the request arrives, and an oversized append is
-rejected before the node has buffered all of it.
+A small request can decode to a much larger structure in memory: two bytes on the wire can become an event of 176 bytes.
+The node therefore checks the limits of an append, and the bytes and fields of a message for commands, before decoding
+the request. It checks the other limits for commands after decoding. The limits of an append are checked while the
+request arrives, and an oversized append is rejected before the node has buffered all of it.
 
-A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). All other limits in this table return
-`REQUEST_TOO_LARGE`.
+A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). A call above the limit of its connection
+waits in the client library until another call ends. All other limits in this table return `REQUEST_TOO_LARGE`.
+
+## Limits on incomplete requests
+
+The node keeps a message in memory until its last byte arrives.
+
+| Limit | Default | When the limit is exceeded |
+| --- | ---: | --- |
+| Bytes of incomplete messages, of all clients | 256 MiB (`LAMPORT_LIMIT_RECEIVING_BYTES`, at least 4 MiB) | Message that exceeds the limit rejected with `NODE_BUSY` |
+| Time from the first to the last byte of a message | 30 seconds, fixed | Message rejected with `REQUEST_TOO_SLOW` |
+
+- **First 16 KiB of each message**: not counted. Commands and answers of up to 16 KiB are therefore accepted while the
+  limit is reached.
+- **Call with a single message**: the 30 seconds start with the call.
+- **Handler stream**: a rejected message ends the stream. The stream's unanswered commands have an unknown outcome.
 
 ## Limits on queued data
 
@@ -38,6 +54,29 @@ A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). A
 
 The size of queued data is its size in memory, not its encoded size.
 
+## Limits on unread messages
+
+The node keeps a large answer or a large command in memory until its receiver has read it.
+
+| Limit | Default | When the limit is exceeded |
+| --- | ---: | --- |
+| Bytes of unread answers and commands, of all clients | 256 MiB (`LAMPORT_LIMIT_SENDING_BYTES`, at least 4 MiB) | Message whose receiver has read nothing for the longest time dropped |
+
+- **Up to 32 KiB**: not counted and never dropped.
+- **Many large messages at once**: count together, also if every client reads. More than about 65 answers of 4 MiB in
+  transit exceed the default limit. A sender must limit how many commands with large answers it runs at once.
+- **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
+  `INTERNAL`.
+- **Dropped command**: the node ends the handler stream with `LEFT_UNREAD`. The stream's unanswered commands have an
+  unknown outcome. A client that has received a part of the command can report `INTERNAL` instead.
+- **Log**: the node writes the warning `frontend.unread.dropped` with the number of dropped messages and their bytes, at
+  most once per minute.
+
+> [!WARNING]
+> The unread memory of a node has no total limit. The 1000 calls of one connection can hold up to about 190 MiB that is
+> not counted, and the number of connections is not limited. A call can hold up to 32 KiB of a small answer, 64 KiB of a
+> large message, or about 190 KiB of small commands on a handler stream.
+
 ## Limits on a command handler
 
 | Limit | Value | When the limit is reached |
@@ -47,6 +86,10 @@ The size of queued data is its size in memory, not its encoded size.
 | Unread confirmations of subscriptions | 100 | Stream ended by the next confirmation |
 
 These limits are fixed.
+
+After the node ends a handler stream, a client that continues to send without reading the stream to its end can lose the
+whole connection. The node closes the connection after about 8,000 small messages that were sent separately. All other
+calls on the connection fail.
 
 ## Slow readers
 
@@ -86,6 +129,21 @@ These limits are fixed.
 
 - **Benefit**: a result that is sent too early doesn't abort the query.
 - **Cost**: the node also needs the limit on unread bytes.
+
+### Incomplete messages rejected and not delayed
+
+- **Reason**: if the node stopped reading at the limit, incomplete messages could block each other until their time is
+  up.
+- **Cost**: a client that sends many large commands at once can get `NODE_BUSY` and must repeat them. A handler with a
+  large answer can lose its stream, and the outcomes of its unanswered commands. All messages that a client sends at
+  once share the 30 seconds: one message of 4 MiB needs about 1.1 Mbit/s, and ten need about 11 Mbit/s.
+
+### The slowest receiver loses its message
+
+- **Reason**: a new message usually belongs to a client that reads. If the node dropped the newest message, clients that
+  don't read could block all large answers.
+- **Cost**: a sender can lose the answer of an executed command while too many large messages are in transit, also if it
+  reads without a pause. A slow connection makes this more likely.
 
 ## Related reading
 

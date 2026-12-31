@@ -1,0 +1,26 @@
+[package]
+name = "lamport-e2e-tests"
+description = "Tests of a whole Lamport server, through its clients."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
+keywords = ["event-sourcing", "testing"]
+categories = ["development-tools::testing"]
+
+[dev-dependencies]
+axum = { workspace = true }
+futures-util = { workspace = true }
+prost = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tonic = { workspace = true, features = ["channel"] }
+tonic-types = { workspace = true }
+
+lamport-frontend = { workspace = true }
+lamport-server = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,360 @@
+//! Checks the values of a request against the rules of the contract.
+
+use std::time::Duration;
+
+use lamport_gateway::{Command, Error};
+use prost::Message as _;
+use tonic::Status;
+use tonic::metadata::MetadataMap;
+
+use crate::failure::{failed, invalid, too_large};
+use crate::proto::commands::{self, Subscription, answer};
+use crate::proto::common::{ErrorReason, Value, value};
+
+/// Size of an encoded message, in bytes.
+pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Size of an encoded command or answer, in bytes. It leaves room for the message around it.
+const MAX_CONTENT_BYTES: usize = MAX_MESSAGE_BYTES - 64 * 1024;
+
+const MAX_ID_CHARACTERS: usize = 128;
+const MAX_COMMAND_NAME_BYTES: usize = 2048;
+const MAX_HANDLER_NAME_BYTES: usize = 255;
+const MAX_CONTEXT_CHARACTERS: usize = 255;
+const MAX_LOAD_FACTOR: u32 = 10_000;
+
+/// The time that a sender waits if it sets none.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Memory of an entry of the metadata beside its content. The map keeps some of its space free.
+const ENTRY_BYTES: usize = 2 * size_of::<(String, Value)>();
+
+/// The metadata that names the context of a call.
+const CONTEXT: &str = "lamport-context";
+
+/// Returns the context of a call.
+pub(crate) fn context(metadata: &MetadataMap) -> Result<String, Status> {
+    let mut contexts = metadata.get_all(CONTEXT).iter();
+    let Some(context) = contexts.next() else {
+        return Ok("default".to_owned());
+    };
+    let context = context.as_bytes();
+    if contexts.next().is_some() || !visible(context, MAX_CONTEXT_CHARACTERS) {
+        return Err(invalid(format!(
+            "`{CONTEXT}` must be one value of 1 to {MAX_CONTEXT_CHARACTERS} visible ASCII characters"
+        )));
+    }
+    Ok(String::from_utf8_lossy(context).into_owned())
+}
+
+/// Returns the time that a sender waits, at most `longest`.
+pub(crate) fn timeout(timeout_ms: Option<u32>, longest: Duration) -> Result<Duration, Status> {
+    let Some(timeout_ms) = timeout_ms else {
+        return Ok(DEFAULT_TIMEOUT.min(longest));
+    };
+    let timeout = Duration::from_millis(timeout_ms.into());
+    if timeout.is_zero() || timeout > longest {
+        return Err(invalid(format!(
+            "`timeout_ms` must be from 1 to {}",
+            longest.as_millis()
+        )));
+    }
+    Ok(timeout)
+}
+
+/// Returns the command as the bus takes it.
+pub(crate) fn command(command: Option<commands::Command>) -> Result<Command<commands::Command>, Status> {
+    let command = command.ok_or_else(|| invalid("`command` is missing"))?;
+    if command.encoded_len() > MAX_CONTENT_BYTES {
+        return Err(too_large(format!(
+            "a command can have at most {MAX_CONTENT_BYTES} bytes"
+        )));
+    }
+    if !visible(command.id.as_bytes(), MAX_ID_CHARACTERS) {
+        return Err(invalid(format!(
+            "the `id` of a command must have 1 to {MAX_ID_CHARACTERS} visible ASCII characters"
+        )));
+    }
+    command_name(&command.name)?;
+    let routing_key = Some(command.routing_key.clone()).filter(|key| !key.is_empty());
+    Ok(Command {
+        id: command.id.clone(),
+        name: command.name.clone(),
+        routing_key,
+        priority: command.priority,
+        size: size(&command),
+        body: command,
+    })
+}
+
+/// Returns the memory that `command` uses while it is queued, in bytes.
+fn size(command: &commands::Command) -> usize {
+    let metadata = command.metadata.iter().map(|(key, value)| {
+        let content = match &value.kind {
+            Some(value::Kind::Text(text)) => text.len(),
+            Some(value::Kind::Binary(binary)) => binary.r#type.len() + binary.version.len() + binary.data.len(),
+            _ => 0,
+        };
+        ENTRY_BYTES + key.len() + content
+    });
+    // The bus has its own copy of the identifier, the name and the key.
+    size_of::<Command<commands::Command>>()
+        + 2 * (command.id.len() + command.name.len() + command.routing_key.len())
+        + command.version.len()
+        + command.payload.len()
+        + metadata.sum::<usize>()
+}
+
+pub(crate) fn handler_name(name: &str) -> Result<(), Status> {
+    if !named(name, MAX_HANDLER_NAME_BYTES) {
+        return Err(invalid(format!(
+            "`handler` must have 1 to {MAX_HANDLER_NAME_BYTES} bytes without a null character"
+        )));
+    }
+    Ok(())
+}
+
+fn command_name(name: &str) -> Result<(), Status> {
+    if !named(name, MAX_COMMAND_NAME_BYTES) {
+        return Err(invalid(format!(
+            "the name of a command must have 1 to {MAX_COMMAND_NAME_BYTES} bytes without a null character"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the names to subscribe to, each with its load factor.
+pub(crate) fn subscriptions(subscriptions: Vec<Subscription>) -> Result<Vec<(String, u32)>, Status> {
+    if subscriptions.is_empty() {
+        return Err(invalid("`subscribe` needs at least one subscription"));
+    }
+    let checked = subscriptions.into_iter().map(|Subscription { name, load_factor }| {
+        command_name(&name)?;
+        if load_factor > MAX_LOAD_FACTOR {
+            return Err(invalid(format!("`load_factor` can be at most {MAX_LOAD_FACTOR}")));
+        }
+        Ok((name, load_factor))
+    });
+    checked.collect()
+}
+
+/// Checks the names to unsubscribe from.
+pub(crate) fn unsubscribed(names: &[String]) -> Result<(), Status> {
+    if names.is_empty() {
+        return Err(invalid("`unsubscribe` needs at least one name"));
+    }
+    names.iter().try_for_each(|name| command_name(name))
+}
+
+/// Returns the outcome of an answer.
+pub(crate) fn answer(answer: commands::Answer) -> Result<(u64, answer::Outcome), Status> {
+    if answer.encoded_len() > MAX_CONTENT_BYTES {
+        return Err(too_large(format!(
+            "an answer can have at most {MAX_CONTENT_BYTES} bytes"
+        )));
+    }
+    let outcome = answer
+        .outcome
+        .ok_or_else(|| invalid("the `outcome` of an answer is missing"))?;
+    Ok((answer.delivery_id, outcome))
+}
+
+/// Returns the status of a request that the bus rejects.
+pub(crate) fn rejected(error: Error) -> Status {
+    let reason = match error {
+        Error::IdTaken => ErrorReason::CommandIdTaken,
+        Error::NeverDelivered(_) => ErrorReason::RequestInvalid,
+        Error::TooManyPermits | Error::TooManySubscriptions(_) => ErrorReason::RequestTooLarge,
+    };
+    failed(reason, error.to_string())
+}
+
+fn visible(text: &[u8], most: usize) -> bool {
+    (1..=most).contains(&text.len()) && text.iter().all(u8::is_ascii_graphic)
+}
+
+fn named(name: &str, most: usize) -> bool {
+    (1..=most).contains(&name.len()) && !name.contains('\0')
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use prost::Message as _;
+    use tonic::metadata::{MetadataMap, MetadataValue};
+    use tonic::{Code, Status};
+
+    use super::{
+        MAX_CONTENT_BYTES, answer, command, context, handler_name, size, subscriptions, timeout, unsubscribed,
+    };
+    use crate::proto::commands::{Answer, Command, CommandResult, Done, Subscription, answer::Outcome};
+    use crate::proto::common::{Value, value};
+
+    const INVALID: Option<Code> = Some(Code::InvalidArgument);
+    const TOO_LARGE: Option<Code> = Some(Code::ResourceExhausted);
+
+    fn code<T>(checked: Result<T, Status>) -> Option<Code> {
+        checked.err().map(|status| status.code())
+    }
+
+    fn valid() -> Command {
+        Command {
+            id: "id".to_owned(),
+            name: "name".to_owned(),
+            ..Command::default()
+        }
+    }
+
+    #[test]
+    fn the_context_is_one_value_of_visible_characters() {
+        let named = |values: &[&[u8]]| {
+            let mut metadata = MetadataMap::new();
+            for value in values {
+                metadata.append("lamport-context", MetadataValue::try_from(*value).unwrap());
+            }
+            context(&metadata).map_err(|status| status.code())
+        };
+        assert_eq!(named(&[]).as_deref(), Ok("default"));
+        assert_eq!(named(&[b"orders-2"]).as_deref(), Ok("orders-2"));
+        assert_eq!(named(&[&[b'c'; 255]]), Ok("c".repeat(255)));
+        for wrong in [&b""[..], b"two words", b"tab\there", "\u{e9}".as_bytes(), &[b'c'; 256]] {
+            assert_eq!(named(&[wrong]), Err(Code::InvalidArgument), "{wrong:?}");
+        }
+        assert_eq!(named(&[b"one", b"two"]), Err(Code::InvalidArgument));
+    }
+
+    #[test]
+    fn the_timeout_is_ten_seconds_by_default_and_within_the_maximum() {
+        let (minute, second) = (Duration::from_mins(1), Duration::from_secs(1));
+        assert_eq!(timeout(None, minute).unwrap(), Duration::from_secs(10));
+        assert_eq!(timeout(None, second).unwrap(), second);
+        assert_eq!(timeout(Some(1), second).unwrap(), Duration::from_millis(1));
+        assert_eq!(timeout(Some(1000), second).unwrap(), second);
+        assert_eq!(code(timeout(Some(0), second)), INVALID);
+        assert_eq!(code(timeout(Some(1001), second)), INVALID);
+    }
+
+    #[test]
+    fn a_command_has_an_identifier_and_a_name() {
+        assert_eq!(code(command(None)), INVALID);
+        for (id, expected) in [
+            ("!".to_owned(), None),
+            ("~".repeat(128), None),
+            (String::new(), INVALID),
+            ("i".repeat(129), INVALID),
+            ("two words".to_owned(), INVALID),
+            ("\u{e9}".to_owned(), INVALID),
+        ] {
+            let checked = command(Some(Command {
+                id: id.clone(),
+                ..valid()
+            }));
+            assert_eq!(code(checked), expected, "{id}");
+        }
+        for (name, expected) in names(2048) {
+            let checked = command(Some(Command {
+                name: name.clone(),
+                ..valid()
+            }));
+            assert_eq!(code(checked), expected, "{name}");
+        }
+    }
+
+    /// Names, and how a name with at most `most` bytes is checked.
+    fn names(most: usize) -> [(String, Option<Code>); 6] {
+        [
+            ("shop.Place Order \u{e9}".to_owned(), None),
+            ("n".repeat(most), None),
+            (String::new(), INVALID),
+            ("n".repeat(most + 1), INVALID),
+            // Bytes count, not characters.
+            ("\u{e9}".repeat(most / 2 + 1), INVALID),
+            ("null\0".to_owned(), INVALID),
+        ]
+    }
+
+    #[test]
+    fn handlers_and_subscriptions_have_names() {
+        for (name, expected) in names(255) {
+            assert_eq!(code(handler_name(&name)), expected, "{name}");
+        }
+        let subscription = |name: &str, load_factor| Subscription {
+            name: name.to_owned(),
+            load_factor,
+        };
+        for (name, expected) in names(2048) {
+            let several = vec![subscription("valid", 0), subscription(&name, 0)];
+            assert_eq!(code(subscriptions(several)), expected, "{name}");
+            assert_eq!(
+                code(unsubscribed(&["valid".to_owned(), name.clone()])),
+                expected,
+                "{name}"
+            );
+        }
+        assert_eq!(code(subscriptions(Vec::new())), INVALID);
+        assert_eq!(code(unsubscribed(&[])), INVALID);
+        let load = |factor| subscriptions(vec![subscription("name", factor)]);
+        assert_eq!(load(10_000).unwrap(), [("name".to_owned(), 10_000)]);
+        assert_eq!(code(load(10_001)), INVALID);
+    }
+
+    #[test]
+    fn an_empty_routing_key_is_none() {
+        let keyed = |key: &str| Command {
+            routing_key: key.to_owned(),
+            ..valid()
+        };
+        assert_eq!(command(Some(keyed(""))).unwrap().routing_key, None);
+        assert_eq!(command(Some(keyed("key"))).unwrap().routing_key.as_deref(), Some("key"));
+    }
+
+    #[test]
+    fn a_command_and_an_answer_have_a_largest_size() {
+        // The payload has a tag and a length of four bytes.
+        let around = valid().encoded_len() + 5;
+        let sized = |bytes| Command {
+            payload: vec![0; bytes - around],
+            ..valid()
+        };
+        assert_eq!(sized(MAX_CONTENT_BYTES).encoded_len(), MAX_CONTENT_BYTES);
+        assert_eq!(code(command(Some(sized(MAX_CONTENT_BYTES)))), None);
+        assert_eq!(code(command(Some(sized(MAX_CONTENT_BYTES + 1)))), TOO_LARGE);
+
+        let sized = |payload| Answer {
+            delivery_id: 1,
+            outcome: Some(Outcome::Done(Done {
+                result: Some(CommandResult {
+                    payload: vec![0; payload],
+                    ..CommandResult::default()
+                }),
+            })),
+        };
+        let around = sized(MAX_CONTENT_BYTES).encoded_len() - MAX_CONTENT_BYTES;
+        assert_eq!(code(answer(sized(MAX_CONTENT_BYTES - around))), None);
+        assert_eq!(code(answer(sized(MAX_CONTENT_BYTES - around + 1))), TOO_LARGE);
+        assert_eq!(
+            code(answer(Answer {
+                delivery_id: 1,
+                outcome: None
+            })),
+            INVALID
+        );
+    }
+
+    #[test]
+    fn the_size_of_a_command_covers_what_small_metadata_uses() {
+        let entries = |count: u32| Command {
+            metadata: (0..count)
+                .map(|number| {
+                    let kind = Some(value::Kind::Boolean(true));
+                    (number.to_string(), Value { kind })
+                })
+                .collect(),
+            ..valid()
+        };
+        let command = entries(10_000);
+        let map = command.metadata.capacity() * size_of::<(String, Value)>();
+        assert!(size(&command) > map, "{} for a map of {map}", size(&command));
+    }
+}

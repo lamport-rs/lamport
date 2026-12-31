@@ -62,6 +62,8 @@ pub enum NotRun {
         /// The name of the handler.
         handler: Arc<str>,
     },
+    /// The node stops, so no handler receives further commands.
+    Stopping,
 }
 
 /// Why the result of a delivered command is not known.
@@ -172,6 +174,7 @@ impl<C, R> Commands<C, R> {
                 given_up: BTreeSet::new(),
                 queued_bytes: 0,
                 last_number: 0,
+                stopped: false,
             }),
         }
     }
@@ -182,6 +185,7 @@ impl<C, R> Commands<C, R> {
     #[must_use]
     pub fn connect(self: &Arc<Self>, context: &str, name: &str) -> Handler<C, R> {
         let ready = Arc::new(Notify::new());
+        let settled = Arc::new(Notify::new());
         let mut state = self.state();
         let connection = state.number();
         state.handlers.insert(
@@ -196,12 +200,14 @@ impl<C, R> Commands<C, R> {
                 delivered: 0,
                 open: HashMap::new(),
                 ready: Arc::clone(&ready),
+                settled: Arc::clone(&settled),
             },
         );
         Handler {
             bus: Arc::clone(self),
             connection,
             ready,
+            settled,
         }
     }
 
@@ -230,6 +236,13 @@ impl<C, R> Commands<C, R> {
         };
         // The bus answers every command, so an error is not expected. The command may have been delivered.
         Ok(received.unwrap_or_else(|_| Outcome::Unknown(Unknown::HandlerLost { handler: "".into() })))
+    }
+
+    /// Stops the delivery of commands: those that are queued, and all new ones, end as [`NotRun::Stopping`].
+    ///
+    /// Handlers can still answer the commands that they received.
+    pub fn stop(&self) {
+        self.state().stop();
     }
 
     fn state(&self) -> MutexGuard<'_, State<C, R>> {
@@ -264,6 +277,7 @@ pub struct Handler<C, R> {
     bus: Arc<Commands<C, R>>,
     connection: u64,
     ready: Arc<Notify>,
+    settled: Arc<Notify>,
 }
 
 impl<C, R> fmt::Debug for Handler<C, R> {
@@ -330,11 +344,43 @@ impl<C, R> Handler<C, R> {
     /// lost if the future is dropped before it completes.
     pub async fn next(&self) -> Delivery<C> {
         loop {
-            if let Some(delivery) = self.bus.state().deliver(self.connection) {
+            if let Some(delivery) = self.try_next() {
                 return delivery;
             }
-            self.ready.notified().await;
+            self.ready().await;
         }
+    }
+
+    /// Receives the next command if there is one, as [`Handler::next`] does.
+    ///
+    /// Without one, [`Handler::ready`] completes when it is worth another try.
+    #[must_use]
+    pub fn try_next(&self) -> Option<Delivery<C>> {
+        self.bus.state().deliver(self.connection)
+    }
+
+    /// Waits until the handler may receive a command, after [`Handler::try_next`] returned none.
+    pub async fn ready(&self) {
+        self.ready.notified().await;
+    }
+
+    /// Waits until the handler has answered every command that it received.
+    ///
+    /// A delivery stops counting without an answer once [`Limits::timeout`] has passed since the command
+    /// arrived. Call this from one task at a time.
+    pub async fn settled(&self) {
+        loop {
+            let Some(until) = self.bus.state().unsettled(self.connection) else {
+                return;
+            };
+            // Whichever comes first is worth another look.
+            let _late = tokio::time::timeout_at(until, self.settled.notified()).await;
+        }
+    }
+
+    /// Disconnects the handler, as dropping it does. It receives nothing from now on.
+    pub fn disconnect(&self) {
+        self.bus.state().disconnect(self.connection);
     }
 
     /// Passes the answer to the delivery `number` on to the sender of the command.
@@ -363,7 +409,7 @@ impl<C, R> Drop for Handler<C, R> {
     /// Moves the queued commands to other handlers, and ends the delivered ones as
     /// [`Unknown::HandlerLost`].
     fn drop(&mut self) {
-        self.bus.state().disconnect(self.connection);
+        self.disconnect();
     }
 }
 
@@ -392,6 +438,8 @@ struct State<C, R> {
     queued_bytes: usize,
     /// The last number that a connection or a command got.
     last_number: u64,
+    /// Whether no command is delivered any more.
+    stopped: bool,
 }
 
 struct Subscriber {
@@ -416,6 +464,8 @@ struct Connected<C> {
     open: HashMap<u64, u64>,
     /// Wakes the stream when it can receive a command.
     ready: Arc<Notify>,
+    /// Wakes who waits for the last answer.
+    settled: Arc<Notify>,
 }
 
 struct Queued<C> {
@@ -485,6 +535,10 @@ impl<C, R> State<C, R> {
             self.remove(number);
         }
         let number = self.number();
+        if self.stopped {
+            let _gone = sender.send(Outcome::NotRun(NotRun::Stopping));
+            return Ok(number);
+        }
         let chosen = self.choose(context, &command);
         let Some((connection, handler)) = chosen.and_then(|chosen| Some((chosen, self.handlers.get_mut(&chosen)?)))
         else {
@@ -520,6 +574,42 @@ impl<C, R> State<C, R> {
             },
         );
         Ok(number)
+    }
+
+    /// Ends every queued command. No command is queued from now on.
+    fn stop(&mut self) {
+        self.stopped = true;
+        let queued: Vec<u64> = self
+            .handlers
+            .values()
+            .flat_map(|handler| handler.queue.keys())
+            .map(|(_, number)| *number)
+            .collect();
+        for number in queued {
+            self.finish(number, Outcome::NotRun(NotRun::Stopping));
+        }
+    }
+
+    /// Returns when the first unanswered delivery of `connection` stops counting, after it ended those
+    /// that already have. Returns none if there are no unanswered deliveries.
+    fn unsettled(&mut self, connection: u64) -> Option<Instant> {
+        let now = Instant::now();
+        let open = self.handlers.get(&connection)?.open.values();
+        let open: Vec<_> = open
+            .filter_map(|number| Some((*number, self.running.get(number)?)))
+            .map(|(number, running)| (number, running.until))
+            .collect();
+        let mut first = None;
+        for (number, until) in open {
+            if until <= now {
+                // The timer of the sender can be late.
+                self.give_up(number);
+                self.remove(number);
+            } else {
+                first = Some(first.map_or(until, |first: Instant| first.min(until)));
+            }
+        }
+        first
     }
 
     /// Ends some of the delivered commands that are past the longest timeout.
@@ -612,6 +702,9 @@ impl<C, R> State<C, R> {
                 }
                 Place::Delivered(delivery) => {
                     handler.open.remove(&delivery);
+                    if handler.open.is_empty() {
+                        handler.settled.notify_one();
+                    }
                     if handler.waits && !handler.queue.is_empty() {
                         handler.wake();
                     }
@@ -773,6 +866,8 @@ mod tests {
         },
         Cancel(usize),
         Wait(u64),
+        Settle(usize),
+        Stop,
     }
 
     fn step() -> impl Strategy<Value = Step> {
@@ -789,6 +884,7 @@ mod tests {
                 .prop_map(|(id, name, priority, size)| Step::Send { id, name, priority, size }),
             1 => one().prop_map(Step::Cancel),
             1 => prop_oneof![Just(1), Just(10), Just(20)].prop_map(Step::Wait),
+            1 => one().prop_map(Step::Settle),
         ]
     }
 
@@ -802,6 +898,7 @@ mod tests {
             queued().map(|(_, queued)| queued.command.size).sum::<usize>()
         );
         assert_eq!(state.running.len(), queued().count() + open);
+        assert!(!state.stopped || queued().count() == 0);
         assert_eq!(state.identifiers.len(), state.running.len());
         let given_up = state
             .running
@@ -873,6 +970,13 @@ mod tests {
                     };
                     sent.push(Box::pin(bus.dispatch("context", command, Duration::from_secs(10))));
                 }
+                Step::Settle(at) => {
+                    if let Some(handler) = pick(at) {
+                        let settled = pin!(handler.settled()).poll(&mut context).is_ready();
+                        assert_eq!(settled, bus.state().handlers[&handler.connection].open.is_empty());
+                    }
+                }
+                Step::Stop => bus.stop(),
                 Step::Wait(seconds) => tokio::time::advance(Duration::from_secs(seconds)).await,
             }
             sent.retain_mut(|sent| sent.as_mut().poll(&mut context).is_pending());
@@ -889,7 +993,14 @@ mod tests {
 
     proptest! {
         #[test]
-        fn the_state_is_consistent_after_every_step(steps in proptest::collection::vec(step(), 1..80)) {
+        fn the_state_is_consistent_after_every_step(
+            mut steps in proptest::collection::vec(step(), 1..80),
+            stop in 0..160_usize,
+        ) {
+            // Half of the runs have one stop.
+            if stop < steps.len() {
+                steps.insert(stop, Step::Stop);
+            }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .start_paused(true)

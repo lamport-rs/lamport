@@ -1,2 +1,8 @@
 allow-dbg-in-tests = true
 allow-panic-in-tests = true
+
+# Tests can pause the clock of Tokio and move it forward. They can't control the clock of the system.
+disallowed-methods = [
+  { path = "std::time::Instant::now", reason = "use `tokio::time::Instant::now`, which tests can control" },
+  { path = "std::time::SystemTime::now", reason = "tests can't control the clock of the system" },
+]

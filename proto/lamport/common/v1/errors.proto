@@ -1,11 +1,12 @@
 // Reasons for failed calls.
 //
-// The details of each failure status that the server sends contain a `google.rpc.ErrorInfo` with the
-// domain `lamport` and the name of an `ErrorReason` as the reason. A client treats an unknown reason
-// by its status code. The status message is for people and can change.
+// The details of a failure status contain a `google.rpc.ErrorInfo` with the domain `lamport` and the
+// name of an `ErrorReason` as the reason. A client treats an unknown reason by its status code. The
+// status message is for people and can change.
 //
-// A status without `ErrorInfo` comes from the client library or a proxy, for example `UNAVAILABLE`
-// after a lost connection or `DEADLINE_EXCEEDED`. The server can have executed the call.
+// A status without `ErrorInfo` means that the server can have executed the call. It comes from the
+// client library or a proxy, for example `UNAVAILABLE` after a lost connection or `DEADLINE_EXCEEDED`.
+// The server sends one itself in a single case: `CANCELLED`, when the deadline of the call has passed.
 syntax = "proto3";
 
 package lamport.common.v1;
@@ -36,16 +37,27 @@ enum ErrorReason {
   // command was not delivered.
   COMMAND_ID_TAKEN = 5;
 
-  // RESOURCE_EXHAUSTED: the client left too many messages of the stream unread.
+  // RESOURCE_EXHAUSTED: the client left too many messages of the stream unread, or a large one while
+  // the node needed its memory.
   LEFT_UNREAD = 6;
 
   // UNAVAILABLE: the node is shutting down. It did not execute the call, or it ended the stream. The
   // client can repeat the call on another node.
   NODE_STOPPING = 7;
 
-  // INTERNAL: the server failed. It can have executed the call.
+  // INTERNAL: the server failed, or it dropped a large answer that the client had not read completely. It
+  // can have executed the call.
   INTERNAL = 8;
 
   // UNIMPLEMENTED: the request is compressed in a way that the server doesn't support.
   COMPRESSION_UNKNOWN = 9;
+
+  // RESOURCE_EXHAUSTED: the messages that all clients have started and not completed use the memory
+  // that the node has for them. The node did not execute the call, or it ended the stream of a handler.
+  // The client can repeat a call later.
+  NODE_BUSY = 10;
+
+  // DEADLINE_EXCEEDED: a message was not complete within 30 seconds. The node did not execute the call,
+  // or it ended the stream of a handler.
+  REQUEST_TOO_SLOW = 11;
 }

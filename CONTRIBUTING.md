@@ -7,11 +7,14 @@ For a larger change, open an issue first, so that the idea is agreed before the 
 Install [Rust](https://rustup.rs). `rust-toolchain.toml` names the version, and `rustup` installs it.
 
 ```bash
-cargo run -- --version
+cargo run
 cargo test
 cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
+
+`cargo run` starts a server on port 19780 until Ctrl+C. The server accepts connections from other computers without
+[authentication](docs/architecture/security.md).
 
 The proto files in `proto/` are checked with [Buf](https://buf.build/docs/cli/installation/):
 
