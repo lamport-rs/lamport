@@ -50,7 +50,8 @@ impl Default for Config {
 pub struct Keepalive {
     /// Time without traffic until the server sends a ping. 5 seconds by default.
     pub interval: Duration,
-    /// Time that the client has to respond, and to start HTTP/2 on a new connection. 10 seconds by default.
+    /// Time that the client has to respond, to start HTTP/2 on a new connection, and to accept more data. 10
+    /// seconds by default.
     pub timeout: Duration,
 }
 

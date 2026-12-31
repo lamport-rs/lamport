@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use lamport_frontend::proto::commands::answer::Outcome as Answered;
 use lamport_frontend::proto::commands::invoke_response::Outcome;
-use support::{Handler, Node, answer, command, done, outcome, send, soon};
+use support::{Client, Handler, Node, answer, command, done, outcome, send, soon};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tonic::transport::Endpoint;
 
 /// Opens a connection. Returns it if the server keeps it.
 async fn connect(node: &Node) -> Option<TcpStream> {
@@ -16,6 +17,13 @@ async fn connect(node: &Node) -> Option<TcpStream> {
     // The server sends its settings first on a connection that it serves.
     let read = soon(connection.read_u8()).await;
     read.is_ok().then_some(connection)
+}
+
+/// Waits until the server keeps a further connection.
+async fn place(node: &Node) {
+    while connect(node).await.is_none() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]
@@ -36,12 +44,7 @@ async fn a_connection_above_the_limit_is_closed_until_another_one_ends() {
     assert!(matches!(outcome(sent).await, Ok(Outcome::Done(_))));
 
     drop(first);
-    let again = async {
-        while connect(&node).await.is_none() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    soon(again).await;
+    soon(place(&node)).await;
 }
 
 /// Otherwise clients that never send a request could use up the limit.
@@ -61,4 +64,55 @@ async fn a_connection_that_does_not_start_http_in_time_is_closed() {
     }
     // A connection that has started stays open without a request.
     handler.subscribe(&[("other", 0)]).await;
+}
+
+/// The server can't send such a client the end of the connection either, because nothing fits into the
+/// buffers of the system any more.
+#[tokio::test]
+async fn a_client_that_freezes_while_it_receives_gives_its_connection_back() {
+    let node = Node::with(|config| {
+        config.connections = 2;
+        config.keepalive.interval = Duration::from_millis(300);
+        config.keepalive.timeout = Duration::from_secs(1);
+    })
+    .await;
+    let sender = node.client().await;
+    let address = node.address;
+    // Nothing runs on this runtime after the block, as in a process that is stopped.
+    let frozen = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handler = runtime.block_on(async {
+            // Large windows, so that the system's buffers are the limit and not HTTP/2.
+            let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
+            let endpoint = endpoint
+                .initial_stream_window_size(1 << 30)
+                .initial_connection_window_size(1 << 30);
+            let client = Client::new(endpoint.connect().await.unwrap());
+            let mut handler = Handler::connect(&client, "one", "name", 1_000).await;
+            // The answer shows that the server has the permits.
+            handler.subscribe(&[("other", 0)]).await;
+            handler
+        });
+        (runtime, handler)
+    });
+    let (runtime, _handler) = frozen.await.unwrap();
+
+    let sent: Vec<_> = (0..500)
+        .map(|number| {
+            let mut command = command(&number.to_string(), "name");
+            command.payload = vec![0; 30_000];
+            send(&sender, command)
+        })
+        .collect();
+    for sent in sent {
+        assert!(
+            !matches!(outcome(sent).await, Ok(Outcome::Done(_))),
+            "the frozen handler answered"
+        );
+    }
+    soon(place(&node)).await;
+    runtime.shutdown_background();
 }

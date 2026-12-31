@@ -9,11 +9,15 @@ limits all client input of variable number or size, and the large messages that 
 | --- | ---: | --- |
 | Open connections | 1000 (`LAMPORT_LIMIT_CONNECTIONS`) | New connection closed immediately |
 | Time from the connection to the start of HTTP/2 | 10 seconds, fixed | Connection closed |
+| Time in which a client accepts no data | 10 seconds, fixed | Connection closed |
 | Calls at once per connection, open streams included | 1000, fixed | Call waits in the client library until another call ends |
 
-- **Client**: receives no gRPC status, because the node closes the connection before the first call.
-- **Log**: the node writes the warning `server.connections.refused` with the number of refused connections, at most once
-  per minute.
+- **All clients together**: the node has no limit per client, and keeps an idle connection open while the client answers
+  the [pings](./protocol.md#client-keepalive). A single client can therefore use all connections.
+- **Refused client**: the node sends no gRPC status. The client library reports a status of its own, such as `CANCELLED`
+  or `UNKNOWN`, often only for the first call. The client can't distinguish the refusal from a lost connection.
+- **Log**: the node writes the warning `server.connections.refused` at most once per minute. The warning contains the
+  number of refused connections since the previous warning. The first warning always reports 1.
 - **Open files**: each connection uses an open file. The operating system must allow the process more open files than
   this limit. Otherwise, the node writes the error `server.accept.failed`, and new connections wait.
 
@@ -82,8 +86,8 @@ The node keeps a large answer or a large command in memory until its receiver ha
   `INTERNAL`.
 - **Dropped command**: the node ends the handler stream with `LEFT_UNREAD`. The stream's unanswered commands have an
   unknown outcome. A client that has received a part of the command can report `INTERNAL` instead.
-- **Log**: the node writes the warning `frontend.unread.dropped` with the number of dropped messages and their bytes, at
-  most once per minute.
+- **Log**: the node writes the warning `frontend.unread.dropped` at most once per minute. The warning contains the
+  number of messages dropped since the previous warning, and their bytes.
 
 > [!WARNING]
 > The unread memory of a node has no total limit. The 1000 calls of one connection can hold up to about 190 MiB that is

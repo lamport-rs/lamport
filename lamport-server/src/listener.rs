@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use futures_util::Stream;
 use futures_util::stream::unfold;
-use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -19,9 +18,6 @@ use tonic::transport::server::Connected;
 
 /// Pause after a failure that the next attempt would repeat, such as too many open files.
 const PAUSE: Duration = Duration::from_secs(1);
-
-/// Time without traffic until the system checks whether the client is still there.
-const KEEPALIVE: Duration = Duration::from_secs(60);
 
 /// Least time between two warnings about refused connections.
 const WARNING_INTERVAL: Duration = Duration::from_mins(1);
@@ -34,8 +30,9 @@ const PREFACE_BYTES: usize = 24;
 pub(crate) struct Limits {
     /// Connections that can be open at once.
     pub(crate) connections: u32,
-    /// Time that a client has to start HTTP/2. After that, HTTP/2 detects a client that doesn't respond.
-    pub(crate) start: Duration,
+    /// Time that a client has to start HTTP/2, and later to accept more data. The pings of HTTP/2 detect
+    /// every other client that doesn't respond.
+    pub(crate) timeout: Duration,
 }
 
 /// Returns the connections to `listener`. A connection above the limit is closed. Once `close` is
@@ -81,7 +78,9 @@ impl Acceptor {
             if let Ok(place) = Arc::clone(&self.places).try_acquire_owned() {
                 return Connection {
                     stream,
-                    starting: Some((PREFACE_BYTES, Box::pin(tokio::time::sleep(self.limits.start)))),
+                    starting: Some((PREFACE_BYTES, Box::pin(tokio::time::sleep(self.limits.timeout)))),
+                    timeout: self.limits.timeout,
+                    blocked: None,
                     _place: place,
                 };
             }
@@ -107,7 +106,27 @@ pub(crate) struct Connection {
     stream: TcpStream,
     /// Bytes that the client still has to send, and until when. Absent once HTTP/2 has started.
     starting: Option<(usize, Pin<Box<Sleep>>)>,
+    timeout: Duration,
+    /// Until when the client has to accept more data. Present while it accepts none.
+    blocked: Option<Pin<Box<Sleep>>>,
     _place: OwnedSemaphorePermit,
+}
+
+impl Connection {
+    /// Returns `written`, or a failure once the client has accepted nothing for too long.
+    ///
+    /// After a ping without a response, HTTP/2 still writes the end of the connection, and waits without a
+    /// limit until the client accepts it.
+    fn or_too_late(&mut self, cx: &mut Context<'_>, written: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if written.is_ready() {
+            self.blocked = None;
+            return written;
+        }
+        let until = self
+            .blocked
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.timeout)));
+        until.as_mut().poll(cx).map(|()| Err(ErrorKind::TimedOut.into()))
+    }
 }
 
 impl AsyncRead for Connection {
@@ -129,7 +148,8 @@ impl AsyncRead for Connection {
 
 impl AsyncWrite for Connection {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        let written = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.or_too_late(cx, written)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -145,7 +165,8 @@ impl AsyncWrite for Connection {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+        let written = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.or_too_late(cx, written)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -168,9 +189,6 @@ async fn accept(listener: &TcpListener) -> TcpStream {
                 // Responses are small. Otherwise the system holds each one back until the client has
                 // acknowledged the previous one. A connection without the option still works.
                 let _slower = connection.set_nodelay(true);
-                // The pings of HTTP/2 start only after its handshake. This detects a client that is gone before.
-                let keepalive = TcpKeepalive::new().with_time(KEEPALIVE);
-                let _undetected = SockRef::from(&connection).set_tcp_keepalive(&keepalive);
                 return connection;
             }
             Err(error) if is_about_the_client(&error) => {}
@@ -192,19 +210,54 @@ fn is_about_the_client(error: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use socket2::SockRef;
+    use std::io::ErrorKind;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Semaphore;
+
+    use super::Connection;
 
     #[tokio::test]
-    async fn an_accepted_connection_has_no_delay_and_detects_a_client_that_is_gone() {
+    async fn an_accepted_connection_has_no_delay() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let connection = super::accept(&listener).await;
         assert!(connection.nodelay().unwrap(), "responses are delayed");
-        assert!(
-            SockRef::from(&connection).keepalive().unwrap(),
-            "a lost client is not detected"
-        );
+        drop(client);
+    }
+
+    /// A slow client is not a frozen one.
+    #[tokio::test]
+    async fn the_time_to_accept_data_starts_again_after_progress() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut connection = Connection {
+            stream: super::accept(&listener).await,
+            starting: None,
+            timeout: Duration::from_secs(10),
+            blocked: None,
+            _place: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        };
+        tokio::time::pause();
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..3 {
+            assert!(connection.or_too_late(&mut cx, Poll::Pending).is_pending());
+            tokio::time::advance(Duration::from_secs(9)).await;
+            assert!(connection.or_too_late(&mut cx, Poll::Pending).is_pending());
+            assert!(matches!(
+                connection.or_too_late(&mut cx, Poll::Ready(Ok(1))),
+                Poll::Ready(Ok(1))
+            ));
+        }
+        assert!(connection.or_too_late(&mut cx, Poll::Pending).is_pending());
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let Poll::Ready(Err(error)) = connection.or_too_late(&mut cx, Poll::Pending) else {
+            panic!("a frozen client keeps its connection");
+        };
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
         drop(client);
     }
 }
