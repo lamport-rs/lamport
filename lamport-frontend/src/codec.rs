@@ -74,12 +74,21 @@ impl<U: Message + Default> Decoder for Checked<U> {
 
     fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<U>, Status> {
         let encoded = src.copy_to_bytes(src.remaining());
-        if let Some(request) = self.request {
-            let mut left = MAX_FIELDS;
-            CONTRACT.check(request, &encoded, &mut left)?;
-        }
-        U::decode(encoded).map(Some).map_err(|_error| undecodable())
+        decode_as(self.request, &encoded).map(Some)
     }
+}
+
+/// Decodes a message of the type `U`. A request with a field that the contract doesn't have is rejected.
+pub(crate) fn decode<U: Message + Name + Default>(encoded: &[u8]) -> Result<U, Status> {
+    decode_as(CONTRACT.requests.get(&U::full_name()).copied(), encoded)
+}
+
+fn decode_as<U: Message + Default>(request: Option<usize>, encoded: &[u8]) -> Result<U, Status> {
+    if let Some(request) = request {
+        let mut left = MAX_FIELDS;
+        CONTRACT.check(request, encoded, &mut left)?;
+    }
+    U::decode(encoded).map_err(|_error| undecodable())
 }
 
 /// Whether the client of the method at `path` sends more than one message.

@@ -1,7 +1,8 @@
 //! Limits what the server holds of messages that clients don't complete.
 //!
 //! The gRPC library collects a message in memory until its last byte arrives, before any check of the
-//! request. A client could start any number of messages and leave each one incomplete.
+//! request. A client could start any number of messages and leave each one incomplete. The library also
+//! keeps a buffer as large as the largest message of a stream, so [`Inbound`] reads streams instead.
 //!
 //! The first bytes of a message are not counted, so small messages are accepted when the limit is reached,
 //! too.
@@ -15,12 +16,15 @@ use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::Request;
 use futures_util::StreamExt as _;
 use futures_util::stream::unfold;
+use prost::{Message, Name};
 use tokio::time::{Instant, timeout_at};
-use tonic::Status;
+use tonic::{Code, Status};
 
-use crate::codec::is_stream;
-use crate::failure::failed;
+use crate::Passed;
+use crate::codec::{decode, is_stream};
+use crate::failure::{failed, invalid, too_large};
 use crate::proto::common::ErrorReason;
+use crate::request::MAX_MESSAGE_BYTES;
 
 /// Bytes before each message: whether it is compressed, and its length.
 const PREFIX_BYTES: usize = 5;
@@ -64,13 +68,14 @@ impl Receiving {
     }
 }
 
-/// Applies the limits to the messages of `request`.
+/// Applies the limits to the messages of `request`. Those of a stream are passed on as [`Inbound`].
 pub(crate) fn limit(request: Request, receiving: Arc<Receiving>) -> Request {
     // The library waits for the end of such a call before it handles the message. A client that doesn't
     // end it would keep the message in memory, so the end is taken for granted.
     let single = !is_stream(request.uri().path());
     let until = single.then(|| Instant::now() + receiving.limits.timeout);
-    request.map(|body| {
+    let mut inbound = None;
+    let mut request = request.map(|body| {
         let message = Incomplete {
             receiving,
             prefix: 0,
@@ -80,8 +85,17 @@ pub(crate) fn limit(request: Request, receiving: Arc<Receiving>) -> Request {
             until,
         };
         let state = Some((body.into_data_stream(), message));
-        Body::from_stream(unfold(state, move |state| next(state, single)))
-    })
+        let body = Body::from_stream(unfold(state, move |state| next(state, single)));
+        if single {
+            return body;
+        }
+        inbound = Some(Passed::new(Inbound::new(body)));
+        Body::empty()
+    });
+    if let Some(inbound) = inbound {
+        request.extensions_mut().insert(inbound);
+    }
+    request
 }
 
 type State = Option<(BodyDataStream, Incomplete)>;
@@ -102,6 +116,80 @@ async fn next(state: State, single: bool) -> Option<(Result<Bytes, BoxError>, St
             Err(status) => Some((Err(status.into()), None)),
             Ok(completed) => Some((Ok(bytes), (!(single && completed)).then_some((body, message)))),
         },
+    }
+}
+
+/// The messages of a stream.
+pub(crate) struct Inbound {
+    body: BodyDataStream,
+    /// Bytes that belong to no message yet.
+    arrived: Bytes,
+    /// The bytes of the next message that were taken from `arrived`, with its prefix.
+    message: Vec<u8>,
+}
+
+impl Inbound {
+    fn new(body: Body) -> Self {
+        Self {
+            body: body.into_data_stream(),
+            arrived: Bytes::new(),
+            message: Vec::new(),
+        }
+    }
+
+    /// Returns the next message, or none at the end. No message is lost if the future is dropped.
+    pub(crate) async fn next<T: Message + Name + Default>(&mut self) -> Result<Option<T>, Status> {
+        loop {
+            if self.complete()? {
+                let message = decode(&self.message[PREFIX_BYTES..]);
+                self.message.clear();
+                // Small messages share the memory. A large one must not keep it.
+                self.message.shrink_to(FREE_BYTES);
+                return message.map(Some);
+            }
+            match self.body.next().await {
+                Some(Ok(bytes)) => self.arrived = bytes,
+                Some(Err(error)) => {
+                    let status = Status::from_error(error.into());
+                    // The client is gone.
+                    return if status.code() == Code::Cancelled {
+                        Ok(None)
+                    } else {
+                        Err(status)
+                    };
+                }
+                None if self.message.is_empty() => return Ok(None),
+                None => return Err(invalid("the last message is not complete")),
+            }
+        }
+    }
+
+    /// Takes bytes until the message is complete. Returns whether it is.
+    fn complete(&mut self) -> Result<bool, Status> {
+        self.take(PREFIX_BYTES);
+        let Some(([compressed, length @ ..], _)) = self.message.split_first_chunk::<PREFIX_BYTES>() else {
+            return Ok(false);
+        };
+        if *compressed != 0 {
+            return Err(invalid(
+                "a message is marked as compressed, but the call names no compression",
+            ));
+        }
+        let length = usize::try_from(u32::from_be_bytes(*length)).unwrap_or(usize::MAX);
+        if length > MAX_MESSAGE_BYTES {
+            return Err(too_large(format!(
+                "a message can have at most {MAX_MESSAGE_BYTES} bytes"
+            )));
+        }
+        self.take(PREFIX_BYTES + length);
+        Ok(self.message.len() == PREFIX_BYTES + length)
+    }
+
+    /// Takes the bytes that `message` needs to have `length`, as far as they have arrived.
+    fn take(&mut self, length: usize) {
+        let missing = length.saturating_sub(self.message.len());
+        let taken = self.arrived.split_to(missing.min(self.arrived.len()));
+        self.message.extend_from_slice(&taken);
     }
 }
 
@@ -199,10 +287,13 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
+    use axum::body::{Body, Bytes};
+    use prost::Message as _;
     use tokio::time::Instant;
-    use tonic::Code;
+    use tonic::{Code, Status};
 
-    use super::{Incomplete, ReceiveLimits, Receiving};
+    use super::{Inbound, Incomplete, ReceiveLimits, Receiving};
+    use crate::proto::commands::{HandleRequest, Unsubscribe, handle_request::Kind};
 
     fn receiving(bytes: usize) -> Arc<Receiving> {
         Arc::new(Receiving::new(ReceiveLimits {
@@ -288,6 +379,73 @@ mod tests {
         // The rest, and the start of the next message.
         incomplete.receive(&[0; 8]).unwrap();
         assert_eq!(incomplete.until, Some(start + Duration::from_secs(50)));
+    }
+
+    fn inbound(parts: Vec<Vec<u8>>) -> Inbound {
+        let parts = parts.into_iter().map(|part| Ok::<_, Status>(Bytes::from(part)));
+        Inbound::new(Body::from_stream(futures_util::stream::iter(parts)))
+    }
+
+    fn unsubscribe(bytes: usize) -> HandleRequest {
+        let names = vec!["n".repeat(bytes)];
+        HandleRequest {
+            kind: Some(Kind::Unsubscribe(Unsubscribe { names })),
+        }
+    }
+
+    fn sent(message: &HandleRequest) -> Vec<u8> {
+        let length = u32::try_from(message.encoded_len()).unwrap();
+        [&[0][..], &length.to_be_bytes(), &message.encode_to_vec()].concat()
+    }
+
+    #[tokio::test]
+    async fn the_messages_of_a_stream_are_read_wherever_their_bytes_are_split() {
+        let messages = [
+            unsubscribe(1),
+            HandleRequest::default(),
+            unsubscribe(40_000),
+            unsubscribe(300),
+        ];
+        let bytes = messages.each_ref().map(sent).concat();
+        for size in [1, 4, 5, 6, 1_000, 16_384, bytes.len()] {
+            let mut inbound = inbound(bytes.chunks(size).map(<[u8]>::to_vec).collect());
+            for message in &messages {
+                let read = inbound.next::<HandleRequest>().await.unwrap();
+                assert!(read.as_ref() == Some(message), "in parts of {size}");
+            }
+            assert_eq!(inbound.next::<HandleRequest>().await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_keeps_no_memory_of_a_large_message() {
+        let mut inbound = inbound(
+            sent(&unsubscribe(4_000_000))
+                .chunks(16_384)
+                .map(<[u8]>::to_vec)
+                .collect(),
+        );
+        inbound.next::<HandleRequest>().await.unwrap().unwrap();
+        assert!(inbound.message.capacity() <= 16_384, "{}", inbound.message.capacity());
+        assert!(inbound.arrived.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_fails_after_a_message_that_can_not_be_read() {
+        let largest = 4 * 1024 * 1024_u32;
+        let prefix = |compressed: u8, length: u32| [&[compressed][..], &length.to_be_bytes()].concat();
+        for (bytes, expected) in [
+            (prefix(1, 0), Code::InvalidArgument),
+            (prefix(2, 0), Code::InvalidArgument),
+            (prefix(0, largest + 1), Code::ResourceExhausted),
+            // The end comes too early.
+            (prefix(0, largest), Code::InvalidArgument),
+            (vec![0], Code::InvalidArgument),
+        ] {
+            let mut inbound = inbound(vec![bytes.clone()]);
+            let failure = inbound.next::<HandleRequest>().await.unwrap_err();
+            assert_eq!(failure.code(), expected, "{bytes:?}");
+        }
     }
 
     #[test]

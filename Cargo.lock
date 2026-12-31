@@ -431,6 +431,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "http-body",
  "lamport-gateway",
  "prost",
  "prost-types",

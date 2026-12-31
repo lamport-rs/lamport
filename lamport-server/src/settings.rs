@@ -20,6 +20,8 @@ pub struct Config {
     pub limits: Limits,
     /// The limits for messages that clients don't complete.
     pub receive: ReceiveLimits,
+    /// Bytes of the large messages that clients don't read, of all clients. 256 MiB by default.
+    pub sending_bytes: usize,
     /// How long handlers can answer the commands that they received, once the server shuts down. 10
     /// seconds by default.
     pub drain: Duration,
@@ -33,6 +35,7 @@ impl Default for Config {
             address: SocketAddr::from(([0, 0, 0, 0], 19780)),
             limits: Limits::default(),
             receive: ReceiveLimits::default(),
+            sending_bytes: 256 * 1024 * 1024,
             drain: Duration::from_secs(10),
             keepalive: Keepalive::default(),
         }
@@ -103,8 +106,11 @@ impl Config {
         }
         // The largest message has to fit.
         let messages = MAX_MESSAGE_BYTES.try_into().unwrap_or(u64::MAX)..=*sizes.end();
-        if let Some(bytes) = read("LAMPORT_LIMIT_RECEIVING_BYTES", messages)? {
+        if let Some(bytes) = read("LAMPORT_LIMIT_RECEIVING_BYTES", messages.clone())? {
             config.receive.bytes = size(bytes);
+        }
+        if let Some(bytes) = read("LAMPORT_LIMIT_SENDING_BYTES", messages)? {
+            config.sending_bytes = size(bytes);
         }
         if let Some(names) = read("LAMPORT_LIMIT_SUBSCRIPTIONS", sizes)? {
             config.limits.subscriptions = size(names);
@@ -139,6 +145,7 @@ mod tests {
         assert_eq!(config.limits.queued_bytes, 256 * 1024 * 1024);
         assert_eq!(config.limits.subscriptions, 10_000);
         assert_eq!(config.receive.bytes, 256 * 1024 * 1024);
+        assert_eq!(config.sending_bytes, 256 * 1024 * 1024);
         assert_eq!(config.receive.timeout, Duration::from_secs(30));
         assert_eq!(config.drain, Duration::from_secs(10));
         assert_eq!(config.keepalive.interval, Duration::from_secs(5));
@@ -154,6 +161,7 @@ mod tests {
             ("LAMPORT_LIMIT_WAITING_CALL_BYTES", "2"),
             ("LAMPORT_LIMIT_SUBSCRIPTIONS", "3"),
             ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194304"),
+            ("LAMPORT_LIMIT_SENDING_BYTES", "4194305"),
         ])
         .unwrap();
         assert_eq!(config.address.port(), 65_535);
@@ -162,6 +170,7 @@ mod tests {
         assert_eq!(config.limits.queued_bytes, 2);
         assert_eq!(config.limits.subscriptions, 3);
         assert_eq!(config.receive.bytes, 4_194_304);
+        assert_eq!(config.sending_bytes, 4_194_305);
         assert_eq!(read(&[("LAMPORT_GRPC_PORT", "")]), Ok(Config::default()));
     }
 
@@ -174,6 +183,7 @@ mod tests {
             "LAMPORT_LIMIT_WAITING_CALL_BYTES",
             "LAMPORT_LIMIT_SUBSCRIPTIONS",
             "LAMPORT_LIMIT_RECEIVING_BYTES",
+            "LAMPORT_LIMIT_SENDING_BYTES",
         ];
         for name in names {
             for value in ["0", "-1", "1.5", "ten", " 1", "18446744073709551616"] {
@@ -201,6 +211,11 @@ mod tests {
                 "LAMPORT_LIMIT_RECEIVING_BYTES",
                 "4194303",
                 "LAMPORT_LIMIT_RECEIVING_BYTES must be a whole number from 4194304 to 18446744073709551615",
+            ),
+            (
+                "LAMPORT_LIMIT_SENDING_BYTES",
+                "4194303",
+                "LAMPORT_LIMIT_SENDING_BYTES must be a whole number from 4194304 to 18446744073709551615",
             ),
         ] {
             assert_eq!(read(&[(name, value)]).unwrap_err(), expected);

@@ -1,7 +1,7 @@
 //! The stream of a handler.
 //!
-//! One task reads what the client sends. What the server sends is made only when gRPC asks for the next
-//! message, so a command stays in its queue until the stream has room. The two share a [`Session`].
+//! One task reads what the client sends. What the server sends is made only when HTTP asks for the next
+//! bytes, so a command stays in its queue until the stream has room. The two share a [`Session`].
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -14,7 +14,7 @@ use lamport_gateway::{Commands, Handler};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
-use tonic::{Status, Streaming};
+use tonic::Status;
 
 use crate::failure::{failed, invalid, node_stopping, with_reason};
 use crate::proto::commands::handle_request::Kind as Received;
@@ -24,6 +24,7 @@ use crate::proto::commands::{
     Unsubscribe, Unsubscribed, answer,
 };
 use crate::proto::common::ErrorReason;
+use crate::receive::Inbound;
 use crate::request;
 
 /// The bus with the types of the protocol.
@@ -32,7 +33,7 @@ pub(crate) type Bus = Commands<Command, answer::Outcome>;
 type Connected = Handler<Command, answer::Outcome>;
 
 /// The messages of the server.
-pub(crate) type Responses = Pin<Box<dyn Stream<Item = Result<HandleResponse, Status>> + Send>>;
+type Responses = Pin<Box<dyn Stream<Item = Result<HandleResponse, Status>> + Send>>;
 
 /// Number of confirmations that can wait for a client to read them.
 const MAX_UNREAD: usize = 100;
@@ -41,7 +42,7 @@ const MAX_UNREAD: usize = 100;
 pub(crate) fn handle(
     bus: Arc<Bus>,
     context: String,
-    inbound: Streaming<HandleRequest>,
+    inbound: Inbound,
     stopping: watch::Receiver<Option<Instant>>,
     tasks: &TaskTracker,
 ) -> Responses {
@@ -76,7 +77,7 @@ async fn receive(
     session: &Session,
     bus: &Arc<Bus>,
     context: &str,
-    mut inbound: Streaming<HandleRequest>,
+    mut inbound: Inbound,
     mut stopping: watch::Receiver<Option<Instant>>,
 ) -> Result<(), Status> {
     let mut handler: Option<Arc<Connected>> = None;
@@ -85,7 +86,7 @@ async fn receive(
     let mut finished: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(std::future::pending());
     loop {
         tokio::select! {
-            message = inbound.message() => match message.map_err(with_reason)? {
+            message = inbound.next() => match message.map_err(with_reason)? {
                 None => return Ok(()),
                 Some(HandleRequest { kind: None }) => return Err(invalid("the `kind` of a message is missing")),
                 Some(HandleRequest { kind: Some(kind) }) => match (&handler, kind) {

@@ -1,0 +1,133 @@
+//! Large messages that a client doesn't read.
+
+mod support;
+
+use std::pin::Pin;
+
+use axum::body::{Body, Bytes};
+use lamport_frontend::proto::commands::InvokeRequest;
+use lamport_frontend::proto::commands::answer::Outcome as Answered;
+use lamport_frontend::proto::commands::invoke_response::Outcome;
+use lamport_frontend::proto::commands::{not_run, unknown};
+use prost::Message as _;
+use support::{Client, Handler, Node, answer, command, done, outcome, reason, send, soon};
+use tonic::codegen::{Body as _, Service as _, http};
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Status};
+
+const MIB: usize = 1024 * 1024;
+
+/// A connection whose calls receive 64 KiB until they are read.
+async fn slow_channel(node: &Node) -> Channel {
+    let endpoint = Endpoint::from_shared(format!("http://{}", node.address)).unwrap();
+    soon(endpoint.initial_stream_window_size(65_535).connect())
+        .await
+        .unwrap()
+}
+
+/// Sends a command. Returns the response without reading it, once it has started.
+async fn unread(node: &Node, handler: &mut Handler, id: &str, bytes: usize) -> tonic::body::Body {
+    let request = InvokeRequest {
+        command: Some(command(id, "name")),
+        timeout_ms: None,
+    };
+    let length = u32::try_from(request.encoded_len()).unwrap();
+    let sent = [&[0][..], &length.to_be_bytes(), &request.encode_to_vec()].concat();
+    let request = http::Request::post("/lamport.commands.v1.CommandsService/Invoke")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(tonic::body::Body::new(Body::from(sent)))
+        .unwrap();
+    let mut channel = slow_channel(node).await;
+    std::future::poll_fn(|context| channel.poll_ready(context))
+        .await
+        .unwrap();
+    let response = tokio::spawn(channel.call(request));
+    let (delivery, _) = handler.received().await;
+    handler
+        .say(answer(delivery, Answered::Done(done(&"r".repeat(bytes)))))
+        .await;
+    soon(response).await.unwrap().unwrap().into_body()
+}
+
+/// Reads a response to its end. Returns the number of its bytes and its status.
+async fn read(mut body: tonic::body::Body) -> (usize, Status) {
+    let mut bytes = 0;
+    loop {
+        let frame = std::future::poll_fn(|context| Pin::new(&mut body).poll_frame(context));
+        match soon(frame).await.expect("no status").unwrap().into_data() {
+            Ok(data) => bytes += Bytes::len(&data),
+            Err(frame) => return (bytes, Status::from_header_map(frame.trailers_ref().unwrap()).unwrap()),
+        }
+    }
+}
+
+/// Sends a command and answers it with a payload of `bytes`, which the sender reads.
+async fn answered(client: &Client, handler: &mut Handler, id: &str, bytes: usize) {
+    let sent = send(client, command(id, "name"));
+    let (delivery, _) = handler.received().await;
+    handler
+        .say(answer(delivery, Answered::Done(done(&"r".repeat(bytes)))))
+        .await;
+    let Ok(Outcome::Done(done)) = outcome(sent).await else {
+        panic!("the command {id} has no answer");
+    };
+    assert_eq!(done.result.unwrap().payload.len(), bytes);
+}
+
+#[tokio::test]
+async fn the_answer_that_waits_longest_for_its_sender_is_dropped() {
+    let node = Node::with(|config| config.sending_bytes = 7 * MIB).await;
+    let client = node.client().await;
+    let mut handler = Handler::connect(&client, "one", "name", 100).await;
+    let first = unread(&node, &mut handler, "first", 3 * MIB).await;
+    let second = unread(&node, &mut handler, "second", 3 * MIB).await;
+    // Small answers are not counted.
+    answered(&client, &mut handler, "small", 30_000).await;
+    answered(&client, &mut handler, "large", 3 * MIB).await;
+
+    let (bytes, status) = read(first).await;
+    assert!(bytes < 200_000, "{bytes}");
+    // Every other reason tells the sender that the command was not delivered.
+    assert_eq!(reason(&status), (Code::Internal, "INTERNAL".to_owned()));
+    let (bytes, status) = read(second).await;
+    assert!(bytes > 3 * MIB, "{bytes}");
+    assert_eq!(status.code(), Code::Ok);
+}
+
+#[tokio::test]
+async fn a_handler_that_does_not_read_a_large_command_is_disconnected_for_others() {
+    let node = Node::with(|config| config.sending_bytes = 4 * MIB).await;
+    let client = node.client().await;
+    let large = |id: &str, name: &str| {
+        let mut command = command(id, name);
+        command.payload = vec![7; 3 * MIB];
+        command
+    };
+    let mut stalled = Handler::connect(&Client::new(slow_channel(&node).await), "one", "name", 100).await;
+    let lost = send(&client, large("lost", "name"));
+    let mut reads = Handler::connect(&client, "two", "other", 100).await;
+    // The first one can overtake the command above.
+    let received = soon(async {
+        for id in 0.. {
+            let sent = send(&client, large(&id.to_string(), "other"));
+            let (delivery, command) = reads.received().await;
+            assert_eq!(command.payload.len(), 3 * MIB);
+            reads.say(answer(delivery, Answered::Done(done("")))).await;
+            assert!(matches!(outcome(sent).await, Ok(Outcome::Done(_))));
+            if lost.is_finished() {
+                break;
+            }
+        }
+    });
+    received.await;
+    let Ok(Outcome::Unknown(unknown)) = outcome(lost).await else {
+        panic!("the outcome must be unknown");
+    };
+    assert_eq!(unknown.reason(), unknown::Reason::HandlerLost);
+    let Ok(Outcome::NotRun(not_run)) = outcome(send(&client, command("next", "name"))).await else {
+        panic!("no handler is left");
+    };
+    assert_eq!(not_run.reason(), not_run::Reason::NoHandler);
+    stalled.end().await.unwrap_err();
+}

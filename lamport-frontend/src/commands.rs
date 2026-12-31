@@ -3,23 +3,29 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::stream::{Empty, empty, iter};
 use lamport_gateway::{NotRun, Outcome, Unknown};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::failure::node_stopping;
-use crate::handle::{Bus, Responses, handle};
+use crate::Passed;
+use crate::failure::{failed, node_stopping};
+use crate::handle::{Bus, handle};
 use crate::proto::commands::commands_service_server::CommandsService;
 use crate::proto::commands::{
-    self, HandleRequest, InvokeRequest, InvokeResponse, answer, invoke_response, not_run, unknown,
+    self, HandleRequest, HandleResponse, InvokeRequest, InvokeResponse, answer, invoke_response, not_run, unknown,
 };
+use crate::proto::common::ErrorReason;
+use crate::receive::Inbound;
 use crate::request;
+use crate::send::{Sending, respond};
 
 /// The service `lamport.commands.v1.CommandsService`.
 pub(crate) struct Service {
     pub(crate) bus: Arc<Bus>,
+    pub(crate) sending: Arc<Sending>,
     /// The longest timeout of a command.
     pub(crate) timeout: Duration,
     /// Until when handlers can answer, once the node stops.
@@ -30,7 +36,7 @@ pub(crate) struct Service {
 
 #[tonic::async_trait]
 impl CommandsService for Service {
-    type HandleStream = Responses;
+    type HandleStream = Empty<Result<HandleResponse, Status>>;
 
     async fn invoke(&self, request: Request<InvokeRequest>) -> Result<Response<InvokeResponse>, Status> {
         let context = request::context(request.metadata())?;
@@ -40,21 +46,30 @@ impl CommandsService for Service {
         let label = format!("command {} ({})", command.id, command.name);
         let dispatched = self.bus.dispatch(&context, command, timeout).await;
         let outcome = outcome(&label, dispatched.map_err(request::rejected)?)?;
-        Ok(Response::new(InvokeResponse { outcome: Some(outcome) }))
+        let response = InvokeResponse { outcome: Some(outcome) };
+        // A sender takes every other reason as proof that the command was not delivered.
+        let dropped = ErrorReason::Internal;
+        let placeholder = InvokeResponse::default();
+        Ok(respond(&self.sending, dropped, placeholder, iter([Ok(response)])))
     }
 
-    async fn handle(&self, request: Request<Streaming<HandleRequest>>) -> Result<Response<Responses>, Status> {
+    async fn handle(&self, request: Request<Streaming<HandleRequest>>) -> Result<Response<Self::HandleStream>, Status> {
         let context = request::context(request.metadata())?;
         if self.stopping.borrow().is_some() {
             return Err(node_stopping());
         }
-        Ok(Response::new(handle(
+        let inbound = request.extensions().get::<Passed<Inbound>>().and_then(Passed::take);
+        let Some(inbound) = inbound else {
+            return Err(failed(ErrorReason::Internal, "the server failed"));
+        };
+        let responses = handle(
             Arc::clone(&self.bus),
             context,
-            request.into_inner(),
+            inbound,
             self.stopping.clone(),
             &self.streams,
-        )))
+        );
+        Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), responses))
     }
 }
 

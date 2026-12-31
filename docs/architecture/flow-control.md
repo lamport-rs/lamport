@@ -43,10 +43,6 @@ The node keeps a message in memory until its last byte arrives.
 - **Call with a single message**: the 30 seconds start with the call.
 - **Handler stream**: a rejected message ends the stream. The stream's unanswered commands have an unknown outcome.
 
-> [!WARNING]
-> A handler stream keeps the memory of its largest message until the stream ends. This memory is not counted. The 1000
-> streams of one connection can hold about 4 GiB, and the number of connections is not limited.
-
 ## Limits on queued data
 
 | Queued data | Default | When the limit is exceeded |
@@ -57,6 +53,20 @@ The node keeps a message in memory until its last byte arrives.
 | Commands and queries of all clients that wait for a handler | 256 MiB (`LAMPORT_LIMIT_WAITING_CALL_BYTES`) | New commands and queries not run |
 
 The size of queued data is its size in memory, not its encoded size.
+
+## Limits on unread messages
+
+The node keeps a large answer or a large command in memory until its receiver has read it.
+
+| Limit | Default | When the limit is exceeded |
+| --- | ---: | --- |
+| Bytes of unread answers and commands, of all clients | 256 MiB (`LAMPORT_LIMIT_SENDING_BYTES`, at least 4 MiB) | Message whose receiver has read nothing for the longest time dropped |
+
+- **Up to 32 KiB**: not counted and never dropped.
+- **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
+  `INTERNAL`.
+- **Dropped command**: the node ends the handler stream with `LEFT_UNREAD`. The stream's unanswered commands have an
+  unknown outcome. A client that has received a part of the command can report `INTERNAL` instead.
 
 ## Limits on a command handler
 
@@ -73,11 +83,6 @@ whole connection. The node closes the connection after about 8,000 small message
 calls on the connection fail.
 
 ## Slow readers
-
-> [!WARNING]
-> Answers that wait for the sender of a command have no limit in bytes. Each one can hold up to 4 MiB in the memory of
-> the node until the sender reads it or disconnects. The 1000 calls of one connection can hold about 4 GiB, and the
-> number of connections is not limited.
 
 - **Event streams**: the node reads the next page only when the send buffer of the client has space.
 - **Query results**: a slow sender slows down only its own query. See [Permit and
@@ -123,6 +128,13 @@ calls on the connection fail.
 - **Cost**: a client that sends many large commands at once can get `NODE_BUSY` and must repeat them. A handler with a
   large answer can lose its stream, and the outcomes of its unanswered commands. All messages that a client sends at
   once share the 30 seconds: one message of 4 MiB needs about 1.1 Mbit/s, and ten need about 11 Mbit/s.
+
+### The slowest receiver loses its message
+
+- **Reason**: a new message usually belongs to a client that reads. If the node dropped the newest message, clients that
+  don't read could block all large answers.
+- **Cost**: a sender with a slow connection can lose the answer of an executed command while other clients leave large
+  messages unread.
 
 ## Related reading
 

@@ -37,7 +37,8 @@ enum ErrorReason {
   // command was not delivered.
   COMMAND_ID_TAKEN = 5;
 
-  // RESOURCE_EXHAUSTED: the client left too many messages of the stream unread.
+  // RESOURCE_EXHAUSTED: the client left too many messages of the stream unread, or a large one while
+  // the node needed its memory.
   LEFT_UNREAD = 6;
 
   // UNAVAILABLE: the node is shutting down. It did not execute the call, or it ended the stream. The

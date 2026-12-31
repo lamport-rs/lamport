@@ -98,9 +98,10 @@ impl Server {
             drain,
             keepalive,
             receive,
+            sending_bytes,
             ..
         } = self.config;
-        let frontend = Frontend::new(limits, receive);
+        let frontend = Frontend::new(limits, receive, sending_bytes);
         // Two signals: the library tells clients to make no further calls once it shuts down, but the
         // handlers of a node that closed its listener can still make them.
         let (close, leave) = (CancellationToken::new(), CancellationToken::new());
