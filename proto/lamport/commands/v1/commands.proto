@@ -88,7 +88,8 @@ service CommandsService {
   //
   // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread, and with
   // `NODE_STOPPING` when the node shuts down. `REQUEST_TOO_SLOW`, `NODE_BUSY`, `FIELD_UNKNOWN`,
-  // `COMPRESSION_UNKNOWN` and `INTERNAL` can end it as well.
+  // `COMPRESSION_UNKNOWN` and `INTERNAL` can end it as well. An answer that is lost with its stream can't
+  // be sent again on another one.
   //
   // A client must read the stream continuously, also while its handlers run. It must send a keepalive
   // ping after at most 10 seconds without traffic, because it doesn't detect a lost connection

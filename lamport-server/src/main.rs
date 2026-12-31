@@ -29,9 +29,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
+    // https://no-color.org
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
-        .with_ansi(io::stderr().is_terminal())
+        .with_ansi(io::stderr().is_terminal() && !no_color)
         .init();
     match serve() {
         Ok(()) => ExitCode::SUCCESS,

@@ -3,6 +3,7 @@
 mod support;
 
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -13,7 +14,7 @@ use lamport_frontend::proto::commands::{InvokeRequest, answer::Outcome as Answer
 use prost::Message as _;
 use support::{Handler, Node, answer, channel, command, done, outcome, reason, send, soon};
 use tokio::task::JoinHandle;
-use tonic::codegen::{Service as _, http};
+use tonic::codegen::{Body as _, Service as _, http};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 
@@ -32,8 +33,7 @@ fn message(id: &str, bytes: usize) -> Vec<u8> {
     [&[0][..], &length.to_be_bytes(), &request.encode_to_vec()].concat()
 }
 
-/// Calls the method at `path` with `sent`, and leaves the call open. Returns the status in the headers of
-/// the response once it arrives.
+/// Calls the method at `path` with `sent`, and leaves the call open. Returns the status that it fails with.
 fn start(channel: &Channel, path: &'static str, sent: Vec<u8>) -> JoinHandle<Option<Status>> {
     let sent = futures_util::stream::iter([Ok::<_, Infallible>(Bytes::from(sent))]);
     let body = Body::from_stream(sent.chain(futures_util::stream::pending()));
@@ -49,12 +49,17 @@ fn start(channel: &Channel, path: &'static str, sent: Vec<u8>) -> JoinHandle<Opt
             .unwrap();
         let response = channel.call(request).await.unwrap();
         let status = Status::from_header_map(response.headers());
-        if status.is_none() && path == HANDLE {
-            // The status of a stream follows its messages.
-            let mut body = Body::new(response.into_body()).into_data_stream();
-            while body.next().await.is_some() {}
+        if status.is_some() || path == INVOKE {
+            return status;
         }
-        status
+        // The status of a stream follows its messages.
+        let mut body = response.into_body();
+        while let Some(frame) = std::future::poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await {
+            if let Ok(trailers) = frame.unwrap().into_trailers() {
+                return Status::from_header_map(&trailers);
+            }
+        }
+        None
     })
 }
 
@@ -99,16 +104,12 @@ async fn unfinished_requests_of_all_clients_have_one_limit() {
 async fn a_message_that_is_not_complete_in_time_is_rejected() {
     let node = Node::with(|config| config.receive.timeout = Duration::from_millis(200)).await;
     let channel = channel(node.address).await;
-    // Also with a part of the length only.
-    for part in [3, 50] {
-        let status = soon(start(&channel, INVOKE, message("c-1", 100)[..part].to_vec()))
-            .await
-            .unwrap();
-        let expected = (Code::DeadlineExceeded, "REQUEST_TOO_SLOW".to_owned());
-        assert_eq!(reason(&status.unwrap()), expected);
-        soon(start(&channel, HANDLE, message("c-1", 100)[..part].to_vec()))
-            .await
-            .unwrap();
+    let expected = (Code::DeadlineExceeded, "REQUEST_TOO_SLOW".to_owned());
+    // Also with a part of the length only, and for a call without any message.
+    for (path, part) in [(INVOKE, 0), (INVOKE, 3), (INVOKE, 50), (HANDLE, 3), (HANDLE, 50)] {
+        let sent = message("c-1", 100)[..part].to_vec();
+        let status = soon(start(&channel, path, sent)).await.unwrap();
+        assert_eq!(reason(&status.unwrap()), expected, "{part} bytes to {path}");
     }
     // A stream without a started message has no such limit.
     let client = node.client().await;

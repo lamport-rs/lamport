@@ -3,8 +3,8 @@
 //! The gRPC library collects a message in memory until its last byte arrives, before any check of the
 //! request. A client could start any number of messages and leave each one incomplete.
 //!
-//! A message that arrives in one piece, as most do, is never counted. It is accepted when the limit is
-//! reached, too.
+//! The first bytes of a message are not counted, so small messages are accepted when the limit is reached,
+//! too.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,12 +25,17 @@ use crate::proto::common::ErrorReason;
 /// Bytes before each message: whether it is compressed, and its length.
 const PREFIX_BYTES: usize = 5;
 
+/// Bytes of a message that are not counted: the largest frame of HTTP/2. A client that sends many small
+/// messages at once can have any of them split by the end of a frame.
+const FREE_BYTES: usize = 16 * 1024;
+
 /// Limits for messages that are not complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReceiveLimits {
-    /// Bytes of the incomplete messages of all clients. 256 MiB by default.
+    /// Bytes of the incomplete messages of all clients, without the first 16 KiB of each. 256 MiB by default.
     pub bytes: usize,
-    /// Time from the first byte of a message to its last one. 30 seconds by default.
+    /// Time from the first byte of a message to its last one, or from the start of a call that has a single
+    /// message. 30 seconds by default.
     pub timeout: Duration,
 }
 
@@ -64,6 +69,7 @@ pub(crate) fn limit(request: Request, receiving: Arc<Receiving>) -> Request {
     // The library waits for the end of such a call before it handles the message. A client that doesn't
     // end it would keep the message in memory, so the end is taken for granted.
     let single = !is_stream(request.uri().path());
+    let until = single.then(|| Instant::now() + receiving.limits.timeout);
     request.map(|body| {
         let message = Incomplete {
             receiving,
@@ -71,7 +77,7 @@ pub(crate) fn limit(request: Request, receiving: Arc<Receiving>) -> Request {
             length: 0,
             received: 0,
             counted: 0,
-            until: None,
+            until,
         };
         let state = Some((body.into_data_stream(), message));
         Body::from_stream(unfold(state, move |state| next(state, single)))
@@ -110,7 +116,7 @@ struct Incomplete {
     received: usize,
     /// Bytes that this message has in the sum of all.
     counted: usize,
-    /// When the message has to be complete, once it has started.
+    /// When the message has to be complete. Absent while a stream has no message that has started.
     until: Option<Instant>,
 }
 
@@ -118,7 +124,7 @@ impl Incomplete {
     /// Takes the next `bytes`. Returns whether a message was completed.
     fn receive(&mut self, bytes: &[u8]) -> Result<bool, Status> {
         let completed = self.advance(bytes);
-        self.count(self.received)?;
+        self.count(self.received.saturating_sub(FREE_BYTES))?;
         if self.prefix == 0 {
             self.until = None;
         } else if completed || self.until.is_none() {
@@ -226,18 +232,16 @@ mod tests {
 
     #[test]
     fn messages_are_found_wherever_their_bytes_are_split() {
-        // Three messages, one of them empty and one with a length of two bytes.
-        let lengths = [3, 0, 300];
+        // One is empty, and one has a length of two bytes and more than is free.
+        let lengths = [3, 0, 40_000, 300];
         let bytes = lengths.map(message).concat();
-        let ends: Vec<_> = lengths
-            .iter()
-            .scan(0, |end, length| {
-                *end += 5 + usize::from(*length);
-                Some(*end)
-            })
-            .collect();
-        for size in 1..=bytes.len() {
-            let receiving = receiving(1000);
+        let mut end = 0;
+        let ends = lengths.map(|length| {
+            end += 5 + usize::from(length);
+            end
+        });
+        for size in [1, 2, 3, 4, 5, 6, 7, 11, 1_000, 16_384, bytes.len()] {
+            let receiving = receiving(40_000);
             let mut incomplete = incomplete(&receiving);
             let mut position = 0;
             for part in bytes.chunks(size) {
@@ -246,20 +250,29 @@ mod tests {
                 let completed = incomplete.receive(part).unwrap();
                 assert_eq!(completed, ends.iter().any(|end| (before + 1..=position).contains(end)));
                 let start = ends.iter().rfind(|end| **end <= position).copied().unwrap_or(0);
-                let held = (position - start).saturating_sub(5);
-                assert_eq!(
-                    receiving.bytes.load(Ordering::Relaxed),
-                    held,
-                    "{position} in parts of {size}"
-                );
+                let counted = (position - start).saturating_sub(5 + 16_384);
+                let sum = receiving.bytes.load(Ordering::Relaxed);
+                assert_eq!(sum, counted, "{position} in parts of {size}");
                 assert_eq!(
                     incomplete.until.is_some(),
                     position > start,
                     "{position} in parts of {size}"
                 );
             }
-            assert_eq!(position, *ends.last().unwrap());
+            assert_eq!(position, bytes.len());
         }
+    }
+
+    /// A handler sends many small answers at once, and the end of a frame can split any of them.
+    #[test]
+    fn a_small_message_is_accepted_in_parts_when_the_limit_is_reached() {
+        let receiving = receiving(0);
+        let mut answers = incomplete(&receiving);
+        answers.receive(&message(16_384)[..16_000]).unwrap();
+        answers.receive(&message(16_384)[16_000..]).unwrap();
+        assert!(answers.receive(&message(16_385)).unwrap(), "a whole message");
+        answers.receive(&message(20_000)[..5 + 16_384]).unwrap();
+        assert_eq!(answers.receive(&[0]).unwrap_err().code(), Code::ResourceExhausted);
     }
 
     #[tokio::test(start_paused = true)]
@@ -278,19 +291,18 @@ mod tests {
     }
 
     #[test]
-    fn the_sum_of_all_messages_has_a_limit_and_a_message_in_one_piece_is_not_counted() {
+    fn the_sum_of_all_messages_has_a_limit() {
         let receiving = receiving(100);
-        let part = &message(200)[..5 + 60];
+        let part = &message(20_000)[..5 + 16_384 + 60];
         let (mut first, mut second) = (incomplete(&receiving), incomplete(&receiving));
         first.receive(part).unwrap();
         assert_eq!(second.receive(part).unwrap_err().code(), Code::ResourceExhausted);
-        incomplete(&receiving).receive(&message(200)).unwrap();
         drop(second);
         assert_eq!(receiving.bytes.load(Ordering::Relaxed), 60);
         drop(first);
         assert_eq!(receiving.bytes.load(Ordering::Relaxed), 0);
         let mut most = incomplete(&receiving);
-        most.receive(&message(200)[..5 + 100]).unwrap();
+        most.receive(&message(20_000)[..5 + 16_384 + 100]).unwrap();
         most.receive(&[0]).unwrap_err();
     }
 }

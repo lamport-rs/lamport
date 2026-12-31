@@ -38,8 +38,14 @@ The node keeps a message in memory until its last byte arrives.
 | Bytes of incomplete messages, of all clients | 256 MiB (`LAMPORT_LIMIT_RECEIVING_BYTES`, at least 4 MiB) | Message that exceeds the limit rejected with `NODE_BUSY` |
 | Time from the first to the last byte of a message | 30 seconds, fixed | Message rejected with `REQUEST_TOO_SLOW` |
 
-A rejected message on a handler stream ends the stream. A message that arrives in one piece doesn't count. Small
-commands therefore still run while the limit is reached.
+- **First 16 KiB of each message**: not counted. Commands and answers of up to 16 KiB are therefore accepted while the
+  limit is reached.
+- **Call with a single message**: the 30 seconds start with the call.
+- **Handler stream**: a rejected message ends the stream. The stream's unanswered commands have an unknown outcome.
+
+> [!WARNING]
+> A handler stream keeps the memory of its largest message until the stream ends. This memory is not counted. The 1000
+> streams of one connection can hold about 4 GiB, and the number of connections is not limited.
 
 ## Limits on queued data
 
@@ -114,8 +120,9 @@ calls on the connection fail.
 
 - **Reason**: if the node stopped reading at the limit, incomplete messages could block each other until their time is
   up.
-- **Cost**: a client that sends many large commands at once can get `NODE_BUSY` and must repeat them. A client with a
-  slow connection can't send a message of 4 MiB below about 1.1 Mbit/s.
+- **Cost**: a client that sends many large commands at once can get `NODE_BUSY` and must repeat them. A handler with a
+  large answer can lose its stream, and the outcomes of its unanswered commands. All messages that a client sends at
+  once share the 30 seconds: one message of 4 MiB needs about 1.1 Mbit/s, and ten need about 11 Mbit/s.
 
 ## Related reading
 
