@@ -1,21 +1,37 @@
-name: Pull request
+name: CI
 
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
+  # The commit of a merged pull request. Only this run saves the build cache.
+  push:
+    branches: [main]
+  # A new advisory for a dependency appears without a change to the repository.
+  schedule:
+    - cron: "17 5 * * *"
 
 # No job gets a token permission by default. A job that checks out the code sets
 # "permissions: contents: read".
 permissions: {}
 
 concurrency:
-  group: pull-request-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  # A newer push to a pull request replaces the run of an older one. Every other run has a group of its
+  # own, because GitHub cancels a run that waits in a group when a newer one joins it.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  # Line tables keep backtraces readable at a fraction of the size of full debug information.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
 
 jobs:
   # The repository merges by squash, so the title becomes the subject of the commit on main.
   title:
     name: title
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Check that the title is a Conventional Commits subject
@@ -36,6 +52,7 @@ jobs:
 
   rust:
     name: rust
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -46,6 +63,10 @@ jobs:
           persist-credentials: false
       # Installs the toolchain that rust-toolchain.toml names.
       - run: rustup toolchain install
+      # A pull request restores the cache that the last run on main saved.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo check --locked --workspace --all-targets --no-default-features
@@ -76,11 +97,12 @@ jobs:
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - run: cargo deny --locked check
 
-  # The one check that the rule set for main requires. Add each new job to "needs". A skipped job
-  # counts as failed, so a job that may be skipped on purpose has to be allowed for here.
+  # The one check that the rule set for main requires, so it runs for pull requests only. On main and
+  # in the daily run, a failed job fails the run. Add each new job to "needs". A skipped job counts as
+  # failed, so a job that may be skipped on purpose has to be allowed for here.
   checks:
     name: checks
-    if: always()
+    if: always() && github.event_name == 'pull_request'
     needs: [title, rust, dependencies]
     runs-on: ubuntu-latest
     steps:

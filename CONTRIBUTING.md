@@ -13,7 +13,16 @@ cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-Every pull request is checked for formatting and lints, and with `cargo deny check` for its dependencies.
+## Checks
+
+The workflow `CI` runs these jobs:
+
+| Job | Checks | Runs |
+| --- | --- | --- |
+| `title` | The title of the pull request, as described under [The title is the commit](#the-title-is-the-commit) | On a pull request |
+| `rust` | Formatting, Clippy with warnings as errors, a build without default features, the tests | On a pull request and after its merge into `main` |
+| `dependencies` | `cargo deny check`: advisories, bans, licences and sources | On a pull request, after its merge into `main`, and daily |
+| `checks` | The result of the three other jobs | On a pull request |
 
 ## From a branch to `main`
 
@@ -23,6 +32,9 @@ Every pull request is checked for formatting and lints, and with `cargo deny che
 4. If `main` has moved since the branch last took it in, bring the branch up to date with
    `gh pr update-branch` or the "Update branch" button, and wait for `checks` again.
 5. Leave the merge to the reviewer. The reviewer merges by squash, the only way the repository allows.
+
+`main` accepts a pull request only after `checks` succeeded on a branch that is up to date with `main`.
+`main` rejects every push without a pull request, including a push by an administrator.
 
 ## The title is the commit
 
