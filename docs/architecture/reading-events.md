@@ -1,0 +1,97 @@
+# Reading events
+
+Lamport supports three types of reads:
+
+- A read up to the head of the context
+- A stream that follows new events
+- A [subscription](./subscriptions.md), with a position stored by the server
+
+Nodes cache events in memory, because many readers follow the same context.
+
+## Concepts
+
+### Head and next position
+
+The head is the position that the next event will receive. A read returns the next position, and the reader has
+received every matching event below it. The next position is the starting point for a
+[condition](./event-store.md#condition) or for a later read.
+
+### Page
+
+A page ends at the requested number of events or at 4 MiB, whichever comes first. A single event larger than 4 MiB is
+returned as its own page. Each page states whether more events follow, because a short page isn't necessarily the last
+one.
+
+## Memory
+
+Each node has three in-memory caches. After a database [lost commits](../admin/postgresql.md#durability), a cache can
+return a lost event until the first append to the context.
+
+| Cache | Contents | Serves | Limit |
+| --- | --- | --- | --- |
+| Tail | Latest events that the node appended to a context | Any read whose range is fully cached | 4096 events or 4 MiB per context, 256 MiB per node (`LAMPORT_TAIL_CACHE_MB`) |
+| Shared | New events appended by other nodes, read once | Streams at the head | 4 MiB per context, 16 contexts |
+| Histories | Bodies of events that were read by criteria | Event bodies only. The database determines which events match | 256 MiB (`LAMPORT_EVENT_CACHE_MB`) |
+
+- **Tail** is used only while the node receives notifications. A change of leader clears the cache. At the limit of
+  the node, the cache of the least recently used context is removed.
+- **Shared** is activated when the streams on a node would make two or more reads for each append. On any unexpected
+  state, the node clears the cache and wakes the streams, which then read from the database. A cache fault causes
+  additional reads but no missing events.
+
+## Following
+
+```mermaid
+sequenceDiagram
+
+participant client as Client
+participant node as Node
+participant db as PostgreSQL
+
+client->>node: follow, with criteria and start position
+node->>db: read up to the head
+node-->>client: events, next position
+note over db: another node appends
+db-->>node: notification
+node->>db: read new events, once for all streams
+node-->>client: matching events, next position
+```
+
+A stream subscribes to change notifications before its first read. Events appended between the two steps are therefore
+not missed.
+
+## Reading from a replica
+
+If `LAMPORT_REPLICA_DATABASE_URL` is set, streams that follow a context read from a PostgreSQL hot standby. The node
+wakes these streams when the append is visible on the replica, not when the append is announced.
+
+Reads that affect a decision always use the primary: reads before an append, snapshots, and the
+events and positions of [subscriptions](./subscriptions.md#events-and-positions-read-from-the-primary).
+
+## Design decisions
+
+### Pages limited by bytes
+
+- **Reason**: with a limit on the number of events only, 256 events of 1 MiB would use 256 MiB for a single reader.
+- **Cost**: the node must know the size of large event bodies before it reads them, which takes a second statement.
+
+### One read of new events per node
+
+- **Reason**: with one read per stream, the database load would grow with the number of streams.
+- **Cost**: the node reads every new event in full, even if no stream on the node matches it.
+
+### Tail cache limited per node
+
+- **Reason**: with a limit per context only, a node that leads 5,000 busy contexts could use about 20 GiB.
+- **Cost**: with more busy contexts than fit into the limit, more reads go to the database.
+
+### The database determines matching events
+
+- **Reason**: other nodes append to the context, and the context can be deleted and created again.
+- **Cost**: reading a cached history still requires one database round trip.
+
+## Related reading
+
+- [Clustering](./clustering.md#notifications): notifications about appends
+- [Flow control](./flow-control.md): handling of slow readers
+- [Tiered storage](./tiered-storage.md): reads of archived events

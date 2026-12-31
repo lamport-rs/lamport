@@ -1,0 +1,59 @@
+# Contexts
+
+A context is an isolated sequence of events with its own positions. Each call that reads or writes data specifies a
+context, and access can be granted for a single context. All contexts share the tables of one database.
+
+## Concepts
+
+### Name and identifier
+
+Clients address a context by name. The database also assigns each context an immutable identifier. An identifier is
+reused only if the database [was restored](./tiered-storage.md#history-identifier) to an earlier time. Events, tags,
+snapshots and append receipts reference the identifier. Each statement resolves the name to the identifier. A stream
+keeps the identifier it started with, so it never continues in another context with the same name.
+
+A context that is deleted and created again with the same name is a new context.
+
+### Revision
+
+The revision is a random value on the context row. It changes when the database may have lost commits. A database that
+crashed or was restored can lose its latest commits, and new events then reuse their positions. An append replaces the
+revision unless the context is still in the state left by the last append of the same node. Nodes key all [cached
+data](./reading-events.md#memory) of a context by its revision.
+
+## Creation
+
+A context is created in a [replication group](./leadership.md#replication-group). No context or replication group can
+be named `lamport-system`, because a [permission](./security.md#roles) with that name grants a system-wide role.
+Creating an existing context has no effect. The reply states whether the context is in the requested group.
+
+## Deletion
+
+1. A short transaction releases the name and deletes the records that reference the context by name.
+2. Nodes with the [role](./node-roles.md) `events` delete the stored rows in the background, one deleted context at a
+   time, in batches of 5000 rows (`LAMPORT_RECLAIM_BATCH_ROWS`) with a pause between batches.
+3. Nodes with the role `archiver` delete the [archived
+   objects](./tiered-storage.md#deletion-of-a-context) of the context, if there are any, after the [restore
+   window](./tiered-storage.md#restore-window) is over.
+4. The context row is deleted last. If a node stops during the deletion, another node continues it.
+
+## Design decisions
+
+### Deletion in the background
+
+- **Reason**: the duration of a single transaction would grow with the size of the context, and a transaction that
+  deletes millions of rows delays vacuum and replicas.
+- **Cost**: the space is freed some time after the call returns.
+
+### Shared tables
+
+- **Benefit**: creating a context requires no DDL and no new connections.
+- **Cost**: contexts share the CPU and write-ahead log of the database, so a busy context slows down the others.
+- **Alternative**: one database per context. Rejected. If a single database ever limits many contexts, the next step
+  is an optional database per replication group, based on a measurement.
+
+## Related reading
+
+- [Leadership](./leadership.md): the single writer of a context
+- [Security](./security.md): roles per context
+- [Tiered storage](./tiered-storage.md): archival of old event bodies in object storage

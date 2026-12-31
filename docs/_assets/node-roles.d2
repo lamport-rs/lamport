@@ -1,0 +1,46 @@
+# https://d2lang.com
+# Generate the SVG by running `make` inside `docs/`.
+
+direction: right
+
+Applications: {
+  style.multiple: true
+}
+
+Cluster: {
+  label: "Lamport cluster"
+  style.fill: transparent
+  style.stroke-dash: 3
+
+  Messaging: "Nodes with messaging" {
+    style.multiple: true
+  }
+
+  Events: "Nodes with events" {
+    style.multiple: true
+  }
+
+  Archiver: "Nodes with archiver" {
+    style.multiple: true
+  }
+
+  Messaging <-> Events: Forwarded calls {
+    style.stroke-dash: 3
+  }
+}
+
+Database: "PostgreSQL" {
+  shape: cylinder
+}
+
+Objects: "Object storage" {
+  shape: cylinder
+}
+
+Applications -> Cluster.Messaging: Commands, queries
+Applications -> Cluster.Events: Events, subscriptions, \n snapshots
+Cluster.Messaging -> Database: Handler registry
+Cluster.Events -> Database: Appends, reads
+Cluster.Archiver -> Database: Segments, manifest
+Cluster.Archiver -> Objects: Upload, verify, delete
+Cluster.Events <- Objects: Archived bodies

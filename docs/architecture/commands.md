@@ -1,0 +1,97 @@
+# Commands
+
+A command is a request to an application to perform an action. The command bus routes each command to one handler,
+which can be connected to any node, and returns the outcome to the sender.
+
+## Concepts
+
+### Handler and window
+
+A handler registers the names of the commands it accepts and a window, the maximum number of commands it handles
+concurrently. When the window is full, further commands are queued for the handler.
+
+### Routing key
+
+Commands with the same routing key are routed to the same handler, as long as the set of connected handlers doesn't
+change and the nodes can reach each other. The bus uses weighted rendezvous hashing, so every node selects the same
+handler. A command without a routing key is routed by its identifier.
+
+### Outcome
+
+| Outcome | Meaning |
+| --- | --- |
+| Handled | Command completed |
+| Refused | Rejected by a rule of the application |
+| Failed | Reported by the handler as not completed |
+| Not run | Not delivered to a handler |
+| Unknown | Delivered or possibly delivered, no result received |
+
+## Dispatch
+
+1. The sender's node selects a handler from the handlers of all nodes.
+2. If the handler is connected to another node, the sender's node forwards the command to that node. The second node
+   delivers the command to the selected handler or returns it.
+3. The command is queued by priority until the handler has capacity.
+4. The handler returns a result, and the sender receives the outcome. A handler reports a command as handled only
+   after its events are stored.
+
+If a handler disconnects, the outcome depends on whether the command was delivered:
+
+| Command | Result |
+| --- | --- |
+| Queued | Routed to another handler, or not run if none is available |
+| Delivered | Outcome unknown. The handler may have stored events |
+
+### Closing a handler stream
+
+A handler stream is closed when its node shuts down, or when the client replaces it with a stream to another node or
+with a new token:
+
+1. The node removes the handler from the [registry](./clustering.md#handler-registry), so the stream gets no new
+   commands or queries.
+2. Commands and queries that are queued for this stream are routed to other handlers immediately.
+3. The handler finishes what it has already received, and the stream ends.
+
+## Time limits
+
+The default timeout of a command is 10 seconds. A sender can set a different timeout, by default up to 5 minutes
+(`LAMPORT_COMMAND_TIMEOUT_MS`). A command that is still queued at the timeout is removed from the queue. A handler that
+already received the command is not interrupted, and its late result is discarded.
+
+Nodes send the remaining time to each other as a duration, because their clocks can differ.
+
+## Identifier
+
+A node rejects a command if another command with the same identifier is still running on that node. Nodes don't share
+these identifiers. If the same command is sent to two nodes at once, it is handled twice, so handlers must tolerate
+duplicates.
+
+## Design decisions
+
+### Commands are not stored
+
+- **Benefit**: commands don't use the database, so the database doesn't limit their throughput.
+- **Cost**: a command that is sent again is handled again. If the first handler stored its events and disconnected
+  before it returned a result, the events can be stored twice. An append with a write identifier derived from the
+  command identifier prevents this for 10 minutes. See [Append receipts](./event-store.md#append-receipts).
+- **Alternative**: durable commands that complete after the sender disconnects. Rejected: events are the durable queue
+  of Lamport, and a process with several commands (a saga) belongs in a workflow engine such as Temporal. Lamport also
+  has no calls to look up, cancel or list commands.
+
+### The sender's node selects the handler
+
+- **Reason**: a command is forwarded between nodes at most once per handler, and forwarding loops can't occur.
+- **Cost**: every node with the [role](./node-roles.md) `messaging` needs the registrations of all handlers. See
+  [Handler registry](./clustering.md#handler-registry).
+
+### Separate outcome for unknown results
+
+- **Reason**: when a handler is lost, the sender can't assume that the command failed.
+- **Cost**: after an unknown outcome, the sender must find out whether the events were stored before it repeats the
+  command.
+
+## Related reading
+
+- [Queries](./queries.md)
+- [Clustering](./clustering.md): handler registry, calls between nodes
+- [Observability](./observability.md): metrics for queue time and handling time

@@ -1,0 +1,37 @@
+# https://d2lang.com
+# Generate the SVG by running `make` inside `docs/`.
+
+direction: right
+
+Applications: {
+  style.multiple: true
+}
+
+Cluster: {
+  label: "Lamport cluster"
+  style.fill: transparent
+  style.stroke-dash: 3
+
+  Node: {
+    label: "Node"
+    style.multiple: true
+    style.fill: transparent
+
+    Frontend
+    Buses: "Command and query bus"
+    Store: "Event store"
+
+    Frontend -> Buses: Commands, queries
+    Frontend -> Store: Appends, reads
+  }
+}
+
+Database: "PostgreSQL" {
+  shape: cylinder
+}
+
+Applications -> Cluster.Node.Frontend: gRPC
+Cluster.Node.Store -> Database: Events, positions, leaders
+Cluster.Node.Buses -> Database: Handler registry
+Database -> Cluster.Node.Store: Notifications
+Cluster.Node -> Cluster.Node: Writes to the leader, \n commands and queries

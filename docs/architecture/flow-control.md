@@ -1,0 +1,67 @@
+# Flow control
+
+Flow control prevents a single client from exhausting the memory of a node or the capacity of the database. Lamport
+limits all client input of variable number or size, and all data that a client leaves unread.
+
+## Limits on a request
+
+| Limit | Default | Setting |
+| --- | ---: | --- |
+| Events per append | 10,000 | `LAMPORT_LIMIT_APPEND_EVENTS` |
+| Bytes per append | 64 MiB | `LAMPORT_LIMIT_APPEND_BYTES` |
+| Tags and names in criteria | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
+| Segments per subscription | 1024 | `LAMPORT_LIMIT_STREAM_SEGMENTS` |
+| Names per handler | 10,000 | `LAMPORT_LIMIT_SUBSCRIPTIONS` |
+
+The node checks the limits on the encoded request before decoding it, because two bytes on the wire can decode to an
+event of 176 bytes in memory. The limits of an append are checked while the request arrives, and an oversized append is
+rejected before the node has buffered all of it.
+
+## Limits on queued data
+
+| Queued data | Default | When the limit is exceeded |
+| --- | ---: | --- |
+| Appends of all clients that wait for the database | 256 MiB (`LAMPORT_LIMIT_WAITING_APPEND_BYTES`) | New appends rejected immediately |
+| Results and updates of a query that wait for its sender | 64 MiB (`LAMPORT_LIMIT_UNREAD_BYTES`) | Query ended with an error |
+| Commands or queries that wait for one handler | 10,000 | New commands and queries not run |
+| Commands and queries of all clients that wait for a handler | 256 MiB (`LAMPORT_LIMIT_WAITING_CALL_BYTES`) | New commands and queries not run |
+
+The size of queued data is its size in memory, not its encoded size.
+
+## Slow readers
+
+- **Event streams**: the node reads the next page only when the send buffer of the client has space.
+- **Query results**: a slow sender slows down only its own query. See [Permit and
+  room](./queries.md#permit-and-room).
+- **Consumers that accept no events**: the node still processes their confirmations, because no loop that serves a
+  client blocks on sending.
+
+## Design decisions
+
+### A limit for everything a client can repeat
+
+- **Reason**: a limit on the size of a request isn't sufficient, because a small request can decode to a much larger
+  structure in memory.
+- **Cost**: every new repeated field requires a check, a setting and a test.
+
+### Appends rejected immediately when too many wait
+
+- **Reason**: appends accumulate while the database is slow or unavailable.
+- **Cost**: clients must retry later.
+
+### Waiting commands and queries limited by bytes
+
+- **Reason**: with a limit on the number only, 10,000 waiting commands of 1 MiB would use about 10 GiB for a single
+  handler.
+- **Cost**: one stalled handler with large commands can use the whole limit. The node then also rejects commands and
+  queries for other handlers that would have to wait.
+
+### Room for results is announced but not enforced
+
+- **Benefit**: a result that is sent too early doesn't abort the query.
+- **Cost**: the node also needs the limit on unread bytes.
+
+## Related reading
+
+- [Protocol](./protocol.md#answers-and-failures): failure reasons
+- [Reading events](./reading-events.md#page)

@@ -1,0 +1,32 @@
+# https://d2lang.com
+# Generate the SVG by running `make` inside `docs/`.
+
+direction: right
+
+Applications: {
+  style.multiple: true
+}
+
+Node: {
+  label: "Node"
+  style.multiple: true
+  style.fill: transparent
+
+  Reads: "Event reads"
+  Worker: "Archive worker"
+}
+
+Database: "PostgreSQL" {
+  shape: cylinder
+}
+
+Objects: "Object storage" {
+  shape: cylinder
+}
+
+Applications -> Node.Reads: gRPC
+Database -> Node.Reads: Metadata, \n recent bodies
+Objects -> Node.Reads: Archived bodies
+Database -> Node.Worker: Closed segments
+Node.Worker -> Database: Manifest, \n eviction
+Node.Worker -> Objects: Upload, \n verification

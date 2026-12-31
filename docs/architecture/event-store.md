@@ -1,0 +1,110 @@
+# Event store
+
+The event store appends events to a [context](./contexts.md) and assigns each event a position. An append can be
+conditional on the events that the client has read. Lamport rejects a conditional append if newer matching events
+exist.
+
+## Concepts
+
+### Event
+
+An event has an identifier, a name, a version, a timestamp, a payload, metadata and tags. The client must set the name
+and the version. The server doesn't set a missing timestamp. The payload is opaque to Lamport. Events are indexed by
+name and tags.
+
+### Position
+
+Positions are integers that start at 0 and have no gaps. Events become visible in position order. If the database
+loses commits, the positions of the lost events are reused.
+
+### Condition
+
+A condition consists of criteria and a position. The condition holds if no event at or after the position matches the
+criteria. A client uses the [next position](./reading-events.md#head-and-next-position) of a read in the condition of
+an append that is based on that read. Conditions implement the Dynamic Consistency Boundary
+([DCB](https://dcb.events)) pattern: the client selects the events that a decision depends on.
+
+## Append
+
+The leader of the context processes its appends:
+
+1. The leader groups concurrent appends to a context into one transaction. Each append is accepted or rejected
+   individually.
+2. The leader checks the conditions in memory where it can prove that they hold, and otherwise in the database.
+3. One statement advances the position of the context, checks the [epoch](./leadership.md#term-and-epoch), and stores
+   the events and tags. The statement takes effect only if the context is still in the state left by this node's own
+   last append.
+4. If the statement doesn't match, the leader locks the context row, reads the current state, checks the conditions
+   again and stores the events of the accepted appends.
+5. After the commit, the leader replies to the callers and notifies the other nodes.
+
+A condition that doesn't hold is reported in the reply, not as an error. The reply identifies the first conflicting
+event by its position, name and tags. The reply also contains the head. If the head is below the position of the
+condition, the reply identifies no event: the context was deleted and created again, or the database lost commits. The
+client must read from the start.
+
+### Append receipts
+
+An append can include a write identifier. The leader stores the write identifier and the resulting positions in the
+same transaction as the events. An append with the same write identifier within 10 minutes returns the recorded
+result, and its events are not stored again.
+
+A node that forwards an append without a write identifier generates one. A lost connection between two nodes therefore
+can't cause the events to be stored twice.
+
+> #### TODO
+> A different append with an already used write identifier returns the result of the first append, and its events are not
+> stored. Rejecting it would require a stored hash for each append with a write
+> identifier. Not decided.
+
+> #### TODO
+> All conditions of an append must have the same position. Support for different values is not decided.
+
+## Durability
+
+| `LAMPORT_APPEND_DURABILITY` | Reply sent after | Data loss on a database crash |
+| --- | --- | --- |
+| `flushed` (default) | Commit, as durable as `synchronous_commit` in the database provides | No acknowledged append, with `synchronous_commit` on |
+| `deferred` | Commit in the write-ahead log, not flushed | Latest appends, up to 3 × `wal_writer_delay` (delay of 200 ms by default) |
+
+With `deferred`, an append is never lost while a later one survives.
+
+## Design decisions
+
+### DCB contexts only
+
+- **Benefit**: one type of context, one event table and one append path. An aggregate is represented by a tag.
+- **Cost**: aggregates have no gap-free sequence numbers.
+- **Alternative**: a second type of context with one stream per aggregate. Rejected, because it needs a second event
+  table and append path.
+
+### Positions assigned under a row lock
+
+- **Reason**: after a reader has read position 104, no new event may appear at position 103. With a PostgreSQL
+  sequence, transactions can commit in a different order than their numbers, and aborted transactions leave gaps.
+- **Cost**: transactions that append to the same context run one after another.
+- **Alternative**: two concurrent transactions per context. Rejected, because smaller batches cost more than the
+  concurrency saves.
+
+### One stored record for all protocols
+
+- **Reason**: an event stored through one protocol is readable through every other protocol.
+- **Cost**: a change to the record format affects every protocol. It must be backward compatible, because stored records
+  are never converted.
+
+### Tags fixed at the append
+
+- **Reason**: a condition checks only events at or after its position. If a tag were added to an older event, a decision
+  that depends on this tag could be stored although the client never read the event.
+- **Cost**: a wrong tag can't be corrected. The application must append a new event.
+
+### No event scheduling
+
+- **Cost**: an application that needs delayed events needs another component.
+
+## Related reading
+
+- [Reading events](./reading-events.md): reads and streams
+- [Tiered storage](./tiered-storage.md): archival of old event bodies in object storage
+- [Leadership](./leadership.md): fencing and forwarding
+- [Flow control](./flow-control.md): size limits of an append

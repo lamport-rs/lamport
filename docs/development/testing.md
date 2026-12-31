@@ -1,0 +1,45 @@
+# Testing
+
+## Types of tests
+
+| Type | Scope | Requirements |
+| --- | --- | --- |
+| Unit tests, in each crate | Logic without I/O: routing, claims, limits, settings | None |
+| Store tests | The contract of the store, on each engine | Docker, for PostgreSQL |
+| Server tests | All behavior visible to clients, over gRPC and HTTP | Docker, for PostgreSQL |
+
+`cargo test --workspace` runs all tests. The tests start and remove their own PostgreSQL containers.
+
+## Best practices
+
+### Separate logic from I/O
+
+Write decision logic as functions that take and return values, and keep I/O in the calling code. Segment assignment and
+the evaluation of failed health checks follow this pattern and are tested without a database.
+
+### Test both engines
+
+Write each store test once and run it on PostgreSQL and Turso. Name the engine in tests of engine-specific behavior.
+
+### Control which node leads
+
+Leader balancing is disabled in tests unless the test covers balancing, so the test determines which node leads a
+context.
+
+### Failure scenarios
+
+Cluster tests start several nodes in the test process. Cover these failures:
+
+- A node that shuts down, crashes or stalls
+- A connection between two nodes that is lost, before and after a call was sent
+- A database that restarts, stops responding or refuses connections
+- A client that disconnects, becomes unreachable without closing its connection, or stops reading
+
+### Don't retry failed tests
+
+Many tests verify timing. An intermittent failure can indicate a real defect.
+
+## Related reading
+
+- [Persistence](../architecture/persistence.md#engines)
+- [Clustering](../architecture/clustering.md)
