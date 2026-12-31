@@ -15,8 +15,8 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 
 - **All clients together**: the node has no limit per client, and keeps an idle connection open while the client answers
   the [pings](./protocol.md#client-keepalive). A single client can therefore use all connections.
-- **Refused client**: the node sends no gRPC status. The client library reports a status of its own, such as `CANCELLED`
-  or `UNKNOWN`, often only for the first call. The client can't distinguish the refusal from a lost connection.
+- **Refused client**: the node sends no gRPC status. The client library reports a status of its own for each call, such
+  as `CANCELLED` or `UNKNOWN`. The client can't distinguish the refusal from a lost connection.
 - **Log**: the node writes the warning `server.connections.refused` at most once per minute. The warning contains the
   number of refused connections since the previous warning. The first warning always reports 1.
 - **Open files**: each connection uses an open file. The operating system must allow the process more open files than

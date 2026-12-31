@@ -255,7 +255,8 @@ async fn a_client_that_is_gone_is_disconnected_and_an_idle_one_is_not() {
     let lost = outcome(sent).await.unwrap();
     assert!(matches!(lost, Outcome::Unknown(_)), "{lost:?}");
     let took = start.elapsed();
-    assert!((1_000..4_000).contains(&took.as_millis()), "{took:?}");
+    // Less than the timeout is possible, because the server can have sent its ping just before the silence.
+    assert!((500..4_000).contains(&took.as_millis()), "{took:?}");
 
     tokio::time::sleep(Duration::from_secs(2)).await;
     let _sent = send(&client, command("c-2", "other"));
