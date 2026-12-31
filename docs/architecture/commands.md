@@ -41,7 +41,7 @@ handler with 100.
 2. If the handler is connected to another node, the sender's node forwards the command to that node. The second node
    delivers the command to the selected handler or returns it.
 3. The command is queued by priority until the handler has a permit.
-4. The handler returns a result, and the sender receives the outcome. A handler reports a command as handled only
+4. The handler returns a result, and the sender receives the outcome. A handler reports a command as done only
    after its events are stored.
 
 If a handler unsubscribes from a name, its queued commands of that name are routed to another handler, or not run if

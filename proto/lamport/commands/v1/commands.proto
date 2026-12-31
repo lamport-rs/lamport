@@ -54,7 +54,8 @@ service CommandsService {
   // server ends the stream. A client that cancels the call instead can lose its last answers. If the
   // stream ends in another way, the outcome of each unanswered delivery is `Unknown`.
   //
-  // A handler that completes its side in another state counts as disconnected. The server sends the
+  // A handler that completes its side before it has unsubscribed from all names and answered all
+  // deliveries counts as disconnected. The server sends the
   // confirmations that are left and ends the stream with `OK`.
   //
   // While the node shuts down, it rejects a new call with `NODE_STOPPING`. After `Closing`, it still
@@ -65,17 +66,19 @@ service CommandsService {
   // The server ends the stream with `REQUEST_INVALID` after:
   //
   //   - a first message other than `Open`, or a second `Open`
-  //   - a message with an invalid value, such as 0 permits
+  //   - a message that can't be decoded, or with an invalid value, such as 0 permits
   //   - an answer to a delivery that the stream did not receive
   //
   // It ends the stream with `REQUEST_TOO_LARGE` after:
   //
   //   - a grant that brings the stream to more than 10,000 unused permits
   //   - a subscription to more names than the server allows, 10,000 by default
-  //   - an answer above the size limit of `Answer`
+  //   - an answer above the size limit of `Answer`, or a message above 4 MiB or with more than 65,536
+  //     fields
   //
   // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread, and with
-  // `NODE_STOPPING` when the node shuts down. `FIELD_UNKNOWN` and `INTERNAL` can end it as well.
+  // `NODE_STOPPING` when the node shuts down. `FIELD_UNKNOWN`,
+  // `COMPRESSION_UNKNOWN` and `INTERNAL` can end it as well.
   //
   // A client must read the stream continuously, also while its handlers run. It must send a keepalive
   // ping after at most 10 seconds without traffic, because it doesn't detect a lost connection
@@ -185,7 +188,8 @@ message NotRun {
   }
   Reason reason = 1;
 
-  // The reason, for people. It names the command, and the handler if one was selected.
+  // The reason, for people. It names the command, and the handler unless the reason is
+  // `REASON_NO_HANDLER`.
   string message = 2;
 }
 
@@ -204,7 +208,7 @@ message Unknown {
   }
   Reason reason = 1;
 
-  // The reason, for people. It names the command, and the handler if one was selected.
+  // The reason, for people. It names the command and the handler.
   string message = 2;
 }
 
@@ -300,7 +304,8 @@ message HandleResponse {
 // The server accepted the stream.
 message Opened {}
 
-// Confirms one `Subscribe`. The handler receives commands of its names from now on.
+// Confirms one `Subscribe`. The handler receives commands of its names from now on,
+// except after `Closing`.
 message Subscribed {}
 
 // Confirms one `Unsubscribe`. No delivery of its names follows, unless the handler subscribes again.

@@ -26,7 +26,7 @@ Without it, the context is `default`.
 
 ## Answers and failures
 
-Expected outcomes are returned as replies. Examples are a condition that doesn't hold and a command without a handler.
+Expected outcomes are returned in the response. Examples are a condition that doesn't hold and a command without a handler.
 Failures are returned as gRPC statuses with a reason that the contract defines. The details of each failure status that
 the server sends contain a `google.rpc.ErrorInfo` with the domain `lamport` and the reason. A status without `ErrorInfo`
 comes from the client library or a proxy, for example after a lost connection. The server can have executed the call.
@@ -59,7 +59,7 @@ its calls.
 - **Benefit**: an incompatible change to one subject doesn't affect clients that use only other subjects.
 - **Cost**: client libraries must support several packages.
 
-### Expected outcomes as replies
+### Expected outcomes in the response
 
 - **Reason**: a condition that doesn't hold is a normal result, but client libraries usually report a gRPC error status
   as an exception.
