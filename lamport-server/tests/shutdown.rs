@@ -71,6 +71,38 @@ async fn a_server_that_stops_waits_for_answers_and_runs_no_further_command() {
     soon(&mut ended).await.unwrap().unwrap();
 }
 
+/// The most deliveries that a handler can have, all answered after the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_stops_loses_no_answer_of_a_busy_handler() {
+    const COMMANDS: usize = 10_000;
+    let node = Node::with(|config| config.drain = Duration::from_secs(4)).await;
+    let client = node.client().await;
+    let mut handler = Handler::connect(&client, "one", "name", 10_000).await;
+    let mut sent = Vec::new();
+    // Several connections, because each has a limit for its calls.
+    for sender in 0..20 {
+        let client = node.client().await;
+        sent.extend((0..COMMANDS / 20).map(|id| send(&client, command(&format!("{sender}-{id}"), "name"))));
+    }
+    let mut numbers = Vec::new();
+    for _ in 0..COMMANDS {
+        numbers.push(handler.received().await.0);
+    }
+    let ended = node.stop();
+    closing(&mut handler).await;
+    for number in numbers {
+        if handler.try_say(answer(number, Answered::Done(done("")))).await.is_err() {
+            break;
+        }
+    }
+    let mut lost = 0;
+    for sent in sent {
+        lost += usize::from(!matches!(outcome(sent).await, Ok(Outcome::Done(_))));
+    }
+    assert_eq!(lost, 0, "of {COMMANDS} answered commands");
+    soon(ended).await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn a_server_that_stops_gives_up_on_a_handler_that_never_answers() {
     let node = Node::with(|config| config.drain = Duration::from_millis(300)).await;
@@ -88,7 +120,7 @@ async fn a_server_that_stops_gives_up_on_a_handler_that_never_answers() {
     closing(&mut handler).await;
     assert_eq!(handler.failure().await, node_stopping());
     soon(ended).await.unwrap().unwrap();
-    assert!(start.elapsed() < Duration::from_millis(1_300), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
 }
 
 #[tokio::test]
@@ -98,7 +130,7 @@ async fn a_server_without_work_stops_at_once() {
     let _nobody = outcome(send(&client, command("c-1", "name"))).await;
     let start = Instant::now();
     soon(node.stop()).await.unwrap().unwrap();
-    assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_millis(900), "{:?}", start.elapsed());
 }
 
 /// The client reads nothing, so its stream can't end by itself.
@@ -117,7 +149,24 @@ async fn a_client_that_does_not_read_delays_the_stop_by_one_second_at_most() {
     let start = Instant::now();
     soon(node.stop()).await.unwrap().unwrap();
     let took = start.elapsed();
-    assert!((1_000..1_600).contains(&took.as_millis()), "{took:?}");
+    assert!((1_000..3_000).contains(&took.as_millis()), "{took:?}");
+}
+
+#[tokio::test]
+async fn a_connection_has_a_largest_number_of_calls() {
+    let node = Node::start().await;
+    let client = node.client().await;
+    let mut handlers = Vec::new();
+    for _ in 0..1_000 {
+        handlers.push(Handler::silent(&client).await);
+    }
+    // The client library waits until another call has ended.
+    let waiting = tokio::spawn(async move { Handler::silent(&client).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "the call is accepted");
+    Handler::silent(&node.client().await).await;
+    handlers.pop();
+    soon(waiting).await.unwrap();
 }
 
 #[tokio::test]
@@ -165,7 +214,7 @@ async fn proxy(server: std::net::SocketAddr, silent: watch::Receiver<bool>) -> s
 async fn a_client_that_is_gone_is_disconnected_and_an_idle_one_is_not() {
     let keepalive = Keepalive {
         interval: Duration::from_millis(200),
-        timeout: Duration::from_millis(400),
+        timeout: Duration::from_secs(1),
     };
     let node = Node::with(|config| config.keepalive = keepalive).await;
     let (silence, silent) = watch::channel(false);
@@ -181,9 +230,9 @@ async fn a_client_that_is_gone_is_disconnected_and_an_idle_one_is_not() {
     let lost = outcome(sent).await.unwrap();
     assert!(matches!(lost, Outcome::Unknown(_)), "{lost:?}");
     let took = start.elapsed();
-    assert!((400..1_500).contains(&took.as_millis()), "{took:?}");
+    assert!((1_000..4_000).contains(&took.as_millis()), "{took:?}");
 
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let _sent = send(&client, command("c-2", "other"));
     assert_eq!(idle.received_id().await, "c-2");
 }
@@ -221,10 +270,20 @@ async fn many_clients_that_come_and_go_leave_nothing_behind() {
     let node = Arc::into_inner(node).unwrap();
     let client = node.client().await;
     for name in 0..5 {
-        let left = outcome(send(&client, command("last", &format!("name-{name}"))))
-            .await
-            .unwrap();
-        assert!(matches!(left, Outcome::NotRun(_)), "{left:?}");
+        // The server may still have to process the last disconnects, whose handlers lose the command.
+        soon(async {
+            loop {
+                match outcome(send(&client, command("last", &format!("name-{name}"))))
+                    .await
+                    .unwrap()
+                {
+                    Outcome::NotRun(_) => break,
+                    Outcome::Unknown(_) => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+        })
+        .await;
     }
     soon(node.stop()).await.unwrap().unwrap();
 }

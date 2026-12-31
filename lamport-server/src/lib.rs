@@ -24,6 +24,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 256 bytes. This is enough for about 8,000 messages, such as the answers of a handler.
 const CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
 
+/// Calls that can run at once on a connection. The library sets no limit by itself, and each call can hold
+/// a message of 4 MiB that the client doesn't complete.
+const CONNECTION_CALLS: u32 = 1_000;
+
 /// Time for the last responses after the handlers have finished.
 const LAST_RESPONSES: Duration = Duration::from_secs(1);
 
@@ -102,6 +106,7 @@ impl Server {
         let mut serving = pin!(
             tonic::transport::Server::builder()
                 .initial_connection_window_size(CONNECTION_WINDOW)
+                .max_concurrent_streams(CONNECTION_CALLS)
                 .http2_keepalive_interval(Some(keepalive.interval))
                 .http2_keepalive_timeout(Some(keepalive.timeout))
                 .add_routes(frontend.routes())

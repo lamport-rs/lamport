@@ -1,11 +1,12 @@
 // Reasons for failed calls.
 //
-// The details of each failure status that the server sends contain a `google.rpc.ErrorInfo` with the
-// domain `lamport` and the name of an `ErrorReason` as the reason. A client treats an unknown reason
-// by its status code. The status message is for people and can change.
+// The details of a failure status contain a `google.rpc.ErrorInfo` with the domain `lamport` and the
+// name of an `ErrorReason` as the reason. A client treats an unknown reason by its status code. The
+// status message is for people and can change.
 //
-// A status without `ErrorInfo` comes from the client library or a proxy, for example `UNAVAILABLE`
-// after a lost connection or `DEADLINE_EXCEEDED`. The server can have executed the call.
+// A status without `ErrorInfo` means that the server can have executed the call. It comes from the
+// client library or a proxy, for example `UNAVAILABLE` after a lost connection or `DEADLINE_EXCEEDED`.
+// The server sends one itself in a single case: `CANCELLED`, when the deadline of the call has passed.
 syntax = "proto3";
 
 package lamport.common.v1;

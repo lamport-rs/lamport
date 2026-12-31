@@ -19,6 +19,9 @@ import "lamport/common/v1/values.proto";
 option java_multiple_files = true;
 
 // Routes each command to one handler and returns the outcome to the sender. Commands are not stored.
+//
+// A connection can have 1000 calls at once, including the streams of handlers. A further call waits in
+// the client library until another one ends.
 service CommandsService {
   // Sends a command and returns its outcome.
   //

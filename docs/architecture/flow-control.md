@@ -19,13 +19,19 @@ limits all client input of variable number or size, and all data that a client l
 | Bytes per handler name | 255 | Fixed |
 | Characters per command identifier | 128 | Fixed |
 | Characters per context name | 255 | Fixed |
+| Calls at once per connection | 1000, open streams included | Fixed |
 
-The node checks the limits on the encoded request before decoding it, because two bytes on the wire can decode to an
-event of 176 bytes in memory. The limits of an append are checked while the request arrives, and an oversized append is
-rejected before the node has buffered all of it.
+A small request can decode to a much larger structure in memory: two bytes on the wire can become an event of 176 bytes.
+The node therefore checks the limits of an append, and the bytes and fields of a message for commands, before decoding
+the request. It checks the other limits for commands after decoding. The limits of an append are checked while the
+request arrives, and an oversized append is rejected before the node has buffered all of it.
 
-A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). All other limits in this table return
-`REQUEST_TOO_LARGE`.
+A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). A call above the limit of its connection
+waits in the client library until another call ends. All other limits in this table return `REQUEST_TOO_LARGE`.
+
+> [!WARNING]
+> Requests that a client starts and doesn't complete have no common limit. Each one can hold up to 4 MiB in the memory
+> of the node for as long as the client stays connected, so 1000 calls on one connection can hold about 4 GiB.
 
 ## Limits on queued data
 
@@ -48,8 +54,9 @@ The size of queued data is its size in memory, not its encoded size.
 
 These limits are fixed.
 
-If a client doesn't read the end of its stream and continues to send, the node closes the whole connection after about
-8,000 small messages. The other calls on the connection are lost too.
+After the node ends a handler stream, a client that continues to send without reading the stream to its end can lose the
+whole connection. The node closes the connection after about 8,000 small messages that were sent separately. All other
+calls on the connection fail.
 
 ## Slow readers
 

@@ -273,14 +273,18 @@ async fn commands_with_one_key_reach_one_handler_and_load_factors_share_the_keys
             send(&client, command)
         })
         .collect();
-    let mut keys = Vec::new();
-    for handler in &mut handlers {
-        let mut received = HashMap::<String, usize>::new();
-        while let Ok((number, command)) = tokio::time::timeout(Duration::from_millis(300), handler.received()).await {
-            *received.entry(command.routing_key).or_default() += 1;
-            handler.say(answer(number, Answered::Done(Done { result: None }))).await;
-        }
-        keys.push(received);
+    let [one, two] = &mut *handlers else {
+        unreachable!("there are two handlers")
+    };
+    let mut keys = [HashMap::<String, usize>::new(), HashMap::new()];
+    for _ in 0..400 {
+        let (index, (number, command)) = tokio::select! {
+            received = one.received() => (0, received),
+            received = two.received() => (1, received),
+        };
+        *keys[index].entry(command.routing_key).or_default() += 1;
+        let handler = if index == 0 { &mut *one } else { &mut *two };
+        handler.say(answer(number, Answered::Done(Done { result: None }))).await;
     }
     for sent in sent {
         outcome(sent).await.unwrap();

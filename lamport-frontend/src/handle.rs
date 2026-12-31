@@ -80,7 +80,9 @@ async fn receive(
     mut stopping: watch::Receiver<Option<Instant>>,
 ) -> Result<(), Status> {
     let mut handler: Option<Arc<Connected>> = None;
-    let mut until: Option<Instant> = None;
+    let mut stopped = false;
+    // Kept across messages, because each new wait looks at every delivery without an answer.
+    let mut finished: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(std::future::pending());
     loop {
         tokio::select! {
             message = inbound.message() => match message.map_err(with_reason)? {
@@ -95,32 +97,21 @@ async fn receive(
                     (None, _) => return Err(invalid("the first message must be `open`")),
                 },
             },
-            stop = stopping.wait_for(Option::is_some), if until.is_none() => {
+            stop = stopping.wait_for(Option::is_some), if !stopped => {
                 // Without a sender the server is gone, which is a stop as well.
-                let stop = stop.ok().and_then(|stop| *stop).unwrap_or_else(Instant::now);
-                until = Some(stop);
-                if handler.is_none() {
+                let until = stop.ok().and_then(|stop| *stop).unwrap_or_else(Instant::now);
+                stopped = true;
+                let Some(handler) = handler.clone() else {
                     return Err(node_stopping());
-                }
-                session.say(Say::Closing(stop));
+                };
+                session.say(Say::Closing(until));
+                finished = Box::pin(async move {
+                    // The stream ends in both cases.
+                    let _in_time = tokio::time::timeout_at(until, handler.settled()).await;
+                });
             }
-            () = settled(handler.as_deref()), if until.is_some() => return Err(node_stopping()),
-            () = passed(until) => return Err(node_stopping()),
+            () = &mut finished => return Err(node_stopping()),
         }
-    }
-}
-
-async fn settled(handler: Option<&Connected>) {
-    if let Some(handler) = handler {
-        handler.settled().await;
-    }
-}
-
-/// Waits until `until`, or forever without a time.
-async fn passed(until: Option<Instant>) {
-    match until {
-        Some(until) => tokio::time::sleep_until(until).await,
-        None => std::future::pending().await,
     }
 }
 

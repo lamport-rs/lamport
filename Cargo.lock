@@ -444,6 +444,7 @@ dependencies = [
  "lamport-frontend",
  "lamport-gateway",
  "prost",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-util",

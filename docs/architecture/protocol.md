@@ -12,7 +12,8 @@ flowchart LR
     end
 ```
 
-A node accepts gRPC connections on port 8124 (`LAMPORT_GRPC_PORT`) of every network interface.
+A node accepts gRPC connections on port 8124 (`LAMPORT_GRPC_PORT`) of every IPv4 network interface. It doesn't listen
+on IPv6.
 
 The proto files in [`proto/`](../../proto) define the services, messages and failure reasons.
 
@@ -29,10 +30,12 @@ Without it, the context is `default`.
 ## Answers and failures
 
 Expected outcomes are returned in the response. Examples are a condition that doesn't hold and a command without a
-handler. Failures are returned as gRPC statuses with a reason that the contract defines. The details of each failure
-status that the server sends contain a `google.rpc.ErrorInfo` with the domain `lamport` and the reason. A status without
-`ErrorInfo` comes from the client library or a proxy, for example after a lost connection. The server can have executed
-the call.
+handler. Failures are returned as gRPC statuses with a reason that the contract defines. The details of the status
+contain a `google.rpc.ErrorInfo` with the domain `lamport` and the reason.
+
+A status without `ErrorInfo` means that the server can have executed the call. It comes from the client library or a
+proxy, for example after a lost connection. The server sends one itself in a single case: `CANCELLED`, when the deadline
+of the call has passed.
 
 | Reason | Status | Meaning |
 | --- | --- | --- |
@@ -52,9 +55,9 @@ command](./commands.md#repeating-a-command).
 
 ## Client keepalive
 
-A node pings a client connection after 5 seconds without traffic and closes the connection if no response arrives
-within 10 seconds. A client that pauses for that long, for example in a debugger or during garbage collection, loses
-its calls.
+A node pings a client connection after 5 seconds without traffic and closes the connection if no response arrives within
+10 seconds. The pings start after the HTTP/2 handshake. A client that pauses for that long, for example in a debugger or
+during garbage collection, loses its calls.
 
 The client of a command handler must send its own ping after at most 10 seconds without traffic. Otherwise, the client
 doesn't detect a lost connection, and the handler waits for commands that can't arrive.

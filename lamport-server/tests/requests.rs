@@ -155,6 +155,28 @@ async fn failures_of_the_grpc_library_have_a_reason() {
     assert_eq!(failure(&channel, INVOKE, Request::new(Vec::new())).await, invalid());
 }
 
+/// The only status of the server without a reason, as the contract says.
+#[tokio::test]
+async fn a_call_whose_deadline_has_passed_is_cancelled_without_a_reason() {
+    let node = Node::start().await;
+    let mut client = node.client().await;
+    let mut handler = Handler::connect(&client, "one", "name", 1).await;
+    let mut request = Request::new(InvokeRequest {
+        command: Some(command("c-1", "name")),
+        timeout_ms: None,
+    });
+    // `Request::set_timeout` would end the call in the client as well.
+    request.metadata_mut().insert("grpc-timeout", "300m".parse().unwrap());
+    let (status, received) = tokio::join!(soon(client.invoke(request)), handler.received_id());
+    let status = status.unwrap_err();
+    assert_eq!(received, "c-1");
+    assert_eq!(
+        (status.code(), status.details()),
+        (Code::Cancelled, &[][..]),
+        "{status:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_message_has_a_largest_number_of_fields() {
     let node = Node::start().await;

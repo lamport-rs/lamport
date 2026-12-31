@@ -75,7 +75,7 @@ note over client,a: running handlers and calls finish,<br>at most LAMPORT_SHUTDO
 a-->>client: close remaining connections
 ```
 
-`SIGTERM` or `SIGINT` starts the shutdown.
+`SIGTERM` or `SIGINT` starts the shutdown. The node ignores further `SIGTERM` and `SIGINT` signals during the shutdown.
 
 1. The node reports that it is not ready and marks its registration as shutting down. The other nodes remove it from
    the nodes that they send to clients. They forward only two kinds of calls to it: writes to the contexts that it
@@ -86,10 +86,10 @@ a-->>client: close remaining connections
 3. The node closes its listeners.
 4. The node releases its replication groups, revokes the segments of its consumers, and [closes its handler
    streams](./commands.md#closing-a-handler-stream) to new commands and queries. It then waits until no handler is
-   running and no accepted call is in progress, for at most `LAMPORT_SHUTDOWN_DRAIN_MS` (10,000 by default). For the
-   handlers of subscriptions, the limit is never more than 30 seconds. Event streams and live queries don't extend the
-   wait. During the wait, the node still accepts calls on existing connections, except new handler streams, and
-   forwards writes to the new leaders, so that running handlers can store their events.
+   running and no accepted call is in progress, for at most `LAMPORT_SHUTDOWN_DRAIN_MS` (10,000 by default, at most
+   one year). For the handlers of subscriptions, the limit is never more than 30 seconds. Event streams and live queries
+   don't extend the wait. During the wait, the node still accepts calls on existing connections, except new handler
+   streams, and forwards writes to the new leaders, so that running handlers can store their events.
 5. The node ends the remaining streams, sends the last outcomes for at most 1 second, and closes the remaining
    connections.
 

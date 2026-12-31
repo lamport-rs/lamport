@@ -22,8 +22,8 @@ Commands with the same routing key are routed to the same handler, as long as th
 factors don't change and the nodes can reach each other. A command without a routing key is routed by its identifier.
 
 The bus uses weighted rendezvous hashing, so every node selects the same handler. The weight is the load factor of the
-subscription, 100 by default. On average, a handler with the load factor 200 receives twice as many routing keys as a
-handler with 100.
+subscription, 100 by default and at most 10,000. On average, a handler with the load factor 200 receives twice as many
+routing keys as a handler with 100.
 
 ### Outcome
 
