@@ -101,13 +101,13 @@ async fn a_handler_that_waits_is_woken_by_a_command_and_by_a_permit() {
     let waiting = receive(&handler);
     tokio::task::yield_now().await;
     let _first = send(&bus, command("c-1", "name"));
-    assert_eq!(waiting.await.unwrap(), "c-1");
+    assert_eq!(woken(waiting).await, "c-1");
 
     let _second = send(&bus, command("c-2", "name"));
     let waiting = receive(&handler);
     tokio::task::yield_now().await;
     handler.permit(1).unwrap();
-    assert_eq!(waiting.await.unwrap(), "c-2");
+    assert_eq!(woken(waiting).await, "c-2");
 }
 
 #[tokio::test]
@@ -448,6 +448,12 @@ async fn a_handler_that_waits_for_a_command_receives_one_when_the_node_is_full()
     let _second = send(&bus, command("c-3", "idle"));
 }
 
+/// What the task `waiting` received, which has to be woken within 5 seconds.
+async fn woken(waiting: tokio::task::JoinHandle<String>) -> String {
+    let woken = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    woken.expect("the handler still waits").unwrap()
+}
+
 /// Everything that `handler` receives without waiting, by its body.
 fn all_received(handler: &Connected) -> Vec<String> {
     std::iter::from_fn(|| received(handler)).collect()
@@ -529,8 +535,7 @@ async fn a_command_that_moves_wakes_its_new_handler() {
     let waiting = tokio::spawn(async move { other.next().await.body });
     tokio::task::yield_now().await;
     drop(lost);
-    let woken = tokio::time::timeout(Duration::from_secs(5), waiting).await;
-    assert_eq!(woken.expect("the handler still waits").unwrap(), "c-1");
+    assert_eq!(woken(waiting).await, "c-1");
 }
 
 #[tokio::test]
@@ -669,4 +674,56 @@ async fn a_command_that_moves_counts_once_for_the_size_of_the_queues() {
             ..command("c-4", "name")
         },
     );
+}
+
+/// A handler that never answers would otherwise fill the memory of the node.
+#[tokio::test(start_paused = true)]
+async fn a_handler_has_at_most_ten_thousand_deliveries_without_an_answer() {
+    let bus = Arc::new(Bus::new(Limits {
+        queued_bytes: 1,
+        ..Limits::default()
+    }));
+    let handler = Arc::new(handler(&bus, "one", "name", 10_000));
+    for id in 0..10_000 {
+        let sent = send(&bus, command(&id.to_string(), "name"));
+        assert_eq!(received(&handler), Some(id.to_string()));
+        // It counts also when its sender no longer waits.
+        drop(sent);
+    }
+    handler.permit(2).unwrap();
+    let _next = send(&bus, command("next", "name"));
+    assert_eq!(received(&handler), None);
+    // The command is queued, so it counts for the size of the queues.
+    assert_eq!(over(&bus, command("more", "name")), Ok(TOO_MANY_WAITING));
+
+    let waiting = tokio::spawn({
+        let handler = Arc::clone(&handler);
+        async move { handler.next().await.body }
+    });
+    tokio::task::yield_now().await;
+    handler.answer(1, "done").unwrap();
+    assert_eq!(woken(waiting).await, "next");
+    let _last = send(&bus, command("last", "name"));
+    assert_eq!(received(&handler), None);
+
+    // Those without an answer are over after the longest timeout.
+    tokio::time::advance(Duration::from_mins(5)).await;
+    assert_eq!(over(&bus, command("more", "name")), Ok(TOO_MANY_WAITING));
+    assert_eq!(received(&handler).as_deref(), Some("last"));
+}
+
+/// The bus cleans up a few of them with each command, and still knows which identifiers are free.
+#[tokio::test(start_paused = true)]
+async fn many_identifiers_are_free_at_once_after_the_longest_timeout() {
+    let bus = bus();
+    let handler = handler(&bus, "one", "name", 2_000);
+    for id in 0..1_000 {
+        let sent = send(&bus, command(&id.to_string(), "name"));
+        assert!(received(&handler).is_some());
+        drop(sent);
+    }
+    tokio::time::advance(Duration::from_mins(5)).await;
+    for id in (0..1_000).rev() {
+        drop(send(&bus, command(&id.to_string(), "name")));
+    }
 }

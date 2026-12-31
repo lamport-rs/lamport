@@ -39,7 +39,8 @@ service CommandsService {
   // Receives commands and returns their results, for as long as the stream is open.
   //
   // The handler sends `Open` first, then subscribes to command names and grants permits, in any order
-  // and at any time. It receives a command only if it has a subscription and a permit.
+  // and at any time. It receives a command only if it has a subscription and a permit, and fewer than
+  // 10,000 deliveries without an answer.
   //
   // To stop without losing a command, the handler unsubscribes from all its names, waits for
   // `Unsubscribed`, answers its deliveries, completes its side of the stream, and reads until the

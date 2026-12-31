@@ -89,6 +89,14 @@ const MAX_PERMITS: u32 = 10_000;
 /// Number of commands that can be queued for one handler.
 const MAX_QUEUED: usize = 10_000;
 
+/// Number of deliveries without an answer that a handler can have. It receives no command at the limit.
+const MAX_UNANSWERED: usize = 10_000;
+
+/// Number of commands past the longest timeout that the bus removes with each new command.
+///
+/// Each new command adds one at most, so they don't pile up, and no command waits for the removal of all.
+const REMOVED_AT_ONCE: usize = 100;
+
 /// Load factor of a subscription without one.
 const DEFAULT_LOAD: u32 = 100;
 
@@ -296,6 +304,8 @@ impl<C, R> Handler<C, R> {
 
     /// Receives the next command. It counts as delivered from now on, and uses one permit.
     ///
+    /// A handler with 10,000 deliveries that it has not answered receives no command until it answers one.
+    ///
     /// Call this only when the stream of the handler has room, and from one task at a time. No command is
     /// lost if the future is dropped before it completes.
     pub async fn next(&self) -> Delivery<C> {
@@ -363,6 +373,8 @@ struct State<C, R> {
 
 struct Subscriber {
     connection: u64,
+    /// The routing hash of the name of its handler.
+    hash: u64,
     load: u32,
 }
 
@@ -402,6 +414,10 @@ enum Place {
 }
 
 impl<C> Connected<C> {
+    fn can_receive(&self) -> bool {
+        self.permits > 0 && self.open.len() < MAX_UNANSWERED
+    }
+
     /// Has the stream ask for a command again.
     fn wake(&mut self) {
         self.waits = false;
@@ -424,15 +440,17 @@ impl<C, R> State<C, R> {
         limits: &Limits,
     ) -> Result<u64, Error> {
         let now = Instant::now();
-        while let Some(&(until, number)) = self.given_up.first()
-            && until <= now
-        {
-            self.given_up.pop_first();
-            self.finish(number, Outcome::Unknown(Unknown::TimeUp));
-        }
+        self.remove_expired(now);
         let identifier = Arc::new((context.to_owned(), command.id.clone()));
-        if self.identifiers.contains_key(&identifier) {
-            return Err(Error::IdTaken);
+        if let Some(number) = self.identifiers.get(&identifier).copied() {
+            let expired = self
+                .running
+                .get(&number)
+                .is_none_or(|running| self.given_up.contains(&(running.until, number)) && running.until <= now);
+            if !expired {
+                return Err(Error::IdTaken);
+            }
+            self.finish(number, Outcome::Unknown(Unknown::TimeUp));
         }
         let number = self.number();
         let chosen = self.choose(context, &command);
@@ -442,7 +460,7 @@ impl<C, R> State<C, R> {
             return Ok(number);
         };
         // A handler that keeps up receives the command at once, so the queues of others don't matter to it.
-        let queues = !(handler.waits && handler.permits > 0 && handler.queue.is_empty());
+        let queues = !(handler.waits && handler.can_receive());
         let full = self.queued_bytes.saturating_add(command.size) > limits.queued_bytes;
         if handler.queue.len() >= MAX_QUEUED || (queues && full) {
             let _gone = sender.send(Outcome::NotRun(NotRun::TooManyWaiting));
@@ -466,13 +484,21 @@ impl<C, R> State<C, R> {
         Ok(number)
     }
 
+    /// Ends some of the delivered commands that are past the longest timeout.
+    fn remove_expired(&mut self, now: Instant) {
+        for _ in 0..REMOVED_AT_ONCE {
+            match self.given_up.first() {
+                Some(&(until, number)) if until <= now => self.finish(number, Outcome::Unknown(Unknown::TimeUp)),
+                _ => return,
+            }
+        }
+    }
+
     /// Returns the connection of the handler that `command` is for.
     fn choose(&self, context: &str, command: &Command<C>) -> Option<u64> {
-        let handlers = self.subscribers.get(context)?.get(&command.name)?.iter();
-        let handlers = handlers.filter_map(|(name, streams)| {
-            let stream = streams.last()?;
-            Some((name.as_str(), stream.load, stream.connection))
-        });
+        let handlers = self.subscribers.get(context)?.get(&command.name)?.values();
+        let handlers = handlers.filter_map(|streams| streams.last());
+        let handlers = handlers.map(|stream| (stream.hash, stream.load, stream.connection));
         let key = command.routing_key.as_deref().unwrap_or(&command.id);
         routing::pick(key, handlers)
     }
@@ -480,7 +506,7 @@ impl<C, R> State<C, R> {
     /// Takes the next command from the queue of `connection`, if the handler has a permit for it.
     fn deliver(&mut self, connection: u64) -> Option<Delivery<C>> {
         let handler = self.handlers.get_mut(&connection)?;
-        handler.waits = handler.permits == 0 || handler.queue.is_empty();
+        handler.waits = !handler.can_receive() || handler.queue.is_empty();
         if handler.waits {
             return None;
         }
@@ -531,6 +557,9 @@ impl<C, R> State<C, R> {
                 }
                 Place::Delivered(delivery) => {
                     handler.open.remove(&delivery);
+                    if handler.waits && !handler.queue.is_empty() {
+                        handler.wake();
+                    }
                 }
             }
         }
@@ -547,6 +576,7 @@ impl<C, R> State<C, R> {
         if handler.subscriptions.len() + added.count() > limit {
             return Err(Error::TooManySubscriptions(limit));
         }
+        let hash = routing::hash(&handler.name);
         let mut replaced: HashMap<u64, HashSet<String>> = HashMap::new();
         let subscribers = self.subscribers.entry(handler.context.clone()).or_default();
         for (name, load) in names {
@@ -560,7 +590,7 @@ impl<C, R> State<C, R> {
                 replaced.entry(last.connection).or_default().insert(name);
             }
             streams.retain(|stream| stream.connection != connection);
-            streams.push(Subscriber { connection, load });
+            streams.push(Subscriber { connection, hash, load });
         }
         for (older, names) in replaced {
             self.move_queued(older, &names, Some(connection));
@@ -572,7 +602,18 @@ impl<C, R> State<C, R> {
         let Some(handler) = self.handlers.get_mut(&connection) else {
             return;
         };
+        if handler.subscriptions.is_disjoint(names) {
+            return;
+        }
         handler.subscriptions.retain(|name| !names.contains(name));
+        self.end_subscriptions(connection, names);
+    }
+
+    /// Removes `connection` from the subscribers of `names`, and moves its queued commands.
+    fn end_subscriptions(&mut self, connection: u64, names: &HashSet<String>) {
+        let Some(handler) = self.handlers.get_mut(&connection) else {
+            return;
+        };
         if let Some(subscribers) = self.subscribers.get_mut(&handler.context) {
             for name in names {
                 let Some(handlers) = subscribers.get_mut(name) else {
@@ -600,7 +641,7 @@ impl<C, R> State<C, R> {
             return;
         };
         let names = mem::take(&mut handler.subscriptions);
-        self.unsubscribe(connection, &names);
+        self.end_subscriptions(connection, &names);
         let handler = self.handlers.remove(&connection);
         for number in handler.into_iter().flat_map(|handler| handler.open.into_values()) {
             self.finish(number, Outcome::Unknown(Unknown::HandlerLost));

@@ -4,36 +4,33 @@
 //! handler receives a share of the keys in proportion to its load factor, and a handler that comes or
 //! goes moves only the keys that it gains or had.
 
-/// Returns the handler of `key` among `handlers`, each with its name and its load factor.
+/// Returns the handler of `key` among `handlers`, each with the [`hash`] of its name and its load factor.
 ///
 /// Of handlers with the same score, the last one is returned.
-pub(crate) fn pick<'a, T>(key: &str, handlers: impl Iterator<Item = (&'a str, u32, T)>) -> Option<T> {
-    // 0xff is no byte of UTF-8, so it separates the key from the name.
-    let key = fnv1a(fnv1a(FNV_OFFSET, key.as_bytes()), &[0xff]);
+pub(crate) fn pick<T>(key: &str, handlers: impl Iterator<Item = (u64, u32, T)>) -> Option<T> {
+    // Mixed on its own, so that a key equal to the name of a handler is a key like any other.
+    let key = mixed(hash(key));
     handlers
-        .map(|(name, load, handler)| (score(fnv1a(key, name.as_bytes()), load), handler))
+        .map(|(name, load, handler)| (score(mixed(key ^ name), load), handler))
         .max_by(|(left, _), (right, _)| left.total_cmp(right))
         .map(|(_, handler)| handler)
 }
 
-/// The score of a handler with the load factor `load`, for the hash of a key and its name.
+/// The score of a handler with the load factor `load`, where `hash` stands for the key and the handler.
 fn score(hash: u64, load: u32) -> f64 {
     // The upper half of the hash as a number in (0, 1]. 32 bits fit into a float exactly.
-    let draw = u32::try_from(mixed(hash) >> 32).unwrap_or(u32::MAX);
+    let draw = u32::try_from(hash >> 32).unwrap_or(u32::MAX);
     let unit = (f64::from(draw) + 1.0) / 4_294_967_296.0;
     unit.ln() / f64::from(load.max(1))
 }
 
-/// The hash of no bytes in FNV-1a.
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// Continues the FNV-1a hash `hash` with `bytes`.
+/// Hashes `text` with FNV-1a.
 ///
 /// The hashers of the standard library can change between releases, and nodes of different versions
 /// must pick the same handler.
-fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(hash, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+pub(crate) fn hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     })
 }
 
@@ -51,23 +48,55 @@ const fn mixed(mut value: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{FNV_OFFSET, fnv1a, pick};
+    use super::{hash, pick};
 
     /// How many of 10,000 keys each of `handlers` receives.
     fn shares<const N: usize>(handlers: [(&str, u32); N]) -> [u32; N] {
         let mut shares = [0; N];
         for key in 0..10_000 {
-            let handlers = handlers.iter().enumerate().map(|(at, (name, load))| (*name, *load, at));
+            let handlers = handlers
+                .iter()
+                .enumerate()
+                .map(|(at, (name, load))| (hash(name), *load, at));
             shares[pick(&format!("key-{key}"), handlers).unwrap()] += 1;
         }
         shares
     }
 
-    /// Nodes of different versions must pick the same handler, so the hash can't change.
     #[test]
     fn hashes_like_the_published_test_vectors_of_fnv_1a() {
-        assert_eq!(fnv1a(FNV_OFFSET, b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(fnv1a(FNV_OFFSET, b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(hash("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(hash("foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    /// Nodes of different versions must pick the same handler, so these results can't change.
+    #[test]
+    fn a_key_has_the_same_handler_in_every_version() {
+        let handlers = [("one", 100), ("two", 200), ("three", 50)];
+        let picked = [
+            "", "a", "b", "c", "order-1", "order-2", "order-3", "one", "two", "three", "ключ",
+        ]
+        .map(|key| pick(key, handlers.into_iter().map(|(name, load)| (hash(name), load, name))).unwrap());
+        assert_eq!(
+            picked,
+            [
+                "two", "three", "three", "two", "two", "one", "two", "two", "two", "three", "two"
+            ]
+        );
+    }
+
+    /// A handler named like a key has no advantage and no disadvantage for it.
+    #[test]
+    fn a_key_can_be_the_name_of_a_handler() {
+        let own = (0..1_000).filter(|number| {
+            let own = format!("handler-{number}");
+            pick(
+                &own,
+                [(hash(&own), 100, true), (hash("another"), 100, false)].into_iter(),
+            )
+            .unwrap()
+        });
+        assert!((400..600).contains(&own.count()));
     }
 
     #[test]
@@ -85,7 +114,7 @@ mod tests {
 
     #[test]
     fn a_handler_that_goes_moves_only_its_own_keys() {
-        let all = [("one", 100, 1), ("two", 100, 2), ("three", 100, 3)];
+        let all = [(hash("one"), 100, 1), (hash("two"), 100, 2), (hash("three"), 100, 3)];
         for key in 0..1_000 {
             let key = format!("key-{key}");
             let before = pick(&key, all.into_iter()).unwrap();
@@ -96,7 +125,7 @@ mod tests {
 
     #[test]
     fn the_order_of_the_handlers_does_not_matter() {
-        let all = [("one", 100, 1), ("two", 300, 2), ("three", 50, 3)];
+        let all = [(hash("one"), 100, 1), (hash("two"), 300, 2), (hash("three"), 50, 3)];
         for key in 0..1_000 {
             let key = format!("key-{key}");
             assert_eq!(pick(&key, all.into_iter()), pick(&key, all.into_iter().rev()));
