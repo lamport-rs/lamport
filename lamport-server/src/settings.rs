@@ -13,7 +13,7 @@ const LONGEST_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 /// What a server needs to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    /// The address for gRPC. Port 8124 on every interface by default.
+    /// The address for gRPC. Port 19780 on every interface by default.
     pub address: SocketAddr,
     /// The limits of the command bus.
     pub limits: Limits,
@@ -27,7 +27,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            address: SocketAddr::from(([0, 0, 0, 0], 8124)),
+            address: SocketAddr::from(([0, 0, 0, 0], 19780)),
             limits: Limits::default(),
             drain: Duration::from_secs(10),
             keepalive: Keepalive::default(),
@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn the_defaults_are_those_of_the_docs() {
         let config = read(&[]).unwrap();
-        assert_eq!(config.address.to_string(), "0.0.0.0:8124");
+        assert_eq!(config.address.to_string(), "0.0.0.0:19780");
         assert_eq!(config.limits.timeout, Duration::from_mins(5));
         assert_eq!(config.limits.queued_bytes, 256 * 1024 * 1024);
         assert_eq!(config.limits.subscriptions, 10_000);

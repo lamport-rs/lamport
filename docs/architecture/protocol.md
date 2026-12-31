@@ -12,7 +12,7 @@ flowchart LR
     end
 ```
 
-A node accepts gRPC connections on port 8124 (`LAMPORT_GRPC_PORT`) of every IPv4 network interface. It doesn't listen
+A node accepts gRPC connections on port 19780 (`LAMPORT_GRPC_PORT`) of every IPv4 network interface. It doesn't listen
 on IPv6.
 
 The proto files in [`proto/`](../../proto) define the services, messages and failure reasons.

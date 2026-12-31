@@ -4,7 +4,7 @@ Each node exports metrics, traces and logs. The `lamport-telemetry` crate config
 
 | Signal | Prometheus | OpenTelemetry (OTLP) |
 | --- | --- | --- |
-| Metrics | `GET /metrics` on port 9124 (`LAMPORT_METRICS_PORT`), always enabled | Optional |
+| Metrics | `GET /metrics` on port 19782 (`LAMPORT_METRICS_PORT`), always enabled | Optional |
 | Traces | Not available | Optional |
 | Logs | Not available | Optional |
 

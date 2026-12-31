@@ -13,7 +13,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-`cargo run` starts a server on port 8124 until Ctrl+C. The server accepts connections from other computers without
+`cargo run` starts a server on port 19780 until Ctrl+C. The server accepts connections from other computers without
 [authentication](docs/architecture/security.md).
 
 The proto files in `proto/` are checked with [Buf](https://buf.build/docs/cli/installation/):
