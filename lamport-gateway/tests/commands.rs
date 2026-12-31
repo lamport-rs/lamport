@@ -13,10 +13,26 @@ type Sent<'a> = Pin<Box<dyn Future<Output = Result<Outcome<&'static str>, Error>
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const NO_HANDLER: Outcome<&str> = Outcome::NotRun(NotRun::NoHandler);
-const TOO_MANY_WAITING: Outcome<&str> = Outcome::NotRun(NotRun::TooManyWaiting);
-const NO_PERMIT_IN_TIME: Outcome<&str> = Outcome::NotRun(NotRun::NoPermitInTime);
-const HANDLER_LOST: Outcome<&str> = Outcome::Unknown(Unknown::HandlerLost);
-const TIME_UP: Outcome<&str> = Outcome::Unknown(Unknown::TimeUp);
+
+fn too_many_waiting(handler: &str) -> Outcome<&'static str> {
+    let handler = handler.into();
+    Outcome::NotRun(NotRun::TooManyWaiting { handler })
+}
+
+fn no_permit_in_time(handler: &str) -> Outcome<&'static str> {
+    let handler = handler.into();
+    Outcome::NotRun(NotRun::NoPermitInTime { handler })
+}
+
+fn handler_lost(handler: &str) -> Outcome<&'static str> {
+    let handler = handler.into();
+    Outcome::Unknown(Unknown::HandlerLost { handler })
+}
+
+fn time_up(handler: &str) -> Outcome<&'static str> {
+    let handler = handler.into();
+    Outcome::Unknown(Unknown::TimeUp { handler })
+}
 
 fn bus() -> Arc<Bus> {
     Arc::new(Bus::new(Limits::default()))
@@ -272,7 +288,10 @@ async fn a_command_without_a_permit_before_its_timeout_is_not_run() {
     let bus = bus();
     let handler = handler(&bus, "one", "name", 0);
     let start = tokio::time::Instant::now();
-    assert_eq!(outcome(send(&bus, command("c-1", "name"))).await, Ok(NO_PERMIT_IN_TIME));
+    assert_eq!(
+        outcome(send(&bus, command("c-1", "name"))).await,
+        Ok(no_permit_in_time("one"))
+    );
     assert_eq!(start.elapsed().as_secs(), TIMEOUT.as_secs());
     // It is never delivered.
     handler.permit(1).unwrap();
@@ -284,7 +303,10 @@ async fn a_command_without_a_permit_before_its_timeout_is_not_run() {
 async fn a_command_stays_queued_while_the_stream_has_no_room() {
     let bus = bus();
     let handler = handler(&bus, "one", "name", 1);
-    assert_eq!(outcome(send(&bus, command("c-1", "name"))).await, Ok(NO_PERMIT_IN_TIME));
+    assert_eq!(
+        outcome(send(&bus, command("c-1", "name"))).await,
+        Ok(no_permit_in_time("one"))
+    );
     // The command used no permit, so the next one gets it.
     let _sent = send(&bus, command("c-2", "name"));
     assert_eq!(received(&handler).as_deref(), Some("c-2"));
@@ -296,7 +318,7 @@ async fn the_result_of_a_command_without_an_answer_before_its_timeout_is_unknown
     let handler = handler(&bus, "one", "name", 1);
     let sent = send(&bus, command("c-1", "name"));
     assert_eq!(received(&handler).as_deref(), Some("c-1"));
-    assert_eq!(outcome(sent).await, Ok(TIME_UP));
+    assert_eq!(outcome(sent).await, Ok(time_up("one")));
     // A late answer is no error.
     handler.answer(1, "late").unwrap();
 }
@@ -307,7 +329,7 @@ async fn a_timeout_ends_at_the_limit() {
     let _handler = handler(&bus, "one", "name", 0);
     let start = tokio::time::Instant::now();
     let sent = Box::pin(bus.dispatch("context", command("c-1", "name"), Duration::MAX));
-    assert_eq!(outcome(sent).await, Ok(NO_PERMIT_IN_TIME));
+    assert_eq!(outcome(sent).await, Ok(no_permit_in_time("one")));
     assert_eq!(start.elapsed().as_secs(), 5 * 60);
 }
 
@@ -363,7 +385,7 @@ async fn a_command_that_timed_out_frees_its_identifier_after_the_longest_timeout
     let start = tokio::time::Instant::now();
     let sent = send(&bus, command("c-1", "name"));
     assert_eq!(received(&handler).as_deref(), Some("c-1"));
-    assert_eq!(outcome(sent).await, Ok(TIME_UP));
+    assert_eq!(outcome(sent).await, Ok(time_up("one")));
 
     let limit = start + Duration::from_mins(5);
     tokio::time::sleep_until(limit - Duration::from_secs(1)).await;
@@ -385,9 +407,9 @@ async fn at_most_ten_thousand_commands_are_queued_for_a_handler() {
         .map(|id| send(&bus, command(&id.to_string(), "name")))
         .collect();
     let more = || over(&bus, command("more", "name"));
-    assert_eq!(more(), Ok(TOO_MANY_WAITING));
+    assert_eq!(more(), Ok(too_many_waiting("one")));
     // It took no identifier, and there is room again once a command is delivered or cancelled.
-    assert_eq!(more(), Ok(TOO_MANY_WAITING));
+    assert_eq!(more(), Ok(too_many_waiting("one")));
     handler.permit(1).unwrap();
     assert_eq!(received(&handler).as_deref(), Some("0"));
     let _more = send(&bus, command("more", "name"));
@@ -408,7 +430,7 @@ async fn the_size_of_the_queued_commands_on_the_node_has_a_limit() {
         size,
         ..command(id, name)
     };
-    let too_many = |command| over(&bus, command) == Ok(TOO_MANY_WAITING);
+    let too_many = |command| over(&bus, command) == Ok(too_many_waiting("busy"));
 
     let queued = send(&bus, sized("c-1", "stuck", 4));
     let cancelled = send(&bus, sized("c-2", "busy", 6));
@@ -419,7 +441,7 @@ async fn the_size_of_the_queued_commands_on_the_node_has_a_limit() {
     let _delivered = send(&bus, sized("c-3", "busy", 6));
     busy.permit(1).unwrap();
     assert_eq!(received(&busy).as_deref(), Some("c-3"));
-    assert_eq!(outcome(queued).await, Ok(NO_PERMIT_IN_TIME));
+    assert_eq!(outcome(queued).await, Ok(no_permit_in_time("stuck")));
     let _full = send(&bus, sized("c-4", "stuck", 10));
     assert!(too_many(sized("more", "busy", 1)));
     assert_eq!(received(&stuck), None);
@@ -435,7 +457,7 @@ async fn a_handler_that_waits_for_a_command_receives_one_when_the_node_is_full()
     let _stuck = handler(&bus, "stuck", "stuck", 0);
     let idle = handler(&bus, "idle", "idle", 0);
     let _full = send(&bus, command("c-1", "stuck"));
-    let too_many = |id| over(&bus, command(id, "idle")) == Ok(TOO_MANY_WAITING);
+    let too_many = |id| over(&bus, command(id, "idle")) == Ok(too_many_waiting("idle"));
 
     assert_eq!(received(&idle), None);
     assert!(too_many("without a permit"));
@@ -475,7 +497,7 @@ async fn the_result_of_a_command_is_unknown_when_its_handler_is_lost() {
     assert_eq!(received(&lost).as_deref(), Some("c-1"));
     let _other = handler(&bus, "two", "name", 1);
     drop(lost);
-    assert_eq!(ended(sent), Ok(HANDLER_LOST));
+    assert_eq!(ended(sent), Ok(handler_lost("one")));
     // Its identifier is free, and only the other handler is left.
     let _again = send(&bus, command("c-1", "name"));
 }
@@ -549,7 +571,7 @@ async fn a_command_that_moves_to_a_full_queue_is_not_run() {
         .collect();
     full.subscribe([("name".to_owned(), 0)]).unwrap();
     drop(lost);
-    assert_eq!(ended(moved), Ok(TOO_MANY_WAITING));
+    assert_eq!(ended(moved), Ok(too_many_waiting("two")));
 }
 
 #[tokio::test]
@@ -662,7 +684,7 @@ async fn a_command_that_moves_counts_once_for_the_size_of_the_queues() {
     let other = handler(&bus, "two", "name", 0);
     drop(lost);
     let queued = send(&bus, command("c-2", "name"));
-    assert_eq!(over(&bus, command("c-3", "name")), Ok(TOO_MANY_WAITING));
+    assert_eq!(over(&bus, command("c-3", "name")), Ok(too_many_waiting("two")));
     drop(other);
     assert_eq!(ended(queued), Ok(NO_HANDLER));
     // Nothing is queued now.
@@ -694,7 +716,7 @@ async fn a_handler_has_at_most_ten_thousand_deliveries_without_an_answer() {
     let _next = send(&bus, command("next", "name"));
     assert_eq!(received(&handler), None);
     // The command is queued, so it counts for the size of the queues.
-    assert_eq!(over(&bus, command("more", "name")), Ok(TOO_MANY_WAITING));
+    assert_eq!(over(&bus, command("more", "name")), Ok(too_many_waiting("one")));
 
     let waiting = tokio::spawn({
         let handler = Arc::clone(&handler);
@@ -708,7 +730,7 @@ async fn a_handler_has_at_most_ten_thousand_deliveries_without_an_answer() {
 
     // Those without an answer are over after the longest timeout.
     tokio::time::advance(Duration::from_mins(5)).await;
-    assert_eq!(ended(last), Ok(NO_PERMIT_IN_TIME));
+    assert_eq!(ended(last), Ok(no_permit_in_time("one")));
     let _later = send(&bus, command("later", "name"));
     assert_eq!(received(&handler).as_deref(), Some("later"));
 }
@@ -742,8 +764,8 @@ async fn a_command_past_its_timeout_is_not_delivered() {
     tokio::time::advance(TIMEOUT).await;
     handler.permit(1).unwrap();
     assert_eq!(received(&handler), None);
-    assert_eq!(ended(first), Ok(NO_PERMIT_IN_TIME));
-    assert_eq!(ended(second), Ok(NO_PERMIT_IN_TIME));
+    assert_eq!(ended(first), Ok(no_permit_in_time("one")));
+    assert_eq!(ended(second), Ok(no_permit_in_time("one")));
     // They used no permit, and no longer count for the size of the queues.
     let _next = send(
         &bus,
@@ -778,7 +800,7 @@ async fn a_command_that_moved_keeps_its_timeout() {
     tokio::time::advance(TIMEOUT / 2).await;
     let _other = handler(&bus, "two", "name", 0);
     drop(lost);
-    assert_eq!(outcome(moved).await, Ok(NO_PERMIT_IN_TIME));
+    assert_eq!(outcome(moved).await, Ok(no_permit_in_time("two")));
     assert_eq!(start.elapsed().as_secs(), TIMEOUT.as_secs());
 }
 

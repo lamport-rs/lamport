@@ -36,7 +36,7 @@ pub struct Command<C> {
 }
 
 /// What became of a command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome<R> {
     /// The handler answered.
     Answered(R),
@@ -47,24 +47,36 @@ pub enum Outcome<R> {
 }
 
 /// Why a command was not delivered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotRun {
     /// No handler in the context is subscribed to the name.
     NoHandler,
     /// Too many commands are queued for the handler, or on the node.
-    TooManyWaiting,
+    TooManyWaiting {
+        /// The name of the handler.
+        handler: Arc<str>,
+    },
     /// Until the timeout, the handler had no permit, no room on its stream, or 10,000 deliveries without
     /// an answer.
-    NoPermitInTime,
+    NoPermitInTime {
+        /// The name of the handler.
+        handler: Arc<str>,
+    },
 }
 
 /// Why the result of a delivered command is not known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unknown {
     /// The handler disconnected before it answered.
-    HandlerLost,
+    HandlerLost {
+        /// The name of the handler.
+        handler: Arc<str>,
+    },
     /// The handler did not answer before the timeout.
-    TimeUp,
+    TimeUp {
+        /// The name of the handler.
+        handler: Arc<str>,
+    },
 }
 
 /// A request that the bus rejects.
@@ -176,7 +188,7 @@ impl<C, R> Commands<C, R> {
             connection,
             Connected {
                 context: context.to_owned(),
-                name: name.to_owned(),
+                name: name.into(),
                 subscriptions: HashSet::new(),
                 permits: 0,
                 queue: BTreeMap::new(),
@@ -217,7 +229,7 @@ impl<C, R> Commands<C, R> {
             outcome.await
         };
         // The bus answers every command, so an error is not expected. The command may have been delivered.
-        Ok(received.unwrap_or(Outcome::Unknown(Unknown::HandlerLost)))
+        Ok(received.unwrap_or_else(|_| Outcome::Unknown(Unknown::HandlerLost { handler: "".into() })))
     }
 
     fn state(&self) -> MutexGuard<'_, State<C, R>> {
@@ -361,12 +373,15 @@ type Turn = (Reverse<i64>, u64);
 /// A context, and the identifier of a command in it.
 type Identifier = (String, String);
 
+/// The streams that are subscribed to a command name, by handler name. The stream that subscribed last is
+/// the last one, and receives the commands.
+type Subscribers = BTreeMap<Arc<str>, Vec<Subscriber>>;
+
 struct State<C, R> {
     /// The connected handlers, by connection.
     handlers: HashMap<u64, Connected<C>>,
-    /// The streams that are subscribed to a command name: by context, command name and handler name. The
-    /// stream that subscribed last is the last one, and receives the commands.
-    subscribers: HashMap<String, HashMap<String, BTreeMap<String, Vec<Subscriber>>>>,
+    /// Who is subscribed to what, by context and command name.
+    subscribers: HashMap<String, HashMap<String, Subscribers>>,
     /// The commands that are not over, by number.
     running: HashMap<u64, Running<R>>,
     /// The numbers of the same commands.
@@ -388,7 +403,7 @@ struct Subscriber {
 
 struct Connected<C> {
     context: String,
-    name: String,
+    name: Arc<str>,
     /// The command names that it is subscribed to.
     subscriptions: HashSet<String>,
     permits: u32,
@@ -467,7 +482,7 @@ impl<C, R> State<C, R> {
             if !expired {
                 return Err(Error::IdTaken);
             }
-            self.finish(number, Outcome::Unknown(Unknown::TimeUp));
+            self.remove(number);
         }
         let number = self.number();
         let chosen = self.choose(context, &command);
@@ -480,7 +495,9 @@ impl<C, R> State<C, R> {
         let queues = !(handler.waits && handler.can_receive());
         let full = self.queued_bytes.saturating_add(command.size) > limits.queued_bytes;
         if handler.queue.len() >= MAX_QUEUED || (queues && full) {
-            let _gone = sender.send(Outcome::NotRun(NotRun::TooManyWaiting));
+            let _gone = sender.send(Outcome::NotRun(NotRun::TooManyWaiting {
+                handler: Arc::clone(&handler.name),
+            }));
             return Ok(number);
         }
         self.queued_bytes += command.size;
@@ -509,7 +526,7 @@ impl<C, R> State<C, R> {
     fn remove_expired(&mut self, now: Instant) {
         for _ in 0..REMOVED_AT_ONCE {
             match self.given_up.first() {
-                Some(&(until, number)) if until <= now => self.finish(number, Outcome::Unknown(Unknown::TimeUp)),
+                Some(&(until, number)) if until <= now => drop(self.remove(number)),
                 _ => return,
             }
         }
@@ -536,7 +553,8 @@ impl<C, R> State<C, R> {
             self.queued_bytes -= command.size;
             // The timer of the sender can be late. The command is not worth a permit then.
             if until <= Instant::now() {
-                self.finish(number, Outcome::NotRun(NotRun::NoPermitInTime));
+                let handler = Arc::clone(&handler.name);
+                self.finish(number, Outcome::NotRun(NotRun::NoPermitInTime { handler }));
                 continue;
             }
             handler.permits -= 1;
@@ -559,21 +577,30 @@ impl<C, R> State<C, R> {
         let Some(running) = self.running.get_mut(&number) else {
             return;
         };
+        let Some(handler) = self.handlers.get(&running.connection) else {
+            return;
+        };
+        let handler = Arc::clone(&handler.name);
         if let Place::Queued(_) = running.place {
-            self.finish(number, Outcome::NotRun(NotRun::NoPermitInTime));
+            self.finish(number, Outcome::NotRun(NotRun::NoPermitInTime { handler }));
         } else {
             self.given_up.insert((running.until, number));
             if let Some(sender) = running.sender.take() {
-                let _gone = sender.send(Outcome::Unknown(Unknown::TimeUp));
+                let _gone = sender.send(Outcome::Unknown(Unknown::TimeUp { handler }));
             }
         }
     }
 
     /// Ends the command `number`, and tells its sender the outcome.
     fn finish(&mut self, number: u64, outcome: Outcome<R>) {
-        let Some(running) = self.running.remove(&number) else {
-            return;
-        };
+        if let Some(sender) = self.remove(number) {
+            let _gone = sender.send(outcome);
+        }
+    }
+
+    /// Removes the command `number`, and returns its sender if that one still waits.
+    fn remove(&mut self, number: u64) -> Option<oneshot::Sender<Outcome<R>>> {
+        let running = self.running.remove(&number)?;
         self.identifiers.remove(&running.identifier);
         self.given_up.remove(&(running.until, number));
         if let Some(handler) = self.handlers.get_mut(&running.connection) {
@@ -591,9 +618,7 @@ impl<C, R> State<C, R> {
                 }
             }
         }
-        if let Some(sender) = running.sender {
-            let _gone = sender.send(outcome);
-        }
+        running.sender
     }
 
     fn subscribe(&mut self, connection: u64, names: HashMap<String, u32>, limit: usize) -> Result<(), Error> {
@@ -611,7 +636,7 @@ impl<C, R> State<C, R> {
             let load = if load == 0 { DEFAULT_LOAD } else { load };
             handler.subscriptions.insert(name.clone());
             let handlers = subscribers.entry(name.clone()).or_default();
-            let streams = handlers.entry(handler.name.clone()).or_default();
+            let streams = handlers.entry(Arc::clone(&handler.name)).or_default();
             if let Some(last) = streams.last()
                 && last.connection != connection
             {
@@ -670,9 +695,12 @@ impl<C, R> State<C, R> {
         };
         let names = mem::take(&mut handler.subscriptions);
         self.end_subscriptions(connection, &names);
-        let handler = self.handlers.remove(&connection);
-        for number in handler.into_iter().flat_map(|handler| handler.open.into_values()) {
-            self.finish(number, Outcome::Unknown(Unknown::HandlerLost));
+        let Some(handler) = self.handlers.remove(&connection) else {
+            return;
+        };
+        for number in handler.open.into_values() {
+            let handler = Arc::clone(&handler.name);
+            self.finish(number, Outcome::Unknown(Unknown::HandlerLost { handler }));
         }
     }
 
@@ -692,7 +720,9 @@ impl<C, R> State<C, R> {
             let chosen = to.or_else(|| self.choose(&context, &queued.command));
             let reason = match chosen.and_then(|chosen| Some((chosen, self.handlers.get_mut(&chosen)?))) {
                 None => NotRun::NoHandler,
-                Some((_, handler)) if handler.queue.len() >= MAX_QUEUED => NotRun::TooManyWaiting,
+                Some((_, handler)) if handler.queue.len() >= MAX_QUEUED => NotRun::TooManyWaiting {
+                    handler: Arc::clone(&handler.name),
+                },
                 Some((chosen, handler)) => {
                     handler.queue.insert(turn, queued);
                     handler.wake();
