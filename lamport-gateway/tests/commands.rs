@@ -15,6 +15,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const NO_HANDLER: Outcome<&str> = Outcome::NotRun(NotRun::NoHandler);
 const TOO_MANY_WAITING: Outcome<&str> = Outcome::NotRun(NotRun::TooManyWaiting);
 const NO_PERMIT_IN_TIME: Outcome<&str> = Outcome::NotRun(NotRun::NoPermitInTime);
+const HANDLER_LOST: Outcome<&str> = Outcome::Unknown(Unknown::HandlerLost);
 const TIME_UP: Outcome<&str> = Outcome::Unknown(Unknown::TimeUp);
 
 fn bus() -> Arc<Bus> {
@@ -445,4 +446,227 @@ async fn a_handler_that_waits_for_a_command_receives_one_when_the_node_is_full()
     assert!(too_many("without room on the stream"));
     assert_eq!(received(&idle), None);
     let _second = send(&bus, command("c-3", "idle"));
+}
+
+/// Everything that `handler` receives without waiting, by its body.
+fn all_received(handler: &Connected) -> Vec<String> {
+    std::iter::from_fn(|| received(handler)).collect()
+}
+
+/// What became of a command that is over already.
+fn ended(mut sent: Sent<'_>) -> Result<Outcome<&'static str>, Error> {
+    match poll(sent.as_mut()) {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => panic!("the command is still running"),
+    }
+}
+
+#[tokio::test]
+async fn the_result_of_a_command_is_unknown_when_its_handler_is_lost() {
+    let bus = bus();
+    let lost = handler(&bus, "one", "name", 1);
+    let sent = send(&bus, command("c-1", "name"));
+    assert_eq!(received(&lost).as_deref(), Some("c-1"));
+    let _other = handler(&bus, "two", "name", 1);
+    drop(lost);
+    assert_eq!(ended(sent), Ok(HANDLER_LOST));
+    // Its identifier is free, and only the other handler is left.
+    let _again = send(&bus, command("c-1", "name"));
+}
+
+#[tokio::test]
+async fn queued_commands_of_a_lost_handler_are_not_run_without_another_handler() {
+    let bus = bus();
+    let lost = handler(&bus, "one", "name", 0);
+    let sent = send(&bus, command("c-1", "name"));
+    drop(lost);
+    assert_eq!(ended(sent), Ok(NO_HANDLER));
+    assert_eq!(over(&bus, command("c-1", "name")), Ok(NO_HANDLER));
+}
+
+#[tokio::test]
+async fn queued_commands_of_a_lost_handler_keep_their_place_at_another() {
+    let bus = bus();
+    let lost = handler(&bus, "one", "name", 0);
+    let ranked = |id: &str, priority| Command {
+        priority,
+        ..command(id, "name")
+    };
+    let _first = send(&bus, ranked("first", 0));
+    let _low = send(&bus, ranked("low", -1));
+    let staying = handler(&bus, "two", "other", 0);
+    let _middle = send(
+        &bus,
+        Command {
+            name: "other".to_owned(),
+            ..ranked("middle", 0)
+        },
+    );
+    let _last = send(&bus, ranked("last", 0));
+    staying.subscribe([("name".to_owned(), 0)]).unwrap();
+    // A new subscription moves nothing.
+    staying.permit(10).unwrap();
+    assert_eq!(received(&staying).as_deref(), Some("middle"));
+    assert_eq!(received(&staying), None);
+    let _late = send(
+        &bus,
+        Command {
+            name: "other".to_owned(),
+            ..ranked("late", 0)
+        },
+    );
+
+    drop(lost);
+    assert_eq!(all_received(&staying), ["first", "last", "late", "low"]);
+}
+
+#[tokio::test]
+async fn a_command_that_moves_wakes_its_new_handler() {
+    let bus = bus();
+    let lost = handler(&bus, "one", "name", 0);
+    let _sent = send(&bus, command("c-1", "name"));
+    let other = handler(&bus, "two", "name", 1);
+    let waiting = tokio::spawn(async move { other.next().await.body });
+    tokio::task::yield_now().await;
+    drop(lost);
+    let woken = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    assert_eq!(woken.expect("the handler still waits").unwrap(), "c-1");
+}
+
+#[tokio::test]
+async fn a_command_that_moves_to_a_full_queue_is_not_run() {
+    let bus = bus();
+    let lost = handler(&bus, "one", "name", 0);
+    let moved = send(&bus, command("moved", "name"));
+    let full = handler(&bus, "two", "other", 0);
+    let _queued: Vec<_> = (0..10_000)
+        .map(|id| send(&bus, command(&id.to_string(), "other")))
+        .collect();
+    full.subscribe([("name".to_owned(), 0)]).unwrap();
+    drop(lost);
+    assert_eq!(ended(moved), Ok(TOO_MANY_WAITING));
+}
+
+#[tokio::test]
+async fn an_unsubscribed_handler_receives_no_more_commands_of_the_name() {
+    let bus = bus();
+    let handler = handler(&bus, "one", "name", 1);
+    handler.subscribe([("kept".to_owned(), 0)]).unwrap();
+    let delivered = send(&bus, command("delivered", "name"));
+    assert_eq!(received(&handler).as_deref(), Some("delivered"));
+    let queued = send(&bus, command("queued", "name"));
+    let _kept = send(&bus, command("kept", "kept"));
+
+    handler.unsubscribe(["name".to_owned(), "never subscribed".to_owned()]);
+    assert_eq!(ended(queued), Ok(NO_HANDLER));
+    assert_eq!(over(&bus, command("late", "name")), Ok(NO_HANDLER));
+    handler.permit(10).unwrap();
+    assert_eq!(all_received(&handler), ["kept"]);
+    // It can still answer what it received.
+    handler.answer(1, "done").unwrap();
+    assert_eq!(delivered.await, Ok(Outcome::Answered("done")));
+    // It can subscribe again.
+    handler.subscribe([("name".to_owned(), 0)]).unwrap();
+    let _again = send(&bus, command("again", "name"));
+    assert_eq!(received(&handler).as_deref(), Some("again"));
+}
+
+#[tokio::test]
+async fn queued_commands_of_an_unsubscribed_name_move_to_another_handler() {
+    let bus = bus();
+    let leaving = handler(&bus, "one", "name", 0);
+    let _sent = send(&bus, command("c-1", "name"));
+    let other = handler(&bus, "two", "name", 1);
+    leaving.unsubscribe(["name".to_owned()]);
+    assert_eq!(received(&other).as_deref(), Some("c-1"));
+}
+
+#[tokio::test]
+async fn an_unsubscribed_name_no_longer_counts_for_the_limit() {
+    let bus = Arc::new(Bus::new(Limits {
+        subscriptions: 1,
+        ..Limits::default()
+    }));
+    let handler = handler(&bus, "one", "a", 0);
+    handler.unsubscribe(["a".to_owned()]);
+    handler.subscribe([("b".to_owned(), 0)]).unwrap();
+}
+
+/// A client replaces its stream, for example to renew its token.
+#[tokio::test]
+async fn of_two_streams_of_a_handler_the_last_to_subscribe_receives_the_commands() {
+    let bus = bus();
+    let older = handler(&bus, "one", "name", 2);
+    older.subscribe([("older only".to_owned(), 0)]).unwrap();
+    let first = send(&bus, command("c-1", "name"));
+    assert_eq!(received(&older).as_deref(), Some("c-1"));
+    let _queued = send(&bus, command("c-2", "name"));
+    let _stays = send(&bus, command("c-3", "older only"));
+
+    // The queued commands of the name move to the newer stream, whatever its load factor.
+    let newer = bus.connect("context", "one");
+    newer.subscribe([("name".to_owned(), 1)]).unwrap();
+    newer.permit(10).unwrap();
+    assert_eq!(all_received(&newer), ["c-2"]);
+    assert_eq!(all_received(&older), ["c-3"]);
+    let _next = send(&bus, command("c-4", "name"));
+    assert_eq!(all_received(&newer), ["c-4"]);
+    older.answer(1, "from the older stream").unwrap();
+    assert_eq!(first.await, Ok(Outcome::Answered("from the older stream")));
+
+    // The older stream is still subscribed, so it receives the commands again without the newer one.
+    let _last = send(&bus, command("c-5", "name"));
+    drop(newer);
+    older.permit(1).unwrap();
+    assert_eq!(all_received(&older), ["c-5"]);
+}
+
+#[tokio::test]
+async fn queued_commands_of_an_older_stream_move_to_no_other_handler() {
+    let bus = bus();
+    let _older = handler(&bus, "one", "name", 0);
+    let _queued: Vec<_> = (0..10).map(|id| send(&bus, command(&id.to_string(), "name"))).collect();
+    let other = bus.connect("context", "two");
+    other.subscribe([("name".to_owned(), 10_000)]).unwrap();
+    other.permit(10).unwrap();
+    let newer = bus.connect("context", "one");
+    newer.subscribe([("name".to_owned(), 1)]).unwrap();
+    newer.permit(10).unwrap();
+    assert_eq!(all_received(&other), [""; 0]);
+    assert_eq!(all_received(&newer).len(), 10);
+}
+
+#[tokio::test]
+async fn the_end_of_an_older_stream_leaves_the_newer_one_alone() {
+    let bus = bus();
+    let older = handler(&bus, "one", "name", 0);
+    let newer = handler(&bus, "one", "name", 1);
+    let _sent = send(&bus, command("c-1", "name"));
+    drop(older);
+    assert_eq!(all_received(&newer), ["c-1"]);
+}
+
+#[tokio::test]
+async fn a_command_that_moves_counts_once_for_the_size_of_the_queues() {
+    let bus = Arc::new(Bus::new(Limits {
+        queued_bytes: 2,
+        ..Limits::default()
+    }));
+    let lost = handler(&bus, "one", "name", 0);
+    let _moved = send(&bus, command("c-1", "name"));
+    let other = handler(&bus, "two", "name", 0);
+    drop(lost);
+    let queued = send(&bus, command("c-2", "name"));
+    assert_eq!(over(&bus, command("c-3", "name")), Ok(TOO_MANY_WAITING));
+    drop(other);
+    assert_eq!(ended(queued), Ok(NO_HANDLER));
+    // Nothing is queued now.
+    let _three = handler(&bus, "three", "name", 0);
+    let _full = send(
+        &bus,
+        Command {
+            size: 2,
+            ..command("c-4", "name")
+        },
+    );
 }

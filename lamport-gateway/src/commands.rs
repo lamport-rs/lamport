@@ -250,7 +250,8 @@ impl<C, R> fmt::Debug for Handler<C, R> {
 impl<C, R> Handler<C, R> {
     /// Subscribes the handler to command names, each with a load factor. 0 counts as 100.
     ///
-    /// Another subscription to the same name replaces the load factor.
+    /// Another subscription to the same name replaces the load factor. If another stream of this handler
+    /// is subscribed to a name, this stream receives the commands from now on, the queued ones included.
     ///
     /// # Errors
     ///
@@ -261,6 +262,15 @@ impl<C, R> Handler<C, R> {
         self.bus
             .state()
             .subscribe(self.connection, names, self.bus.limits.subscriptions)
+    }
+
+    /// Ends the subscriptions of the handler to `names`. Names without a subscription are ignored.
+    ///
+    /// Queued commands of these names move to another handler, or end as [`NotRun::NoHandler`]. The handler
+    /// can still answer the commands that it received.
+    pub fn unsubscribe(&self, names: impl IntoIterator<Item = String>) {
+        let names = names.into_iter().collect();
+        self.bus.state().unsubscribe(self.connection, &names);
     }
 
     /// Lets the handler receive `permits` more commands.
@@ -316,6 +326,14 @@ impl<C, R> Handler<C, R> {
             state.finish(command, Outcome::Answered(answer));
         }
         Ok(())
+    }
+}
+
+impl<C, R> Drop for Handler<C, R> {
+    /// Moves the queued commands to other handlers, and ends the delivered ones as
+    /// [`Unknown::HandlerLost`].
+    fn drop(&mut self) {
+        self.bus.state().disconnect(self.connection);
     }
 }
 
@@ -529,15 +547,256 @@ impl<C, R> State<C, R> {
         if handler.subscriptions.len() + added.count() > limit {
             return Err(Error::TooManySubscriptions(limit));
         }
+        let mut replaced: HashMap<u64, HashSet<String>> = HashMap::new();
         let subscribers = self.subscribers.entry(handler.context.clone()).or_default();
         for (name, load) in names {
             let load = if load == 0 { DEFAULT_LOAD } else { load };
             handler.subscriptions.insert(name.clone());
-            let handlers = subscribers.entry(name).or_default();
+            let handlers = subscribers.entry(name.clone()).or_default();
             let streams = handlers.entry(handler.name.clone()).or_default();
+            if let Some(last) = streams.last()
+                && last.connection != connection
+            {
+                replaced.entry(last.connection).or_default().insert(name);
+            }
             streams.retain(|stream| stream.connection != connection);
             streams.push(Subscriber { connection, load });
         }
+        for (older, names) in replaced {
+            self.move_queued(older, &names, Some(connection));
+        }
         Ok(())
+    }
+
+    fn unsubscribe(&mut self, connection: u64, names: &HashSet<String>) {
+        let Some(handler) = self.handlers.get_mut(&connection) else {
+            return;
+        };
+        handler.subscriptions.retain(|name| !names.contains(name));
+        if let Some(subscribers) = self.subscribers.get_mut(&handler.context) {
+            for name in names {
+                let Some(handlers) = subscribers.get_mut(name) else {
+                    continue;
+                };
+                if let Some(streams) = handlers.get_mut(&handler.name) {
+                    streams.retain(|stream| stream.connection != connection);
+                    if streams.is_empty() {
+                        handlers.remove(&handler.name);
+                    }
+                }
+                if handlers.is_empty() {
+                    subscribers.remove(name);
+                }
+            }
+            if subscribers.is_empty() {
+                self.subscribers.remove(&handler.context);
+            }
+        }
+        self.move_queued(connection, names, None);
+    }
+
+    fn disconnect(&mut self, connection: u64) {
+        let Some(handler) = self.handlers.get_mut(&connection) else {
+            return;
+        };
+        let names = mem::take(&mut handler.subscriptions);
+        self.unsubscribe(connection, &names);
+        let handler = self.handlers.remove(&connection);
+        for number in handler.into_iter().flat_map(|handler| handler.open.into_values()) {
+            self.finish(number, Outcome::Unknown(Unknown::HandlerLost));
+        }
+    }
+
+    /// Moves the commands of `names` that are queued for `connection` to the connection `to`, or chooses
+    /// again for each of them without one. A command keeps its place among those of its new handler.
+    fn move_queued(&mut self, connection: u64, names: &HashSet<String>, to: Option<u64>) {
+        let Some(handler) = self.handlers.get_mut(&connection) else {
+            return;
+        };
+        let context = handler.context.clone();
+        let moved: Vec<_> = handler
+            .queue
+            .extract_if(.., |_, command| names.contains(&command.name))
+            .collect();
+        for (turn, command) in moved {
+            let number = turn.1;
+            let chosen = to.or_else(|| self.choose(&context, &command));
+            let reason = match chosen.and_then(|chosen| Some((chosen, self.handlers.get_mut(&chosen)?))) {
+                None => NotRun::NoHandler,
+                Some((_, handler)) if handler.queue.len() >= MAX_QUEUED => NotRun::TooManyWaiting,
+                Some((chosen, handler)) => {
+                    handler.queue.insert(turn, command);
+                    handler.wake();
+                    if let Some(running) = self.running.get_mut(&number) {
+                        running.connection = chosen;
+                    }
+                    continue;
+                }
+            };
+            self.queued_bytes -= command.size;
+            self.finish(number, Outcome::NotRun(reason));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::{Pin, pin};
+    use std::sync::Arc;
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+
+    use proptest::prelude::{Just, Strategy, any, prop_oneof, proptest};
+
+    use super::{Command, Commands, Handler, Limits, Place};
+
+    const LIMITS: Limits = Limits {
+        queued_bytes: 6,
+        subscriptions: 2,
+        timeout: Duration::from_secs(20),
+    };
+
+    /// What senders and handlers do. A number picks one of those that exist.
+    #[derive(Debug, Clone)]
+    enum Step {
+        Connect(u8),
+        Disconnect(usize),
+        Subscribe(usize, u8, u32),
+        Unsubscribe(usize, u8),
+        Permit(usize),
+        Receive(usize),
+        Answer(usize, u64),
+        Send {
+            id: u8,
+            name: u8,
+            priority: i64,
+            size: usize,
+        },
+        Cancel(usize),
+        Wait(u64),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        let one = any::<usize>;
+        prop_oneof![
+            2 => (0..2_u8).prop_map(Step::Connect),
+            1 => one().prop_map(Step::Disconnect),
+            3 => (one(), 0..3_u8, 0..3_u32).prop_map(|(at, name, load)| Step::Subscribe(at, name, load)),
+            1 => (one(), 0..3_u8).prop_map(|(at, name)| Step::Unsubscribe(at, name)),
+            3 => one().prop_map(Step::Permit),
+            5 => one().prop_map(Step::Receive),
+            3 => (one(), 1..4_u64).prop_map(|(at, number)| Step::Answer(at, number)),
+            8 => (0..12_u8, 0..3_u8, -1..2_i64, 0..4_usize)
+                .prop_map(|(id, name, priority, size)| Step::Send { id, name, priority, size }),
+            1 => one().prop_map(Step::Cancel),
+            1 => prop_oneof![Just(1), Just(10), Just(20)].prop_map(Step::Wait),
+        ]
+    }
+
+    /// Checks that the parts of the state agree with each other.
+    fn check(bus: &Commands<(), ()>, waiting: usize) {
+        let state = bus.state();
+        let queued = || state.handlers.values().flat_map(|handler| handler.queue.iter());
+        let open: usize = state.handlers.values().map(|handler| handler.open.len()).sum();
+        assert_eq!(
+            state.queued_bytes,
+            queued().map(|(_, command)| command.size).sum::<usize>()
+        );
+        assert_eq!(state.running.len(), queued().count() + open);
+        assert_eq!(state.identifiers.len(), state.running.len());
+        let given_up = state
+            .running
+            .values()
+            .filter(|running| running.sender.is_none())
+            .count();
+        assert_eq!(state.given_up.len(), given_up);
+        assert_eq!(state.running.len() - given_up, waiting, "a sender waits for nothing");
+
+        for (number, running) in &state.running {
+            assert_eq!(state.identifiers[&running.identifier], *number);
+            let handler = &state.handlers[&running.connection];
+            match running.place {
+                Place::Delivered(delivery) => assert_eq!(handler.open[&delivery], *number),
+                Place::Queued(turn) => {
+                    let name = &handler.queue[&turn].name;
+                    assert!(handler.subscriptions.contains(name));
+                    let streams = &state.subscribers[&handler.context][name][&handler.name];
+                    assert_eq!(streams.last().unwrap().connection, running.connection);
+                }
+            }
+        }
+        let subscriptions: usize = state.handlers.values().map(|handler| handler.subscriptions.len()).sum();
+        let streams = state.subscribers.values().flat_map(|names| names.values());
+        let streams = streams.flat_map(|handlers| handlers.values());
+        assert_eq!(streams.map(Vec::len).sum::<usize>(), subscriptions);
+    }
+
+    async fn run(steps: Vec<Step>) {
+        let bus = Arc::new(Commands::<(), ()>::new(LIMITS));
+        let mut handlers: Vec<Handler<(), ()>> = Vec::new();
+        let mut sent: Vec<Pin<Box<dyn Future<Output = _> + '_>>> = Vec::new();
+        let mut context = Context::from_waker(Waker::noop());
+        for step in steps {
+            let pick = |at: usize| at.checked_rem(handlers.len()).map(|at| &handlers[at]);
+            match step {
+                Step::Connect(name) => handlers.push(bus.connect("context", &name.to_string())),
+                Step::Disconnect(at) if !handlers.is_empty() => drop(handlers.remove(at % handlers.len())),
+                Step::Cancel(at) if !sent.is_empty() => drop(sent.remove(at % sent.len())),
+                Step::Disconnect(_) | Step::Cancel(_) => {}
+                Step::Subscribe(at, name, load) => {
+                    let _limit = pick(at).map(|handler| handler.subscribe([(name.to_string(), load)]));
+                }
+                Step::Unsubscribe(at, name) => {
+                    let _none = pick(at).map(|handler| handler.unsubscribe([name.to_string()]));
+                }
+                Step::Permit(at) => {
+                    let _none = pick(at).map(|handler| handler.permit(2));
+                }
+                Step::Receive(at) => {
+                    let _none = pick(at).map(|handler| pin!(handler.next()).poll(&mut context).is_ready());
+                }
+                Step::Answer(at, number) => {
+                    let _never = pick(at).map(|handler| handler.answer(number, ()));
+                }
+                Step::Send {
+                    id,
+                    name,
+                    priority,
+                    size,
+                } => {
+                    let command = Command {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        routing_key: None,
+                        priority,
+                        size,
+                        body: (),
+                    };
+                    sent.push(Box::pin(bus.dispatch("context", command, Duration::from_secs(10))));
+                }
+                Step::Wait(seconds) => tokio::time::advance(Duration::from_secs(seconds)).await,
+            }
+            sent.retain_mut(|sent| sent.as_mut().poll(&mut context).is_pending());
+            check(&bus, sent.len());
+        }
+
+        drop(handlers);
+        sent.retain_mut(|sent| sent.as_mut().poll(&mut context).is_pending());
+        assert!(sent.is_empty(), "a command outlives its handlers");
+        check(&bus, 0);
+        assert!(bus.state().running.is_empty());
+        assert!(bus.state().subscribers.is_empty());
+    }
+
+    proptest! {
+        #[test]
+        fn the_state_is_consistent_after_every_step(steps in proptest::collection::vec(step(), 1..80)) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(run(steps));
+        }
     }
 }

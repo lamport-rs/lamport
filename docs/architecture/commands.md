@@ -42,8 +42,9 @@ handler with 100.
 4. The handler returns a result, and the sender receives the outcome. A handler reports a command as handled only
    after its events are stored.
 
-If a handler unsubscribes from a name, its queued commands of that name are routed to another handler, or not run if none
-is available. The handler finishes the delivered ones. If a handler disconnects, the outcome depends on whether the command was delivered:
+If a handler unsubscribes from a name, its queued commands of that name are routed to another handler, or not run if
+none is available. The handler finishes the delivered ones. If a handler disconnects, the outcome depends on whether the
+command was delivered:
 
 | Command | Result |
 | --- | --- |
