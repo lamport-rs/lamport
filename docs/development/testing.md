@@ -17,6 +17,12 @@
 Write decision logic as functions that take and return values, and keep I/O in the calling code. Segment assignment and
 the evaluation of failed health checks follow this pattern and are tested without a database.
 
+### Control the clock
+
+Measure time with `tokio::time`. A test with `#[tokio::test(start_paused = true)]` pauses this clock and moves it
+forward, so it tests a timeout of minutes without waiting. Clippy rejects `Instant::now` and `SystemTime::now` of the
+standard library, because tests can't control them. Server tests use a real connection, so their clock isn't paused.
+
 ### Test both engines
 
 Write each store test once and run it on PostgreSQL and Turso. Name the engine in tests of engine-specific behavior.

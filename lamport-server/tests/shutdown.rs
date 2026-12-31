@@ -3,7 +3,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lamport_frontend::proto::commands::handle_response::Kind as Told;
 use lamport_frontend::proto::commands::invoke_response::Outcome;
@@ -13,6 +13,7 @@ use support::{Handler, Node, answer, command, done, outcome, permits, reason, se
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tonic::Code;
 
 fn node_stopping() -> (Code, String) {
