@@ -13,6 +13,7 @@ repository = "https://github.com/lamport-rs/lamport"
 [workspace.dependencies]
 axum = { version = "0.8", default-features = false }
 futures-util = { version = "0.3", default-features = false }
+mimalloc = { version = "0.1", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 prost = "0.14"
 prost-types = "0.14"

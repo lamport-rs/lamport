@@ -9,6 +9,13 @@ use lamport_server::{Config, Server, VERSION};
 const USAGE: &str = "usage: lamport            start a server
        lamport --version  print the version";
 
+/// The allocator of the whole process.
+///
+/// A node allocates on every thread for each message, and the allocator of the system makes the threads
+/// wait for each other.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.as_slice() {

@@ -27,6 +27,13 @@ fn prints_its_version() {
 }
 
 #[test]
+fn allocates_memory_with_mimalloc() {
+    // The allocator reports itself if it is asked to.
+    let (_, errors) = output(lamport(&["--version"]).env("MIMALLOC_VERBOSE", "1"));
+    assert!(errors.contains("mimalloc"), "{errors}");
+}
+
+#[test]
 fn refuses_to_run_with_an_unknown_argument() {
     for arguments in [&["start"][..], &["--version", "more"]] {
         let (output, errors) = output(&mut lamport(arguments));
