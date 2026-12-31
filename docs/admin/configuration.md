@@ -78,13 +78,15 @@ free.
 ## Settings
 
 Each setting has a key in the file, with the section before the dot, and an environment variable. All values are whole
-numbers.
+numbers. Write them with decimal digits only, without leading zeros.
+
+The list is complete. The server ignores the variable of any other setting, and doesn't start with its key.
 
 <!-- Generated from lamport-config: start -->
 
 | Setting | Description | Default | Range |
 | --- | --- | ---: | --- |
-| `listen.grpc_port`<br>`LAMPORT_GRPC_PORT` | Port for gRPC, on every network interface | 19780 | 1 to 65535 |
+| `listen.grpc_port`<br>`LAMPORT_GRPC_PORT` | Port for gRPC, on every IPv4 network interface | 19780 | 1 to 65535 |
 | `commands.timeout_ms`<br>`LAMPORT_COMMAND_TIMEOUT_MS` | Longest timeout that a sender can set for a command, in milliseconds | 300000 | 1 to 31536000000 |
 | `limits.connections`<br>`LAMPORT_LIMIT_CONNECTIONS` | Connections that are open at once, of all clients | 1000 | 1 to 4294967295 |
 | `limits.receiving_bytes`<br>`LAMPORT_LIMIT_RECEIVING_BYTES` | Bytes of incomplete messages, of all clients | 268435456 | At least 4194304 |

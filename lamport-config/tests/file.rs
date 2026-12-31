@@ -76,6 +76,8 @@ fn a_wrong_value_is_refused_with_its_key_and_range() {
         "4294967296",
         "1.5",
         "1e3",
+        "1e999",
+        ".inf",
         "1_000",
         "\"5\"",
         "ten",
@@ -126,6 +128,8 @@ fn a_mistake_in_the_form_is_refused_with_its_place() {
     ] {
         let error = read(text).unwrap_err();
         assert!(error.contains(" at line "), "{text:?}: {error}");
+        // The library also has messages for programmers.
+        assert!(!error.contains("from_str"), "{text:?}: {error}");
     }
 }
 
@@ -145,9 +149,16 @@ fn no_message_contains_a_secret() {
         "database:\n  url: a: hunter2\n",
         "limits: [\ndatabase:\n  url: hunter2\n",
         "database:\n  url: *hunter2\n",
+        // Numbers that are too large for the library.
+        "database:\n  password: 8123e7412\n",
+        "limits:\n  connections: 8123e7412\n",
+        "database:\n  password: 81237412812374128123\n",
     ] {
         let error = read(text).unwrap_err();
-        assert!(!error.contains("hunter2"), "{text:?}: {error}");
+        assert!(
+            !error.contains("hunter2") && !error.contains("8123"),
+            "{text:?}: {error}"
+        );
     }
 }
 

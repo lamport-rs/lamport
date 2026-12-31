@@ -8,6 +8,12 @@ use std::process::{Command, Output, Stdio};
 fn lamport(arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lamport"));
     command.args(arguments);
+    // A free port or a file from the shell would start a server that never ends.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("LAMPORT_") {
+            command.env_remove(name);
+        }
+    }
     command
 }
 

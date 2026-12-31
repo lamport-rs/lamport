@@ -10,7 +10,7 @@ use lamport_gateway::Limits;
 /// What a server needs to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
-    /// The address for gRPC. Port 19780 on every interface by default.
+    /// The address for gRPC. Port 19780 on every IPv4 interface by default.
     pub address: SocketAddr,
     /// Connections that can be open at once. 1,000 by default.
     pub connections: u32,

@@ -144,11 +144,7 @@ mod tests {
         // `##` is a comment, and `#` a setting.
         let lines = template.lines().filter(|line| !line.starts_with("##"));
         let lines = lines.map(|line| line.strip_prefix('#').unwrap_or(line));
-        let text = lines.collect::<Vec<_>>().join(
-            "
-",
-        ) + "
-";
+        let text = lines.collect::<Vec<_>>().join("\n") + "\n";
         for setting in settings() {
             let line = format!("\n  {}: {}\n", setting.name, setting.default);
             assert!(text.contains(&line), "{} is missing: {text}", setting.key());

@@ -30,7 +30,7 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Listen {
-    /// Port for gRPC, on every network interface.
+    /// Port for gRPC, on every IPv4 network interface.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_GRPC_PORT"))]
     pub grpc_port: u16,
 }

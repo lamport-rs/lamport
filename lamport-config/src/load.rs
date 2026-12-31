@@ -54,11 +54,7 @@ pub fn load(file: Option<&Path>, variable: impl Fn(&str) -> Result<String, VarEr
             values[&setting.section][&setting.name] = number.into();
         }
     }
-    finish(values)
-}
-
-/// Returns the settings with `values`, which have been checked.
-fn finish(values: Value) -> Result<Settings, Error> {
+    // The values have been checked.
     serde_json::from_value(values).map_err(|error| Error::Setting(error.to_string()))
 }
 
@@ -75,9 +71,13 @@ fn read(path: &Path, settings: &[Setting]) -> Result<Value, Error> {
 }
 
 fn parse(text: &str, settings: &[Setting]) -> Result<Value, String> {
-    // The lines around a mistake can contain a secret. Without underscores, a number has the same form as in
-    // a variable.
-    let options = serde_saphyr::options! { with_snippet: false, allow_numeric_underscores: false };
+    // The lines around a mistake can contain a secret, and so can a number that is too large. Without
+    // underscores, a number has the same form as in a variable.
+    let options = serde_saphyr::options! {
+        with_snippet: false,
+        non_finite_float_policy: serde_saphyr::options::NonFiniteFloatPolicy::AsString,
+        allow_numeric_underscores: false,
+    };
     let values: Value = serde_saphyr::from_str_with_options(text, options.clone()).map_err(|error| describe(&error))?;
     let sections = match &values {
         Value::Null => return Ok(json!({})),
@@ -134,7 +134,7 @@ fn describe(error: &serde_saphyr::Error) -> String {
             location.line(),
             location.column()
         ),
-        other => other.to_string(),
+        other => other.render_with_formatter(&serde_saphyr::UserMessageFormatter),
     }
 }
 
