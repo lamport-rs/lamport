@@ -75,6 +75,8 @@ note over client,a: running handlers and calls finish,<br>at most LAMPORT_SHUTDO
 a-->>client: close remaining connections
 ```
 
+`SIGTERM` or `SIGINT` starts the shutdown.
+
 1. The node reports that it is not ready and marks its registration as shutting down. The other nodes remove it from
    the nodes that they send to clients. They forward only two kinds of calls to it: writes to the contexts that it
    still leads, and commands and queries for its connected handlers.

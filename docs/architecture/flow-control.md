@@ -48,6 +48,9 @@ The size of queued data is its size in memory, not its encoded size.
 
 These limits are fixed.
 
+If a client doesn't read the end of its stream and continues to send, the node closes the whole connection after about
+8,000 small messages. The other calls on the connection are lost too.
+
 ## Slow readers
 
 - **Event streams**: the node reads the next page only when the send buffer of the client has space.

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Unit tests, in each crate | Logic without I/O: routing, claims, limits, settings | None |
 | Store tests | The contract of the store, on each engine | Docker, for PostgreSQL |
-| Server tests | All behavior visible to clients, over gRPC and HTTP | Docker, for PostgreSQL |
+| Server tests | All behavior visible to clients, over gRPC and HTTP | Docker, for PostgreSQL. None for commands |
 
 `cargo test --workspace` runs all tests. The tests start and remove their own PostgreSQL containers.
 
@@ -25,6 +25,11 @@ Write each store test once and run it on PostgreSQL and Turso. Name the engine i
 
 Leader balancing is disabled in tests unless the test covers balancing, so the test determines which node leads a
 context.
+
+### Start the server in the test process
+
+Server tests are in `lamport-server/tests`. `Node` in `tests/support` starts a server on a free port, with settings
+that the test can change. Only the tests of the command line start the `lamport` binary.
 
 ### Failure scenarios
 

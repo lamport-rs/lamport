@@ -81,7 +81,8 @@ outcome "not run". The command was not delivered, and the sender can send it to 
 ## Time limits
 
 The default timeout of a command is 10 seconds. A sender can set a different timeout, by default up to 5 minutes
-(`LAMPORT_COMMAND_TIMEOUT_MS`). A command that is still queued at the timeout is removed from the queue. A handler that
+(`LAMPORT_COMMAND_TIMEOUT_MS`, at most one year). If the setting is shorter than 10 seconds, it is also the default
+timeout. A command that is still queued at the timeout is removed from the queue. A handler that
 already received the command is not interrupted, and its late result is discarded. A command whose sender cancels the
 call is treated like a command at its timeout.
 
