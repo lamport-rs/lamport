@@ -9,9 +9,9 @@ which can be connected to any node, and returns the outcome to the sender.
 
 A handler subscribes to command names and grants permits for the number of commands it accepts. Each delivered command
 uses one permit. Without a permit, commands are queued for the handler. A handler can add and remove subscriptions and
-grant permits at any time. A handler with 10,000 delivered commands that it hasn't answered receives no further
-command. A delivered command can stop counting without an answer once `LAMPORT_COMMAND_TIMEOUT_MS` has passed since its
-arrival.
+grant permits at any time. A handler with too many [unanswered
+deliveries](./flow-control.md#limits-on-a-command-handler) receives no further command. A delivered command can stop
+counting without an answer once `LAMPORT_COMMAND_TIMEOUT_MS` has passed since its arrival.
 
 Each instance of an application needs its own handler name. While a client replaces a stream, two streams have the same
 handler name. If both subscribe to the same command, the stream that subscribed last receives the commands.
@@ -42,7 +42,7 @@ The outcomes "not run" and "unknown" have a reason:
 | Not run | `NO_HANDLER` | No handler of the context subscribed to the name |
 | Not run | `TOO_MANY_WAITING` | [Limit](./flow-control.md#limits-on-queued-data) on queued commands reached, for the handler or the node |
 | Not run | `NO_PERMIT_IN_TIME` | Command still queued at its timeout |
-| Unknown | `HANDLER_LOST` | Handler disconnected before it answered |
+| Unknown | `HANDLER_LOST` | Handler disconnected, or its node shut down, before it answered |
 | Unknown | `TIME_UP` | No answer before the timeout. The handler may still be working |
 
 ## Dispatch
@@ -54,13 +54,14 @@ The outcomes "not run" and "unknown" have a reason:
 4. The handler returns a result, and the sender receives the outcome. A handler reports a command as done only after
    its events are stored.
 
-If a handler unsubscribes from a name, its queued commands of that name are routed to another handler, or not run if
-none is available. The handler finishes the delivered ones. If a handler disconnects, the outcome depends on whether the
-command was delivered:
+If a handler unsubscribes from a name, its queued commands of that name are routed to another handler. They are not run
+if no handler is available, or if the queue of the new handler is full. The handler finishes the delivered ones.
+
+If a handler disconnects, the outcome depends on whether the command was delivered:
 
 | Command | Result |
 | --- | --- |
-| Queued | Routed to another handler, or not run if none is available |
+| Queued | Routed to another handler, or not run, as after an unsubscribe |
 | Delivered | Outcome unknown. The handler may have stored events |
 
 ### Closing a handler stream
@@ -97,14 +98,22 @@ must tolerate duplicates.
 
 ### Repeating a command
 
-| Result of the first call | Repeating the command |
+| Result of the call | Repeating the command |
 | --- | --- |
-| Not run, or a failure with a [reason](./protocol.md#answers-and-failures) other than `INTERNAL` | Safe. The rejected call delivered nothing |
-| Unknown, the reason `INTERNAL`, or a failure without a reason | Can run the command twice. Requires the same identifier |
+| Done, refused | Not needed |
+| Failed | Possible. The command was delivered, and a repetition can succeed |
+| Not run, or a gRPC status with a [reason](./protocol.md#answers-and-failures) other than `INTERNAL` | Safe. The call delivered nothing |
+| Unknown, the reason `INTERNAL`, or a gRPC status without a reason | Can run the command twice. Send the same identifier |
 
-With the same identifier, the node returns `COMMAND_ID_TAKEN` while the first handler may still be working. The sender
-waits and tries again. With a new identifier, the node can't detect the repetition, and neither can an append whose
-write identifier is [derived from the command identifier](#commands-are-not-stored).
+- **The same identifier doesn't prevent a second run.** The events are stored once only if the handler appends with a
+  write identifier derived from the command identifier, and the repetition appends within 10 minutes. See [Append
+  receipts](./event-store.md#append-receipts).
+- **`COMMAND_ID_TAKEN`**: the node that received the first call rejects the repetition for as long as the first command
+  [counts as running](#identifier). The sender waits and tries again.
+- **An accepted repetition doesn't show that the first run has ended.** A disconnected handler can still be working, and
+  nodes don't share identifiers.
+- **Each result describes one call.** A repetition that isn't run says nothing about an earlier call with an unknown
+  outcome.
 
 ## Design decisions
 
@@ -134,8 +143,8 @@ write identifier is [derived from the command identifier](#commands-are-not-stor
 ### Separate outcome for unknown results
 
 - **Reason**: when a handler is lost, the sender can't assume that the command failed.
-- **Cost**: after an unknown outcome, the sender must find out whether the events were stored, or [repeat the
-  command](#repeating-a-command) with the same identifier.
+- **Cost**: after an unknown outcome, the sender must find out whether the events were stored before it [repeats the
+  command](#repeating-a-command), unless the handler's appends detect the repetition.
 
 ## Related reading
 

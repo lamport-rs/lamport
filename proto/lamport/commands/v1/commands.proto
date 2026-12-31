@@ -36,11 +36,13 @@ service CommandsService {
   // was not delivered, and the sender can send it to another node.
   //
   // If the call ends without an outcome, the result is not known, as with `Unknown`. The exception is a
-  // status with a reason other than `INTERNAL`: the rejected call delivered nothing.
+  // status with a reason other than `INTERNAL`: the call delivered nothing. This says nothing about an
+  // earlier call with the same command.
   //
-  // To repeat a command whose result is not known, the sender uses the same identifier, and waits
-  // while the node returns `COMMAND_ID_TAKEN`. With a new identifier, neither the node nor the handler
-  // can detect the repetition.
+  // A command whose result is not known can run twice if it is repeated. The sender repeats it with the
+  // same identifier, and waits while the node returns `COMMAND_ID_TAKEN`. Once the node accepts the
+  // repetition, the first handler can still be working, and other nodes don't know the identifier. The
+  // handler must therefore detect the repetition itself, by the identifier.
   //
   // The deadline of the call must be at least one second longer than `timeout_ms`. Otherwise the call
   // can end before the outcome arrives.
@@ -205,7 +207,7 @@ message Unknown {
   enum Reason {
     REASON_UNSPECIFIED = 0;
 
-    // The handler disconnected before it answered.
+    // The handler disconnected, or its node shut down, before it answered.
     REASON_HANDLER_LOST = 1;
 
     // The handler did not answer before the timeout. It can still be working on the command.
@@ -263,7 +265,8 @@ message Subscription {
 
 // Removes subscriptions. The server confirms them with `Unsubscribed`, in the order of the requests.
 //
-// Queued commands of these names are routed to another handler, or end as `NotRun` if there is none.
+// Queued commands of these names are routed to another handler. They end as `NotRun` if there is none,
+// or if too many commands are queued for it.
 message Unsubscribe {
   // The command names. At least one. A name without a subscription is ignored.
   repeated string names = 1;

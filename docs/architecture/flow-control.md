@@ -16,10 +16,16 @@ limits all client input of variable number or size, and all data that a client l
 | Bytes per message, for commands | 4 MiB | Fixed |
 | Fields per message, for commands | 65,536, nested messages included | Fixed |
 | Bytes per command name | 2048 | Fixed |
+| Bytes per handler name | 255 | Fixed |
+| Characters per command identifier | 128 | Fixed |
+| Characters per context name | 255 | Fixed |
 
 The node checks the limits on the encoded request before decoding it, because two bytes on the wire can decode to an
 event of 176 bytes in memory. The limits of an append are checked while the request arrives, and an oversized append is
 rejected before the node has buffered all of it.
+
+A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). All other limits on a request return
+`REQUEST_TOO_LARGE`.
 
 ## Limits on queued data
 
@@ -37,7 +43,7 @@ The size of queued data is its size in memory, not its encoded size.
 | Limit | Value | When the limit is reached |
 | --- | ---: | --- |
 | Unused permits | 10,000 | Stream ended by a grant above the limit |
-| Deliveries without an answer | 10,000 | No further command delivered |
+| [Unanswered deliveries](./commands.md#handler-and-permit) | 10,000 | No further command delivered |
 | Unread confirmations of subscriptions | 100 | Stream ended by the next confirmation |
 
 These limits are fixed.
