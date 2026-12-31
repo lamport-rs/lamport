@@ -8,18 +8,20 @@ which can be connected to any node, and returns the outcome to the sender.
 ### Handler and permit
 
 A handler subscribes to command names and grants permits for the number of commands it accepts. Each delivered command
-uses one permit. Without a permit, commands are queued for the handler. A handler can add and
-remove subscriptions and grant permits at any time.
+uses one permit. Without a permit, commands are queued for the handler. A handler can add and remove subscriptions and
+grant permits at any time.
 
-A handler has a name that identifies the instance of the application. If two streams with the same handler name subscribe
-to the same command, the stream that subscribed last receives the commands.
+Each instance of an application needs its own handler name. While a client replaces a stream, two streams have the same
+handler name. If both subscribe to the same command, the stream that subscribed last receives the commands.
 
 ### Routing key
 
-Commands with the same routing key are routed to the same handler, as long as the set of connected handlers doesn't
-change and the nodes can reach each other. The bus uses weighted rendezvous hashing, so every node selects the same
-handler. The weight is the load factor of the subscription, 100 by default. On average, a handler with the load factor
-200 receives twice as many routing keys as a handler with 100. A command without a routing key is routed by its identifier.
+Commands with the same routing key are routed to the same handler, as long as the subscribed handlers and their load
+factors don't change and the nodes can reach each other. A command without a routing key is routed by its identifier.
+
+The bus uses weighted rendezvous hashing, so every node selects the same handler. The weight is the load factor of the
+subscription, 100 by default. On average, a handler with the load factor 200 receives twice as many routing keys as a
+handler with 100.
 
 ### Outcome
 
@@ -40,8 +42,8 @@ handler. The weight is the load factor of the subscription, 100 by default. On a
 4. The handler returns a result, and the sender receives the outcome. A handler reports a command as handled only
    after its events are stored.
 
-If a handler unsubscribes from a name, its queued commands of that name are routed to another handler, and the handler
-finishes the delivered ones. If a handler disconnects, the outcome depends on whether the command was delivered:
+If a handler unsubscribes from a name, its queued commands of that name are routed to another handler, or not run if none
+is available. The handler finishes the delivered ones. If a handler disconnects, the outcome depends on whether the command was delivered:
 
 | Command | Result |
 | --- | --- |
@@ -70,8 +72,8 @@ Nodes send the remaining time to each other as a duration, because their clocks 
 ## Identifier
 
 A node rejects a command if another command of the context with the same identifier is still running on that node. A
-delivered command counts as running until its handler returns a result or disconnects, also after the timeout of its
-sender, but for at most `LAMPORT_COMMAND_TIMEOUT_MS`.
+delivered command counts as running until its handler returns a result or disconnects, also after its timeout or a
+cancellation by the sender. It counts as running for at most `LAMPORT_COMMAND_TIMEOUT_MS` after its arrival.
 
 Nodes don't share these identifiers. If the same command is sent to two nodes at once, it is handled twice, so handlers
 must tolerate duplicates.
@@ -92,8 +94,8 @@ must tolerate duplicates.
 
 - **Benefit**: a handler can change its capacity and its command names without a new stream. Handlers of commands and
   [queries](./queries.md#permit-and-room) use the same model.
-- **Cost**: client libraries must grant permits continuously. A handler that stops granting permits receives no commands,
-  and the node reports no error.
+- **Cost**: client libraries must grant permits continuously. Once its permits are used, a handler receives no further
+  commands, and the node sends it no error.
 
 ### The sender's node selects the handler
 

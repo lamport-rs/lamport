@@ -1,13 +1,13 @@
 # Protocol
 
 Applications communicate with Lamport over gRPC. The frontend translates between the protocol and the internal layers
-of the server. It contains the protocol contracts, access checks, request limits and metrics.
+of the server. It contains access checks, request limits and metrics.
 
 ```mermaid
 flowchart LR
     app["Application"] -->|gRPC| frontend
     subgraph node["Node"]
-        frontend["Frontend<br>contracts, access checks,<br>limits, metrics"] --> bus["Command and query bus"]
+        frontend["Frontend<br>access checks,<br>limits, metrics"] --> bus["Command and query bus"]
         frontend --> store["Event store"]
     end
 ```
@@ -19,16 +19,16 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 | `lamport.commands.v1` | `CommandsService` | Sending and handling [commands](./commands.md) |
 | `lamport.common.v1` | None | Metadata values, failure reasons |
 
-## Metadata
+## Call metadata
 
-The metadata of a call contains information about the call, and the message contains the request. The metadata
-`lamport-context` names the [context](./contexts.md). Without it, the context is `default`.
+The call metadata `lamport-context` names the [context](./contexts.md). Without it, the context is `default`.
 
 ## Answers and failures
 
 Expected outcomes are returned as replies. Examples are a condition that doesn't hold and a command without a handler.
-Failures are returned as gRPC statuses with a reason that the contract defines. The status details contain a
-`google.rpc.ErrorInfo` with the domain `lamport` and the reason.
+Failures are returned as gRPC statuses with a reason that the contract defines. The details of each failure status that
+the server sends contain a `google.rpc.ErrorInfo` with the domain `lamport` and the reason. A status without `ErrorInfo`
+comes from the client library or a proxy, for example after a lost connection. The server can have executed the call.
 
 | Reason | Status | Meaning |
 | --- | --- | --- |

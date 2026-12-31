@@ -3,6 +3,8 @@ syntax = "proto3";
 
 package lamport.common.v1;
 
+option java_multiple_files = true;
+
 // A metadata value.
 message Value {
   // The value with its type. Required.

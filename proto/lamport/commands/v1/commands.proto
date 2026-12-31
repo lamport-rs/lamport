@@ -13,17 +13,24 @@ package lamport.commands.v1;
 
 import "lamport/common/v1/values.proto";
 
+option java_multiple_files = true;
+
 // Routes each command to one handler and returns the outcome to the sender. Commands are not stored.
 service CommandsService {
   // Sends a command and returns its outcome.
   //
   // A command that is sent again is handled again. While a command runs, the node rejects another
-  // command of the context with the same identifier (`COMMAND_ID_TAKEN`). The identifier stays taken
-  // after `Unknown.REASON_TIME_UP`, until the handler answers or disconnects, or until the longest
-  // timeout that the server allows has passed.
+  // command of the context with the same identifier (`COMMAND_ID_TAKEN`).
   //
   // If the sender cancels the call, a queued command is removed from the queue. A delivered command
-  // continues, and its answer is discarded.
+  // continues, and its outcome is discarded.
+  //
+  // A delivered command keeps its identifier after its timeout or a cancellation, until the handler
+  // answers or disconnects. The identifier is free at the latest when the longest timeout that the
+  // server allows has passed since the command arrived.
+  //
+  // If the call ends without an outcome, the result is not known, as with `Unknown`. The exception is a
+  // status with a reason other than `INTERNAL`: the command was not delivered.
   //
   // The deadline of the call must be at least one second longer than `timeout_ms`. Otherwise the call
   // can end before the outcome arrives.
@@ -35,15 +42,34 @@ service CommandsService {
   // and at any time. It receives a command only if it has a subscription and a permit.
   //
   // To stop without losing a command, the handler unsubscribes from all its names, waits for
-  // `Unsubscribed`, answers its deliveries and ends the stream. If the stream ends in another way, the
-  // outcome of each unanswered delivery is `Unknown`.
+  // `Unsubscribed`, answers its deliveries, completes its side of the stream, and reads until the
+  // server ends the stream. A client that cancels the call instead can lose its last answers. If the
+  // stream ends in another way, the outcome of each unanswered delivery is `Unknown`.
   //
-  // A client must read the stream continuously, also while its handlers run. It must send keepalive
-  // pings, because it doesn't detect a lost connection otherwise.
+  // Subscriptions and permits belong to one stream. A new stream starts without them.
+  //
+  // The server ends the stream with `REQUEST_INVALID` after:
+  //
+  //   - a first message other than `Open`, or a second `Open`
+  //   - a message with an invalid value, such as 0 permits
+  //   - an answer to a delivery that the stream did not receive
+  //
+  // It ends the stream with `REQUEST_TOO_LARGE` after:
+  //
+  //   - a grant that brings the stream to more than 10,000 unused permits
+  //   - a subscription to more names than the server allows, 10,000 by default
+  //   - an answer above the size limit of `Answer`
+  //
+  // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread.
+  //
+  // A client must read the stream continuously, also while its handlers run. It must send a keepalive
+  // ping after at most 10 seconds without traffic, because it doesn't detect a lost connection
+  // otherwise.
   rpc Handle(stream HandleRequest) returns (stream HandleResponse);
 }
 
-// A request to an application to perform an action.
+// A request to an application to perform an action. At most 4 MiB minus 64 KiB when encoded, so that a
+// `Delivery` fits into the 4 MiB that gRPC clients accept by default.
 message Command {
   // Identifies the command while it runs. 1 to 128 visible ASCII characters, such as a UUID.
   string id = 1;
@@ -205,13 +231,14 @@ message Subscription {
   string name = 1;
 
   // The share of the routing keys that the handler receives, relative to the other handlers of the
-  // name. 0 counts as 100. Another subscription to the same name replaces the load factor.
+  // name. At most 10,000. 0 counts as 100. Another subscription to the same name replaces the load
+  // factor.
   uint32 load_factor = 2;
 }
 
 // Removes subscriptions. The server confirms them with `Unsubscribed`, in the order of the requests.
 //
-// Commands that are queued for the handler are routed to another handler.
+// Queued commands of these names are routed to another handler, or end as `NotRun` if there is none.
 message Unsubscribe {
   // The command names. At least one. A name without a subscription is ignored.
   repeated string names = 1;
@@ -219,14 +246,15 @@ message Unsubscribe {
 
 // Grants permits. Each delivery uses one.
 message Permits {
-  // The number of permits to add. At least 1. A handler can have at most 10,000 unused permits.
+  // The number of permits to add. At least 1. A stream can have at most 10,000 unused permits.
   uint32 commands = 1;
 }
 
-// The result of a delivery.
+// The result of a delivery. At most 4 MiB minus 64 KiB when encoded.
 //
-// The server ignores further answers to the same delivery, and answers that arrive after the timeout
-// of the command.
+// A handler answers every delivery, also after the timeout of the command. The outcome of a late answer
+// is discarded, but the answer frees the identifier of the command. The server ignores further answers
+// to the same delivery.
 message Answer {
   // The `id` of the delivery.
   uint64 delivery_id = 1;
