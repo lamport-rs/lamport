@@ -16,6 +16,7 @@ use std::{fmt, mem};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
+use crate::queued::QueuedBytes;
 use crate::routing;
 
 /// A command on its way to a handler.
@@ -121,7 +122,8 @@ const LONGEST_TIMEOUT: Duration = Duration::from_hours(365 * 24);
 /// What the bus accepts at most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Size of the commands that are queued on the node, in bytes. 256 MiB by default.
+    /// Size of the commands that are queued on the node, in bytes, with what shares
+    /// [`Commands::queued_bytes`]. 256 MiB by default.
     pub queued_bytes: usize,
     /// Number of names that one handler subscribes to. 10,000 by default.
     pub subscriptions: usize,
@@ -172,7 +174,7 @@ impl<C, R> Commands<C, R> {
                 running: HashMap::new(),
                 identifiers: HashMap::new(),
                 given_up: BTreeSet::new(),
-                queued_bytes: 0,
+                queued_bytes: Arc::new(QueuedBytes::new(limits.queued_bytes)),
                 last_number: 0,
                 stopped: false,
             }),
@@ -236,6 +238,12 @@ impl<C, R> Commands<C, R> {
         };
         // The bus answers every command, so an error is not expected. The command may have been delivered.
         Ok(received.unwrap_or_else(|_| Outcome::Unknown(Unknown::HandlerLost { handler: "".into() })))
+    }
+
+    /// Returns the count of the bytes that are queued, to share its limit with another bus.
+    #[must_use]
+    pub fn queued_bytes(&self) -> Arc<QueuedBytes> {
+        Arc::clone(&self.state().queued_bytes)
     }
 
     /// Stops the delivery of commands: those that are queued, and all new ones, end as [`NotRun::Stopping`].
@@ -434,8 +442,8 @@ struct State<C, R> {
     identifiers: HashMap<Arc<Identifier>, u64>,
     /// The delivered commands whose senders no longer wait, by the time at which they are over.
     given_up: BTreeSet<(Instant, u64)>,
-    /// The size of all queued commands.
-    queued_bytes: usize,
+    /// The size of what is queued on the node.
+    queued_bytes: Arc<QueuedBytes>,
     /// The last number that a connection or a command got.
     last_number: u64,
     /// Whether no command is delivered any more.
@@ -546,15 +554,13 @@ impl<C, R> State<C, R> {
             return Ok(number);
         };
         // A handler that keeps up receives the command at once, so the queues of others don't matter to it.
-        let queues = !(handler.waits && handler.can_receive());
-        let full = self.queued_bytes.saturating_add(command.size) > limits.queued_bytes;
-        if handler.queue.len() >= MAX_QUEUED || (queues && full) {
+        let delivered = handler.waits && handler.can_receive();
+        if handler.queue.len() >= MAX_QUEUED || !self.queued_bytes.add(command.size, delivered) {
             let _gone = sender.send(Outcome::NotRun(NotRun::TooManyWaiting {
                 handler: Arc::clone(&handler.name),
             }));
             return Ok(number);
         }
-        self.queued_bytes += command.size;
         let turn = (Reverse(command.priority), number);
         let queued = Queued {
             command,
@@ -640,7 +646,7 @@ impl<C, R> State<C, R> {
                 return None;
             }
             let ((_, number), Queued { command, until }) = handler.queue.pop_first()?;
-            self.queued_bytes -= command.size;
+            self.queued_bytes.remove(command.size);
             // The timer of the sender can be late. The command is not worth a permit then.
             if until <= Instant::now() {
                 let handler = Arc::clone(&handler.name);
@@ -697,7 +703,7 @@ impl<C, R> State<C, R> {
             match running.place {
                 Place::Queued(turn) => {
                     if let Some(queued) = handler.queue.remove(&turn) {
-                        self.queued_bytes -= queued.command.size;
+                        self.queued_bytes.remove(queued.command.size);
                     }
                 }
                 Place::Delivered(delivery) => {
@@ -825,7 +831,7 @@ impl<C, R> State<C, R> {
                     continue;
                 }
             };
-            self.queued_bytes -= queued.command.size;
+            self.queued_bytes.remove(queued.command.size);
             self.finish(number, Outcome::NotRun(reason));
         }
     }
@@ -894,7 +900,7 @@ mod tests {
         let queued = || state.handlers.values().flat_map(|handler| handler.queue.iter());
         let open: usize = state.handlers.values().map(|handler| handler.open.len()).sum();
         assert_eq!(
-            state.queued_bytes,
+            state.queued_bytes.used(),
             queued().map(|(_, queued)| queued.command.size).sum::<usize>()
         );
         assert_eq!(state.running.len(), queued().count() + open);
