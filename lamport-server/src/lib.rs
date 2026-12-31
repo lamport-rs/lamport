@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub use crate::settings::{Config, InvalidSetting, Keepalive};
+pub use crate::settings::{Config, Keepalive};
 
 /// The version of this server, as `lamport --version` prints it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

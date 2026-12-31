@@ -8,8 +8,9 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    it.
 3. **Access**: declare the required role and its scope. Without a declaration, the server rejects the call.
 4. **Limits**: before the request is decoded, count the entries of every repeated field and reject a request that
-   exceeds the limit. Add a setting for a limit that operators may have to change. State a fixed limit in the contract.
-   List both kinds in [Flow control](../architecture/flow-control.md).
+   exceeds the limit. Add a [setting](../architecture/configuration.md#declaring-a-setting) for a limit that operators
+   may have to change. State a fixed limit in the contract. List both kinds in [Flow
+   control](../architecture/flow-control.md).
    - **Response**: return it with `send::respond`. The limit on unread messages doesn't apply to any other response.
    - **Stream of a client**: take `Passed<Inbound>` from the extensions of the request. The `Streaming` of the gRPC
      library is empty.
