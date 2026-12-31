@@ -38,7 +38,7 @@ fn code(reason: ErrorReason) -> Code {
         ErrorReason::RequestTooLarge | ErrorReason::LeftUnread | ErrorReason::NodeBusy => Code::ResourceExhausted,
         ErrorReason::FieldUnknown | ErrorReason::MethodUnknown | ErrorReason::CompressionUnknown => Code::Unimplemented,
         ErrorReason::RequestTooSlow => Code::DeadlineExceeded,
-        ErrorReason::CommandIdTaken => Code::AlreadyExists,
+        ErrorReason::CommandIdTaken | ErrorReason::QueryIdTaken => Code::AlreadyExists,
         ErrorReason::NodeStopping => Code::Unavailable,
         ErrorReason::Internal | ErrorReason::Unspecified => Code::Internal,
     }
@@ -98,7 +98,7 @@ mod tests {
             assert_eq!(name, expected, "{reason:?}");
             checked += 1;
         }
-        assert_eq!(checked, 11, "every reason is checked");
+        assert_eq!(checked, 12, "every reason is checked");
         assert_eq!(code(ErrorReason::Unspecified), Code::Internal);
     }
 }

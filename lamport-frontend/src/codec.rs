@@ -211,8 +211,15 @@ mod tests {
 
     #[test]
     fn only_handlers_send_more_than_one_message() {
-        let streams: Vec<_> = CONTRACT.streams.iter().collect();
-        assert_eq!(streams, ["/lamport.commands.v1.CommandsService/Handle"]);
+        let mut streams: Vec<_> = CONTRACT.streams.iter().collect();
+        streams.sort_unstable();
+        assert_eq!(
+            streams,
+            [
+                "/lamport.commands.v1.CommandsService/Handle",
+                "/lamport.queries.v1.QueriesService/Handle"
+            ]
+        );
     }
 
     fn check(request: &str, encoded: &[u8]) -> Result<(), Code> {
@@ -246,7 +253,12 @@ mod tests {
         requests.sort_unstable();
         assert_eq!(
             requests,
-            ["lamport.commands.v1.HandleRequest", "lamport.commands.v1.InvokeRequest"]
+            [
+                "lamport.commands.v1.HandleRequest",
+                "lamport.commands.v1.InvokeRequest",
+                "lamport.queries.v1.AskRequest",
+                "lamport.queries.v1.HandleRequest"
+            ]
         );
     }
 

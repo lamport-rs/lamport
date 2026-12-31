@@ -5,7 +5,12 @@ use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?).join("../proto");
-    let files = ["commands/v1/commands", "common/v1/errors", "common/v1/values"];
+    let files = [
+        "commands/v1/commands",
+        "common/v1/errors",
+        "common/v1/values",
+        "queries/v1/queries",
+    ];
     let files = files.map(|name| root.join(format!("lamport/{name}.proto")));
     println!("cargo:rerun-if-changed={}", root.display());
 

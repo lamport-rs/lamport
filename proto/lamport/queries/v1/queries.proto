@@ -1,0 +1,358 @@
+// Sending and handling queries.
+//
+// The call metadata `lamport-context` names the context of a call, with 1 to 255 visible ASCII
+// characters. Without it, the context is `default`.
+//
+// A request, and a message of a handler, is at most 4 MiB when encoded and has at most 65,536 fields,
+// including those of the messages in it. A handler with more names sends several `Subscribe`.
+//
+// A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. What a sender
+// has to expect, such as a query without a handler, is an outcome in the last response.
+//
+// The contract is unstable and can change without notice.
+syntax = "proto3";
+
+package lamport.queries.v1;
+
+import "lamport/common/v1/values.proto";
+
+option java_multiple_files = true;
+
+// Routes each query to one handler and returns its results to the sender. Queries are not stored.
+//
+// A connection can have 1000 calls at once, including the streams of handlers. A further call waits in
+// the client library until another one ends.
+service QueriesService {
+  // Sends a query to one handler, and returns its results as they arrive. The last response is `Ended`.
+  // Without it, results can be missing.
+  //
+  // The handlers of a name take turns. The query is not sent to another handler if its handler is lost.
+  // A query must not change anything, so it can always be repeated.
+  //
+  // To stop, the sender cancels the call. The handler is notified.
+  //
+  // While a query is open, the node rejects another query of the context with the same identifier
+  // (`QUERY_ID_TAKEN`). The identifier is free once the sender has received `Ended` or the call has
+  // ended. A handler can still be working on the query then.
+  //
+  // A sender that reads slowly delays the handler of its own query, and no other query. The call fails
+  // with `LEFT_UNREAD` if the unread results of the query exceed the limit of the server, 64 MiB by
+  // default. The unread results of all queries have a limit as well, and so do large messages in
+  // transit. Above these, the call that has read nothing for the longest time fails with `LEFT_UNREAD`.
+  //
+  // If the node shuts down before the query is delivered, the call fails with `NODE_STOPPING`.
+  rpc Ask(AskRequest) returns (stream AskResponse);
+
+  // Receives queries and returns their results, for as long as the stream is open.
+  //
+  // The handler sends `Open` first, then subscribes to query names and grants permits, in any order and
+  // at any time. It receives a query only if it has a subscription and a permit, and fewer than 10,000
+  // open deliveries. A delivery is open until the handler sends `Completed` or receives `Cancelled`.
+  //
+  // To stop, the handler unsubscribes from all its names, completes its deliveries, completes its side
+  // of the stream, and reads until the server ends the stream. Queries that are still queued for the
+  // handler then end as `NotRun`, and open deliveries as `Unanswered`.
+  //
+  // Once the node has sent `Closing` to its handlers, it rejects a new `Handle` with `NODE_STOPPING`.
+  // On the open streams, it still confirms `Subscribe` and `Unsubscribe` and accepts permits, but no
+  // delivery follows.
+  //
+  // Subscriptions and permits belong to one stream. A new stream starts without them.
+  //
+  // The server ends the stream with `REQUEST_INVALID` after:
+  //
+  //   - a first message other than `Open`, or a second `Open`
+  //   - a message that can't be decoded, or with an invalid value, such as 0 permits
+  //   - results or a completion for a delivery that the stream did not receive
+  //
+  // It ends the stream with `REQUEST_TOO_LARGE` after:
+  //
+  //   - a grant that brings the stream to more than 10,000 unused permits
+  //   - a subscription to more names than the server allows, 10,000 by default
+  //   - results or a completion above the size limit of the message, or a message above 4 MiB or with
+  //     more than 65,536 fields
+  //
+  // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread, or if the client
+  // doesn't read a large query and the node needs its memory. It ends the stream with `NODE_STOPPING`
+  // when the node shuts down. `REQUEST_TOO_SLOW`, `NODE_BUSY`, `FIELD_UNKNOWN`, `COMPRESSION_UNKNOWN` and
+  // `INTERNAL` can end it as well.
+  //
+  // A client must read the stream continuously, also while its handlers run. It must send a keepalive
+  // ping after at most 10 seconds without traffic, because it doesn't detect a lost connection
+  // otherwise.
+  rpc Handle(stream HandleRequest) returns (stream HandleResponse);
+}
+
+// A request for data from an application. At most 4 MiB minus 64 KiB when encoded, so that a `Delivery`
+// fits into the 4 MiB that gRPC clients accept by default.
+message Query {
+  // Identifies the query while it is open. 1 to 128 visible ASCII characters, such as a UUID.
+  string id = 1;
+
+  // The name that handlers subscribe to. 1 to 2048 bytes, without a null character.
+  string name = 2;
+
+  // The version of the payload, as the application names it.
+  string version = 3;
+
+  // Queued queries with a higher priority are delivered first. Queries with the same priority are
+  // delivered in the order of their arrival.
+  sint64 priority = 4;
+
+  bytes payload = 5;
+  map<string, lamport.common.v1.Value> metadata = 6;
+}
+
+// One result of a query. A query can have any number of them.
+message QueryResult {
+  // The type of the payload, as the application names it.
+  string type = 1;
+
+  // The version of the type.
+  string version = 2;
+
+  bytes payload = 3;
+  map<string, lamport.common.v1.Value> metadata = 4;
+}
+
+// A query to send.
+message AskRequest {
+  // Required.
+  Query query = 1;
+
+  // The time that the sender waits for the first result, and again for each further result and for the
+  // end, in milliseconds. The time in the queue counts for the first one. At least 1, and at most the
+  // maximum of the server, which is 5 minutes by default. Without a value 10 seconds, or the maximum of
+  // the server if that is shorter.
+  //
+  // The time doesn't run while the handler has no room for a result because the sender doesn't read.
+  optional uint32 timeout_ms = 2;
+}
+
+// A message to the sender of a query.
+message AskResponse {
+  // Always set. A client ignores a message that it doesn't support.
+  oneof kind {
+    Results results = 1;
+
+    // The last message.
+    Ended ended = 2;
+  }
+}
+
+// Results of a query, in the order in which the handler sent them.
+message Results {
+  // At least one.
+  repeated QueryResult results = 1;
+}
+
+// The end of a query.
+message Ended {
+  // Always set. A client treats an outcome that it doesn't support as `unanswered`.
+  oneof outcome {
+    Done done = 1;
+    Refused refused = 2;
+    Failed failed = 3;
+    NotRun not_run = 4;
+    Unanswered unanswered = 5;
+  }
+}
+
+// The handler returned all results. There can be none.
+message Done {}
+
+// A rule of the application rejected the query.
+message Refused {
+  // The rule, for people.
+  string message = 1;
+
+  // The same for programs. Optional.
+  QueryResult detail = 2;
+}
+
+// The handler did not return all results. A repeated query can succeed.
+message Failed {
+  // The cause, for people.
+  string message = 1;
+
+  // The same for programs. Optional.
+  QueryResult detail = 2;
+}
+
+// The query was not delivered to a handler, and will not be.
+message NotRun {
+  // Why the query was not delivered. A client treats an unknown reason like any other.
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+
+    // No handler in the context is subscribed to the name. The server doesn't report whether the
+    // context exists.
+    REASON_NO_HANDLER = 1;
+
+    // Too many queries are queued for the handler, or too many commands and queries on the node.
+    REASON_TOO_MANY_WAITING = 2;
+
+    // Until the timeout, the handler had no permit, no room on its stream, or 10,000 open deliveries.
+    REASON_NO_PERMIT_IN_TIME = 3;
+
+    // The handler disconnected while the query was queued for it.
+    REASON_HANDLER_LOST = 4;
+  }
+  Reason reason = 1;
+
+  // The reason, for people. It names the query, and the handler unless the reason is
+  // `REASON_NO_HANDLER`.
+  string message = 2;
+}
+
+// The query was delivered, and the handler did not complete it. Results can have arrived before.
+message Unanswered {
+  // Why the query was not completed. A client treats an unknown reason like any other.
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+
+    // The handler disconnected, or its node shut down, before it completed the query.
+    REASON_HANDLER_LOST = 1;
+
+    // The handler sent neither a result nor the end before the timeout.
+    REASON_TIME_UP = 2;
+  }
+  Reason reason = 1;
+
+  // The reason, for people. It names the query and the handler.
+  string message = 2;
+}
+
+// A message from a handler to the server.
+message HandleRequest {
+  // Required.
+  oneof kind {
+    // The first message of the stream, and only the first.
+    Open open = 1;
+
+    Subscribe subscribe = 2;
+    Unsubscribe unsubscribe = 3;
+    Permits permits = 4;
+    DeliveryResults results = 5;
+    Completed completed = 6;
+  }
+}
+
+// Opens the stream.
+message Open {
+  // Identifies the instance of the application, for people. 1 to 255 bytes, without a null character.
+  //
+  // Two streams with the same name are two handlers, and both receive queries. A client that replaces a
+  // stream with another one unsubscribes on the old one.
+  string handler = 1;
+}
+
+// Adds subscriptions. The server confirms them with `Subscribed`, in the order of the requests.
+message Subscribe {
+  // The query names. At least one, each with 1 to 2048 bytes, without a null character. A name that the
+  // handler is already subscribed to is ignored.
+  repeated string names = 1;
+}
+
+// Removes subscriptions. The server confirms them with `Unsubscribed`, in the order of the requests.
+//
+// Queries of these names that are queued for the handler stay in its queue. It still receives them if it
+// has permits.
+message Unsubscribe {
+  // The query names. At least one. A name without a subscription is ignored.
+  repeated string names = 1;
+}
+
+// Grants permits. Each delivery uses one.
+message Permits {
+  // The number of permits to add. At least 1. A stream can have at most 10,000 unused permits.
+  uint32 queries = 1;
+}
+
+// Results of a delivery. At most 4 MiB minus 64 KiB when encoded.
+//
+// The server ignores results for a delivery that is over, because they can have been sent before the
+// handler received `Cancelled`.
+message DeliveryResults {
+  // The `id` of the delivery.
+  uint64 delivery_id = 1;
+
+  // At least one, and at most as many as the handler has room for. The server accepts more, but fails the
+  // call once its unread results exceed a limit.
+  repeated QueryResult results = 2;
+}
+
+// The end of a delivery. At most 4 MiB minus 64 KiB when encoded. The server ignores it for a delivery
+// that is over.
+message Completed {
+  // The `id` of the delivery.
+  uint64 delivery_id = 1;
+
+  // Required.
+  oneof outcome {
+    Done done = 2;
+    Refused refused = 3;
+    Failed failed = 4;
+  }
+}
+
+// A message from the server to a handler.
+message HandleResponse {
+  // Always set. A client ignores a message that it doesn't support.
+  oneof kind {
+    Opened opened = 1;
+    Subscribed subscribed = 2;
+    Unsubscribed unsubscribed = 3;
+    Delivery delivery = 4;
+    Room room = 5;
+    Cancelled cancelled = 6;
+    Closing closing = 7;
+  }
+}
+
+// The server accepted the stream.
+message Opened {}
+
+// Confirms one `Subscribe`. The handler receives queries of its names from now on, except after
+// `Closing`.
+message Subscribed {}
+
+// Confirms one `Unsubscribe`. No further query of its names is queued for the handler, unless it
+// subscribes again.
+message Unsubscribed {}
+
+// A query to handle.
+message Delivery {
+  // Identifies the delivery on this stream.
+  uint64 id = 1;
+
+  Query query = 2;
+
+  // The number of results that the handler can send before it receives `Room`. The end needs no room.
+  uint32 room = 3;
+}
+
+// More room for the results of a delivery, because the sender has read some.
+message Room {
+  // The `id` of the delivery.
+  uint64 delivery_id = 1;
+
+  // The number of further results that the handler can send.
+  uint32 results = 2;
+}
+
+// The query of a delivery is over for its sender. The handler stops working on it, and need not send
+// `Completed`.
+message Cancelled {
+  // The `id` of the delivery.
+  uint64 delivery_id = 1;
+}
+
+// The node is shutting down. No delivery follows.
+//
+// The handler completes its deliveries and opens a stream to another node. The stream ends with
+// `NODE_STOPPING` once every delivery is over or the time has passed.
+message Closing {
+  // The time that the node waits for the deliveries, in milliseconds from the sending of this message.
+  uint64 left_ms = 1;
+}
