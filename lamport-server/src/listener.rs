@@ -92,7 +92,7 @@ impl Acceptor {
                     name: "server.connections.refused",
                     refused = self.refused,
                     limit = self.limits.connections,
-                    "refused connections because of LAMPORT_LIMIT_CONNECTIONS",
+                    "refused connections because of limits.connections (LAMPORT_LIMIT_CONNECTIONS)",
                 );
                 (self.refused, self.warned) = (0, Some(Instant::now()));
             }

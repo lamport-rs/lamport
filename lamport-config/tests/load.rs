@@ -1,0 +1,113 @@
+//! Where the settings come from, and what is refused.
+
+use std::env::VarError;
+use std::ffi::OsString;
+
+use lamport_config::{Commands, Limits, Listen, Settings, Shutdown, load};
+
+const VARIABLES: [&str; 8] = [
+    "LAMPORT_GRPC_PORT",
+    "LAMPORT_COMMAND_TIMEOUT_MS",
+    "LAMPORT_LIMIT_CONNECTIONS",
+    "LAMPORT_LIMIT_RECEIVING_BYTES",
+    "LAMPORT_LIMIT_SENDING_BYTES",
+    "LAMPORT_LIMIT_WAITING_CALL_BYTES",
+    "LAMPORT_LIMIT_SUBSCRIPTIONS",
+    "LAMPORT_SHUTDOWN_DRAIN_MS",
+];
+
+fn read(variables: &[(&str, &str)]) -> Result<Settings, String> {
+    let settings = load(None, |name| {
+        let found = variables.iter().find(|(known, _)| *known == name);
+        found.map(|(_, value)| (*value).to_owned()).ok_or(VarError::NotPresent)
+    });
+    settings.map_err(|error| error.to_string())
+}
+
+/// The defaults that the documentation states.
+fn defaults() -> Settings {
+    Settings {
+        listen: Listen { grpc_port: 19780 },
+        commands: Commands { timeout_ms: 300_000 },
+        limits: Limits {
+            connections: 1_000,
+            receiving_bytes: 268_435_456,
+            sending_bytes: 268_435_456,
+            waiting_call_bytes: 268_435_456,
+            subscriptions: 10_000,
+        },
+        shutdown: Shutdown { drain_ms: 10_000 },
+    }
+}
+
+#[test]
+fn a_setting_without_a_value_has_its_default() {
+    assert_eq!(read(&[]).unwrap(), defaults());
+    assert_eq!(read(&VARIABLES.map(|name| (name, ""))).unwrap(), defaults());
+}
+
+#[test]
+fn each_variable_sets_one_value() {
+    let settings = read(&[
+        ("LAMPORT_GRPC_PORT", "65535"),
+        ("LAMPORT_COMMAND_TIMEOUT_MS", "31536000000"),
+        ("LAMPORT_LIMIT_CONNECTIONS", "4294967295"),
+        ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194304"),
+        ("LAMPORT_LIMIT_SENDING_BYTES", "4194305"),
+        ("LAMPORT_LIMIT_WAITING_CALL_BYTES", "2"),
+        ("LAMPORT_LIMIT_SUBSCRIPTIONS", "18446744073709551615"),
+        ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
+    ]);
+    let expected = Settings {
+        listen: Listen { grpc_port: 65_535 },
+        commands: Commands {
+            timeout_ms: 31_536_000_000,
+        },
+        limits: Limits {
+            connections: u32::MAX,
+            receiving_bytes: 4_194_304,
+            sending_bytes: 4_194_305,
+            waiting_call_bytes: 2,
+            subscriptions: u64::MAX,
+        },
+        shutdown: Shutdown { drain_ms: 1 },
+    };
+    assert_eq!(settings.unwrap(), expected);
+}
+
+#[test]
+fn a_variable_with_a_value_that_is_no_number_or_out_of_range_is_refused() {
+    for name in VARIABLES {
+        for value in ["0", "-1", "1.5", "ten", " 1", "1_000", "18446744073709551616"] {
+            let error = read(&[(name, value)]).unwrap_err();
+            assert!(
+                error.starts_with(&format!("{name} must be a whole number")),
+                "{name}={value}: {error}"
+            );
+        }
+    }
+    for (name, value, range) in [
+        ("LAMPORT_GRPC_PORT", "65536", "from 1 to 65535"),
+        ("LAMPORT_LIMIT_CONNECTIONS", "4294967296", "from 1 to 4294967295"),
+        ("LAMPORT_COMMAND_TIMEOUT_MS", "31536000001", "from 1 to 31536000000"),
+        ("LAMPORT_SHUTDOWN_DRAIN_MS", "31536000001", "from 1 to 31536000000"),
+        ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194303", "of at least 4194304"),
+        ("LAMPORT_LIMIT_SENDING_BYTES", "4194303", "of at least 4194304"),
+    ] {
+        let error = read(&[(name, value)]).unwrap_err();
+        assert_eq!(error, format!("{name} must be a whole number {range}"));
+    }
+    let not_text = load(None, |_| Err(VarError::NotUnicode(OsString::new()))).unwrap_err();
+    assert!(
+        not_text.to_string().starts_with("LAMPORT_GRPC_PORT must be"),
+        "{not_text}"
+    );
+}
+
+/// Kubernetes sets `LAMPORT_GRPC_PORT` like this for a Service named `lamport-grpc`.
+#[test]
+fn a_port_with_the_address_of_a_service_is_ignored() {
+    let address = "tcp://10.96.0.12:19780";
+    assert_eq!(read(&[("LAMPORT_GRPC_PORT", address)]).unwrap(), defaults());
+    read(&[("LAMPORT_LIMIT_CONNECTIONS", address)]).unwrap_err();
+}

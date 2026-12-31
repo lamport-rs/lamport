@@ -128,7 +128,7 @@ impl Sending {
                 messages,
                 bytes,
                 limit = self.limit,
-                "dropped large messages that clients had not read, because of LAMPORT_LIMIT_SENDING_BYTES",
+                "dropped large messages that clients had not read, because of limits.sending_bytes (LAMPORT_LIMIT_SENDING_BYTES)",
             );
         }
         // Without the lock, because the end of a call can take other locks.
