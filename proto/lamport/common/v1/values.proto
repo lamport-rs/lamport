@@ -1,0 +1,29 @@
+// Values that several services use.
+syntax = "proto3";
+
+package lamport.common.v1;
+
+option java_multiple_files = true;
+
+// A metadata value.
+message Value {
+  // The value with its type. Required.
+  oneof kind {
+    string text = 1;
+    sint64 integer = 2;
+    bool boolean = 3;
+    double real = 4;
+    Binary binary = 5;
+  }
+}
+
+// Bytes with a description of their content.
+message Binary {
+  // The type of the content, as the application names it.
+  string type = 1;
+
+  // The version of the type.
+  string version = 2;
+
+  bytes data = 3;
+}

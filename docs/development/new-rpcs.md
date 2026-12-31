@@ -2,8 +2,8 @@
 
 Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
 
-1. **Contract**: add the RPC to the package of its subject in `lamport-frontend`. For a new subject, create a new
-   package and service.
+1. **Contract**: add the RPC to the package of its subject in `proto/`. For a new subject, create a new package and
+   service. `buf lint` checks the files.
 2. **Node role**: declare which [node role](../architecture/node-roles.md) processes the call, or that all nodes process
    it.
 3. **Access**: declare the required role and its scope. Without a declaration, the server rejects the call.

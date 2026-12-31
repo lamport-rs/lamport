@@ -1,23 +1,45 @@
 # Protocol
 
 Applications communicate with Lamport over gRPC. The frontend translates between the protocol and the internal layers
-of the server. It contains the protocol contracts, access checks, request limits and metrics.
+of the server. It contains access checks, request limits and metrics.
 
 ```mermaid
 flowchart LR
     app["Application"] -->|gRPC| frontend
     subgraph node["Node"]
-        frontend["Frontend<br>contracts, access checks,<br>limits, metrics"] --> bus["Command and query bus"]
+        frontend["Frontend<br>access checks,<br>limits, metrics"] --> bus["Command and query bus"]
         frontend --> store["Event store"]
     end
 ```
 
-The proto files in `lamport-frontend` define the services, messages and failure reasons.
+The proto files in [`proto/`](../../proto) define the services, messages and failure reasons.
+
+| Package | Service | Subject |
+| --- | --- | --- |
+| `lamport.commands.v1` | `CommandsService` | Sending and handling [commands](./commands.md) |
+| `lamport.common.v1` | None | Metadata values, failure reasons |
+
+## Call metadata
+
+The call metadata `lamport-context` names the [context](./contexts.md). Without it, the context is `default`.
 
 ## Answers and failures
 
 Expected outcomes are returned as replies. Examples are a condition that doesn't hold and a command without a handler.
-Failures are returned as gRPC statuses with a reason that the contract defines.
+Failures are returned as gRPC statuses with a reason that the contract defines. The details of each failure status that
+the server sends contain a `google.rpc.ErrorInfo` with the domain `lamport` and the reason. A status without `ErrorInfo`
+comes from the client library or a proxy, for example after a lost connection. The server can have executed the call.
+
+| Reason | Status | Meaning |
+| --- | --- | --- |
+| `REQUEST_INVALID` | `INVALID_ARGUMENT` | Invalid value, or request not decodable |
+| `REQUEST_TOO_LARGE` | `RESOURCE_EXHAUSTED` | Limit of the server exceeded |
+| `FIELD_UNKNOWN` | `UNIMPLEMENTED` | Field not supported by the server |
+| `METHOD_UNKNOWN` | `UNIMPLEMENTED` | Method not supported by the server |
+| `COMMAND_ID_TAKEN` | `ALREADY_EXISTS` | Command with the same identifier still running |
+| `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream left unread by the client |
+| `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
+| `INTERNAL` | `INTERNAL` | Failure of the server |
 
 After some failures, the client can't determine whether an append was stored. For safe
 retries, see [Append receipts](./event-store.md#append-receipts).
@@ -41,6 +63,12 @@ its calls.
   as an exception.
 - **Cost**: tools that count gRPC statuses report conflicts as successful calls. Conflicts therefore have a separate
   metric.
+
+### Unknown fields rejected
+
+- **Reason**: protobuf ignores unknown fields. An older server would execute the request without the behavior that a new
+  field asks for.
+- **Cost**: clients can't send new fields to older servers.
 
 ### Separate services for administration
 
