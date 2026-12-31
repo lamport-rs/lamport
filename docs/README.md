@@ -14,7 +14,8 @@ Guides for contributors: [testing](./development/testing.md) and [adding an RPC]
 
 ## Administration (`/admin`)
 
-[PostgreSQL](./admin/postgresql.md) requirements, supported connection poolers, and data loss on failover.
+[Configuration](./admin/configuration.md) of a server, and [PostgreSQL](./admin/postgresql.md) requirements, supported
+connection poolers, and data loss on failover.
 
 ## Diagrams
 

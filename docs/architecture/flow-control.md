@@ -1,7 +1,8 @@
 # Flow control
 
 Flow control prevents a single client from exhausting the memory of a node or the capacity of the database. Lamport
-limits all client input of variable number or size, and the large messages that a client leaves unread.
+limits all client input of variable number or size, and the large messages that a client leaves unread. [Configure a
+server](../admin/configuration.md#settings) lists the key of each setting in the configuration file.
 
 ## Limits on connections
 

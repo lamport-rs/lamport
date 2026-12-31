@@ -1,11 +1,13 @@
 # Configuration
 
 Lamport reads settings from environment variables and an optional YAML file. The path of the file is set with
-`--config-file` or `LAMPORT_CONFIG_FILE`.
+`--config-file` or `LAMPORT_CONFIG_FILE`. If both are present, `--config-file` applies. Changes take effect after a
+restart. For the settings and the steps to use a file, see [Configure a server](../admin/configuration.md).
 
 ## Precedence
 
-1. Environment variable. An empty variable is treated as unset.
+1. Environment variable. An empty or unknown variable is ignored. So is a port variable with an address such as
+   `tcp://10.96.0.12:19780`, which Kubernetes sets for a Service.
 2. Configuration file.
 3. Default value.
 
@@ -15,8 +17,12 @@ merged.
 ## Declaring a setting
 
 Each setting is declared as one field in `lamport-config`, with its comment, default, range and environment variable.
-The JSON schema and the template file with all settings are generated from these declarations. A test fails if the
-generated files are out of date.
+The template that `lamport config template` prints and the [list of settings](../admin/configuration.md#settings) are
+generated from these declarations. A test fails if the list is outdated. To update the list:
+
+```bash
+UPDATE_GENERATED_FILES=1 cargo test -p lamport-config
+```
 
 ## Secrets
 
@@ -29,17 +35,19 @@ generated files are out of date.
 The server doesn't start if the configuration contains:
 
 - An unknown key
-- A setting without a value in the file
+- A setting without a value, or a section without settings, in the file
 - A value outside its range
 - An access or TLS setting without the setting it depends on
 
-`lamport config check` runs the same validation on a file without starting a server.
+Only the first error is reported. A value in the file must be in its range even if a variable overrides it.
+
+`lamport config check` runs the same validation on a file and the environment variables without starting a server.
 
 ## Design decisions
 
 ### Single declaration
 
-- **Reason**: the schema and the template always match the code.
+- **Reason**: the template and the list of settings always match the code.
 
 ### Environment variables override the file
 
@@ -51,6 +59,13 @@ The server doesn't start if the configuration contains:
 - **Reason**: otherwise, `token:` without a value would leave the server open.
 - **Cost**: a template with empty values can't be used as a configuration file.
 
+### An unknown environment variable is ignored
+
+- **Reason**: other programs can set variables with the same prefix, for example Kubernetes for a Service named
+  `lamport`.
+- **Cost**: a typo in the name of a variable has no effect, and nothing reports it.
+
 ## Related reading
 
+- [Configure a server](../admin/configuration.md)
 - [Security](./security.md)

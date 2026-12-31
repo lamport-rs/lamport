@@ -20,7 +20,7 @@ pub struct Settings {
     pub listen: Listen,
     /// Commands and their handlers.
     pub commands: Commands,
-    /// Limits for all clients together.
+    /// Limits for clients.
     pub limits: Limits,
     /// Shutdown of the server.
     pub shutdown: Shutdown,
@@ -45,7 +45,7 @@ impl Default for Listen {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Commands {
-    /// Longest time from the arrival of a command to its result, in milliseconds.
+    /// Longest timeout that a sender can set for a command, in milliseconds.
     #[schemars(range(min = 1, max = LONGEST_MS), extend("x-env" = "LAMPORT_COMMAND_TIMEOUT_MS"))]
     pub timeout_ms: u64,
 }
@@ -56,23 +56,23 @@ impl Default for Commands {
     }
 }
 
-/// Limits for all clients together.
+/// Limits for clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
-    /// Open connections.
+    /// Connections that are open at once, of all clients.
     #[schemars(range(min = 1, max = u32::MAX), extend("x-env" = "LAMPORT_LIMIT_CONNECTIONS"))]
     pub connections: u32,
-    /// Bytes of incomplete messages from clients.
+    /// Bytes of incomplete messages, of all clients.
     #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_RECEIVING_BYTES"))]
     pub receiving_bytes: u64,
-    /// Bytes of large messages that clients have not read.
+    /// Bytes of unread answers and commands of more than 32 KiB, of all clients.
     #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_SENDING_BYTES"))]
     pub sending_bytes: u64,
-    /// Bytes of commands that wait for a handler.
+    /// Bytes of commands that wait for a handler, of all clients.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_WAITING_CALL_BYTES"))]
     pub waiting_call_bytes: u64,
-    /// Subscriptions of handlers to command names.
+    /// Command names that one handler can subscribe to.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_SUBSCRIPTIONS"))]
     pub subscriptions: u64,
 }
@@ -93,7 +93,7 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Shutdown {
-    /// Time for handlers to answer the commands that they received, in milliseconds.
+    /// Longest time for running commands to finish during a shutdown, in milliseconds.
     #[schemars(range(min = 1, max = LONGEST_MS), extend("x-env" = "LAMPORT_SHUTDOWN_DRAIN_MS"))]
     pub drain_ms: u64,
 }

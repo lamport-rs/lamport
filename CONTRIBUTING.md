@@ -16,6 +16,13 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 `cargo run` starts a server on port 19780 until Ctrl+C. The server accepts connections from other computers without
 [authentication](docs/architecture/security.md).
 
+`cargo test` fails if a setting has changed and the [list of settings](docs/admin/configuration.md#settings) hasn't. To
+update the list:
+
+```bash
+UPDATE_GENERATED_FILES=1 cargo test -p lamport-config
+```
+
 The proto files in `proto/` are checked with [Buf](https://buf.build/docs/cli/installation/):
 
 ```bash
