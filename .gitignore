@@ -1,0 +1,31 @@
+# Cargo build output
+/target/
+**/target/
+
+# rustfmt backup files
+**/*.rs.bk
+
+# MSVC debug info
+*.pdb
+
+# Profiling and coverage output
+*.profraw
+*.profdata
+perf.data*
+flamegraph.svg
+
+# Mutation testing output
+**/mutants.out*/
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Editors and OS
+.idea/
+.openidea/
+.vscode/
+*.swp
+*~
+.DS_Store

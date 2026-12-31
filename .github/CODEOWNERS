@@ -1,0 +1,4 @@
+# Who is asked to review a pull request. The last matching pattern wins.
+# https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+* @mcvincenzo @acerasoni

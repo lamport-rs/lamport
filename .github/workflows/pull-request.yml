@@ -1,0 +1,93 @@
+name: Pull request
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+# No job gets a token permission by default. A job that checks out the code sets
+# "permissions: contents: read".
+permissions: {}
+
+concurrency:
+  group: pull-request-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # The repository merges by squash, so the title becomes the subject of the commit on main.
+  title:
+    name: title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that the title is a Conventional Commits subject
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          pattern='^(feat|fix|chore|docs|perf|refactor|test|build|ci|revert)(\([a-z0-9][a-z0-9-]*\))?!?: [^ ].*[^ .]$'
+          if [[ ! $TITLE =~ $pattern ]]; then
+            echo "::error::The title must look like 'fix: reject an append with a gap', with one of the types feat, fix, chore, docs, perf, refactor, test, build, ci or revert, an optional (scope) of lower-case letters, digits and hyphens, '!' for a breaking change, and no full stop at the end."
+            exit 1
+          fi
+          # Dependabot writes its own titles, and its title for a single update runs longer.
+          if [[ $AUTHOR != 'dependabot[bot]' ]] && (( ${#TITLE} > 72 )); then
+            echo "::error::The title has ${#TITLE} characters. Keep it to 72: it becomes the subject of a commit."
+            exit 1
+          fi
+
+  rust:
+    name: rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the toolchain that rust-toolchain.toml names.
+      - run: rustup toolchain install
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo check --locked --workspace --all-targets --no-default-features
+      # Includes the documentation's tests.
+      - run: cargo test --locked --workspace
+
+  dependencies:
+    name: dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CARGO_DENY_VERSION: 0.20.2
+      CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Install cargo-deny
+        run: |
+          archive="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          curl -sSfL -o "$RUNNER_TEMP/$archive.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/$archive.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/$archive.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+      - run: cargo deny --locked check
+
+  # The one check that the rule set for main requires. Add each new job to "needs". A skipped job
+  # counts as failed, so a job that may be skipped on purpose has to be allowed for here.
+  checks:
+    name: checks
+    if: always()
+    needs: [title, rust, dependencies]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail unless every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results of the other jobs: $RESULTS"
+          all_succeeded='^success( success)*$'
+          [[ $RESULTS =~ $all_succeeded ]]

@@ -1,0 +1,61 @@
+# Contributing
+
+For a larger change, open an issue first, so that the idea is agreed before the code is written.
+
+## Build and test
+
+Install [Rust](https://rustup.rs). `rust-toolchain.toml` names the version, and `rustup` installs it.
+
+```bash
+cargo run -- --version
+cargo test
+cargo fmt --all
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+```
+
+Every pull request is checked for formatting and lints, and with `cargo deny check` for its dependencies.
+
+## From a branch to `main`
+
+1. Branch from `main`. Name the branch after the change: `feat/faster-appends`.
+2. Open a pull request against `main`, and write its description under the four headings listed below.
+3. Wait for the check `checks`. It fails if any job of the pull request fails.
+4. If `main` has moved since the branch last took it in, bring the branch up to date with
+   `gh pr update-branch` or the "Update branch" button, and wait for `checks` again.
+5. Leave the merge to the reviewer. The reviewer merges by squash, the only way the repository allows.
+
+## The title is the commit
+
+The repository merges by squash, so one pull request becomes one commit on `main`. The pull request's
+title, followed by its number as in `fix: reject an append with a gap (#12)`, is that commit's subject.
+The description is the commit's body as written, so delete the template's comments. The commits on the
+branch don't reach `main`.
+
+GitHub proposes that subject and body at the merge. Leave both as proposed: to change the commit,
+change the pull request.
+
+Write the title as a [Conventional Commits](https://www.conventionalcommits.org) subject:
+
+```text
+type: description
+type(scope): description
+```
+
+- **Type**: `feat`, `fix`, `chore` or `docs` for nearly every change. `perf`, `refactor`, `test`, `build`,
+  `ci` and `revert` are accepted too.
+- **Scope**: optional. Lower-case letters, digits and hyphens: `fix(protocol): ...`.
+- **Breaking change**: `!` after the type or the scope: `feat!: ...`. Say what breaks under "Risks".
+- **Description**: what the change does, as a command: "reject", not "rejected". No full stop at the
+  end, and 72 characters at most for the whole title.
+
+The job `title` checks this on every pull request. Dependabot's titles are exempt from the length
+limit. A pull request made with GitHub's "Revert" button needs its title rewritten as `revert: ...`.
+
+## The description
+
+| Heading | What goes under it |
+| --- | --- |
+| What changed | What the code does now that it didn't do before |
+| Why | The problem, and a link to the issue if there is one: `Closes #123` |
+| How it was tested | The tests that were added or changed, and what else was run |
+| Risks | Each change to the wire protocol, to the format of stored events or to a public API, or "None" |

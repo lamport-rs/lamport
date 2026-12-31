@@ -1,0 +1,52 @@
+name: Bug report
+description: Lamport or one of its SDKs doesn't work as it should.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What Lamport did, with the exact error message or error code if there was one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should have happened
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The shortest sequence that shows the problem. Code or commands are best.
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Lamport server version
+      description: The release, or the commit if it was built from source. Write "none" if no server is involved.
+    validations:
+      required: true
+  - type: input
+    id: sdk
+    attributes:
+      label: SDK and its version
+      description: Give it for every problem that involves an SDK. Leave empty otherwise.
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, processor architecture, and how Lamport runs.
+      placeholder: Ubuntu 24.04, x86-64, built from source
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Server or client output from around the time of the problem, pasted as text. Attach a longer log file under "What happened". Remove secrets first.
+      render: text

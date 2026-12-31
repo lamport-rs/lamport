@@ -1,0 +1,23 @@
+version: 2
+updates:
+  # One pull request a month for all actions, titled like every other change.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "chore(deps)"
+
+  # The same for the crates.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      crates:
+        patterns: ["*"]
+    commit-message:
+      prefix: "chore(deps)"
