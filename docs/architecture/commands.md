@@ -101,17 +101,17 @@ must tolerate duplicates.
 | Result of the call | Repeating the command |
 | --- | --- |
 | Done, refused | Not needed |
-| Failed | Possible. The command was delivered, and a repetition can succeed |
+| Failed | Can succeed. The first call may have stored events. Send the same identifier |
 | Not run, or a gRPC status with a [reason](./protocol.md#answers-and-failures) other than `INTERNAL` | Safe. The call delivered nothing |
 | Unknown, the reason `INTERNAL`, or a gRPC status without a reason | Can run the command twice. Send the same identifier |
 
-- **The same identifier doesn't prevent a second run.** The events are stored once only if the handler appends with a
-  write identifier derived from the command identifier, and the repetition appends within 10 minutes. See [Append
-  receipts](./event-store.md#append-receipts).
+- **The same identifier doesn't prevent a second run.** The events are stored once only if the handler gives each
+  append its own write identifier, derived from the command identifier, and the repetition appends within 10 minutes of
+  the first append. See [Append receipts](./event-store.md#append-receipts).
 - **`COMMAND_ID_TAKEN`**: the node that received the first call rejects the repetition for as long as the first command
   [counts as running](#identifier). The sender waits and tries again.
-- **An accepted repetition doesn't show that the first run has ended.** A disconnected handler can still be working, and
-  nodes don't share identifiers.
+- **An accepted repetition doesn't show that the first run has ended.** A handler can still be working after it
+  disconnected or after `LAMPORT_COMMAND_TIMEOUT_MS`, and nodes don't share identifiers.
 - **Each result describes one call.** A repetition that isn't run says nothing about an earlier call with an unknown
   outcome.
 
@@ -122,7 +122,8 @@ must tolerate duplicates.
 - **Benefit**: commands don't use the database, so the database doesn't limit their throughput.
 - **Cost**: a command that is sent again is handled again. If the first handler stored its events and disconnected
   before it returned a result, the events can be stored twice. An append with a write identifier derived from the
-  command identifier prevents this for 10 minutes. See [Append receipts](./event-store.md#append-receipts).
+  command identifier prevents this for 10 minutes after the append. See [Append
+  receipts](./event-store.md#append-receipts).
 - **Alternative**: durable commands that complete after the sender disconnects. Rejected: events are the durable queue
   of Lamport, and a process with several commands (a saga) belongs in a workflow engine such as Temporal. Lamport also
   has no calls to look up, cancel or list commands.
@@ -143,8 +144,8 @@ must tolerate duplicates.
 ### Separate outcome for unknown results
 
 - **Reason**: when a handler is lost, the sender can't assume that the command failed.
-- **Cost**: after an unknown outcome, the sender must find out whether the events were stored before it [repeats the
-  command](#repeating-a-command), unless the handler's appends detect the repetition.
+- **Cost**: after an unknown outcome, the sender can't determine whether the command ran or is still running. See
+  [Repeating a command](#repeating-a-command).
 
 ## Related reading
 

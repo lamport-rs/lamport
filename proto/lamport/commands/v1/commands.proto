@@ -42,7 +42,7 @@ service CommandsService {
   // A command whose result is not known can run twice if it is repeated. The sender repeats it with the
   // same identifier, and waits while the node returns `COMMAND_ID_TAKEN`. Once the node accepts the
   // repetition, the first handler can still be working, and other nodes don't know the identifier. The
-  // handler must therefore detect the repetition itself, by the identifier.
+  // handlers must therefore detect the repetition by the identifier, also in another instance.
   //
   // The deadline of the call must be at least one second longer than `timeout_ms`. Otherwise the call
   // can end before the outcome arrives.
@@ -167,7 +167,7 @@ message Refused {
   CommandResult detail = 2;
 }
 
-// The handler did not complete the command. A repeated command can succeed.
+// The handler did not complete the command, and may have stored events. A repeated command can succeed.
 message Failed {
   // The cause, for people.
   string message = 1;
@@ -176,7 +176,8 @@ message Failed {
   CommandResult detail = 2;
 }
 
-// The command was not delivered to a handler, and will not be. It is safe to send again.
+// The command of this call was not delivered to a handler, and will not be. An earlier call with the
+// same command can still have run.
 message NotRun {
   // Why the command was not delivered. A client treats an unknown reason like any other.
   enum Reason {

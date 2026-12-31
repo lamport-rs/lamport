@@ -24,7 +24,7 @@ The node checks the limits on the encoded request before decoding it, because tw
 event of 176 bytes in memory. The limits of an append are checked while the request arrives, and an oversized append is
 rejected before the node has buffered all of it.
 
-A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). All other limits on a request return
+A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). All other limits in this table return
 `REQUEST_TOO_LARGE`.
 
 ## Limits on queued data
