@@ -703,13 +703,14 @@ async fn a_handler_has_at_most_ten_thousand_deliveries_without_an_answer() {
     tokio::task::yield_now().await;
     handler.answer(1, "done").unwrap();
     assert_eq!(woken(waiting).await, "next");
-    let _last = send(&bus, command("last", "name"));
+    let last = send(&bus, command("last", "name"));
     assert_eq!(received(&handler), None);
 
     // Those without an answer are over after the longest timeout.
     tokio::time::advance(Duration::from_mins(5)).await;
-    assert_eq!(over(&bus, command("more", "name")), Ok(TOO_MANY_WAITING));
-    assert_eq!(received(&handler).as_deref(), Some("last"));
+    assert_eq!(ended(last), Ok(NO_PERMIT_IN_TIME));
+    let _later = send(&bus, command("later", "name"));
+    assert_eq!(received(&handler).as_deref(), Some("later"));
 }
 
 /// The bus cleans up a few of them with each command, and still knows which identifiers are free.
@@ -725,5 +726,80 @@ async fn many_identifiers_are_free_at_once_after_the_longest_timeout() {
     tokio::time::advance(Duration::from_mins(5)).await;
     for id in (0..1_000).rev() {
         drop(send(&bus, command(&id.to_string(), "name")));
+    }
+}
+
+/// The permit can come after the timeout and before the task of the sender runs.
+#[tokio::test(start_paused = true)]
+async fn a_command_past_its_timeout_is_not_delivered() {
+    let bus = Arc::new(Bus::new(Limits {
+        queued_bytes: 2,
+        ..Limits::default()
+    }));
+    let handler = handler(&bus, "one", "name", 0);
+    let first = send(&bus, command("c-1", "name"));
+    let second = send(&bus, command("c-2", "name"));
+    tokio::time::advance(TIMEOUT).await;
+    handler.permit(1).unwrap();
+    assert_eq!(received(&handler), None);
+    assert_eq!(ended(first), Ok(NO_PERMIT_IN_TIME));
+    assert_eq!(ended(second), Ok(NO_PERMIT_IN_TIME));
+    // They used no permit, and no longer count for the size of the queues.
+    let _next = send(
+        &bus,
+        Command {
+            size: 2,
+            ..command("c-3", "name")
+        },
+    );
+    assert_eq!(received(&handler).as_deref(), Some("c-3"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_longest_timeout_can_be_longer_than_the_clock_can_count() {
+    let bus = Arc::new(Bus::new(Limits {
+        timeout: Duration::MAX,
+        ..Limits::default()
+    }));
+    let handler = handler(&bus, "one", "name", 1);
+    let mut sent: Sent<'_> = Box::pin(bus.dispatch("context", command("c-1", "name"), Duration::MAX));
+    assert!(poll(sent.as_mut()).is_pending());
+    assert_eq!(received(&handler).as_deref(), Some("c-1"));
+    handler.answer(1, "done").unwrap();
+    assert_eq!(ended(sent), Ok(Outcome::Answered("done")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_that_moved_keeps_its_timeout() {
+    let bus = bus();
+    let lost = handler(&bus, "one", "name", 0);
+    let start = tokio::time::Instant::now();
+    let moved = send(&bus, command("c-1", "name"));
+    tokio::time::advance(TIMEOUT / 2).await;
+    let _other = handler(&bus, "two", "name", 0);
+    drop(lost);
+    assert_eq!(outcome(moved).await, Ok(NO_PERMIT_IN_TIME));
+    assert_eq!(start.elapsed().as_secs(), TIMEOUT.as_secs());
+}
+
+#[tokio::test]
+async fn commands_that_move_are_shared_among_the_other_handlers_by_key() {
+    let bus = bus();
+    let lost = handler(&bus, "one", "name", 0);
+    let keyed = |number: usize| Command {
+        routing_key: Some(format!("key-{}", number / 2)),
+        ..command(&format!("{}-{number}", number / 2), "name")
+    };
+    let _sent: Vec<_> = (0..400).map(|number| send(&bus, keyed(number))).collect();
+    let others = ["two", "three"].map(|name| handler(&bus, name, "name", 1_000));
+    drop(lost);
+    let shares = others.each_ref().map(all_received);
+    assert_eq!(shares[0].len() + shares[1].len(), 400);
+    for share in shares {
+        assert!((120..280).contains(&share.len()), "{} of 400", share.len());
+        for pair in share.chunks(2) {
+            let key = |body: &str| body.split_once('-').unwrap().0.to_owned();
+            assert_eq!(key(&pair[0]), key(&pair[1]), "one key has two handlers");
+        }
     }
 }

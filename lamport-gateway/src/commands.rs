@@ -101,6 +101,9 @@ const REMOVED_AT_ONCE: usize = 100;
 /// Load factor of a subscription without one.
 const DEFAULT_LOAD: u32 = 100;
 
+/// Longest value of [`Limits::timeout`], so that the end of a timeout is a time that the clock can count to.
+const LONGEST_TIMEOUT: Duration = Duration::from_hours(365 * 24);
+
 /// What the bus accepts at most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -109,7 +112,7 @@ pub struct Limits {
     /// Number of names that one handler subscribes to. 10,000 by default.
     pub subscriptions: usize,
     /// Longest timeout of a command, and the longest time that it keeps its identifier. 5 minutes by
-    /// default.
+    /// default, and one year at most.
     pub timeout: Duration,
 }
 
@@ -145,7 +148,10 @@ impl<C, R> Commands<C, R> {
     #[must_use]
     pub fn new(limits: Limits) -> Self {
         Self {
-            limits,
+            limits: Limits {
+                timeout: limits.timeout.min(LONGEST_TIMEOUT),
+                ..limits
+            },
             state: Mutex::new(State {
                 handlers: HashMap::new(),
                 subscribers: HashMap::new(),
@@ -198,10 +204,10 @@ impl<C, R> Commands<C, R> {
     /// Returns [`Error::IdTaken`] if a command of the context with the same identifier is running.
     pub async fn dispatch(&self, context: &str, command: Command<C>, timeout: Duration) -> Result<Outcome<R>, Error> {
         let (sender, mut outcome) = oneshot::channel();
-        let number = self.state().accept(context, command, sender, &self.limits)?;
+        let timeout = timeout.min(self.limits.timeout);
+        let number = self.state().accept(context, command, timeout, sender, &self.limits)?;
         let waiting = Waiting { bus: self, number };
-        let received = if let Ok(received) = tokio::time::timeout(timeout.min(self.limits.timeout), &mut outcome).await
-        {
+        let received = if let Ok(received) = tokio::time::timeout(timeout, &mut outcome).await {
             // The command is over, so there is nothing to give up.
             mem::forget(waiting);
             received
@@ -386,7 +392,7 @@ struct Connected<C> {
     /// The command names that it is subscribed to.
     subscriptions: HashSet<String>,
     permits: u32,
-    queue: BTreeMap<Turn, Command<C>>,
+    queue: BTreeMap<Turn, Queued<C>>,
     /// Whether the stream has room, asked for a command, and got none.
     waits: bool,
     /// The number of its last delivery.
@@ -395,6 +401,12 @@ struct Connected<C> {
     open: HashMap<u64, u64>,
     /// Wakes the stream when it can receive a command.
     ready: Arc<Notify>,
+}
+
+struct Queued<C> {
+    command: Command<C>,
+    /// When its sender stops waiting.
+    until: Instant,
 }
 
 struct Running<R> {
@@ -440,6 +452,7 @@ impl<C, R> State<C, R> {
         &mut self,
         context: &str,
         command: Command<C>,
+        timeout: Duration,
         sender: oneshot::Sender<Outcome<R>>,
         limits: &Limits,
     ) -> Result<u64, Error> {
@@ -472,7 +485,11 @@ impl<C, R> State<C, R> {
         }
         self.queued_bytes += command.size;
         let turn = (Reverse(command.priority), number);
-        handler.queue.insert(turn, command);
+        let queued = Queued {
+            command,
+            until: now + timeout,
+        };
+        handler.queue.insert(turn, queued);
         handler.wake();
         self.identifiers.insert(Arc::clone(&identifier), number);
         self.running.insert(
@@ -507,25 +524,32 @@ impl<C, R> State<C, R> {
         routing::pick(key, handlers)
     }
 
-    /// Takes the next command from the queue of `connection`, if the handler has a permit for it.
+    /// Takes the next command from the queue of `connection`, if the handler can receive one.
     fn deliver(&mut self, connection: u64) -> Option<Delivery<C>> {
-        let handler = self.handlers.get_mut(&connection)?;
-        handler.waits = !handler.can_receive() || handler.queue.is_empty();
-        if handler.waits {
-            return None;
+        loop {
+            let handler = self.handlers.get_mut(&connection)?;
+            handler.waits = !handler.can_receive() || handler.queue.is_empty();
+            if handler.waits {
+                return None;
+            }
+            let ((_, number), Queued { command, until }) = handler.queue.pop_first()?;
+            self.queued_bytes -= command.size;
+            // The timer of the sender can be late. The command is not worth a permit then.
+            if until <= Instant::now() {
+                self.finish(number, Outcome::NotRun(NotRun::NoPermitInTime));
+                continue;
+            }
+            handler.permits -= 1;
+            handler.delivered += 1;
+            handler.open.insert(handler.delivered, number);
+            if let Some(running) = self.running.get_mut(&number) {
+                running.place = Place::Delivered(handler.delivered);
+            }
+            return Some(Delivery {
+                number: handler.delivered,
+                body: command.body,
+            });
         }
-        let ((_, number), command) = handler.queue.pop_first()?;
-        self.queued_bytes -= command.size;
-        handler.permits -= 1;
-        handler.delivered += 1;
-        handler.open.insert(handler.delivered, number);
-        if let Some(running) = self.running.get_mut(&number) {
-            running.place = Place::Delivered(handler.delivered);
-        }
-        Some(Delivery {
-            number: handler.delivered,
-            body: command.body,
-        })
     }
 
     /// Ends the wait of the sender of the command `number`, unless the command is over.
@@ -555,8 +579,8 @@ impl<C, R> State<C, R> {
         if let Some(handler) = self.handlers.get_mut(&running.connection) {
             match running.place {
                 Place::Queued(turn) => {
-                    if let Some(command) = handler.queue.remove(&turn) {
-                        self.queued_bytes -= command.size;
+                    if let Some(queued) = handler.queue.remove(&turn) {
+                        self.queued_bytes -= queued.command.size;
                     }
                 }
                 Place::Delivered(delivery) => {
@@ -661,16 +685,16 @@ impl<C, R> State<C, R> {
         let context = handler.context.clone();
         let moved: Vec<_> = handler
             .queue
-            .extract_if(.., |_, command| names.contains(&command.name))
+            .extract_if(.., |_, queued| names.contains(&queued.command.name))
             .collect();
-        for (turn, command) in moved {
+        for (turn, queued) in moved {
             let number = turn.1;
-            let chosen = to.or_else(|| self.choose(&context, &command));
+            let chosen = to.or_else(|| self.choose(&context, &queued.command));
             let reason = match chosen.and_then(|chosen| Some((chosen, self.handlers.get_mut(&chosen)?))) {
                 None => NotRun::NoHandler,
                 Some((_, handler)) if handler.queue.len() >= MAX_QUEUED => NotRun::TooManyWaiting,
                 Some((chosen, handler)) => {
-                    handler.queue.insert(turn, command);
+                    handler.queue.insert(turn, queued);
                     handler.wake();
                     if let Some(running) = self.running.get_mut(&number) {
                         running.connection = chosen;
@@ -678,7 +702,7 @@ impl<C, R> State<C, R> {
                     continue;
                 }
             };
-            self.queued_bytes -= command.size;
+            self.queued_bytes -= queued.command.size;
             self.finish(number, Outcome::NotRun(reason));
         }
     }
@@ -745,7 +769,7 @@ mod tests {
         let open: usize = state.handlers.values().map(|handler| handler.open.len()).sum();
         assert_eq!(
             state.queued_bytes,
-            queued().map(|(_, command)| command.size).sum::<usize>()
+            queued().map(|(_, queued)| queued.command.size).sum::<usize>()
         );
         assert_eq!(state.running.len(), queued().count() + open);
         assert_eq!(state.identifiers.len(), state.running.len());
@@ -763,7 +787,7 @@ mod tests {
             match running.place {
                 Place::Delivered(delivery) => assert_eq!(handler.open[&delivery], *number),
                 Place::Queued(turn) => {
-                    let name = &handler.queue[&turn].name;
+                    let name = &handler.queue[&turn].command.name;
                     assert!(handler.subscriptions.contains(name));
                     let streams = &state.subscribers[&handler.context][name][&handler.name];
                     assert_eq!(streams.last().unwrap().connection, running.connection);
