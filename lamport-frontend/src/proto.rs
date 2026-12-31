@@ -1,0 +1,26 @@
+//! The types and services that are generated from the contract in `proto/`, by package.
+
+/// The packages under the names that the generated code uses.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::restriction,
+    missing_debug_implementations,
+    reason = "generated code"
+)]
+mod lamport {
+    pub mod commands {
+        pub mod v1 {
+            tonic::include_proto!("lamport.commands.v1");
+        }
+    }
+
+    pub mod common {
+        pub mod v1 {
+            tonic::include_proto!("lamport.common.v1");
+        }
+    }
+}
+
+pub use lamport::commands::v1 as commands;
+pub use lamport::common::v1 as common;

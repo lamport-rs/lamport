@@ -1,0 +1,230 @@
+//! How a server stops, and how it detects clients that are gone.
+
+mod support;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lamport_frontend::proto::commands::handle_response::Kind as Told;
+use lamport_frontend::proto::commands::invoke_response::Outcome;
+use lamport_frontend::proto::commands::{Unknown, answer::Outcome as Answered, unknown};
+use lamport_server::{Config, Error, Keepalive, Server};
+use support::{Handler, Node, answer, command, done, outcome, permits, reason, send, soon};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tonic::Code;
+
+fn node_stopping() -> (Code, String) {
+    (Code::Unavailable, "NODE_STOPPING".to_owned())
+}
+
+async fn closing(handler: &mut Handler) -> u64 {
+    match handler.told().await {
+        Told::Closing(closing) => closing.left_ms,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_stops_waits_for_answers_and_runs_no_further_command() {
+    let node = Node::with(|config| config.drain = Duration::from_secs(2)).await;
+    let address = node.address;
+    let client = node.client().await;
+    let mut handler = Handler::connect(&client, "one", "name", 1).await;
+    let mut silent = Handler::silent(&client).await;
+    let mut idle = Handler::connect(&client, "two", "other", 1).await;
+    let answered = send(&client, command("answered", "name"));
+    let (number, _) = handler.received().await;
+    let queued = send(&client, command("queued", "name"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut ended = node.stop();
+    let left = closing(&mut handler).await;
+    assert!((1..=2_000).contains(&left), "{left}");
+    assert_eq!(reason(&outcome(queued).await.unwrap_err()), node_stopping());
+    // Streams without an unanswered command end at once.
+    assert_eq!(silent.failure().await, node_stopping());
+    closing(&mut idle).await;
+    assert_eq!(idle.failure().await, node_stopping());
+
+    // New connections and streams are refused. Commands on this connection still get an answer.
+    soon(async {
+        while TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let refused = Handler::try_silent(&client).await.err().unwrap();
+    assert_eq!(reason(&refused), node_stopping());
+    let during = outcome(send(&client, command("during", "other"))).await.unwrap_err();
+    assert_eq!(reason(&during), node_stopping());
+
+    // The handler can still use its stream, without effect.
+    handler.subscribe(&[("late", 0)]).await;
+    handler.unsubscribe("late").await;
+    handler.say(permits(1)).await;
+    assert!(!ended.is_finished(), "the server doesn't wait for the answer");
+    handler.say(answer(number, Answered::Done(done("in time")))).await;
+    assert_eq!(outcome(answered).await.unwrap(), Outcome::Done(done("in time")));
+    assert_eq!(handler.failure().await, node_stopping());
+    soon(&mut ended).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_server_that_stops_gives_up_on_a_handler_that_never_answers() {
+    let node = Node::with(|config| config.drain = Duration::from_millis(300)).await;
+    let client = node.client().await;
+    let mut handler = Handler::connect(&client, "one", "name", 1).await;
+    let sent = send(&client, command("c-1", "name"));
+    handler.received().await;
+    let start = Instant::now();
+    let ended = node.stop();
+    let Outcome::Unknown(Unknown { reason: lost, .. }) = outcome(sent).await.unwrap() else {
+        panic!("the outcome is known");
+    };
+    assert_eq!(lost, i32::from(unknown::Reason::HandlerLost));
+    assert!(start.elapsed() >= Duration::from_millis(300), "{:?}", start.elapsed());
+    closing(&mut handler).await;
+    assert_eq!(handler.failure().await, node_stopping());
+    soon(ended).await.unwrap().unwrap();
+    assert!(start.elapsed() < Duration::from_millis(1_300), "{:?}", start.elapsed());
+}
+
+#[tokio::test]
+async fn a_server_without_work_stops_at_once() {
+    let node = Node::start().await;
+    let client = node.client().await;
+    let _nobody = outcome(send(&client, command("c-1", "name"))).await;
+    let start = Instant::now();
+    soon(node.stop()).await.unwrap().unwrap();
+    assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+}
+
+/// The client reads nothing, so its stream can't end by itself.
+#[tokio::test]
+async fn a_client_that_does_not_read_delays_the_stop_by_one_second_at_most() {
+    let node = Node::with(|config| config.drain = Duration::from_millis(100)).await;
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{}", node.address)).unwrap();
+    let narrow = endpoint.initial_stream_window_size(65_535);
+    let narrow = support::Client::new(narrow.connect().await.unwrap());
+    let _handler = Handler::connect(&narrow, "one", "name", 10).await;
+    let client = node.client().await;
+    let mut large = command("c-1", "name");
+    large.payload = vec![0; 1_000_000];
+    let _sent = send(&client, large);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let start = Instant::now();
+    soon(node.stop()).await.unwrap().unwrap();
+    let took = start.elapsed();
+    assert!((1_000..1_600).contains(&took.as_millis()), "{took:?}");
+}
+
+#[tokio::test]
+async fn an_address_that_is_in_use_is_reported() {
+    let node = Node::start().await;
+    let config = Config {
+        address: node.address,
+        ..Config::default()
+    };
+    let error = Server::bind(config).await.unwrap_err();
+    assert!(matches!(error, Error::Listen { address, .. } if address == node.address));
+}
+
+/// Forwards connections to `server` until `silent` is set. They stay open then, and nothing arrives.
+async fn proxy(server: std::net::SocketAddr, silent: watch::Receiver<bool>) -> std::net::SocketAddr {
+    async fn forward(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        silent: watch::Receiver<bool>,
+    ) {
+        let mut buffer = vec![0; 64 * 1024];
+        while let Ok(read @ 1..) = from.read(&mut buffer).await {
+            if *silent.borrow() {
+                std::future::pending::<()>().await;
+            }
+            if to.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let (from_client, to_client) = client.into_split();
+            let (from_server, to_server) = TcpStream::connect(server).await.unwrap().into_split();
+            tokio::spawn(forward(from_client, to_server, silent.clone()));
+            tokio::spawn(forward(from_server, to_client, silent.clone()));
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn a_client_that_is_gone_is_disconnected_and_an_idle_one_is_not() {
+    let keepalive = Keepalive {
+        interval: Duration::from_millis(200),
+        timeout: Duration::from_millis(400),
+    };
+    let node = Node::with(|config| config.keepalive = keepalive).await;
+    let (silence, silent) = watch::channel(false);
+    let gone_client = support::Client::new(support::channel(proxy(node.address, silent).await).await);
+    let mut gone = Handler::connect(&gone_client, "gone", "name", 1).await;
+    let client = node.client().await;
+    let mut idle = Handler::connect(&client, "idle", "other", 1).await;
+    let sent = send(&client, command("c-1", "name"));
+    gone.received().await;
+
+    let start = Instant::now();
+    silence.send(true).unwrap();
+    let lost = outcome(sent).await.unwrap();
+    assert!(matches!(lost, Outcome::Unknown(_)), "{lost:?}");
+    let took = start.elapsed();
+    assert!((400..1_500).contains(&took.as_millis()), "{took:?}");
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _sent = send(&client, command("c-2", "other"));
+    assert_eq!(idle.received_id().await, "c-2");
+}
+
+/// Answers to different clients don't depend on each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_clients_that_come_and_go_leave_nothing_behind() {
+    let node = Arc::new(Node::start().await);
+    let clients = (0..20).map(|number| {
+        let node = Arc::clone(&node);
+        tokio::spawn(async move {
+            let client = node.client().await;
+            let name = format!("name-{}", number % 5);
+            for round in 0..10 {
+                let mut handler = Handler::connect(&client, &format!("handler-{number}"), &name, 5).await;
+                let sent = send(&client, command(&format!("{number}-{round}"), &name));
+                // The command may have reached the handler of another client, which leaves it.
+                if let Ok((delivery, _)) = tokio::time::timeout(Duration::from_millis(20), handler.received()).await {
+                    handler.say(answer(delivery, Answered::Done(done("")))).await;
+                    // Once this is confirmed, the answer has been processed. Other commands can come first.
+                    handler.say(support::subscribe(&[("end", 0)])).await;
+                    while !matches!(handler.told().await, Told::Subscribed(_)) {}
+                }
+                drop(handler);
+                sent.abort();
+            }
+        })
+    });
+    for client in clients.collect::<Vec<_>>() {
+        tokio::time::timeout(Duration::from_secs(30), client)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let node = Arc::into_inner(node).unwrap();
+    let client = node.client().await;
+    for name in 0..5 {
+        let left = outcome(send(&client, command("last", &format!("name-{name}"))))
+            .await
+            .unwrap();
+        assert!(matches!(left, Outcome::NotRun(_)), "{left:?}");
+    }
+    soon(node.stop()).await.unwrap().unwrap();
+}

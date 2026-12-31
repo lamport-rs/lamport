@@ -1,0 +1,32 @@
+[package]
+name = "lamport-frontend"
+description = "The gRPC protocol of Lamport: its generated types and the services behind it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
+keywords = ["cqrs", "grpc"]
+categories = ["network-programming"]
+
+[dependencies]
+axum = { workspace = true }
+futures-util = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tonic = { workspace = true, features = ["codegen", "router"] }
+tonic-prost = { workspace = true }
+tonic-types = { workspace = true }
+
+lamport-gateway = { workspace = true }
+
+[build-dependencies]
+protoc-bin-vendored = { workspace = true }
+tonic-prost-build = { workspace = true }
+
+[lints]
+workspace = true

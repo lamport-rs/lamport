@@ -15,5 +15,22 @@ categories = ["database-implementations"]
 name = "lamport"
 path = "src/main.rs"
 
+[dependencies]
+futures-util = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio-util = { workspace = true }
+tonic = { workspace = true, features = ["server"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["ansi", "fmt"] }
+
+lamport-frontend = { workspace = true }
+lamport-gateway = { workspace = true }
+
+[dev-dependencies]
+prost = { workspace = true }
+tonic = { workspace = true, features = ["channel"] }
+tonic-types = { workspace = true }
+
 [lints]
 workspace = true

@@ -1,4 +1,133 @@
 //! The Lamport server.
 
+mod listener;
+mod settings;
+
+use std::io;
+use std::net::SocketAddr;
+use std::pin::pin;
+use std::time::Duration;
+
+use lamport_frontend::Frontend;
+use tokio::net::TcpListener;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+pub use crate::settings::{Config, InvalidSetting, Keepalive};
+
 /// The version of this server, as `lamport --version` prints it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Bytes that the clients of a connection can send before the server reads them.
+///
+/// The library closes a connection once small unread messages use half of this, and counts each as up to
+/// 256 bytes. This is enough for about 8,000 messages, such as the answers of a handler.
+const CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
+
+/// Time for the last responses after the handlers have finished.
+const LAST_RESPONSES: Duration = Duration::from_secs(1);
+
+/// Why a server did not start, or ended without being asked to.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The address can't be used, for example because another process listens on it.
+    #[error("cannot listen on {address}")]
+    Listen {
+        /// The address.
+        address: SocketAddr,
+        /// The error of the operating system.
+        source: io::Error,
+    },
+    /// The gRPC server failed.
+    #[error("the gRPC server failed")]
+    Serve(#[from] tonic::transport::Error),
+    /// The gRPC server ended by itself.
+    #[error("the gRPC server ended unexpectedly")]
+    Ended,
+}
+
+/// A server that listens and doesn't answer yet.
+#[derive(Debug)]
+pub struct Server {
+    config: Config,
+    listener: TcpListener,
+    address: SocketAddr,
+}
+
+impl Server {
+    /// Listens on the address of `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Listen`] if the address can't be used.
+    pub async fn bind(config: Config) -> Result<Self, Error> {
+        let failed = |source| Error::Listen {
+            address: config.address,
+            source,
+        };
+        let listener = TcpListener::bind(config.address).await.map_err(failed)?;
+        let address = listener.local_addr().map_err(failed)?;
+        Ok(Self {
+            config,
+            listener,
+            address,
+        })
+    }
+
+    /// The address that clients connect to. It has the assigned port if the port in [`Config`] is 0.
+    #[must_use]
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Serves clients until `stop` completes, and shuts down.
+    ///
+    /// A shutdown takes at most the drain of [`Config`] and one second. Connections that are still open
+    /// then stay open until the runtime is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server ends before `stop` completes, or fails while it shuts down.
+    pub async fn run(self, stop: impl Future<Output = ()>) -> Result<(), Error> {
+        let Config {
+            limits,
+            drain,
+            keepalive,
+            ..
+        } = self.config;
+        let frontend = Frontend::new(limits);
+        // Two signals: the library tells clients to make no further calls once it shuts down, but the
+        // handlers of a node that closed its listener can still make them.
+        let (close, leave) = (CancellationToken::new(), CancellationToken::new());
+        let mut serving = pin!(
+            tonic::transport::Server::builder()
+                .initial_connection_window_size(CONNECTION_WINDOW)
+                .http2_keepalive_interval(Some(keepalive.interval))
+                .http2_keepalive_timeout(Some(keepalive.timeout))
+                .add_routes(frontend.routes())
+                .serve_with_incoming_shutdown(
+                    listener::connections(self.listener, close.clone()),
+                    leave.clone().cancelled_owned(),
+                )
+        );
+        tokio::select! {
+            ended = &mut serving => return Err(ended.err().map_or(Error::Ended, Error::Serve)),
+            () = stop => {}
+        }
+        tracing::info!(name: "server.stopping", drain = ?drain, "the server is shutting down");
+        close.cancel();
+        tokio::select! {
+            ended = &mut serving => return Err(ended.err().map_or(Error::Ended, Error::Serve)),
+            () = frontend.stop(Instant::now() + drain) => {}
+        }
+        leave.cancel();
+        match tokio::time::timeout(LAST_RESPONSES, serving).await {
+            Ok(ended) => ended?,
+            Err(_elapsed) => tracing::warn!(
+                name: "server.connections.open",
+                "closing the connections of clients that did not read their last responses",
+            ),
+        }
+        Ok(())
+    }
+}

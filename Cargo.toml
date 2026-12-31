@@ -1,5 +1,5 @@
 [workspace]
-members = ["lamport-gateway", "lamport-server"]
+members = ["lamport-frontend", "lamport-gateway", "lamport-server"]
 resolver = "3"
 
 [workspace.package]
@@ -11,9 +11,24 @@ license = "FSL-1.1-MIT"
 repository = "https://github.com/lamport-rs/lamport"
 
 [workspace.dependencies]
+axum = { version = "0.8", default-features = false }
+futures-util = { version = "0.3", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
+prost = "0.14"
+prost-types = "0.14"
+protoc-bin-vendored = "3"
 thiserror = "2"
 tokio = "1"
+tokio-util = "0.7"
+tonic = { version = "0.14", default-features = false }
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tonic-types = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false }
+
+lamport-frontend = { path = "lamport-frontend" }
+lamport-gateway = { path = "lamport-gateway" }
 
 [workspace.lints.rust]
 ambiguous_negative_literals = "warn"
