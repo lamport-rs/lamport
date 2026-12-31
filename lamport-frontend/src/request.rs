@@ -12,7 +12,7 @@ use crate::proto::commands::{self, Subscription, answer};
 use crate::proto::common::{ErrorReason, Value, value};
 
 /// Size of an encoded message, in bytes.
-pub(crate) const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Size of an encoded command or answer, in bytes. It leaves room for the message around it.
 const MAX_CONTENT_BYTES: usize = MAX_MESSAGE_BYTES - 64 * 1024;

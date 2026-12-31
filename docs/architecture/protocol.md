@@ -47,6 +47,8 @@ of the call has passed.
 | `COMMAND_ID_TAKEN` | `ALREADY_EXISTS` | Command with the same identifier still running |
 | `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream left unread by the client |
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
+| `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) of all clients |
+| `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
 | `INTERNAL` | `INTERNAL` | Failure of the server |
 
 After some failures, the client can't determine whether an append was stored. For safe

@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
+use lamport_frontend::{MAX_MESSAGE_BYTES, ReceiveLimits};
 use lamport_gateway::Limits;
 
 /// Longest time that a setting can have, in milliseconds: one year.
@@ -17,6 +18,8 @@ pub struct Config {
     pub address: SocketAddr,
     /// The limits of the command bus.
     pub limits: Limits,
+    /// The limits for messages that clients don't complete.
+    pub receive: ReceiveLimits,
     /// How long handlers can answer the commands that they received, once the server shuts down. 10
     /// seconds by default.
     pub drain: Duration,
@@ -29,6 +32,7 @@ impl Default for Config {
         Self {
             address: SocketAddr::from(([0, 0, 0, 0], 19780)),
             limits: Limits::default(),
+            receive: ReceiveLimits::default(),
             drain: Duration::from_secs(10),
             keepalive: Keepalive::default(),
         }
@@ -97,6 +101,11 @@ impl Config {
         if let Some(bytes) = read("LAMPORT_LIMIT_WAITING_CALL_BYTES", sizes.clone())? {
             config.limits.queued_bytes = size(bytes);
         }
+        // The largest message has to fit.
+        let messages = MAX_MESSAGE_BYTES.try_into().unwrap_or(u64::MAX)..=*sizes.end();
+        if let Some(bytes) = read("LAMPORT_LIMIT_RECEIVING_BYTES", messages)? {
+            config.receive.bytes = size(bytes);
+        }
         if let Some(names) = read("LAMPORT_LIMIT_SUBSCRIPTIONS", sizes)? {
             config.limits.subscriptions = size(names);
         }
@@ -129,6 +138,8 @@ mod tests {
         assert_eq!(config.limits.timeout, Duration::from_mins(5));
         assert_eq!(config.limits.queued_bytes, 256 * 1024 * 1024);
         assert_eq!(config.limits.subscriptions, 10_000);
+        assert_eq!(config.receive.bytes, 256 * 1024 * 1024);
+        assert_eq!(config.receive.timeout, Duration::from_secs(30));
         assert_eq!(config.drain, Duration::from_secs(10));
         assert_eq!(config.keepalive.interval, Duration::from_secs(5));
         assert_eq!(config.keepalive.timeout, Duration::from_secs(10));
@@ -142,6 +153,7 @@ mod tests {
             ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
             ("LAMPORT_LIMIT_WAITING_CALL_BYTES", "2"),
             ("LAMPORT_LIMIT_SUBSCRIPTIONS", "3"),
+            ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194304"),
         ])
         .unwrap();
         assert_eq!(config.address.port(), 65_535);
@@ -149,6 +161,7 @@ mod tests {
         assert_eq!(config.drain, Duration::from_millis(1));
         assert_eq!(config.limits.queued_bytes, 2);
         assert_eq!(config.limits.subscriptions, 3);
+        assert_eq!(config.receive.bytes, 4_194_304);
         assert_eq!(read(&[("LAMPORT_GRPC_PORT", "")]), Ok(Config::default()));
     }
 
@@ -160,6 +173,7 @@ mod tests {
             "LAMPORT_SHUTDOWN_DRAIN_MS",
             "LAMPORT_LIMIT_WAITING_CALL_BYTES",
             "LAMPORT_LIMIT_SUBSCRIPTIONS",
+            "LAMPORT_LIMIT_RECEIVING_BYTES",
         ];
         for name in names {
             for value in ["0", "-1", "1.5", "ten", " 1", "18446744073709551616"] {
@@ -182,6 +196,11 @@ mod tests {
                 "LAMPORT_SHUTDOWN_DRAIN_MS",
                 "31536000001",
                 "LAMPORT_SHUTDOWN_DRAIN_MS must be a whole number from 1 to 31536000000",
+            ),
+            (
+                "LAMPORT_LIMIT_RECEIVING_BYTES",
+                "4194303",
+                "LAMPORT_LIMIT_RECEIVING_BYTES must be a whole number from 4194304 to 18446744073709551615",
             ),
         ] {
             assert_eq!(read(&[(name, value)]).unwrap_err(), expected);

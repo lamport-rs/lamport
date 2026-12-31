@@ -29,10 +29,17 @@ request arrives, and an oversized append is rejected before the node has buffere
 A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). A call above the limit of its connection
 waits in the client library until another call ends. All other limits in this table return `REQUEST_TOO_LARGE`.
 
-> [!WARNING]
-> The total size of the requests that clients start and don't complete is not limited. Each one can hold up to 4 MiB in
-> the memory of the node for as long as the client stays connected. The 1000 calls of one connection can hold about
-> 4 GiB, and the number of connections is not limited.
+## Limits on incomplete requests
+
+The node keeps a message in memory until its last byte arrives.
+
+| Limit | Default | When the limit is exceeded |
+| --- | ---: | --- |
+| Bytes of incomplete messages, of all clients | 256 MiB (`LAMPORT_LIMIT_RECEIVING_BYTES`, at least 4 MiB) | Message that exceeds the limit rejected with `NODE_BUSY` |
+| Time from the first to the last byte of a message | 30 seconds, fixed | Message rejected with `REQUEST_TOO_SLOW` |
+
+A rejected message on a handler stream ends the stream. A message that arrives in one piece doesn't count. Small
+commands therefore still run while the limit is reached.
 
 ## Limits on queued data
 
@@ -60,6 +67,11 @@ whole connection. The node closes the connection after about 8,000 small message
 calls on the connection fail.
 
 ## Slow readers
+
+> [!WARNING]
+> Answers that wait for the sender of a command have no limit in bytes. Each one can hold up to 4 MiB in the memory of
+> the node until the sender reads it or disconnects. The 1000 calls of one connection can hold about 4 GiB, and the
+> number of connections is not limited.
 
 - **Event streams**: the node reads the next page only when the send buffer of the client has space.
 - **Query results**: a slow sender slows down only its own query. See [Permit and
@@ -97,6 +109,13 @@ calls on the connection fail.
 
 - **Benefit**: a result that is sent too early doesn't abort the query.
 - **Cost**: the node also needs the limit on unread bytes.
+
+### Incomplete messages rejected and not delayed
+
+- **Reason**: if the node stopped reading at the limit, incomplete messages could block each other until their time is
+  up.
+- **Cost**: a client that sends many large commands at once can get `NODE_BUSY` and must repeat them. A client with a
+  slow connection can't send a message of 4 MiB below about 1.1 Mbit/s.
 
 ## Related reading
 

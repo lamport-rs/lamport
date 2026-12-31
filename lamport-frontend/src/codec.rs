@@ -6,7 +6,7 @@
 //!
 //! Responses are not checked: clients ignore what they don't support.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::LazyLock;
 
@@ -82,6 +82,11 @@ impl<U: Message + Default> Decoder for Checked<U> {
     }
 }
 
+/// Whether the client of the method at `path` sends more than one message.
+pub(crate) fn is_stream(path: &str) -> bool {
+    CONTRACT.streams.contains(path)
+}
+
 fn undecodable() -> Status {
     invalid("the message can't be decoded")
 }
@@ -91,6 +96,8 @@ struct Contract {
     messages: Vec<Fields>,
     /// The index of each message that is a request, by its full name.
     requests: HashMap<String, usize>,
+    /// The path of each method whose client sends more than one message.
+    streams: HashSet<String>,
 }
 
 /// The number of each field of a message, and the index of the message in it, if it contains one.
@@ -118,7 +125,14 @@ impl Contract {
             let name = method.input_type().trim_start_matches('.');
             Some((name.to_owned(), index(name)?))
         });
+        let streams = files.file.iter().flat_map(|file| {
+            file.service.iter().flat_map(move |service| {
+                let methods = service.method.iter().filter(|method| method.client_streaming());
+                methods.map(move |method| format!("/{}.{}/{}", file.package(), service.name(), method.name()))
+            })
+        });
         Self {
+            streams: streams.collect(),
             requests: requests.collect(),
             messages: found.iter().map(|(_, message)| fields(message)).collect(),
         }
@@ -185,6 +199,12 @@ mod tests {
     use crate::proto::commands::handle_request::Kind;
     use crate::proto::commands::{Command, HandleRequest, InvokeRequest, Unsubscribe};
     use crate::proto::common::{Binary, Value, value};
+
+    #[test]
+    fn only_handlers_send_more_than_one_message() {
+        let streams: Vec<_> = CONTRACT.streams.iter().collect();
+        assert_eq!(streams, ["/lamport.commands.v1.CommandsService/Handle"]);
+    }
 
     fn check(request: &str, encoded: &[u8]) -> Result<(), Code> {
         let request = CONTRACT.requests[&format!("lamport.commands.v1.{request}")];
