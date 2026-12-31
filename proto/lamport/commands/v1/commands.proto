@@ -92,8 +92,8 @@ message Command {
   map<string, lamport.common.v1.Value> metadata = 7;
 }
 
-// Data that a handler returns to the sender.
-message Reply {
+// What a handler returns to the sender for a command.
+message CommandResult {
   // The type of the payload, as the application names it.
   string type = 1;
 
@@ -130,7 +130,7 @@ message InvokeResponse {
 // The handler completed the command.
 message Done {
   // Absent if the handler returned none.
-  Reply reply = 1;
+  CommandResult result = 1;
 }
 
 // A rule of the application rejected the command. Nothing changed.
@@ -139,7 +139,7 @@ message Refused {
   string message = 1;
 
   // The same for programs. Optional.
-  Reply detail = 2;
+  CommandResult detail = 2;
 }
 
 // The handler did not complete the command. A repeated command can succeed.
@@ -148,7 +148,7 @@ message Failed {
   string message = 1;
 
   // The same for programs. Optional.
-  Reply detail = 2;
+  CommandResult detail = 2;
 }
 
 // The command was not delivered to a handler, and will not be. It is safe to send again.
