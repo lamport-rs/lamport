@@ -191,7 +191,9 @@ impl Drop for Incomplete {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
+    use tokio::time::Instant;
     use tonic::Code;
 
     use super::{Incomplete, ReceiveLimits, Receiving};
@@ -258,6 +260,21 @@ mod tests {
             }
             assert_eq!(position, *ends.last().unwrap());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_that_arrives_in_small_parts_gets_no_more_time() {
+        let receiving = receiving(1000);
+        let mut incomplete = incomplete(&receiving);
+        let start = Instant::now();
+        for part in message(20)[..20].chunks(1) {
+            incomplete.receive(part).unwrap();
+            assert_eq!(incomplete.until, Some(start + Duration::from_secs(30)));
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        // The rest, and the start of the next message.
+        incomplete.receive(&[0; 8]).unwrap();
+        assert_eq!(incomplete.until, Some(start + Duration::from_secs(50)));
     }
 
     #[test]
