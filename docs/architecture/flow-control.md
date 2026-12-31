@@ -12,10 +12,20 @@ limits all client input of variable number or size, and all data that a client l
 | Tags and names in criteria | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
 | Segments per subscription | 1024 | `LAMPORT_LIMIT_STREAM_SEGMENTS` |
 | Names per handler | 10,000 | `LAMPORT_LIMIT_SUBSCRIPTIONS` |
+| Bytes per command or answer | 4 MiB minus 64 KiB | Fixed |
+| Bytes per message, for commands | 4 MiB | Fixed |
+| Fields per message, for commands | 65,536, nested messages included | Fixed |
+| Bytes per command name | 2048 | Fixed |
+| Bytes per handler name | 255 | Fixed |
+| Characters per command identifier | 128 | Fixed |
+| Characters per context name | 255 | Fixed |
 
 The node checks the limits on the encoded request before decoding it, because two bytes on the wire can decode to an
 event of 176 bytes in memory. The limits of an append are checked while the request arrives, and an oversized append is
 rejected before the node has buffered all of it.
+
+A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). All other limits in this table return
+`REQUEST_TOO_LARGE`.
 
 ## Limits on queued data
 
@@ -27,6 +37,16 @@ rejected before the node has buffered all of it.
 | Commands and queries of all clients that wait for a handler | 256 MiB (`LAMPORT_LIMIT_WAITING_CALL_BYTES`) | New commands and queries not run |
 
 The size of queued data is its size in memory, not its encoded size.
+
+## Limits on a command handler
+
+| Limit | Value | When the limit is reached |
+| --- | ---: | --- |
+| Unused permits | 10,000 | Stream ended by a grant above the limit |
+| [Unanswered deliveries](./commands.md#handler-and-permit) | 10,000 | No further command delivered |
+| Unread confirmations of subscriptions | 100 | Stream ended by the next confirmation |
+
+These limits are fixed.
 
 ## Slow readers
 
@@ -42,7 +62,13 @@ The size of queued data is its size in memory, not its encoded size.
 
 - **Reason**: a limit on the size of a request isn't sufficient, because a small request can decode to a much larger
   structure in memory.
-- **Cost**: every new repeated field requires a check, a setting and a test.
+- **Cost**: every new repeated field requires a check and a test.
+
+### Fixed limits in the contract
+
+- **Reason**: client libraries depend on some limits, such as the number of permits that a handler can grant. A fixed
+  limit is the same on every server.
+- **Cost**: an operator can't raise a fixed limit.
 
 ### Appends rejected immediately when too many wait
 

@@ -1,7 +1,10 @@
 // Sending and handling commands.
 //
-// The call metadata `lamport-context` names the context of a call. Without it, the context is
-// `default`.
+// The call metadata `lamport-context` names the context of a call, with 1 to 255 visible ASCII
+// characters. Without it, the context is `default`.
+//
+// A request, and a message of a handler, is at most 4 MiB when encoded and has at most 65,536 fields,
+// including those of the messages in it. A handler with more names sends several `Subscribe`.
 //
 // A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. What a sender
 // has to expect, such as a command without a handler, is an outcome in the response.
@@ -29,8 +32,17 @@ service CommandsService {
   // answers or disconnects. The identifier is free at the latest when the longest timeout that the
   // server allows has passed since the command arrived.
   //
+  // If no handler is left because the node shuts down, the call fails with `NODE_STOPPING`. The command
+  // was not delivered, and the sender can send it to another node.
+  //
   // If the call ends without an outcome, the result is not known, as with `Unknown`. The exception is a
-  // status with a reason other than `INTERNAL`: the command was not delivered.
+  // status with a reason other than `INTERNAL`: the call delivered nothing. This says nothing about an
+  // earlier call with the same command.
+  //
+  // A command whose result is not known can run twice if it is repeated. The sender repeats it with the
+  // same identifier, and waits while the node returns `COMMAND_ID_TAKEN`. Once the node accepts the
+  // repetition, the first handler can still be working, and other nodes don't know the identifier. The
+  // handlers must therefore detect the repetition by the identifier, also in another instance.
   //
   // The deadline of the call must be at least one second longer than `timeout_ms`. Otherwise the call
   // can end before the outcome arrives.
@@ -39,28 +51,41 @@ service CommandsService {
   // Receives commands and returns their results, for as long as the stream is open.
   //
   // The handler sends `Open` first, then subscribes to command names and grants permits, in any order
-  // and at any time. It receives a command only if it has a subscription and a permit.
+  // and at any time. It receives a command only if it has a subscription and a permit, and fewer than
+  // 10,000 deliveries without an answer. A delivery can stop counting without an answer once the longest
+  // timeout that the server allows has passed since the command arrived.
   //
   // To stop without losing a command, the handler unsubscribes from all its names, waits for
   // `Unsubscribed`, answers its deliveries, completes its side of the stream, and reads until the
   // server ends the stream. A client that cancels the call instead can lose its last answers. If the
   // stream ends in another way, the outcome of each unanswered delivery is `Unknown`.
   //
+  // A handler that completes its side before it has unsubscribed from all names and answered all
+  // deliveries counts as disconnected. The server sends the confirmations that are left and ends the
+  // stream with `OK`.
+  //
+  // Once the node has sent `Closing` to its handlers, it rejects a new `Handle` with `NODE_STOPPING`.
+  // On the open streams, it still confirms `Subscribe` and `Unsubscribe` and accepts permits, but no
+  // delivery follows.
+  //
   // Subscriptions and permits belong to one stream. A new stream starts without them.
   //
   // The server ends the stream with `REQUEST_INVALID` after:
   //
   //   - a first message other than `Open`, or a second `Open`
-  //   - a message with an invalid value, such as 0 permits
+  //   - a message that can't be decoded, or with an invalid value, such as 0 permits
   //   - an answer to a delivery that the stream did not receive
   //
   // It ends the stream with `REQUEST_TOO_LARGE` after:
   //
   //   - a grant that brings the stream to more than 10,000 unused permits
   //   - a subscription to more names than the server allows, 10,000 by default
-  //   - an answer above the size limit of `Answer`
+  //   - an answer above the size limit of `Answer`, or a message above 4 MiB or with more than 65,536
+  //     fields
   //
-  // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread.
+  // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread, and with
+  // `NODE_STOPPING` when the node shuts down. `FIELD_UNKNOWN`, `COMPRESSION_UNKNOWN` and `INTERNAL`
+  // can end it as well.
   //
   // A client must read the stream continuously, also while its handlers run. It must send a keepalive
   // ping after at most 10 seconds without traffic, because it doesn't detect a lost connection
@@ -74,7 +99,7 @@ message Command {
   // Identifies the command while it runs. 1 to 128 visible ASCII characters, such as a UUID.
   string id = 1;
 
-  // The name that handlers subscribe to. 1 to 1024 bytes, without a null character.
+  // The name that handlers subscribe to. 1 to 2048 bytes, without a null character.
   string name = 2;
 
   // The version of the payload, as the application names it.
@@ -92,8 +117,8 @@ message Command {
   map<string, lamport.common.v1.Value> metadata = 7;
 }
 
-// Data that a handler returns to the sender.
-message Reply {
+// What a handler returns to the sender for a command.
+message CommandResult {
   // The type of the payload, as the application names it.
   string type = 1;
 
@@ -130,7 +155,7 @@ message InvokeResponse {
 // The handler completed the command.
 message Done {
   // Absent if the handler returned none.
-  Reply reply = 1;
+  CommandResult result = 1;
 }
 
 // A rule of the application rejected the command. Nothing changed.
@@ -139,19 +164,20 @@ message Refused {
   string message = 1;
 
   // The same for programs. Optional.
-  Reply detail = 2;
+  CommandResult detail = 2;
 }
 
-// The handler did not complete the command. A repeated command can succeed.
+// The handler did not complete the command, and may have stored events. A repeated command can succeed.
 message Failed {
   // The cause, for people.
   string message = 1;
 
   // The same for programs. Optional.
-  Reply detail = 2;
+  CommandResult detail = 2;
 }
 
-// The command was not delivered to a handler, and will not be. It is safe to send again.
+// The command of this call was not delivered to a handler, and will not be. An earlier call with the
+// same command can still have run.
 message NotRun {
   // Why the command was not delivered. A client treats an unknown reason like any other.
   enum Reason {
@@ -164,12 +190,14 @@ message NotRun {
     // Too many commands are queued for the handler, or on the node.
     REASON_TOO_MANY_WAITING = 2;
 
-    // The handler had no permit for the command before the timeout.
+    // Until the timeout, the handler had no permit, no room on its stream, or 10,000 deliveries without
+    // an answer.
     REASON_NO_PERMIT_IN_TIME = 3;
   }
   Reason reason = 1;
 
-  // The reason, for people.
+  // The reason, for people. It names the command, and the handler unless the reason is
+  // `REASON_NO_HANDLER`.
   string message = 2;
 }
 
@@ -180,7 +208,7 @@ message Unknown {
   enum Reason {
     REASON_UNSPECIFIED = 0;
 
-    // The handler disconnected before it answered.
+    // The handler disconnected, or its node shut down, before it answered.
     REASON_HANDLER_LOST = 1;
 
     // The handler did not answer before the timeout. It can still be working on the command.
@@ -188,7 +216,7 @@ message Unknown {
   }
   Reason reason = 1;
 
-  // The reason, for people.
+  // The reason, for people. It names the command and the handler.
   string message = 2;
 }
 
@@ -227,7 +255,7 @@ message Subscribe {
 
 // A subscription to one command name.
 message Subscription {
-  // The command name. 1 to 1024 bytes, without a null character.
+  // The command name. 1 to 2048 bytes, without a null character.
   string name = 1;
 
   // The share of the routing keys that the handler receives, relative to the other handlers of the
@@ -238,7 +266,8 @@ message Subscription {
 
 // Removes subscriptions. The server confirms them with `Unsubscribed`, in the order of the requests.
 //
-// Queued commands of these names are routed to another handler, or end as `NotRun` if there is none.
+// Queued commands of these names are routed to another handler. They end as `NotRun` if there is none,
+// or if too many commands are queued for it.
 message Unsubscribe {
   // The command names. At least one. A name without a subscription is ignored.
   repeated string names = 1;
@@ -284,7 +313,8 @@ message HandleResponse {
 // The server accepted the stream.
 message Opened {}
 
-// Confirms one `Subscribe`. The handler receives commands of its names from now on.
+// Confirms one `Subscribe`. The handler receives commands of its names from now on, except after
+// `Closing`.
 message Subscribed {}
 
 // Confirms one `Unsubscribe`. No delivery of its names follows, unless the handler subscribes again.

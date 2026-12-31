@@ -45,4 +45,7 @@ enum ErrorReason {
 
   // INTERNAL: the server failed. It can have executed the call.
   INTERNAL = 8;
+
+  // UNIMPLEMENTED: the request is compressed in a way that the server doesn't support.
+  COMPRESSION_UNKNOWN = 9;
 }
