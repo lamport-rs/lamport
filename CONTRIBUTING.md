@@ -20,8 +20,8 @@ The workflow `CI` runs these jobs:
 | Job | Checks | Runs |
 | --- | --- | --- |
 | `title` | The title of the pull request, as described under [The title is the commit](#the-title-is-the-commit) | On a pull request |
-| `rust` | Formatting, Clippy with warnings as errors, a build without default features, the tests | On a pull request and on a push to `main` |
-| `dependencies` | `cargo deny check`: advisories, bans, licences and sources | On a pull request, on a push to `main`, and daily |
+| `rust` | Formatting, Clippy with warnings as errors, a build without default features, the tests | On a pull request and after its merge into `main` |
+| `dependencies` | `cargo deny check`: advisories, bans, licences and sources | On a pull request, after its merge into `main`, and daily |
 | `checks` | The result of the three other jobs | On a pull request |
 
 ## From a branch to `main`
@@ -34,8 +34,7 @@ The workflow `CI` runs these jobs:
 5. Leave the merge to the reviewer. The reviewer merges by squash, the only way the repository allows.
 
 `main` accepts a pull request only after `checks` succeeded on a branch that is up to date with `main`.
-Administrators of the repository are exempt from both rules: they can push to `main` without a pull
-request, and merge a pull request whose checks failed.
+`main` rejects every push without a pull request, including a push by an administrator.
 
 ## The title is the commit
 

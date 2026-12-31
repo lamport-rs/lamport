@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
-  # An administrator can push to main without a pull request. Such a commit is checked here.
+  # The commit of a merged pull request. Only this run saves the build cache.
   push:
     branches: [main]
   # A new advisory for a dependency appears without a change to the repository.
