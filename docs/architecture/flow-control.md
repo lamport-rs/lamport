@@ -30,8 +30,9 @@ A name or identifier that is too long is an invalid value (`REQUEST_INVALID`). A
 waits in the client library until another call ends. All other limits in this table return `REQUEST_TOO_LARGE`.
 
 > [!WARNING]
-> Requests that a client starts and doesn't complete have no common limit. Each one can hold up to 4 MiB in the memory
-> of the node for as long as the client stays connected, so 1000 calls on one connection can hold about 4 GiB.
+> The total size of the requests that clients start and don't complete is not limited. Each one can hold up to 4 MiB in
+> the memory of the node for as long as the client stays connected. The 1000 calls of one connection can hold about
+> 4 GiB, and the number of connections is not limited.
 
 ## Limits on queued data
 

@@ -71,36 +71,53 @@ async fn a_server_that_stops_waits_for_answers_and_runs_no_further_command() {
     soon(&mut ended).await.unwrap().unwrap();
 }
 
-/// The most deliveries that a handler can have, all answered after the stop.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_server_that_stops_loses_no_answer_of_a_busy_handler() {
-    const COMMANDS: usize = 10_000;
-    let node = Node::with(|config| config.drain = Duration::from_secs(4)).await;
+/// Answers the most deliveries that a handler can have, after the server was asked to stop if `stopping`.
+/// Returns how long the answers take to reach the senders.
+async fn time_of_10_000_answers(stopping: bool) -> Duration {
+    const MINUTE: Duration = Duration::from_secs(60);
+    let node = Node::with(|config| config.drain = MINUTE).await;
     let client = node.client().await;
     let mut handler = Handler::connect(&client, "one", "name", 10_000).await;
     let mut sent = Vec::new();
     // Several connections, because each has a limit for its calls.
     for sender in 0..20 {
         let client = node.client().await;
-        sent.extend((0..COMMANDS / 20).map(|id| send(&client, command(&format!("{sender}-{id}"), "name"))));
+        let send = |id| support::send_for(&client, command(&format!("{sender}-{id}"), "name"), Some(120_000));
+        sent.extend((0..500).map(send));
     }
     let mut numbers = Vec::new();
-    for _ in 0..COMMANDS {
+    for _ in 0..10_000 {
         numbers.push(handler.received().await.0);
     }
-    let ended = node.stop();
-    closing(&mut handler).await;
+    let mut ended = None;
+    if stopping {
+        ended = Some(node.stop());
+        closing(&mut handler).await;
+    }
+    let start = Instant::now();
     for number in numbers {
-        if handler.try_say(answer(number, Answered::Done(done("")))).await.is_err() {
-            break;
-        }
+        handler.say(answer(number, Answered::Done(done("")))).await;
     }
-    let mut lost = 0;
     for sent in sent {
-        lost += usize::from(!matches!(outcome(sent).await, Ok(Outcome::Done(_))));
+        let outcome = tokio::time::timeout(MINUTE, sent).await.unwrap().unwrap();
+        assert!(
+            matches!(outcome, Ok(Outcome::Done(_))),
+            "an answer is lost: {outcome:?}"
+        );
     }
-    assert_eq!(lost, 0, "of {COMMANDS} answered commands");
-    soon(ended).await.unwrap().unwrap();
+    let took = start.elapsed();
+    if let Some(ended) = ended {
+        soon(ended).await.unwrap().unwrap();
+    }
+    took
+}
+
+/// A stream that falls behind loses the answers that are left when the time is up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_stops_takes_the_answers_of_a_busy_handler_as_fast_as_before() {
+    let running = time_of_10_000_answers(false).await;
+    let stopping = time_of_10_000_answers(true).await;
+    assert!(stopping < running * 5, "{stopping:?} during a stop, {running:?} before");
 }
 
 #[tokio::test]
@@ -142,10 +159,17 @@ async fn a_client_that_does_not_read_delays_the_stop_by_one_second_at_most() {
     let narrow = support::Client::new(narrow.connect().await.unwrap());
     let _handler = Handler::connect(&narrow, "one", "name", 10).await;
     let client = node.client().await;
-    let mut large = command("c-1", "name");
-    large.payload = vec![0; 1_000_000];
-    let _sent = send(&client, large);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Unknown means delivered, so the stream is full.
+    soon(async {
+        for number in 0.. {
+            let mut large = command(&number.to_string(), "name");
+            large.payload = vec![0; 1_000_000];
+            if let Outcome::Unknown(_) = outcome(support::send_for(&client, large, Some(100))).await.unwrap() {
+                break;
+            }
+        }
+    })
+    .await;
     let start = Instant::now();
     soon(node.stop()).await.unwrap().unwrap();
     let took = start.elapsed();
