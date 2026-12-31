@@ -118,12 +118,12 @@ participant a as Sender's node
 participant b as Handler's node
 participant handler as Handler
 
-handler->>b: register command names and window
+handler->>b: subscribe to command names, grant permits
 b-->>a: handler registration, through the database
 sender->>a: send command
 a->>a: select handler by routing key
 a->>b: deliver
-b->>handler: command, when the window has room
+b->>handler: command, when the handler has a permit
 handler-->>b: result
 b-->>a: result
 a-->>sender: outcome

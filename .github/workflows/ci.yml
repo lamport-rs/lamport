@@ -97,13 +97,38 @@ jobs:
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - run: cargo deny --locked check
 
+  # The proto files, by the rules in buf.yaml.
+  contracts:
+    name: contracts
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      BUF_VERSION: 1.76.0
+      BUF_SHA256: a5207dc47826c273d84ce310b803e802c44d5de7d00e999ab3f240905696a0b8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install buf
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/buf" \
+            "https://github.com/bufbuild/buf/releases/download/v${BUF_VERSION}/buf-Linux-x86_64"
+          echo "${BUF_SHA256}  $RUNNER_TEMP/buf" | sha256sum --check
+          install -D -m 755 "$RUNNER_TEMP/buf" "$RUNNER_TEMP/bin/buf"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: buf lint
+      - run: buf format --diff --exit-code
+
   # The one check that the rule set for main requires, so it runs for pull requests only. On main and
   # in the daily run, a failed job fails the run. Add each new job to "needs". A skipped job counts as
   # failed, so a job that may be skipped on purpose has to be allowed for here.
   checks:
     name: checks
     if: always() && github.event_name == 'pull_request'
-    needs: [title, rust, dependencies]
+    needs: [title, rust, dependencies, contracts]
     runs-on: ubuntu-latest
     steps:
       - name: Fail unless every job succeeded

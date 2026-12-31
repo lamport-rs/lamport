@@ -1,0 +1,280 @@
+// Sending and handling commands.
+//
+// The call metadata `lamport-context` names the context of a call. Without it, the context is
+// `default`.
+//
+// A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. What a sender
+// has to expect, such as a command without a handler, is an outcome in the response.
+//
+// The contract is unstable and can change without notice.
+syntax = "proto3";
+
+package lamport.commands.v1;
+
+import "lamport/common/v1/values.proto";
+
+// Routes each command to one handler and returns the outcome to the sender. Commands are not stored.
+service CommandsService {
+  // Sends a command and returns its outcome.
+  //
+  // A command that is sent again is handled again. While a command runs, the node rejects another
+  // command of the context with the same identifier (`COMMAND_ID_TAKEN`). The identifier stays taken
+  // after `Unknown.REASON_TIME_UP`, until the handler answers or disconnects, or until the longest
+  // timeout that the server allows has passed.
+  //
+  // If the sender cancels the call, a queued command is removed from the queue. A delivered command
+  // continues, and its answer is discarded.
+  //
+  // The deadline of the call must be at least one second longer than `timeout_ms`. Otherwise the call
+  // can end before the outcome arrives.
+  rpc Invoke(InvokeRequest) returns (InvokeResponse);
+
+  // Receives commands and returns their results, for as long as the stream is open.
+  //
+  // The handler sends `Open` first, then subscribes to command names and grants permits, in any order
+  // and at any time. It receives a command only if it has a subscription and a permit.
+  //
+  // To stop without losing a command, the handler unsubscribes from all its names, waits for
+  // `Unsubscribed`, answers its deliveries and ends the stream. If the stream ends in another way, the
+  // outcome of each unanswered delivery is `Unknown`.
+  //
+  // A client must read the stream continuously, also while its handlers run. It must send keepalive
+  // pings, because it doesn't detect a lost connection otherwise.
+  rpc Handle(stream HandleRequest) returns (stream HandleResponse);
+}
+
+// A request to an application to perform an action.
+message Command {
+  // Identifies the command while it runs. 1 to 128 visible ASCII characters, such as a UUID.
+  string id = 1;
+
+  // The name that handlers subscribe to. 1 to 1024 bytes, without a null character.
+  string name = 2;
+
+  // The version of the payload, as the application names it.
+  string version = 3;
+
+  // Commands with the same key are routed to the same handler, as long as the handlers of the name
+  // and their load factors don't change. Without a key, the command is routed by its identifier.
+  string routing_key = 4;
+
+  // Queued commands with a higher priority are delivered first. Commands with the same priority are
+  // delivered in the order of their arrival.
+  sint64 priority = 5;
+
+  bytes payload = 6;
+  map<string, lamport.common.v1.Value> metadata = 7;
+}
+
+// Data that a handler returns to the sender.
+message Reply {
+  // The type of the payload, as the application names it.
+  string type = 1;
+
+  // The version of the type.
+  string version = 2;
+
+  bytes payload = 3;
+  map<string, lamport.common.v1.Value> metadata = 4;
+}
+
+// A command to send.
+message InvokeRequest {
+  // Required.
+  Command command = 1;
+
+  // The time that the sender waits for the outcome, in milliseconds. At least 1, and at most the
+  // maximum of the server, which is 5 minutes by default. Without a value 10 seconds, or the maximum
+  // of the server if that is shorter.
+  optional uint32 timeout_ms = 2;
+}
+
+// The outcome of a command.
+message InvokeResponse {
+  // Always set. A client treats an outcome that it doesn't support as `unknown`.
+  oneof outcome {
+    Done done = 1;
+    Refused refused = 2;
+    Failed failed = 3;
+    NotRun not_run = 4;
+    Unknown unknown = 5;
+  }
+}
+
+// The handler completed the command.
+message Done {
+  // Absent if the handler returned none.
+  Reply reply = 1;
+}
+
+// A rule of the application rejected the command. Nothing changed.
+message Refused {
+  // The rule, for people.
+  string message = 1;
+
+  // The same for programs. Optional.
+  Reply detail = 2;
+}
+
+// The handler did not complete the command. A repeated command can succeed.
+message Failed {
+  // The cause, for people.
+  string message = 1;
+
+  // The same for programs. Optional.
+  Reply detail = 2;
+}
+
+// The command was not delivered to a handler, and will not be. It is safe to send again.
+message NotRun {
+  // Why the command was not delivered. A client treats an unknown reason like any other.
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+
+    // No handler in the context is subscribed to the name. The server doesn't report whether the
+    // context exists.
+    REASON_NO_HANDLER = 1;
+
+    // Too many commands are queued for the handler, or on the node.
+    REASON_TOO_MANY_WAITING = 2;
+
+    // The handler had no permit for the command before the timeout.
+    REASON_NO_PERMIT_IN_TIME = 3;
+  }
+  Reason reason = 1;
+
+  // The reason, for people.
+  string message = 2;
+}
+
+// The command was delivered, or possibly delivered, and its result is not known. If it is sent
+// again, it can be handled twice.
+message Unknown {
+  // Why the result is not known. A client treats an unknown reason like any other.
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+
+    // The handler disconnected before it answered.
+    REASON_HANDLER_LOST = 1;
+
+    // The handler did not answer before the timeout. It can still be working on the command.
+    REASON_TIME_UP = 2;
+  }
+  Reason reason = 1;
+
+  // The reason, for people.
+  string message = 2;
+}
+
+// A message from a handler to the server.
+message HandleRequest {
+  // Required.
+  oneof kind {
+    // The first message of the stream, and only the first.
+    Open open = 1;
+
+    Subscribe subscribe = 2;
+    Unsubscribe unsubscribe = 3;
+    Permits permits = 4;
+    Answer answer = 5;
+  }
+}
+
+// Opens the stream.
+message Open {
+  // Identifies the instance of the application. 1 to 255 bytes, without a null character.
+  //
+  // Instances must not share a name. A name can have two streams while a client replaces one stream
+  // with another. For each command name, the stream that subscribed last then receives the commands,
+  // and the other stream can still answer its deliveries.
+  //
+  // The name is part of the routing: a handler that connects again under its name receives the same
+  // routing keys.
+  string handler = 1;
+}
+
+// Adds subscriptions. The server confirms them with `Subscribed`, in the order of the requests.
+message Subscribe {
+  // At least one.
+  repeated Subscription subscriptions = 1;
+}
+
+// A subscription to one command name.
+message Subscription {
+  // The command name. 1 to 1024 bytes, without a null character.
+  string name = 1;
+
+  // The share of the routing keys that the handler receives, relative to the other handlers of the
+  // name. 0 counts as 100. Another subscription to the same name replaces the load factor.
+  uint32 load_factor = 2;
+}
+
+// Removes subscriptions. The server confirms them with `Unsubscribed`, in the order of the requests.
+//
+// Commands that are queued for the handler are routed to another handler.
+message Unsubscribe {
+  // The command names. At least one. A name without a subscription is ignored.
+  repeated string names = 1;
+}
+
+// Grants permits. Each delivery uses one.
+message Permits {
+  // The number of permits to add. At least 1. A handler can have at most 10,000 unused permits.
+  uint32 commands = 1;
+}
+
+// The result of a delivery.
+//
+// The server ignores further answers to the same delivery, and answers that arrive after the timeout
+// of the command.
+message Answer {
+  // The `id` of the delivery.
+  uint64 delivery_id = 1;
+
+  // Required.
+  oneof outcome {
+    // A handler reports a command as done only after its events are stored.
+    Done done = 2;
+
+    Refused refused = 3;
+    Failed failed = 4;
+  }
+}
+
+// A message from the server to a handler.
+message HandleResponse {
+  // Always set. A client ignores a message that it doesn't support.
+  oneof kind {
+    Opened opened = 1;
+    Subscribed subscribed = 2;
+    Unsubscribed unsubscribed = 3;
+    Delivery delivery = 4;
+    Closing closing = 5;
+  }
+}
+
+// The server accepted the stream.
+message Opened {}
+
+// Confirms one `Subscribe`. The handler receives commands of its names from now on.
+message Subscribed {}
+
+// Confirms one `Unsubscribe`. No delivery of its names follows, unless the handler subscribes again.
+message Unsubscribed {}
+
+// A command to handle.
+message Delivery {
+  // Identifies the delivery on this stream.
+  uint64 id = 1;
+
+  Command command = 2;
+}
+
+// The node is shutting down. No delivery follows.
+//
+// The handler answers its deliveries and opens a stream to another node. The stream ends with
+// `NODE_STOPPING` once every delivery is answered or the time has passed.
+message Closing {
+  // The time that the node waits for the answers, in milliseconds from the sending of this message.
+  uint64 left_ms = 1;
+}

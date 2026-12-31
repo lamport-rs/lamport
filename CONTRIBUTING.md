@@ -13,6 +13,13 @@ cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
+The proto files in `proto/` are checked with [Buf](https://buf.build/docs/cli/installation/):
+
+```bash
+buf lint
+buf format --write
+```
+
 ## Checks
 
 The workflow `CI` runs these jobs:
@@ -22,7 +29,8 @@ The workflow `CI` runs these jobs:
 | `title` | The title of the pull request, as described under [The title is the commit](#the-title-is-the-commit) | On a pull request |
 | `rust` | Formatting, Clippy with warnings as errors, a build without default features, the tests | On a pull request and after its merge into `main` |
 | `dependencies` | `cargo deny check`: advisories, bans, licences and sources | On a pull request, after its merge into `main`, and daily |
-| `checks` | The result of the three other jobs | On a pull request |
+| `contracts` | `buf lint` and `buf format` for the proto files | On a pull request and after its merge into `main` |
+| `checks` | The result of the four other jobs | On a pull request |
 
 ## From a branch to `main`
 

@@ -5,16 +5,21 @@ which can be connected to any node, and returns the outcome to the sender.
 
 ## Concepts
 
-### Handler and window
+### Handler and permit
 
-A handler registers the names of the commands it accepts and a window, the maximum number of commands it handles
-concurrently. When the window is full, further commands are queued for the handler.
+A handler subscribes to command names and grants permits for the number of commands it accepts. Each delivered command
+uses one permit. Without a permit, commands are queued for the handler. A handler can add and
+remove subscriptions and grant permits at any time.
+
+A handler has a name that identifies the instance of the application. If two streams with the same handler name subscribe
+to the same command, the stream that subscribed last receives the commands.
 
 ### Routing key
 
 Commands with the same routing key are routed to the same handler, as long as the set of connected handlers doesn't
 change and the nodes can reach each other. The bus uses weighted rendezvous hashing, so every node selects the same
-handler. A command without a routing key is routed by its identifier.
+handler. The weight is the load factor of the subscription, 100 by default. On average, a handler with the load factor
+200 receives twice as many routing keys as a handler with 100. A command without a routing key is routed by its identifier.
 
 ### Outcome
 
@@ -31,11 +36,12 @@ handler. A command without a routing key is routed by its identifier.
 1. The sender's node selects a handler from the handlers of all nodes.
 2. If the handler is connected to another node, the sender's node forwards the command to that node. The second node
    delivers the command to the selected handler or returns it.
-3. The command is queued by priority until the handler has capacity.
+3. The command is queued by priority until the handler has a permit.
 4. The handler returns a result, and the sender receives the outcome. A handler reports a command as handled only
    after its events are stored.
 
-If a handler disconnects, the outcome depends on whether the command was delivered:
+If a handler unsubscribes from a name, its queued commands of that name are routed to another handler, and the handler
+finishes the delivered ones. If a handler disconnects, the outcome depends on whether the command was delivered:
 
 | Command | Result |
 | --- | --- |
@@ -56,15 +62,19 @@ with a new token:
 
 The default timeout of a command is 10 seconds. A sender can set a different timeout, by default up to 5 minutes
 (`LAMPORT_COMMAND_TIMEOUT_MS`). A command that is still queued at the timeout is removed from the queue. A handler that
-already received the command is not interrupted, and its late result is discarded.
+already received the command is not interrupted, and its late result is discarded. A command whose sender cancels the
+call is treated like a command at its timeout.
 
 Nodes send the remaining time to each other as a duration, because their clocks can differ.
 
 ## Identifier
 
-A node rejects a command if another command with the same identifier is still running on that node. Nodes don't share
-these identifiers. If the same command is sent to two nodes at once, it is handled twice, so handlers must tolerate
-duplicates.
+A node rejects a command if another command of the context with the same identifier is still running on that node. A
+delivered command counts as running until its handler returns a result or disconnects, also after the timeout of its
+sender, but for at most `LAMPORT_COMMAND_TIMEOUT_MS`.
+
+Nodes don't share these identifiers. If the same command is sent to two nodes at once, it is handled twice, so handlers
+must tolerate duplicates.
 
 ## Design decisions
 
@@ -77,6 +87,13 @@ duplicates.
 - **Alternative**: durable commands that complete after the sender disconnects. Rejected: events are the durable queue
   of Lamport, and a process with several commands (a saga) belongs in a workflow engine such as Temporal. Lamport also
   has no calls to look up, cancel or list commands.
+
+### Permits granted by the handler
+
+- **Benefit**: a handler can change its capacity and its command names without a new stream. Handlers of commands and
+  [queries](./queries.md#permit-and-room) use the same model.
+- **Cost**: client libraries must grant permits continuously. A handler that stops granting permits receives no commands,
+  and the node reports no error.
 
 ### The sender's node selects the handler
 

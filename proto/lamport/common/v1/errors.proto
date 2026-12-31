@@ -1,0 +1,42 @@
+// Reasons for failed calls.
+//
+// The details of each status other than OK and CANCELLED contain a `google.rpc.ErrorInfo` with the
+// domain `lamport` and the name of an `ErrorReason` as the reason. A client treats an unknown reason
+// by its status code. The status message is for people and can change.
+syntax = "proto3";
+
+package lamport.common.v1;
+
+// The reason for a failed call. The first word of each comment is the status code.
+//
+// The names have no prefix, because clients receive them as text in `ErrorInfo`.
+//
+// buf:lint:ignore ENUM_VALUE_PREFIX
+enum ErrorReason {
+  ERROR_REASON_UNSPECIFIED = 0;
+
+  // INVALID_ARGUMENT: a field has an invalid value, or the request can't be decoded.
+  REQUEST_INVALID = 1;
+
+  // RESOURCE_EXHAUSTED: the request exceeds a limit of the server.
+  REQUEST_TOO_LARGE = 2;
+
+  // UNIMPLEMENTED: the request contains a field that the server doesn't support.
+  FIELD_UNKNOWN = 3;
+
+  // UNIMPLEMENTED: the server doesn't support the method.
+  METHOD_UNKNOWN = 4;
+
+  // ALREADY_EXISTS: another command with the same identifier is running on the node. The rejected
+  // command was not delivered.
+  COMMAND_ID_TAKEN = 5;
+
+  // RESOURCE_EXHAUSTED: the client left too many messages of the stream unread.
+  LEFT_UNREAD = 6;
+
+  // UNAVAILABLE: the node is shutting down. The client can repeat the call on another node.
+  NODE_STOPPING = 7;
+
+  // INTERNAL: the server failed.
+  INTERNAL = 8;
+}
