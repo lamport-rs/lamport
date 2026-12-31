@@ -21,7 +21,8 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 
 ## Call metadata
 
-The call metadata `lamport-context` names the [context](./contexts.md). Without it, the context is `default`.
+The call metadata `lamport-context` names the [context](./contexts.md), with 1 to 255 visible ASCII characters.
+Without it, the context is `default`.
 
 ## Answers and failures
 
@@ -36,6 +37,7 @@ comes from the client library or a proxy, for example after a lost connection. T
 | `REQUEST_TOO_LARGE` | `RESOURCE_EXHAUSTED` | Limit of the server exceeded |
 | `FIELD_UNKNOWN` | `UNIMPLEMENTED` | Field not supported by the server |
 | `METHOD_UNKNOWN` | `UNIMPLEMENTED` | Method not supported by the server |
+| `COMPRESSION_UNKNOWN` | `UNIMPLEMENTED` | Compression of the request not supported by the server |
 | `COMMAND_ID_TAKEN` | `ALREADY_EXISTS` | Command with the same identifier still running |
 | `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream left unread by the client |
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |

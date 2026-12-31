@@ -29,7 +29,7 @@ handler with 100.
 
 | Outcome | Meaning |
 | --- | --- |
-| Handled | Command completed |
+| Done | Command completed |
 | Refused | Rejected by a rule of the application |
 | Failed | Reported by the handler as not completed |
 | Not run | Not delivered to a handler |
@@ -62,6 +62,9 @@ with a new token:
    commands or queries.
 2. Commands and queries that are queued for this stream are routed to other handlers immediately.
 3. The handler finishes what it has already received, and the stream ends.
+
+If a command has no handler left because the node shuts down, the call fails with `NODE_STOPPING` in place of the
+outcome "not run". The command was not delivered, and the sender can send it to another node.
 
 ## Time limits
 

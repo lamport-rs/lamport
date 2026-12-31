@@ -88,9 +88,10 @@ a-->>client: close remaining connections
    handlers of subscriptions, the limit is never more than 30 seconds. Event streams and live queries don't extend the
    wait. During the wait, the node still accepts calls on existing connections and forwards writes to the new leaders,
    so that running handlers can store their events.
-5. The node closes the remaining connections.
+5. The node ends the remaining streams, sends the last outcomes for at most 1 second, and closes the remaining
+   connections.
 
-With the default settings, a shutdown takes between 2 and 12 seconds. The container runtime must allow at least this
+With the default settings, a shutdown takes between 2 and 13 seconds. The container runtime must allow at least this
 time before it kills the process. [`docker stop`](https://docs.docker.com/reference/cli/docker/container/stop/) allows
 only 10 seconds by default, so its timeout must be increased.
 
