@@ -312,6 +312,7 @@ impl Subscriptions for Postgres {
         context: &str,
         name: &str,
         generation: Generation,
+        read: i64,
         positions: &[(i32, i64)],
     ) -> Result<bool> {
         let (segments, positions): (Vec<i32>, Vec<i64>) = positions.iter().copied().unzip();
@@ -320,7 +321,7 @@ impl Subscriptions for Postgres {
             "WITH subscription AS MATERIALIZED ( \
                  SELECT s.context_id, s.id FROM contexts c JOIN subscriptions s ON s.context_id = c.id \
                  WHERE c.name = $1 AND s.name = $2 AND s.id = $3 AND s.epoch = $4 \
-                     AND c.next_position >= ALL ($6::bigint[]) \
+                     AND c.next_position >= $7 \
                  FOR KEY SHARE OF c FOR SHARE OF s \
              ), confirmed AS ( \
                  UPDATE subscription_segments g SET next_position = done.position, failure = '' \
@@ -335,6 +336,7 @@ impl Subscriptions for Postgres {
         .bind(generation.epoch)
         .bind(segments)
         .bind(positions)
+        .bind(read)
         .fetch_one(&self.pool)
         .await?;
         Ok(confirmed)

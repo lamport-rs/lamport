@@ -28,6 +28,7 @@ on_every_engine!(
     a_confirmation_moves_positions_up_and_removes_their_failures,
     a_confirmation_from_before_a_change_is_not_stored,
     a_position_beyond_the_head_is_not_confirmed,
+    a_confirmation_is_not_stored_if_more_was_read_than_there_is,
     a_reset_wins_over_a_confirmation_at_the_same_time,
     confirmations_and_changes_at_once_all_succeed,
 );
@@ -444,7 +445,8 @@ async fn progress(store: &Store) -> Progress {
 }
 
 async fn confirm(store: &Store, generation: Generation, positions: &[(i32, i64)]) -> bool {
-    store.confirm("c", "s", generation, positions).await.unwrap()
+    let read = positions.iter().map(|(_, position)| *position).max().unwrap();
+    store.confirm("c", "s", generation, read, positions).await.unwrap()
 }
 
 async fn a_confirmation_moves_positions_up_and_removes_their_failures(subject: Subject) {
@@ -541,6 +543,18 @@ async fn a_position_beyond_the_head_is_not_confirmed(subject: Subject) {
     assert_eq!(progress(&store).await, before, "neither of both is stored");
 }
 
+/// The events that the consumer has are gone then, and others can have their positions.
+async fn a_confirmation_is_not_stored_if_more_was_read_than_there_is(subject: Subject) {
+    let store = store(&subject).await;
+    store.create_subscription("c", new(1)).await.unwrap();
+    let before = progress(&store).await;
+    for (read, expected) in [(6, false), (5, true)] {
+        let stored = store.confirm("c", "s", before.generation, read, &[(0, 2)]).await;
+        assert_eq!(stored.unwrap(), expected);
+        assert_eq!(progress(&store).await.positions[0], if expected { 2 } else { 1 });
+    }
+}
+
 async fn a_reset_wins_over_a_confirmation_at_the_same_time(subject: Subject) {
     let store = store(&subject).await;
     store.create_subscription("c", new(1)).await.unwrap();
@@ -574,7 +588,7 @@ async fn confirmations_and_changes_at_once_all_succeed(subject: Subject) {
                     // Two consumers never confirm the same segment.
                     let segment = index % 2;
                     let positions = [(segment, 3), (segment + 2, 4)];
-                    store.confirm("c", "s", generation, &positions).await.map(|_| ())
+                    store.confirm("c", "s", generation, 4, &positions).await.map(|_| ())
                 }
             }
         });

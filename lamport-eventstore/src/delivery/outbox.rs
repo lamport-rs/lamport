@@ -97,13 +97,6 @@ impl Outbox {
     pub(super) async fn wanted(&self) {
         self.0.wanted.notified().await;
     }
-
-    /// Waits until the client is gone.
-    pub(super) async fn closed(&self) {
-        while !self.is_closed() {
-            self.wanted().await;
-        }
-    }
 }
 
 impl Drop for Outbox {
@@ -306,7 +299,7 @@ mod tests {
         let (outbox, replies) = outbox();
         outbox.say(confirmed(1, 1));
         drop(replies);
-        outbox.closed().await;
+        outbox.wanted().await;
         assert!(outbox.is_closed());
     }
 }

@@ -56,7 +56,7 @@ of the call has passed.
 | `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, too many [query results or updates](./flow-control.md#limits-on-unread-query-results), or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client. For a [consumer](./subscriptions.md#dividing-segments), any message left unread for 30 seconds |
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
 | `DATABASE_AWAY` | `UNAVAILABLE` | Database unreachable, or sign-in refused. The node can have executed the call |
-| `CONTEXT_MISSING` | `NOT_FOUND` | Context of an append, a read, a [snapshot](./snapshots.md), a [subscription](./subscriptions.md#management), an [event stream](./reading-events.md#following) or a [handler](./contexts.md#handlers-of-a-context) doesn't exist, or was deleted |
+| `CONTEXT_MISSING` | `NOT_FOUND` | Context of an append, a read, a [snapshot](./snapshots.md), a [subscription](./subscriptions.md#management), an [event stream](./reading-events.md#following), a [handler](./contexts.md#handlers-of-a-context) or a [consumer](./subscriptions.md#consuming) doesn't exist, or was deleted |
 | `POSITION_BEYOND_HEAD` | `OUT_OF_RANGE` | Position of an [event stream](./reading-events.md#following), a [snapshot](./snapshots.md#storing) or a [subscription](./subscriptions.md#management) beyond the head of the context |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) or [waiting appends and snapshots](./flow-control.md#limits-on-queued-data) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |

@@ -82,6 +82,7 @@ pub(crate) trait Subscriptions {
         context: &str,
         name: &str,
         generation: Generation,
+        read: i64,
         positions: &[(i32, i64)],
     ) -> Result<bool>;
     async fn report_failure(

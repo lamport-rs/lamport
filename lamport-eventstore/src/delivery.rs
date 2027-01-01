@@ -21,12 +21,14 @@ use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::Stream;
-use lamport_persistence::{Criterion, Error, PageQuery, StoredEvent};
+use lamport_persistence::{Criterion, Error, EventPage, PageQuery, StoredEvent};
 use tokio::sync::watch;
+use tokio::task::JoinError;
 use tokio::time::{Instant, MissedTickBehavior};
+use tokio_util::task::AbortOnDropHandle;
 
 use self::division::Over;
-use self::grants::{Grants, Settled, Storing, Taken, or_never};
+use self::grants::{Grants, Settled, Storing, Taken, Turn, or_never};
 pub(crate) use self::groups::Groups;
 use self::groups::Membership;
 pub use self::outbox::{Outbox, Replies, outbox};
@@ -206,6 +208,8 @@ pub enum End<E> {
     ContextMissing,
     /// The server stops.
     Stopping,
+    /// The task that divides the segments has failed.
+    Undivided,
     /// The consumer sent something that makes no sense.
     Misuse(Misuse),
     /// What the consumer sent couldn't be read.
@@ -291,8 +295,8 @@ struct Service<'a> {
 impl Service<'_> {
     /// Serves the consumer until something ends that.
     ///
-    /// A turn reads one page at most, and only if the client has received everything before. Confirmations and changes
-    /// of the segments have their turn also while the client reads nothing.
+    /// One page is read at a time, and only after the client has received everything before. Confirmations and changes
+    /// of the segments have their turn also during a read, and while the client reads nothing.
     async fn serve<E>(
         &mut self,
         mut requests: impl Stream<Item = Result<Asked, E>> + Unpin,
@@ -303,6 +307,7 @@ impl Service<'_> {
         let mut store_passed = tokio::time::interval(STORE_PASSED);
         store_passed.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut over = None;
+        let mut reading: Option<Reading> = None;
         loop {
             let stop = *stopping.borrow_and_update();
             if let Some(until) = stop
@@ -326,18 +331,28 @@ impl Service<'_> {
             if self.outbox.is_closed() {
                 return Err(End::Left);
             }
-            let more = self.outbox.wants_more() && self.deliver(&mut context, &mut stopping).await?;
+            // Without its grant, a read would only delay that of the others.
+            reading = reading.filter(|reading| self.grants.wants(reading.turn));
+            if reading.is_none() && self.outbox.wants_more() {
+                reading = self.grants.next_turn().map(|turn| self.read(turn));
+            }
+            let is_reading = reading.is_some();
             let deadline = or_never(self.grants.deadline());
             let patience = or_never(self.outbox.patience());
             tokio::select! {
                 asked = next(&mut requests) => self.hear(asked, &mut requests).await?,
-                () = self.membership.divided() => {
+                page = finished(&mut reading), if is_reading => self.deliver(page?),
+                divided = self.membership.divided() => {
+                    if !divided {
+                        return Err(End::Undivided);
+                    }
                     let (claims, now) = self.membership.claims();
                     over = now;
                     let taken = self.grants.take(&claims);
                     self.tell(taken);
                 }
-                () = appends.changed() => self.grants.wake(),
+                // An append during a read can be missing in the page, so it counts after it.
+                () = appends.changed(), if !is_reading => self.grants.wake(),
                 _ = store_passed.tick() => {
                     let passed = self.grants.passed();
                     self.store_positions(passed, false).await?;
@@ -347,8 +362,6 @@ impl Service<'_> {
                 () = stopped(&mut stopping), if !self.grants.is_leaving() => {}
                 () = tokio::time::sleep_until(deadline) => {}
                 () = tokio::time::sleep_until(patience) => return Err(End::Stuck),
-                // Not ready at once, so everything else that is ready goes first.
-                () = tokio::task::yield_now(), if more => {}
             }
         }
     }
@@ -361,24 +374,30 @@ impl Service<'_> {
         self.membership.release(&taken.released);
     }
 
-    /// Takes what the consumer sent, with what it has sent since, and stores what it confirmed.
-    ///
-    /// Without a message the consumer has ended its side.
+    /// Takes what the consumer sent, with what it has sent since. Stores what it confirmed, also if its stream ends.
     async fn hear<E>(
+        &mut self,
+        first: Option<Result<Asked, E>>,
+        requests: &mut (impl Stream<Item = Result<Asked, E>> + Unpin),
+    ) -> Result<(), End<E>> {
+        let heard = self.take_in(first, requests).await;
+        self.settle().await?;
+        if matches!(heard, Err(End::Left)) {
+            let passed = self.grants.passed();
+            self.store_positions(passed, false).await?;
+        }
+        heard
+    }
+
+    /// Takes what the consumer sent, with what it has sent since. Without a message the consumer has ended its side.
+    async fn take_in<E>(
         &mut self,
         first: Option<Result<Asked, E>>,
         requests: &mut (impl Stream<Item = Result<Asked, E>> + Unpin),
     ) -> Result<(), End<E>> {
         let mut asked = first;
         for taken in 1.. {
-            let message = match asked.transpose() {
-                Ok(message) => message,
-                Err(error) => {
-                    self.settle().await?;
-                    return Err(End::Broken(error));
-                }
-            };
-            match message {
+            match asked.transpose().map_err(End::Broken)? {
                 Some(Asked::Confirm { grant, next }) => self.grants.confirm(grant, next)?,
                 Some(Asked::Release { grant }) => self.grants.release(grant)?,
                 Some(Asked::Failed { grant, failure }) => {
@@ -395,12 +414,7 @@ impl Service<'_> {
                             .await?;
                     }
                 }
-                None => {
-                    self.settle().await?;
-                    let passed = self.grants.passed();
-                    self.store_positions(passed, false).await?;
-                    return Err(End::Left);
-                }
+                None => return Err(End::Left),
             }
             if taken >= MESSAGES {
                 break;
@@ -410,7 +424,7 @@ impl Service<'_> {
                 None => break,
             }
         }
-        self.settle().await
+        Ok(())
     }
 
     /// Stores what the consumer confirmed, and answers it.
@@ -438,8 +452,12 @@ impl Service<'_> {
                 .partition::<Vec<_>, _>(|one| one.generation == generation);
             storing = others;
             let positions: Vec<_> = same.iter().map(|one| (one.segment, one.next)).collect();
+            let read = same.iter().map(|one| one.read).max().unwrap_or(0);
             let store = self.store.store();
-            if !store.confirm(context, subscription, generation, &positions).await? {
+            if !store
+                .confirm(context, subscription, generation, read, &positions)
+                .await?
+            {
                 // The subscription was changed, or the database lost commits.
                 self.membership.look();
                 continue;
@@ -455,32 +473,31 @@ impl Service<'_> {
         Ok(())
     }
 
-    /// Reads a page, and delivers the events that are for the segments of the consumer. Returns whether another page
-    /// can have more.
-    async fn deliver<E>(
-        &mut self,
-        context: &mut Watch,
-        stopping: &mut watch::Receiver<Option<Instant>>,
-    ) -> Result<bool, End<E>> {
-        let Some(turn) = self.grants.next_turn() else {
-            return Ok(false);
-        };
-        let query = PageQuery {
-            context_id: Some(turn.context_id),
-            criteria: &self.consumer.criteria,
-            from: turn.from,
-            before: None,
-            limit: turn.room.min(PAGE_EVENTS),
-            newest_first: false,
-        };
-        let page = tokio::select! {
-            biased;
-            // What is read then is not for this consumer any more.
-            () = stopped(stopping) => return Ok(false),
-            () = self.outbox.closed() => return Err(End::Left),
-            () = context.deleted() => return Err(End::ContextMissing),
-            page = self.store.store().read(&self.consumer.context, query) => page?,
-        };
+    /// Starts to read a page.
+    ///
+    /// In a task of its own, because a read that waits for its turn here would keep its connection, which a
+    /// confirmation can need.
+    fn read(&self, turn: Turn) -> Reading {
+        let (store, consumer) = (self.store.store().clone(), Arc::clone(&self.consumer));
+        let page = tokio::spawn(async move {
+            let query = PageQuery {
+                context_id: Some(turn.context_id),
+                criteria: &consumer.criteria,
+                from: turn.from,
+                before: None,
+                limit: turn.room.min(PAGE_EVENTS),
+                newest_first: false,
+            };
+            store.read(&consumer.context, query).await
+        });
+        Reading {
+            turn,
+            page: AbortOnDropHandle::new(page),
+        }
+    }
+
+    /// Delivers the events of a page that are for the segments of the consumer.
+    fn deliver(&mut self, (turn, page): (Turn, EventPage)) {
         let covered = match page.events.last() {
             Some(last) if page.more => last.position + 1,
             _ => page.head.max(turn.from),
@@ -503,7 +520,27 @@ impl Service<'_> {
             // The database lost its last commits, and the segments have to start again.
             self.membership.look();
         }
-        Ok(true)
+    }
+}
+
+/// A page that is being read. The read ends when this is dropped.
+struct Reading {
+    turn: Turn,
+    page: AbortOnDropHandle<Result<EventPage, Error>>,
+}
+
+/// Waits for the page that is being read.
+async fn finished(reading: &mut Option<Reading>) -> Result<(Turn, EventPage), Error> {
+    let Some(Reading { turn, page }) = reading else {
+        return std::future::pending().await;
+    };
+    let (turn, page) = (*turn, page.await);
+    *reading = None;
+    match page.map_err(JoinError::try_into_panic) {
+        Ok(page) => Ok((turn, page?)),
+        Err(Ok(panic)) => std::panic::resume_unwind(panic),
+        // The runtime ends, and this with it.
+        Err(Err(_cancelled)) => std::future::pending().await,
     }
 }
 

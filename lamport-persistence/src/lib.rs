@@ -388,8 +388,9 @@ impl Store {
     /// Stores that every event of a segment below a position is done, for each of `positions`, and removes the failures
     /// of these segments. A position that isn't higher than the stored one changes nothing.
     ///
-    /// Returns `false`, and stores nothing, if the subscription `name` isn't of `generation` any more, or a position is
-    /// beyond the head.
+    /// `read` is how far the events of these segments were read, and no position is above it. Returns `false`, and
+    /// stores nothing, if the subscription `name` isn't of `generation` any more, or `read` is beyond the head: the
+    /// database has lost commits then, and other events can get the positions of those that were read.
     ///
     /// # Errors
     ///
@@ -399,9 +400,10 @@ impl Store {
         context: &str,
         name: &str,
         generation: Generation,
+        read: i64,
         positions: &[(i32, i64)],
     ) -> Result<bool> {
-        self.engine.confirm(context, name, generation, positions).await
+        self.engine.confirm(context, name, generation, read, positions).await
     }
 
     /// Stores why a consumer can't handle the next event of `segment`. Returns `false`, and stores nothing, if the

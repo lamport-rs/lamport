@@ -28,8 +28,8 @@ struct Group {
     division: Mutex<Division>,
     /// Notified when the subscription has to be looked at.
     look: Notify,
-    /// Notified after each look.
-    divided: watch::Sender<()>,
+    /// Changes after each look. A clone has seen none of them, so a consumer doesn't miss one that ends while it joins.
+    divided: watch::Receiver<()>,
 }
 
 /// A consumer that takes part in a subscription, until this is dropped.
@@ -75,13 +75,9 @@ impl Groups {
         let group = match groups.entry(key.clone()) {
             Entry::Occupied(group) => Arc::clone(group.get()),
             Entry::Vacant(vacant) => {
-                let group = Arc::new(Group {
-                    division: Mutex::default(),
-                    look: Notify::new(),
-                    divided: watch::Sender::new(()),
-                });
+                let (divided, group) = Group::new();
                 // It ends after the last consumer has left.
-                tokio::spawn(divide(store.clone(), key.clone(), Arc::clone(&group)));
+                tokio::spawn(divide(store.clone(), key.clone(), Arc::clone(&group), divided));
                 Arc::clone(vacant.insert(group))
             }
         };
@@ -89,13 +85,7 @@ impl Groups {
         let member = group.division().join(consumer);
         drop(groups);
         group.look.notify_one();
-        Membership {
-            groups: Arc::clone(self),
-            key,
-            divided: group.divided.subscribe(),
-            group,
-            member,
-        }
+        Membership::new(self, key, group, member)
     }
 
     /// Looks at the subscription once the returned value is dropped. Take it before a change of the subscription.
@@ -122,6 +112,17 @@ impl Groups {
 }
 
 impl Group {
+    /// Returns a group without consumers, and what its task notifies.
+    fn new() -> (watch::Sender<()>, Arc<Self>) {
+        let (sender, divided) = watch::channel(());
+        let group = Self {
+            division: Mutex::default(),
+            look: Notify::new(),
+            divided,
+        };
+        (sender, Arc::new(group))
+    }
+
     fn division(&self) -> MutexGuard<'_, Division> {
         // As above.
         self.division.lock().unwrap_or_else(PoisonError::into_inner)
@@ -129,10 +130,20 @@ impl Group {
 }
 
 impl Membership {
-    /// Waits until the segments were divided since this last returned.
-    pub(super) async fn divided(&mut self) {
-        // The group has the sender.
-        let _divided = self.divided.changed().await;
+    fn new(groups: &Arc<Groups>, key: Key, group: Arc<Group>, member: u64) -> Self {
+        Self {
+            groups: Arc::clone(groups),
+            key,
+            divided: group.divided.clone(),
+            group,
+            member,
+        }
+    }
+
+    /// Waits until the segments were divided since this last returned. Returns `false` if the task that divides them
+    /// has failed.
+    pub(super) async fn divided(&mut self) -> bool {
+        self.divided.changed().await.is_ok()
     }
 
     /// Returns what the consumer has, and whether the subscription is over for it.
@@ -187,7 +198,7 @@ impl Drop for Membership {
 }
 
 /// Divides the segments of a subscription each time that it has to be looked at, for as long as it has consumers.
-async fn divide(store: Store, (context, name): Key, group: Arc<Group>) {
+async fn divide(store: Store, (context, name): Key, group: Arc<Group>, divided: watch::Sender<()>) {
     let mut failed = false;
     loop {
         group.look.notified().await;
@@ -217,6 +228,40 @@ async fn divide(store: Store, (context, name): Key, group: Arc<Group>) {
             }
         }
         failed = false;
-        group.divided.send_replace(());
+        divided.send_replace(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{Group, Groups, Membership};
+
+    /// The membership of a consumer in `group`, as [`Groups::join`] returns it.
+    fn membership(group: &Arc<Group>) -> Membership {
+        Membership::new(
+            &Arc::<Groups>::default(),
+            (String::new(), String::new()),
+            Arc::clone(group),
+            1,
+        )
+    }
+
+    /// The division can have ended before the consumer listens, and then it has segments already.
+    #[tokio::test]
+    async fn a_consumer_hears_of_a_division_from_before_it_listened() {
+        let (sender, group) = Group::new();
+        sender.send_replace(());
+        assert!(membership(&group).divided().await);
+    }
+
+    /// Otherwise it would wait for a segment without an end.
+    #[tokio::test]
+    async fn a_consumer_hears_that_the_division_has_failed() {
+        let (sender, group) = Group::new();
+        let mut membership = membership(&group);
+        drop(sender);
+        assert!(!membership.divided().await);
     }
 }

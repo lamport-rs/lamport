@@ -332,8 +332,9 @@ message Confirm {
 
 // Reports that the consumer can't handle the first event that it hasn't confirmed.
 //
-// `List` returns the reason until the next confirmation. The segment stays at the event, and the server doesn't
-// deliver it again on this stream.
+// `List` returns the reason until the next confirmation. The server doesn't deliver the event again for this grant,
+// and continues with later events until the window is full. The client repeats the event by itself. A confirmation
+// of a later event also confirms this one.
 message Failed {
   int64 grant = 1;
 

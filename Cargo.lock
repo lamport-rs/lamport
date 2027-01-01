@@ -1870,6 +1870,7 @@ dependencies = [
  "protoc-bin-vendored",
  "sqlx",
  "tokio",
+ "tokio-util",
  "tonic-prost-build",
  "tracing",
 ]

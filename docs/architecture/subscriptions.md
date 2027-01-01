@@ -96,7 +96,8 @@ node-->>client: Confirmed, Ended
 - **Skipped events**: the position also moves past events that don't match the criteria. Without a confirmation, the
   server stores such a position every 5 seconds.
 - **Failure**: a consumer that can't handle an event reports the reason with `Failed`. `List` returns the reason until
-  the next confirmation. The server doesn't deliver the event again on the same stream.
+  the next confirmation. The server doesn't deliver the event again for the same grant, and continues to deliver later
+  events of the segment until the window is full.
 
 ### Dividing segments
 
@@ -115,7 +116,7 @@ stateDiagram-v2
 Free --> Granted: assigned to a consumer
 Granted --> Revoking: reassignment, change, reset, pause<br>or shutdown, with unconfirmed events
 Granted --> Free: the same without unconfirmed events,<br>or consumer disconnected
-Revoking --> Free: consumer released the segment<br>or confirmed all events, or 30 seconds over
+Revoking --> Free: consumer released the segment,<br>confirmed all events or disconnected,<br>or 30 seconds over
 ```
 
 A revoked segment waits for its consumer for at most 30 seconds. During a [shutdown](./health.md#shutdown), the limit is
@@ -128,16 +129,20 @@ subscription was changed or reset.
 | Subscription paused | `Revoking`, then `Ended` with `PAUSED`. Segments assigned again after `Resume` |
 | Subscription reset, or number of segments changed | `Revoking`, then `Ended` with `RESTARTED`. Later confirmations ignored |
 | Criteria changed | `Revoking`, then `Ended` and `Closed` with `CHANGED`. Later confirmations ignored |
-| Database lost its latest commits | `Ended` with `RESTARTED` for grants with lost events. Delivery continues from the stored position |
+| Database lost its latest commits in a [failover](../admin/postgresql.md#durability) | `Revoking`, then `Ended` with `RESTARTED`, for grants that are beyond the new head. Later confirmations ignored. Delivery continues from the stored position |
 | Subscription deleted | `Closed` with `DELETED` |
 | Subscription missing, or of another version, when opened | `Closed` with `MISSING` or `CHANGED` |
 | Context missing or deleted | `CONTEXT_MISSING` |
 | Messages left unread for 30 seconds | `LEFT_UNREAD` |
 | Node shutting down | `Revoking` and `Ended` with `MOVED`, then `NODE_STOPPING` |
-| Database unreachable during a read or a confirmation | `DATABASE_AWAY`. Streams that wait for events or a segment stay open |
+| Database unreachable while the node reads or stores for the stream | `DATABASE_AWAY`. A stream with nothing to read or store stays open |
 | Invalid message, such as a confirmation of an event that wasn't delivered | `REQUEST_INVALID` |
 
 Without unconfirmed events, no `Revoking` comes before `Ended`.
+
+> [!WARNING]
+> After a failover that loses commits, new events get the positions of the lost ones. If they reach the positions that
+> were read before the node compares them with the new head, connected consumers miss these new events.
 
 ### Client libraries
 
@@ -145,7 +150,8 @@ A client library must:
 
 - Read the stream at all times, also while handlers run. Otherwise, the library receives `Revoking` too late.
 - Start the events of a new grant only after the handlers are done with the events of all earlier grants that ended.
-- Repeat a failed event.
+- Repeat a failed event, and hold back the later events of its segment that must wait for it. A confirmation of a later
+  event also confirms the failed one.
 - Open the subscription again after a stream that ended without `Closed`, with a pause between attempts.
 - Report `Closed` to the application, and not open the subscription again.
 
@@ -155,7 +161,10 @@ A client library must:
   consumer.
 - **In-order delivery** within a segment.
 - **One consumer per segment**, except in the cases listed below.
-- **No skipping of failed events.** A failed event blocks its segment until the application confirms it.
+- **No skipping of failed events.** The position of a segment stays at a failed event until the consumer confirms it.
+
+Each consumer reads all events that match the criteria, also those in segments of other consumers. Ten consumers read
+the events ten times. Each confirmation is a commit in the database. Confirmations that arrive together share one.
 
 ### Concurrent delivery
 
@@ -181,13 +190,16 @@ they match the new criteria.
 A different number of segments moves events between segments. All segments therefore start at the lowest position that a
 segment had before, and events are delivered again.
 
+No segment is assigned until every earlier grant has ended, which takes at most 30 seconds. Until then, `List` returns
+no consumer.
+
 ## Pausing
 
 A paused subscription delivers no events, also after a restart of the node. Pausing revokes all segments. Consumers stay
 connected, and get segments again after the subscription is resumed, from the stored positions.
 
-To handle events again without concurrent handlers, pause the subscription, wait until `List` returns no consumer, and
-reset it before resuming.
+To handle events again, pause the subscription, wait until `List` returns no consumer, and reset it before resuming.
+Handlers of a stream that ended, and handlers that exceeded the revocation time, can still be running.
 
 ## Design decisions
 

@@ -117,6 +117,7 @@ async fn serve(
             "the consumer left messages unread for too long",
         )),
         End::Stopping => Err(node_stopping()),
+        End::Undivided => Err(failed(ErrorReason::Internal, "the server failed")),
         End::Misuse(misuse) => Err(invalid(misuse.to_string())),
         End::Broken(status) => Err(status),
         End::Failed(error) => Err(storage(error)),

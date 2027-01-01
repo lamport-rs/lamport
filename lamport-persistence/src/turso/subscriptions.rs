@@ -251,13 +251,14 @@ impl Subscriptions for Turso {
         context: &str,
         name: &str,
         generation: Generation,
+        read: i64,
         positions: &[(i32, i64)],
     ) -> Result<bool> {
         let tx = self.db.begin().await?;
         let Some((context_id, head)) = find_generation(&tx, context, name, generation).await? else {
             return Ok(false);
         };
-        if positions.iter().any(|(_, position)| *position > head) {
+        if read > head {
             return Ok(false);
         }
         for (segment, position) in positions {

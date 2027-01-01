@@ -153,9 +153,9 @@ The node keeps a large message in memory until its receiver has read it.
 > messages that are not counted. The limit on connections doesn't protect the memory from clients that leave messages
 > unread. A call can hold up to 32 KiB of a small answer, 64 KiB of a large message, or about 48 KiB of small messages
 > on a stream. An unread read of events and an open event stream also hold their criteria, up to about 2 MiB each with
-> the default limit, which are not counted either. The same applies to the stream of a consumer, which also holds 8
-> bytes for each unconfirmed event. An unread list of subscriptions holds the names of all subscriptions of the context,
-> whose number has no limit.
+> the default limit, which are not counted either. The stream of a consumer holds its criteria twice, and 8 bytes for
+> each unconfirmed event. An unread list of subscriptions holds the names of all subscriptions of the context, whose
+> number has no limit.
 
 ## Limits on a handler stream
 
@@ -163,7 +163,7 @@ The node keeps a large message in memory until its receiver has read it.
 | --- | ---: | --- |
 | Unused permits | 10,000 | Stream ended by a grant above the limit |
 | Commands without an [answer](./commands.md#handler-and-permit), or delivered queries that are neither completed nor cancelled | 10,000 | No further command or query delivered |
-| Unread confirmations of subscriptions | 100 | Stream ended by the next confirmation |
+| Unread confirmations of `Subscribe` and `Unsubscribe` | 100 | Stream ended by the next confirmation |
 
 These limits are fixed.
 
@@ -186,7 +186,8 @@ calls on the connection fail.
 | Bytes of a reported failure | 1024 | Rest of the text not stored |
 
 These limits are fixed. For a large page, the time for unread messages is longer by 1 second per 128,000 bytes, so that
-a slow connection can transfer the page.
+a slow connection can transfer the page. Each stream has its own time. If many consumers share a slow connection, their
+streams can therefore end although the client reads without a pause.
 
 ## Slow readers
 

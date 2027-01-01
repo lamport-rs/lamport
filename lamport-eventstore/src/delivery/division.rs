@@ -200,11 +200,9 @@ impl Division {
                 .members
                 .get(&held.member)
                 .is_some_and(|member| member.over == Some(Over::Changed));
-            // The database lost its last commits. Other events can get the positions of those that were read.
-            let lost = noted
-                .claims
-                .get(number)
-                .is_some_and(|noted| noted.read > claim.position && noted.read > progress.head);
+            // The database lost its last commits. Other events can get the positions below `read`. What is stored is
+            // never beyond the head, so the next claim isn't lost again.
+            let lost = noted.claims.get(number).is_some_and(|noted| noted.read > progress.head);
             let reason = if changed {
                 Reason::Changed
             } else if lost || claim.generation != progress.generation {
@@ -593,6 +591,20 @@ mod tests {
         assert_eq!(
             (kept(&division, 1), revoked(&division, 1)),
             (vec![0, 2], vec![(1, Reason::Restarted)])
+        );
+
+        // So do those without anything read, if another head was theirs.
+        let mut division = joined(1);
+        divide(&mut division, &progress(3));
+        let lost = Progress {
+            head: 11,
+            positions: vec![10, 11, 11],
+            ..progress(3)
+        };
+        divide(&mut division, &lost);
+        assert_eq!(
+            (kept(&division, 1), revoked(&division, 1)),
+            (vec![0, 1], vec![(2, Reason::Restarted)])
         );
 
         // What is confirmed doesn't count either if it was to be given back already.

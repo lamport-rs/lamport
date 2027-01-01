@@ -15,6 +15,7 @@ categories = ["database"]
 futures-util = { workspace = true }
 prost = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 
 lamport-persistence = { workspace = true }

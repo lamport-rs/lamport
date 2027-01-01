@@ -42,6 +42,8 @@ pub(super) struct Storing {
     pub(super) segment: i32,
     pub(super) generation: Generation,
     pub(super) next: i64,
+    /// How far was read for the grant.
+    pub(super) read: i64,
 }
 
 /// What follows from a confirmation.
@@ -67,6 +69,8 @@ pub(super) struct Taken {
 /// A page to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Turn {
+    /// The grant that wants it.
+    pub(super) grant: i64,
     pub(super) context_id: i64,
     pub(super) from: i64,
     /// Number of events that are worth reading.
@@ -184,6 +188,11 @@ impl Grants {
 
     pub(super) fn is_empty(&self) -> bool {
         self.given.is_empty()
+    }
+
+    /// Whether `turn` is still worth reading: its grant gets events.
+    pub(super) fn wants(&self, turn: Turn) -> bool {
+        self.given.get(&turn.grant).is_some_and(|grant| grant.revoked.is_none())
     }
 
     pub(super) fn is_leaving(&self) -> bool {
@@ -307,6 +316,7 @@ impl Grants {
         self.turn = *number;
         let room = i64::try_from(self.window - grant.waiting.len()).unwrap_or(i64::MAX);
         Some(Turn {
+            grant: *number,
             context_id: grant.context_id,
             from: grant.next,
             room: room.saturating_mul(self.segments.into()),
@@ -422,6 +432,7 @@ impl Grant {
             segment: self.segment,
             generation: self.generation,
             next,
+            read: self.next,
         }
     }
 
@@ -474,8 +485,9 @@ mod tests {
         }
     }
 
-    fn turn(from: i64, room: i64) -> Turn {
+    fn turn(grant: i64, from: i64, room: i64) -> Turn {
         Turn {
+            grant,
             context_id: 1,
             from,
             room,
@@ -508,23 +520,24 @@ mod tests {
     fn at_work() -> Grants {
         let mut grants = Grants::new(10);
         grants.take(&[claim(5, 0, 0)]);
-        assert_eq!(grants.next_turn(), Some(turn(0, 20)), "10 for each of two segments");
+        assert_eq!(grants.next_turn(), Some(turn(1, 0, 20)), "10 for each of two segments");
         let said = grants.deliver(&everything(), 0, 3, 3, events(0..3));
         assert_eq!(sent(said), [(1, vec![0, 1, 2])]);
         grants
     }
 
-    fn storing(next: i64) -> Storing {
+    fn storing(next: i64, read: i64) -> Storing {
         Storing {
             grant: 1,
             segment: 0,
             generation: GENERATION,
             next,
+            read,
         }
     }
 
-    fn store(next: i64) -> Vec<(i64, Settled)> {
-        vec![(1, Settled::Store(storing(next)))]
+    fn store(next: i64, read: i64) -> Vec<(i64, Settled)> {
+        vec![(1, Settled::Store(storing(next, read)))]
     }
 
     fn ended(grant: i64, reason: Reason) -> Said {
@@ -535,14 +548,14 @@ mod tests {
     fn a_window_stops_before_the_first_event_without_room_and_continues_there() {
         let mut grants = Grants::new(2);
         grants.take(&[claim(1, 0, 10)]);
-        assert_eq!(grants.next_turn(), Some(turn(10, 4)));
+        assert_eq!(grants.next_turn(), Some(turn(1, 10, 4)));
         let said = grants.deliver(&everything(), 10, 20, 20, events([11, 13, 17, 18]));
         assert_eq!(sent(said), [(1, vec![11, 13])]);
         assert_eq!(grants.next_turn(), None);
 
         grants.confirm(1, 12).unwrap();
-        assert_eq!(grants.settle(), store(12));
-        assert_eq!(grants.next_turn(), Some(turn(17, 2)));
+        assert_eq!(grants.settle(), store(12, 17));
+        assert_eq!(grants.next_turn(), Some(turn(1, 17, 2)));
         let said = grants.deliver(&everything(), 17, 20, 20, events([17, 18]));
         assert_eq!(sent(said), [(1, vec![17])]);
     }
@@ -566,7 +579,7 @@ mod tests {
         let mut grants = Grants::new(10);
         grants.take(&[claim(1, 0, 0), claim(2, 1, 3)]);
         let page = vec![tagged(0, zero), tagged(1, one), tagged(3, one), tagged(4, zero)];
-        assert_eq!(grants.next_turn(), Some(turn(0, 20)));
+        assert_eq!(grants.next_turn(), Some(turn(1, 0, 20)));
         let said = grants.deliver(&order, 0, 5, 5, page);
         assert_eq!(sent(said), [(1, vec![0, 4]), (2, vec![3])]);
         assert_eq!(grants.next_turn(), None, "both have read everything");
@@ -584,8 +597,8 @@ mod tests {
         assert_eq!(grants.settle(), []);
         grants.confirm(1, 2).unwrap();
         grants.confirm(1, 1).unwrap();
-        assert_eq!(grants.settle(), store(2));
-        grants.stored(storing(2));
+        assert_eq!(grants.settle(), store(2, 3));
+        grants.stored(storing(2, 3));
         for repeated in [2, 0] {
             grants.confirm(1, repeated).unwrap();
             assert_eq!(grants.settle(), [(1, Settled::Known(2))]);
@@ -596,15 +609,15 @@ mod tests {
         grants.wake();
         assert_eq!(
             grants.next_turn(),
-            Some(turn(3, 18)),
+            Some(turn(1, 3, 18)),
             "one of its 10 is at the consumer"
         );
         grants.deliver(&everything(), 3, 9, 9, Vec::new());
         assert_eq!(grants.passed(), [], "the consumer has one still");
         grants.confirm(1, 3).unwrap();
-        assert_eq!(grants.settle(), store(9));
-        assert_eq!(grants.passed(), [storing(9)], "it is not stored yet");
-        grants.stored(storing(9));
+        assert_eq!(grants.settle(), store(9, 9));
+        assert_eq!(grants.passed(), [storing(9, 9)], "it is not stored yet");
+        grants.stored(storing(9, 9));
         assert_eq!(grants.passed(), []);
     }
 
@@ -648,13 +661,14 @@ mod tests {
             assert_eq!(grants.take(&claims), expected);
             grants.wake();
             assert_eq!(grants.next_turn(), None, "no more events of it");
+            assert!(!grants.wants(turn(1, 3, 20)), "a page that is being read isn't for it");
             assert_eq!(grants.take(&claims), Taken::default(), "it is told once");
             assert_eq!(grants.end(now), Taken::default());
             assert_eq!(grants.deadline(), Some(until));
 
             let next = if done { 3 } else { 1 };
             grants.confirm(1, next).unwrap();
-            assert_eq!(grants.settle(), store(next), "it counts");
+            assert_eq!(grants.settle(), store(next, 3), "it counts");
             if released {
                 grants.release(1).unwrap();
             }
@@ -742,7 +756,7 @@ mod tests {
         // What was given out in the meantime goes back.
         assert_eq!(grants.take(&[claim(5, 0, 0), claim(7, 1, 0)]).released, [7]);
         grants.confirm(1, 3).unwrap();
-        assert_eq!(grants.settle(), store(3), "it counts");
+        assert_eq!(grants.settle(), store(3, 3), "it counts");
         assert_eq!(grants.end(now).released, [5]);
         assert!(grants.is_empty());
 

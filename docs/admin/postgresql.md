@@ -56,7 +56,8 @@ store](../architecture/event-store.md#durability).
 
 After data loss, the positions of the lost events are reused. Until the first append to its context, a node can
 [return a lost event from its cache](../architecture/reading-events.md#memory). A client with a stored position beyond
-the new head receives an error and must start over.
+the new head receives an error and must start over. Confirmed positions of
+[subscriptions](../architecture/subscriptions.md) can also be lost, and the events are then delivered again.
 
 > [!WARNING]
 > A client with a stored position at or below the new head receives no error. If events below its position were lost,

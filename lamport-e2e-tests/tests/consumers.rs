@@ -11,7 +11,7 @@ use lamport_frontend::proto::subscriptions::consume_request::Kind as Sent;
 use lamport_frontend::proto::subscriptions::consume_response::Kind;
 use lamport_frontend::proto::subscriptions::ended::Reason;
 use lamport_frontend::proto::subscriptions::{
-    ChangeRequest, CreateRequest, Ended, Granted, Open, Subscription, change_response, closed,
+    ChangeRequest, CreateRequest, Delivery, Ended, Granted, Open, Subscription, change_response, closed,
 };
 use lamport_testing::{Postgres, Relay};
 use sqlx::Executor as _;
@@ -1133,6 +1133,51 @@ async fn postgres_a_node_that_stops_tells_its_consumers_during_a_read() {
     is(&consumer.failure().await, STOPPING);
     database.execute("ROLLBACK").await.unwrap();
     soon(ended).await.unwrap().unwrap();
+}
+
+/// With criteria that hardly any event matches, a read can take longer than the time that a revoked segment waits.
+#[tokio::test]
+async fn postgres_a_read_delays_neither_confirmations_nor_changes() {
+    let storage = Storage::postgres().await;
+    let node = storage.node().await;
+    let mut client = subscriptions(&node).await;
+    append(&node, "Placed", 0..6).await;
+    let mails = by_order(&mut client, "mails", 2).await;
+    let mut first = Consumer::open(&client, &mails, "first", 1).await;
+    first.granted().await;
+    first.granted().await;
+    let had = received(&mut first, 2).await;
+    let mut database = connection(storage.port().unwrap()).await;
+    database.execute("BEGIN; LOCK TABLE events").await.unwrap();
+    // The first confirmation makes room, and the node reads.
+    let of_first = first.confirmed(1, had[&1][0] + 1).await;
+    first.hears_nothing().await;
+
+    let of_second = first.confirmed(2, had[&2][0] + 1).await;
+    let mut second = Consumer::open(&client, &mails, "second", 10).await;
+    assert_eq!(first.ended().await, (2, Reason::Moved));
+    assert_eq!(second.granted().await.next, of_second);
+    pause(&mut client, "mails").await.unwrap();
+    assert_eq!(first.ended().await, (1, Reason::Paused));
+    assert_eq!(second.ended().await, (1, Reason::Paused));
+    resume(&mut client, "mails").await.unwrap();
+    assert_eq!(first.granted().await.next, of_first);
+    assert_eq!(second.granted().await.next, of_second);
+
+    database.execute("ROLLBACK").await.unwrap();
+    let mut rest = vec![had[&1][0], had[&2][0]];
+    while rest.len() < 6 {
+        let (told, consumer) = tokio::select! {
+            told = first.told() => (told, &first),
+            told = second.told() => (told, &second),
+        };
+        if let Kind::Delivery(Delivery { grant, events }) = told {
+            rest.extend(events.iter().map(|event| event.position));
+            consumer.say(confirm(grant, *rest.last().unwrap() + 1)).await;
+        }
+    }
+    rest.sort_unstable();
+    assert_eq!(rest, (0..6).collect::<Vec<_>>());
 }
 
 /// Other events get the positions of those that were lost, before the node looks at the subscription.
