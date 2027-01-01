@@ -57,8 +57,8 @@ service EventsService {
   //   - `POSITION_BEYOND_HEAD`: the context was deleted and created again, or the database lost commits. The
   //     client discards what it has received, and follows from 0.
   //
-  // In both cases, a new call doesn't fail if the head has reached `from` again. The client then misses the
-  // events that were stored below `from`.
+  // In both cases, a new call doesn't fail if the head has reached `from` again. A running call doesn't detect
+  // lost commits if the head has reached its position again. The client then misses the new events below it.
   //
   // The call also fails with `LEFT_UNREAD`, as `Read` does, and with `NODE_STOPPING` at the end of a shutdown.
   //

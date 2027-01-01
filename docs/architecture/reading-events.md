@@ -101,7 +101,7 @@ stored. Each event is returned once, in position order. A request can select eve
 
 - **First response**: sent at once, also without an event.
 - **Next position**: in every response. The client has received every matching event from the start position up to it,
-  and continues from it after a failure or a lost connection.
+  and continues from it after a lost connection or a failure, except `CONTEXT_MISSING` and `POSITION_BEYOND_HEAD`.
 - **Later response without an event**: only the next position changed, because the new events don't match.
 - **Response size**: as for a [read](#reading-up-to-the-head).
 
@@ -120,8 +120,9 @@ A stream never ends without a failure. These failures end it:
 | `INTERNAL` | Fault in the node or the database | From the next position |
 
 > [!WARNING]
-> If the context was created again, or the database lost commits, and the head has reached the next position again, a
-> new call doesn't fail. The client then misses the events that were stored below its position.
+> A call from a stored position doesn't fail if the context was created again and its head has reached that position. If
+> the database lost commits and the head has reached the position again, neither a new call nor a running stream fails.
+> In both cases, the client misses the new events below the position.
 
 A stream without new events stays open while the database is unreachable. The client must send its own [keepalive
 pings](./protocol.md#client-keepalive) to detect a lost connection.
