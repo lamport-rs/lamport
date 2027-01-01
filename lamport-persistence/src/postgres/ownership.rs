@@ -27,8 +27,13 @@ const ANSWER: Duration = Duration::from_secs(5);
 ///
 /// PostgreSQL ends the session after 15 seconds without use, which a server that runs never reaches. Otherwise the host
 /// of a server that stalled would keep the connection, and the lock, without end. A server waits longer than that for
-/// the lock, so it gets the one of a server that is gone, and its own after it lost the connection.
-const LOCK_SETTINGS: &str = "SET idle_session_timeout = '15000'; SET lock_timeout = '20000'";
+/// the lock, so it gets the one of a server that is gone, and its own after it lost the connection. An operator can have
+/// limited statements and transactions to less, which would end the wait first.
+const LOCK_SETTINGS: &str = "\
+    SET idle_session_timeout = '15000'; \
+    SET lock_timeout = '20000'; \
+    SET statement_timeout = 0; \
+    SET transaction_timeout = 0";
 
 /// How long a server waits for the lock: `lock_timeout` in [`LOCK_SETTINGS`], and the answer.
 const PATIENCE: Duration = Duration::from_secs(25);
@@ -42,11 +47,18 @@ pub(super) struct Owner(PgConnection);
 
 impl Owner {
     /// Takes the lock. Returns `None` if another server still has it after 20 seconds.
+    ///
+    /// Fails on a standby, which the old primary can be after a failover. It has locks of its own, and the session would
+    /// stay there after the address leads to the new primary.
     pub(super) async fn take(options: &PgConnectOptions) -> sqlx::Result<Option<Self>> {
         let settings = format!("{SESSION_SETTINGS}; {LOCK_SETTINGS}");
         let mut connection = answered_within(ANSWER, async {
             let mut connection = PgConnection::connect_with(options).await?;
             connection.execute(sqlx::raw_sql(&settings)).await?;
+            let standby = sqlx::query_scalar("SELECT pg_is_in_recovery()");
+            if standby.fetch_one(&mut connection).await? {
+                return Err(sqlx::Error::Io(std::io::Error::other("the database is a standby")));
+            }
             Ok(connection)
         })
         .await?;
@@ -64,7 +76,7 @@ impl Owner {
         }
         tracing::info!(
             name: "store.lock.taken",
-            "another server has the lock on the database, waiting up to 20 seconds for it to end",
+            "the lock on the database is taken, waiting up to 20 seconds for it",
         );
         let waited = answered_within(PATIENCE, lock.acquire(&mut connection)).await;
         match waited.map(PgAdvisoryLockGuard::leak) {
@@ -84,13 +96,22 @@ impl Owner {
                 error = %error,
                 "lost the lock on the database with its connection, taking it again",
             );
+            let mut logged = error.to_string();
             self = loop {
                 let began = Instant::now();
                 match Self::take(&pool.options()).await {
                     Ok(Some(owner)) => break owner,
                     Ok(None) => return,
                     Err(error) if pool.renewed_after(&error, began).await => {}
-                    Err(_) => sleep(RETRY).await,
+                    Err(error) => {
+                        // Once for each reason, and not for every attempt while the database is away.
+                        let reason = error.to_string();
+                        if reason != logged {
+                            tracing::warn!(name: "store.lock.failed", "can't take the lock on the database: {reason}");
+                            logged = reason;
+                        }
+                        sleep(RETRY).await;
+                    }
                 }
             };
             tracing::info!(name: "store.lock.kept", "took the lock on the database again");

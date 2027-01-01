@@ -1,7 +1,7 @@
 # PostgreSQL
 
-This page lists what Lamport requires from PostgreSQL, the supported connection poolers, and the
-data that can be lost in a failover. For the design decisions, see [Persistence](../architecture/persistence.md).
+This page lists what Lamport requires from PostgreSQL, the limit of one server per database, the supported connection
+poolers, and the data that can be lost in a failover. For the design decisions, see [Persistence](../architecture/persistence.md).
 
 ## Connection
 
@@ -12,7 +12,7 @@ For the address, the password and TLS, see [Specify the database](./configuratio
 - **Version**: PostgreSQL 18.
 - **Privileges**: a user that owns the schema.
 - **Extensions and parameters**: none.
-- **Connections**: 30 per node with default settings, and 2 more on nodes that archive events. See [Connections to
+- **Connections**: 31 per node with default settings, and 2 more on nodes that archive events. See [Connections to
   PostgreSQL](../architecture/persistence.md#connections-to-postgresql).
 - **Encryption**: not required by default. See [TLS](./configuration.md#tls).
 
@@ -25,10 +25,11 @@ uses the database`.
 - **Upgrade**: stop the old server before the new one starts. In a Kubernetes Deployment, set `strategy.type` to
   `Recreate`. The default, `RollingUpdate`, starts the new server first.
 - **Server gone**: PostgreSQL releases the lock at once if the process ends. If the server stalls or its host becomes
-  unreachable, PostgreSQL releases the lock after 15 seconds, so the next server can start.
-- **Connection lost**: the server takes the lock again after it has reconnected. If another server took the lock in the
-  meantime, the first one exits with an error within 20 seconds. Until then, both store events correctly. Commands and
-  queries reach only the handlers that are connected to the same server as the sender.
+  unreachable, PostgreSQL releases the lock within 15 seconds, so the next server can start.
+- **Connection lost**: the server detects the loss within 10 seconds, and takes the lock again after it has reconnected.
+  If another server has the lock by then, the first one waits 20 seconds for it, and then exits with an error. Calls in
+  progress are cut off. Until the exit, appends on both servers keep one order of positions and respect their
+  conditions. Commands and queries reach only the handlers that are connected to the same server as the sender.
 
 ## Connection poolers
 

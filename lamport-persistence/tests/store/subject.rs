@@ -127,13 +127,37 @@ impl Subject {
 
     /// Opens a connection to another database on the same server.
     pub(crate) async fn connection_to(&self, database: &str) -> PgConnection {
+        self.try_connection_to(database).await.unwrap()
+    }
+
+    async fn try_connection_to(&self, database: &str) -> sqlx::Result<PgConnection> {
         let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
             .port(self.server().port())
             .username("lamport")
             .password(PASSWORD)
             .database(database);
-        PgConnection::connect_with(&options).await.unwrap()
+        PgConnection::connect_with(&options).await
+    }
+
+    /// Restarts PostgreSQL as a standby, which only reads, and returns a connection to it.
+    pub(crate) async fn restart_as_standby(&self) -> PgConnection {
+        let signal = "DO $$ BEGIN EXECUTE format('COPY (SELECT 1) TO %L', \
+                      current_setting('data_directory') || '/standby.signal'); END $$";
+        self.connection().await.execute(signal).await.unwrap();
+        self.server().stop().await;
+        self.server().start_again().await;
+        let connected = async {
+            loop {
+                if let Ok(connection) = self.try_connection_to("lamport").await {
+                    return connection;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        };
+        timeout(Duration::from_secs(20), connected)
+            .await
+            .expect("PostgreSQL is back")
     }
 }
 
