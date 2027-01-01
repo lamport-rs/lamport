@@ -121,6 +121,8 @@ async fn postgres_that_stops_fails_only_calls_about_contexts_and_new_handlers() 
     let asking = queries(&node).await;
     let mut handler = Handler::connect(&client, "one", "name", 1).await;
 
+    let mut answerer = Answerer::connect(&asking, "one", "find", 2).await;
+
     postgres.stop().await;
     // From here on, a connection is checked before it is used.
     tokio::time::sleep(Duration::from_millis(1_500)).await;
@@ -138,10 +140,20 @@ async fn postgres_that_stops_fails_only_calls_about_contexts_and_new_handlers() 
         let sent = send(&client, command("c-1", "name"));
         let (delivery, _) = handler.received().await;
         handler.say(answer(delivery, Answered::Done(done("")))).await;
-        outcome(sent).await.unwrap()
+        assert!(matches!(outcome(sent).await, Ok(invoke_response::Outcome::Done(_))));
+
+        let asked = Asker::ask(&asking, question("q-1", "find")).await;
+        let (delivery, _) = answerer.received().await;
+        answerer.done(delivery).await;
+        assert!(matches!(asked.outcome().await, QueryEnd::Done(_)));
+
+        let mut watched = Watcher::watch(&asking, question("w-1", "find")).await;
+        answerer.watched().await;
+        let (delivery, _) = answerer.received().await;
+        answerer.done(delivery).await;
+        assert_eq!(watched.current().await, []);
     };
-    let (failed, served) = tokio::join!(timeout(Duration::from_secs(40), failed), served);
-    assert!(matches!(served, invoke_response::Outcome::Done(_)), "{served:?}");
+    let (failed, ()) = tokio::join!(timeout(Duration::from_secs(40), failed), served);
     let (created, listed, deleted, connected, answering) = failed.expect("the calls fail after 30 seconds");
     for status in [created, listed, deleted, connected, answering] {
         let away = (Code::Unavailable, "DATABASE_AWAY".to_owned());
@@ -168,7 +180,7 @@ async fn postgres_that_stops_fails_only_calls_about_contexts_and_new_handlers() 
     let waiting = tokio::spawn(async move { contexts.list().await });
     let connecting = tokio::spawn(async move { connecting(&client).await });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    drop(handler);
+    drop((handler, answerer));
     let stopped = timeout(Duration::from_secs(3), node.stop()).await;
     stopped.expect("the node stops").unwrap().unwrap();
     waiting.abort();
@@ -279,6 +291,11 @@ async fn postgres_a_deletion_disconnects_the_handlers_on_every_node() {
     contexts.create("default").await.unwrap();
     let mut here = Handler::connect(&first.client().await, "one", "name", 1).await;
     let client = second.client().await;
+    // A node looks for deleted contexts once after its start. After this deletion, it only learns from notifications.
+    contexts.create("orders").await.unwrap();
+    let mut earlier = Handler::try_silent_in(&client, "orders").await.unwrap();
+    assert!(contexts.delete("orders").await.unwrap());
+    assert_eq!(earlier.failure().await, missing());
     let mut there = Handler::connect(&client, "two", "name", 1).await;
     let mut answerer = Answerer::connect(&queries(&second).await, "two", "find", 1).await;
 

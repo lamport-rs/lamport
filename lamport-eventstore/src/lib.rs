@@ -1,6 +1,6 @@
 //! The event store of a node: the storage, and the watches on its contexts.
 //!
-//! What a client keeps open belongs to a context, and has to end when any node deletes that context. So each node
+//! The stream of a handler belongs to a context, and has to end when any node deletes that context. So each node
 //! follows the changes in the database ([`EventStore::follow`]), and ends the [`Watch`]es on a deleted context.
 
 mod watches;

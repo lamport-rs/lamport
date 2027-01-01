@@ -25,8 +25,9 @@ service ContextsService {
 
   // Deletes a context. Its name can be used for a new context at once.
   //
-  // The handlers of commands and queries in the context are disconnected from all nodes, with
-  // `CONTEXT_MISSING`.
+  // On every node, the handlers of commands and queries in the context are disconnected with
+  // `CONTEXT_MISSING`. A node that is cut off from the database does this once it has connected again, unless
+  // the context was created again in the meantime.
   //
   // A client must not repeat the call automatically if another client can create the context again:
   // the repetition would delete the new context.

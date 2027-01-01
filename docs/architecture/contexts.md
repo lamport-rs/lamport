@@ -63,27 +63,28 @@ it to exist. Senders don't need the context:
 | Case | Result |
 | --- | --- |
 | Handler connects, context missing | `CONTEXT_MISSING` |
-| Handler connects, database unreachable | `DATABASE_AWAY` after up to 30 seconds |
+| Handler connects, database unreachable or sign-in refused | `DATABASE_AWAY` after up to 30 seconds |
 | Context deleted | Streams of its handlers ended with `CONTEXT_MISSING` on all nodes, as if the handlers had disconnected |
 | Command, query or live query sent, context missing | Not run, with the reason `NO_HANDLER` |
-| Connected handlers and all senders, database unreachable | No effect |
+| Database unreachable while a handler is connected | Stream stays open, and the handler still receives commands and queries |
 
 A node receives the deletion as a [notification](./clustering.md#notifications), normally within a second. A
 node that lost its connection for notifications ends the streams after it has connected again. If the context was
-created again in the meantime, its handlers stay connected.
+created again in the meantime, the handlers stay connected, now to the new context.
 
-A live query that has returned its current results [stays open](./queries.md#handlers-of-a-live-query) without handlers,
-also after the deletion.
+A handler that connects immediately after its context was deleted and created again can still be disconnected with
+`CONTEXT_MISSING`, by the notification of the deletion. It can connect again.
 
-A handler that connects immediately after its context was deleted and created again can still be disconnected by the
-notification of the deletion. It can connect again.
+A live query that has returned its current results [stays open](./queries.md#handlers-of-a-live-query) after the
+deletion. If a context with the same name is created, its handlers receive the live query, and their updates reach the
+sender.
 
 ## Design decisions
 
 ### Handlers need the context
 
-- **Benefit**: an application with a wrong context name fails when it connects. Otherwise it would wait for commands
-  that never arrive.
+- **Benefit**: an application that names a context that doesn't exist fails when it connects. Otherwise it would wait
+  for commands that never arrive.
 - **Cost**: a handler can't connect while the database is unreachable.
 
 ### Deletion in the background

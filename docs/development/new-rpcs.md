@@ -17,6 +17,8 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    - **Shutdown**: keep a token of `Frontend::running` until the client has read the response. A
      [shutdown](../architecture/health.md#shutdown) waits only for calls with a token. Take no token for an event
      stream, a live query or a call that manages contexts.
+   - **Deleted context**: watch the context of a handler stream with `EventStore::watch`, and end the stream with
+     `CONTEXT_MISSING` when the context is deleted.
 5. **Outcomes and failures**: return expected outcomes in the response. Assign each failure a reason from the contract.
 6. **Leader**: send writes through leader [forwarding](../architecture/leadership.md#forwarding), and make them safe to
    retry.

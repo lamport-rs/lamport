@@ -61,6 +61,9 @@ service QueriesService {
   // when handlers disconnect, also after the last one. Updates can then be missing, and the sender is not
   // notified. Data that must arrive belongs in an event.
   //
+  // The live query also stays open when the context is deleted. Handlers of a new context with the same name
+  // receive it and can send updates.
+  //
   // The live query ends when one handler completes its updates, or when the sender cancels the call. It has
   // no timeout after `Current`.
   //
@@ -92,8 +95,8 @@ service QueriesService {
   //
   // The context must exist. Otherwise the call fails with `CONTEXT_MISSING`. If the context is deleted, the
   // server ends the stream with `CONTEXT_MISSING`, and the handler counts as disconnected. If the node can't
-  // reach its database, a new `Handle` fails with `DATABASE_AWAY` after up to 30 seconds. Open streams
-  // continue.
+  // reach its database or sign in to it, a new `Handle` fails with `DATABASE_AWAY` after up to 30 seconds.
+  // Open streams continue.
   //
   // Once the node has sent `Closing` to its handlers, it rejects a new `Handle` with `NODE_STOPPING`.
   // On the open streams, it still confirms `Subscribe` and `Unsubscribe` and accepts permits, but no
