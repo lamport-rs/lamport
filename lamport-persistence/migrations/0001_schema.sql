@@ -41,6 +41,18 @@ CREATE TABLE event_tags (
     PRIMARY KEY (context_id, key, value, position)
 );
 
+-- The newest snapshot of each key.
+CREATE TABLE snapshots (
+    context_id bigint NOT NULL,
+    key        bytea  NOT NULL,
+    -- The state contains the events below this position.
+    position   bigint NOT NULL,
+    -- Beside the body, so that a read doesn't transfer a body whose version it can't use.
+    version    text   NOT NULL,
+    body       bytea  NOT NULL,
+    PRIMARY KEY (context_id, key)
+);
+
 -- The positions of appends with a write identifier, so that a repeated append isn't stored again. The nodes remove
 -- old rows, also those of deleted contexts.
 CREATE TABLE append_receipts (

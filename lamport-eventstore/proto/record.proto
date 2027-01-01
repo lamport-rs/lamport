@@ -1,6 +1,6 @@
-// What the database stores as the body of an event.
+// What the database stores as the body of an event or a snapshot.
 //
-// Stored events are never rewritten. Every change must leave older bodies readable: a new field gets a new
+// Stored bodies are never rewritten. Every change must leave older bodies readable: a new field gets a new
 // number, and no field is renumbered, reused or given another type.
 syntax = "proto3";
 
@@ -17,6 +17,17 @@ message Event {
   string version = 4;
   bytes payload = 5;
   map<string, Value> metadata = 6;
+}
+
+// The body of a snapshot. Its key, its position and its version are stored beside it.
+message Snapshot {
+  string name = 1;
+  bytes payload = 2;
+
+  // Milliseconds since the Unix epoch.
+  int64 time_ms = 3;
+
+  map<string, Value> metadata = 4;
 }
 
 // A metadata value with its type.

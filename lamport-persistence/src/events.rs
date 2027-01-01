@@ -128,8 +128,8 @@ pub enum Durability {
 pub struct AppendSettings {
     /// When an append is confirmed. On Turso, it applies to every write.
     pub durability: Durability,
-    /// Number of bytes that the appends waiting for the database take in memory at most, for all contexts together. A
-    /// single append can exceed it.
+    /// Number of bytes that the appends and snapshots waiting for the database take in memory at most, for all contexts
+    /// together. A single append can exceed it.
     pub waiting_bytes: usize,
 }
 

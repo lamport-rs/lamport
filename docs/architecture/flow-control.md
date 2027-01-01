@@ -37,6 +37,7 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 | Fields per message, except an append | 65,536, nested messages included | Fixed |
 | Bytes per event name | 2048 | Fixed |
 | Bytes per tag, key and value together | 2048 | Fixed |
+| Bytes per key of a snapshot | 2048 | Fixed |
 | Characters per write identifier | 128 | Fixed |
 | Bytes per command or query name | 2048 | Fixed |
 | Bytes per handler name | 255 | Fixed |
@@ -51,7 +52,7 @@ A message announces its length first, so the node rejects an oversized message b
 the largest append is the sum of `LAMPORT_LIMIT_APPEND_BYTES`, 6 bytes for each of the `LAMPORT_LIMIT_APPEND_EVENTS`
 events, and 4 MiB for everything else. With the default settings, this is about 68 MiB.
 
-A name, tag or identifier that is too long is an invalid value (`REQUEST_INVALID`). All other limits in this table
+A name, tag, key or identifier that is too long is an invalid value (`REQUEST_INVALID`). All other limits in this table
 return `REQUEST_TOO_LARGE`.
 
 ## Limits on incomplete requests
@@ -72,12 +73,12 @@ The node keeps a message in memory until its last byte arrives.
 
 | Queued data | Default | When the limit is exceeded |
 | --- | ---: | --- |
-| Appends of all clients that wait for the database | 256 MiB (`LAMPORT_LIMIT_WAITING_APPEND_BYTES`) | New append rejected immediately with `NODE_BUSY` |
+| Appends and snapshots of all clients that wait for the database | 256 MiB (`LAMPORT_LIMIT_WAITING_APPEND_BYTES`) | New append or snapshot rejected immediately with `NODE_BUSY` |
 | Commands or queries that wait for one handler | 10,000 | New commands, queries and live queries not run |
 | Commands and queries of all clients that wait for a handler, and open live queries | 256 MiB (`LAMPORT_LIMIT_WAITING_CALL_BYTES`) | New commands, queries and live queries not run |
 
 - **Size**: the size in memory, not the encoded size.
-- **Single append**: accepted at any size while no other append waits.
+- **Single append or snapshot**: accepted at any size while no other one waits.
 - **Live queries**: a live query counts from its start until it ends, also while no handler is connected. The
   node also uses about 100 bytes for each handler of a live query. These bytes don't count towards the limit. Updates
   count as [unread results](#limits-on-unread-query-results) instead.
@@ -119,7 +120,9 @@ The node keeps a large message in memory until its receiver has read it.
 - **Large live query**: sent to every handler of its name, and counts once for each. At the default limit, a live
   query of 4 MiB can disconnect handlers if its name has more than about 65 handlers. For a live query of 1 MiB, the
   number is about 250.
-- **Reads and event streams**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message.
+- **Reads and event streams**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message. The
+  [snapshot](./snapshots.md#reading) that a read starts from counts together with the first page: at most
+  about 8 MiB, or 4 MiB and one larger event.
 - **Commands, queries, reads and event streams share this limit.** Unread query results or events can cause the loss of
   a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
@@ -181,9 +184,9 @@ calls on the connection fail.
   limit is the same on every server.
 - **Cost**: an operator can't raise a fixed limit.
 
-### Appends rejected immediately when too many wait
+### Appends and snapshots rejected immediately when too many wait
 
-- **Reason**: appends accumulate while the database is slow or unavailable.
+- **Reason**: both accumulate while the database is slow or unavailable.
 - **Cost**: clients must retry later.
 
 ### Waiting commands and queries limited by bytes

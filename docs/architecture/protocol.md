@@ -22,14 +22,15 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 | `lamport.commands.v1` | `CommandsService` | Sending and handling [commands](./commands.md) |
 | `lamport.queries.v1` | `QueriesService` | Sending and handling [queries](./queries.md) |
 | `lamport.events.v1` | `EventsService` | [Appending](./event-store.md#append), [reading](./reading-events.md) and [following](./reading-events.md#following) events |
+| `lamport.snapshots.v1` | `SnapshotsService` | Storing and deleting [snapshots](./snapshots.md) |
 | `lamport.admin.v1` | `ContextsService` | Managing [contexts](./contexts.md#management) |
 | `lamport.common.v1` | None | Metadata values, failure reasons |
 
 ## Call metadata
 
 The call metadata `lamport-context` names the [context](./contexts.md), with 1 to 255 visible ASCII characters.
-All calls for commands, queries and events require it. Without it, the call fails with `REQUEST_INVALID`. Calls that
-[manage contexts](./contexts.md#management) name the context in the request and ignore the metadata.
+All calls for commands, queries, events and snapshots require it. Without it, the call fails with `REQUEST_INVALID`.
+Calls that [manage contexts](./contexts.md#management) name the context in the request and ignore the metadata.
 
 ## Answers and failures
 
@@ -53,9 +54,9 @@ of the call has passed.
 | `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, too many [query results or updates](./flow-control.md#limits-on-unread-query-results), or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client |
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
 | `DATABASE_AWAY` | `UNAVAILABLE` | Database unreachable, or sign-in refused. The node can have executed the call |
-| `CONTEXT_MISSING` | `NOT_FOUND` | Context of an append, a read, an [event stream](./reading-events.md#following) or a [handler](./contexts.md#handlers-of-a-context) doesn't exist, or was deleted |
-| `POSITION_BEYOND_HEAD` | `OUT_OF_RANGE` | Position of an [event stream](./reading-events.md#following) beyond the head of the context, in a new call or after the database lost commits |
-| `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) or [waiting appends](./flow-control.md#limits-on-queued-data) of all clients |
+| `CONTEXT_MISSING` | `NOT_FOUND` | Context of an append, a read, a [snapshot](./snapshots.md), an [event stream](./reading-events.md#following) or a [handler](./contexts.md#handlers-of-a-context) doesn't exist, or was deleted |
+| `POSITION_BEYOND_HEAD` | `OUT_OF_RANGE` | Position of an [event stream](./reading-events.md#following) or a [snapshot](./snapshots.md#storing) beyond the head of the context |
+| `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) or [waiting appends and snapshots](./flow-control.md#limits-on-queued-data) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
 | `INTERNAL` | `INTERNAL` | Failure of the server, or [large answer dropped](./flow-control.md#limits-on-unread-messages) before the client had read it |
 

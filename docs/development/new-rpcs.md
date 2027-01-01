@@ -16,9 +16,9 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    - **Stream of a client**: take its messages with `Inbound::of`. The `Streaming` of the gRPC library is empty.
    - **Message above 4 MiB**: only `Append` accepts one. `receive::limit` passes its message on as `Inbound`, and the
      request of the gRPC library is empty.
-   - **Shutdown**: keep a token of `Frontend::running` until the client has read the response. A
-     [shutdown](../architecture/health.md#shutdown) waits only for calls with a token. Take no token for an event
-     stream, a live query or a call that manages contexts. End an event stream with `NODE_STOPPING` when
+   - **Shutdown**: keep a token of `Frontend::running` until the client has read the response, as `send::respond_once`
+     does. A [shutdown](../architecture/health.md#shutdown) waits only for calls with a token. Take no token for an
+     event stream, a live query or a call that manages contexts. End an event stream with `NODE_STOPPING` when
      `Frontend::ended` is cancelled.
    - **Context**: read it with `request::context`, which rejects a call without the metadata. Calls that manage contexts
      take it from the message.

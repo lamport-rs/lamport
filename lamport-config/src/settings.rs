@@ -256,7 +256,7 @@ pub struct Limits {
     /// Bytes of commands and queries that wait for a handler, and of open live queries, of all clients.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_WAITING_CALL_BYTES"))]
     pub waiting_call_bytes: u64,
-    /// Bytes of appends that wait for the database, of all clients.
+    /// Bytes of appends and snapshots that wait for the database, of all clients.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_WAITING_APPEND_BYTES"))]
     pub waiting_append_bytes: u64,
     /// Command or query names that one handler can subscribe to.

@@ -2,6 +2,8 @@
 //!
 //! A read takes a page at a time, and the next page only when the client has received the one before. So what a node
 //! holds for a read doesn't grow with the number of events.
+//!
+//! A read can start from a snapshot, which comes with the first page.
 
 use lamport_persistence::{self as persistence, Criterion, EventPage, PageQuery, Store, StoredEvent as Stored};
 use prost::Message as _;
@@ -9,8 +11,9 @@ use tonic::Status;
 
 use crate::append::EventLimits;
 use crate::event;
-use crate::failure::invalid;
-use crate::proto::events::{ReadRequest, ReadResponse, StoredEvent};
+use crate::failure::{invalid, storage};
+use crate::proto::events::{ReadRequest, ReadResponse, SnapshotFilter, StoredEvent};
+use crate::snapshots;
 
 /// Number of events in a page at most.
 pub(crate) const PAGE_EVENTS: i64 = 256;
@@ -29,7 +32,9 @@ pub(crate) struct Read {
     backward: bool,
     /// Whether the client asked for the tags.
     tags: bool,
-    /// Identifier of the context, once the first page was read.
+    /// The snapshot that the read starts from, if there is one.
+    snapshot: Option<SnapshotFilter>,
+    /// Identifier of the context, once the snapshot or the first page was read.
     context_id: Option<i64>,
     /// The lowest position that is left.
     from: i64,
@@ -53,18 +58,50 @@ impl Read {
                 return Err(invalid(format!("`{field}` must be at least 0")));
             }
         }
+        if let Some(filter) = &request.snapshot {
+            snapshots::check_filter(filter)?;
+            if request.from != 0 || request.backward {
+                return Err(invalid("`snapshot` can't be used together with `from` or `backward`"));
+            }
+        }
         limits.check_criteria(&request.criteria)?;
         Ok(Self {
             context,
             criteria: event::criteria(request.criteria)?,
             backward: request.backward,
             tags: request.tags,
+            snapshot: request.snapshot,
             context_id: None,
             from: request.from,
             before: request.before,
             left: if request.limit == 0 { i64::MAX } else { request.limit },
             ended: false,
         })
+    }
+
+    /// Reads the first page and the snapshot before it, and returns the responses with them.
+    pub(crate) async fn start(&mut self, store: &Store) -> Result<Vec<ReadResponse>, Status> {
+        let mut snapshot = None;
+        if let Some(SnapshotFilter { key, version }) = self.snapshot.take() {
+            let last = self.before.unwrap_or(i64::MAX);
+            let found = store.snapshot(&self.context, &key, &version, last).await;
+            let found = found.map_err(storage)?;
+            self.context_id = Some(found.context_id);
+            snapshot = found.snapshot;
+        }
+        self.from = snapshot.as_ref().map_or(self.from, |snapshot| snapshot.position);
+        let mut page = self.page(store).await.map_err(storage)?;
+        if snapshot.as_ref().is_some_and(|snapshot| snapshot.position > page.head) {
+            (snapshot, self.from) = (None, 0);
+            page = self.page(store).await.map_err(storage)?;
+        }
+        let events = self.responses(page)?;
+        let snapshot = snapshot.map(snapshots::shown).transpose()?;
+        let snapshot = snapshot.map(|snapshot| ReadResponse {
+            snapshot: Some(snapshot),
+            ..ReadResponse::default()
+        });
+        Ok(snapshot.into_iter().chain(events).collect())
     }
 
     /// Reads the next page.
@@ -87,7 +124,12 @@ impl Read {
     pub(crate) fn responses(&mut self, page: EventPage) -> Result<Vec<ReadResponse>, Status> {
         let next = self.advance(&page);
         let parts = parts(page.events, self.tags)?.into_iter();
-        let mut responses: Vec<_> = parts.map(|events| ReadResponse { events, next: None }).collect();
+        let mut responses: Vec<_> = parts
+            .map(|events| ReadResponse {
+                events,
+                ..ReadResponse::default()
+            })
+            .collect();
         let with_next = if self.backward {
             responses.first_mut()
         } else {
@@ -280,6 +322,7 @@ mod tests {
                 let response = ReadResponse {
                     events,
                     next: Some(i64::MAX),
+                    snapshot: None,
                 };
                 assert!(response.encoded_len() <= RESPONSE_BYTES || response.events.len() == 1);
             }

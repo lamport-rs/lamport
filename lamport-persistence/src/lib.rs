@@ -1,8 +1,8 @@
 //! The storage of a Lamport node.
 //!
-//! [`Store`] is the single entry point. It holds the contexts and their events, in one of two database engines:
-//! PostgreSQL for every deployment, and Turso, inside the process, for development. [`Database`] selects the
-//! engine. Once a store is open, both engines behave the same.
+//! [`Store`] is the single entry point. It holds the contexts, their events and their snapshots, in one of two
+//! database engines: PostgreSQL for every deployment, and Turso, inside the process, for development. [`Database`]
+//! selects the engine. Once a store is open, both engines behave the same.
 
 mod append;
 mod changes;
@@ -11,6 +11,7 @@ mod engine;
 mod events;
 mod page;
 mod postgres;
+mod snapshots;
 mod turso;
 
 use std::fmt;
@@ -26,6 +27,7 @@ pub use crate::events::{
     Append, AppendSettings, Appended, Condition, Criterion, Durability, EventPage, NewEvent, PageQuery, Reclaimed,
     StoredEvent, Tag,
 };
+pub use crate::snapshots::{FoundSnapshot, Snapshot};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -81,9 +83,17 @@ pub enum Error {
         /// Head of the context.
         head: i64,
     },
-    /// Too many appends wait for the database. Nothing was stored.
-    #[error("too many appends wait for the database")]
-    TooManyAppends,
+    /// The position of the snapshot is beyond the head of the context. It was not stored.
+    #[error("the position {position} of the snapshot is beyond the head {head} of the context")]
+    SnapshotBeyondHead {
+        /// Position of the snapshot.
+        position: i64,
+        /// Head of the context.
+        head: i64,
+    },
+    /// Too many appends and snapshots wait for the database. Nothing was stored.
+    #[error("too many appends and snapshots wait for the database")]
+    TooManyWaiting,
     /// The transaction of the append failed, which can have contained other appends.
     #[error(transparent)]
     SharedTransaction(Arc<Error>),
@@ -104,7 +114,8 @@ impl Error {
             | Self::ContextMissing(_)
             | Self::ConditionNotMet
             | Self::ConditionBeyondHead { .. }
-            | Self::TooManyAppends => false,
+            | Self::SnapshotBeyondHead { .. }
+            | Self::TooManyWaiting => false,
         }
     }
 }
@@ -158,7 +169,8 @@ impl Store {
     /// Deletes a context. Returns `false` if it did not exist.
     ///
     /// Every subscription to the changes receives [`Change::Deleted`]. The name can be used for a new context at
-    /// once. On PostgreSQL, the events stay stored until [`Self::reclaim`] removes them, but no call returns them.
+    /// once. On PostgreSQL, the events and snapshots stay stored until [`Self::reclaim`] removes them, but no call
+    /// returns them.
     ///
     /// # Errors
     ///
@@ -210,7 +222,7 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error, and stores nothing, if the context doesn't exist, the condition doesn't hold, or too many
-    /// appends wait. If the database fails, the events can be stored.
+    /// appends and snapshots wait. If the database fails, the events can be stored.
     pub async fn append(&self, context: &str, append: Append) -> Result<Appended> {
         self.engine.append(context, append).await
     }
@@ -257,6 +269,35 @@ impl Store {
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn position_at(&self, context: &str, timestamp: i64) -> Result<i64> {
         self.engine.position_at(context, timestamp).await
+    }
+
+    /// Stores the snapshot of `key`, in place of the one that is there. Returns `false`, and stores nothing, if that one
+    /// has a higher position.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and stores nothing, if the context doesn't exist, the position is beyond its head, or too many
+    /// appends and snapshots wait. If the database fails, the snapshot can be stored.
+    pub async fn store_snapshot(&self, context: &str, key: &[u8], snapshot: Snapshot) -> Result<bool> {
+        self.engine.store_snapshot(context, key, snapshot).await
+    }
+
+    /// Deletes the snapshot of `key`, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn delete_snapshot(&self, context: &str, key: &[u8]) -> Result<()> {
+        self.engine.delete_snapshot(context, key).await
+    }
+
+    /// Finds the snapshot of `key`, if it has this `version` and its position is at most `last`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn snapshot(&self, context: &str, key: &[u8], version: &str, last: i64) -> Result<FoundSnapshot> {
+        self.engine.snapshot(context, key, version, last).await
     }
 
     /// Subscribes to the deletions of contexts, by any node that shares the database.

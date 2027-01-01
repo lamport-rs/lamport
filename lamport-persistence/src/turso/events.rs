@@ -144,7 +144,7 @@ async fn tags(connection: &Connection, context: i64, position: i64) -> Result<Ve
 }
 
 /// Returns the identifier and the head of the context `name`, if it exists and has the identifier `id`, if one is given.
-async fn find_context(connection: &Connection, name: &str, id: Option<i64>) -> Result<(i64, i64)> {
+pub(super) async fn find_context(connection: &Connection, name: &str, id: Option<i64>) -> Result<(i64, i64)> {
     let mut sql = Sql::new("SELECT id, next_position FROM contexts WHERE name = ");
     sql.bind(name);
     if let Some(id) = id {

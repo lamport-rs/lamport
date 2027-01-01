@@ -285,7 +285,9 @@ mod tests {
                 "lamport.events.v1.ReadRequest",
                 "lamport.queries.v1.AskRequest",
                 "lamport.queries.v1.HandleRequest",
-                "lamport.queries.v1.WatchRequest"
+                "lamport.queries.v1.WatchRequest",
+                "lamport.snapshots.v1.DeleteRequest",
+                "lamport.snapshots.v1.StoreRequest"
             ]
         );
     }
