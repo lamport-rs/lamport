@@ -55,7 +55,36 @@ none](./protocol.md#call-metadata), automatically.
    window](./tiered-storage.md#restore-window) is over.
 4. The context row is deleted last. If a node stops during the deletion, another node continues it.
 
+## Handlers of a context
+
+The [stream of a handler](./commands.md#handler-and-permit), for commands or queries, belongs to one context and needs
+it to exist. Senders don't need the context:
+
+| Case | Result |
+| --- | --- |
+| Handler connects, context missing | `CONTEXT_MISSING` |
+| Handler connects, database unreachable | `DATABASE_AWAY` after up to 30 seconds |
+| Context deleted | Streams of its handlers ended with `CONTEXT_MISSING` on all nodes, as if the handlers had disconnected |
+| Command, query or live query sent, context missing | Not run, with the reason `NO_HANDLER` |
+| Connected handlers and all senders, database unreachable | No effect |
+
+A node receives the deletion as a [notification](./clustering.md#notifications), normally within a second. A
+node that lost its connection for notifications ends the streams after it has connected again. If the context was
+created again in the meantime, its handlers stay connected.
+
+A live query that has returned its current results [stays open](./queries.md#handlers-of-a-live-query) without handlers,
+also after the deletion.
+
+A handler that connects immediately after its context was deleted and created again can still be disconnected by the
+notification of the deletion. It can connect again.
+
 ## Design decisions
+
+### Handlers need the context
+
+- **Benefit**: an application with a wrong context name fails when it connects. Otherwise it would wait for commands
+  that never arrive.
+- **Cost**: a handler can't connect while the database is unreachable.
 
 ### Deletion in the background
 

@@ -26,6 +26,9 @@ takes one from the node. The end of a query needs no room.
 Receiving a live query for updates uses no permit. The query for its current results uses one, like any query. Updates
 need no room.
 
+A handler can connect only if its [context](./contexts.md#handlers-of-a-context) exists. The deletion of the context
+disconnects the handler.
+
 Two streams with the same handler name are two handlers, and both receive queries.
 
 ### Outcome

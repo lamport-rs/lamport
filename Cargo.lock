@@ -1859,12 +1859,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lamport-eventstore"
+version = "0.1.0"
+dependencies = [
+ "lamport-persistence",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "lamport-frontend"
 version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
  "http-body",
+ "lamport-eventstore",
  "lamport-gateway",
  "lamport-persistence",
  "prost",
@@ -1910,6 +1920,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "lamport-config",
+ "lamport-eventstore",
  "lamport-frontend",
  "lamport-gateway",
  "lamport-persistence",
@@ -1929,6 +1940,7 @@ name = "lamport-testing"
 version = "0.1.0"
 dependencies = [
  "testcontainers-modules",
+ "tokio",
 ]
 
 [[package]]

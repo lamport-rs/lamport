@@ -13,6 +13,9 @@ grant permits at any time. A handler with too many [unanswered
 deliveries](./flow-control.md#limits-on-a-handler-stream) receives no further command. A delivered command can stop
 counting without an answer once `LAMPORT_COMMAND_TIMEOUT_MS` has passed since its arrival.
 
+A handler can connect only if its [context](./contexts.md#handlers-of-a-context) exists. The deletion of the context
+disconnects the handler.
+
 Each instance of an application needs its own handler name. While a client replaces a stream, two streams have the same
 handler name. If both subscribe to the same command, the stream that subscribed last receives the commands.
 

@@ -72,6 +72,11 @@ service CommandsService {
   // deliveries counts as disconnected. The server sends the confirmations that are left and ends the
   // stream with `OK`.
   //
+  // The context must exist. Otherwise the call fails with `CONTEXT_MISSING`. If the context is deleted, the
+  // server ends the stream with `CONTEXT_MISSING`, and the handler counts as disconnected. If the node can't
+  // reach its database, a new `Handle` fails with `DATABASE_AWAY` after up to 30 seconds. Open streams
+  // continue.
+  //
   // Once the node has sent `Closing` to its handlers, it rejects a new `Handle` with `NODE_STOPPING`.
   // On the open streams, it still confirms `Subscribe` and `Unsubscribe` and accepts permits, but no
   // delivery follows.

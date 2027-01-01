@@ -1,5 +1,5 @@
 [workspace]
-members = ["lamport-config", "lamport-e2e-tests", "lamport-frontend", "lamport-gateway", "lamport-persistence", "lamport-server", "lamport-testing"]
+members = ["lamport-config", "lamport-e2e-tests", "lamport-eventstore", "lamport-frontend", "lamport-gateway", "lamport-persistence", "lamport-server", "lamport-testing"]
 resolver = "3"
 
 [workspace.package]
@@ -41,6 +41,7 @@ tracing-subscriber = { version = "0.3", default-features = false }
 turso = { version = "0.8", default-features = false }
 
 lamport-config = { path = "lamport-config" }
+lamport-eventstore = { path = "lamport-eventstore" }
 lamport-frontend = { path = "lamport-frontend" }
 lamport-gateway = { path = "lamport-gateway" }
 lamport-persistence = { path = "lamport-persistence" }

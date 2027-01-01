@@ -52,7 +52,8 @@ context.
 
 ### Start the server in the test process
 
-`Node` in `lamport-e2e-tests/tests/support` starts a server on a free port, with settings that the test can change. Only
+`Node` in `lamport-e2e-tests/tests/support` starts a server on a free port, with settings that the test can change, and
+creates the context `default`. `Node::without_contexts` leaves the database empty. Only
 the tests of the command line, in `lamport-server/tests`, start the `lamport` binary.
 
 ### Failure scenarios
@@ -63,6 +64,8 @@ Cluster tests start several nodes in the test process. Cover these failures:
 - A connection between two nodes that is lost, before and after a call was sent
 - A database that restarts, stops responding or refuses connections
 - A client that disconnects, becomes unreachable without closing its connection, or stops reading
+
+To cut off one node from its database, connect it through `Relay` from `lamport-testing`.
 
 ### Don't retry failed tests
 

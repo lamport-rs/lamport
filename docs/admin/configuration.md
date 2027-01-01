@@ -102,6 +102,9 @@ lamport start-dev --db-file lamport.db
 The server also creates `lamport.db-wal` and `lamport.db.lock`. To copy the data, stop the server and copy `lamport.db`
 and `lamport.db-wal`.
 
+A new database has no context. Handlers can't connect until a client [creates
+one](../architecture/contexts.md#management), such as `default`.
+
 A development server doesn't use the settings of the section `database`, and ignores their environment variables. It is
 a single node, and is not supported in production.
 

@@ -1,16 +1,14 @@
-//! A relay between a store and PostgreSQL, which stands for the network and the host of the database.
+//! A relay between a node and its database, which stands for the network and the host of the database.
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lamport_persistence::{Database, PostgresServer, Store};
-use lamport_testing::free_port;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::subject::{Subject, server_on};
+use crate::free_port;
 
 /// What happens to the connections that were open when the state changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +23,9 @@ enum State {
     Reset(usize),
 }
 
-pub(crate) struct Relay {
+/// Relays connections to a database, until a test has it do something else.
+#[derive(Debug)]
+pub struct Relay {
     port: u16,
     /// The port of PostgreSQL.
     upstream: u16,
@@ -39,11 +39,14 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
-    /// Starts a relay to the database of `subject`, and opens a store behind it.
-    pub(crate) async fn start(subject: &Subject) -> (Self, Store) {
+    /// Starts a relay to the database on the port `upstream` of 127.0.0.1.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the system can't listen on a free port.
+    pub async fn start(upstream: u16) -> Self {
         let port = free_port();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.unwrap();
-        let upstream = subject.server().port();
         let state = watch::Sender::new(State::Open);
         let admits = Arc::new(AtomicUsize::new(usize::MAX));
         let relayed = Arc::new(AtomicUsize::new(0));
@@ -54,43 +57,41 @@ impl Relay {
             Arc::clone(&admits),
             Arc::clone(&relayed),
         );
-        let relay = Self {
+        Self {
             port,
             upstream,
             state,
             admits,
             relayed,
             accepting,
-        };
-        let store = Store::open(&Database::Postgres(relay.server()))
-            .await
-            .expect("the store opens");
-        (relay, store)
+        }
     }
 
-    /// The database behind the relay.
-    pub(crate) fn server(&self) -> PostgresServer {
-        server_on(self.port)
+    /// The port on 127.0.0.1 where the database seems to be.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     /// The host vanishes: open connections stay open without an answer, and so do new ones.
-    pub(crate) fn vanish(&self) {
+    pub fn vanish(&self) {
         self.admit_only(0);
         self.state.send_replace(State::Silent);
     }
 
     /// Relays only the next `connections`. Every other one is accepted and never answered.
-    pub(crate) fn admit_only(&self, connections: usize) {
+    pub fn admit_only(&self, connections: usize) {
         self.admits.store(connections, Ordering::SeqCst);
     }
 
     /// How many connections are still relayed after [`Relay::admit_only`].
-    pub(crate) fn admits(&self) -> usize {
+    #[must_use]
+    pub fn admits(&self) -> usize {
         self.admits.load(Ordering::SeqCst)
     }
 
     /// The host vanishes, and another one takes its place for new connections.
-    pub(crate) async fn replace_host(&mut self) {
+    pub async fn replace_host(&mut self) {
         self.refuse().await;
         self.state.send_replace(State::Silent);
         self.admit().await;
@@ -98,18 +99,18 @@ impl Relay {
 
     /// The host restarts at once, and knows no connection any more. It resets the latest one, as if that one had sent
     /// something. The others wait for an answer, so they don't learn of it.
-    pub(crate) fn forget(&self) {
+    pub fn forget(&self) {
         let latest = self.relayed.load(Ordering::SeqCst) - 1;
         self.state.send_replace(State::Reset(latest));
     }
 
     /// Closes the open connections.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         self.state.send_replace(State::Closed);
     }
 
     /// Refuses new connections, as a host without a database does. Open ones stay.
-    pub(crate) async fn refuse(&mut self) {
+    pub async fn refuse(&mut self) {
         self.accepting.abort();
         while !self.accepting.is_finished() {
             tokio::task::yield_now().await;
@@ -117,7 +118,11 @@ impl Relay {
     }
 
     /// Accepts connections again after [`Relay::refuse`].
-    pub(crate) async fn admit(&mut self) {
+    ///
+    /// # Panics
+    ///
+    /// Panics if another program took the port.
+    pub async fn admit(&mut self) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port))
             .await
             .expect("the port is still free");

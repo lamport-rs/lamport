@@ -2,11 +2,13 @@
 
 #![allow(dead_code, reason = "each test file uses a part")]
 
+pub mod contexts;
 pub mod queries;
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use futures_util::stream;
 use lamport_frontend::proto::commands::commands_service_client::CommandsServiceClient;
 use lamport_frontend::proto::commands::handle_request::Kind as Said;
 use lamport_frontend::proto::commands::handle_response::Kind as Told;
@@ -17,9 +19,12 @@ use lamport_frontend::proto::commands::{
 use lamport_server::{Config, Error, Server};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Code, Status, Streaming};
+use tonic::{Code, IntoStreamingRequest as _, Request, Status, Streaming};
 use tonic_types::StatusExt as _;
+
+use self::contexts::Contexts;
 
 pub type Client = CommandsServiceClient<Channel>;
 
@@ -31,7 +36,7 @@ pub async fn soon<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(SOON, future).await.expect("it takes too long")
 }
 
-/// A running server.
+/// A running server, whose database has the context `default` unless a function says otherwise.
 pub struct Node {
     pub address: SocketAddr,
     stop: oneshot::Sender<()>,
@@ -45,6 +50,13 @@ impl Node {
 
     /// Starts a server on a free port, with the configuration that `change` leaves.
     pub async fn with(change: impl FnOnce(&mut Config)) -> Self {
+        let node = Self::without_contexts(change).await;
+        Contexts::of(&node).await.create("default").await.unwrap();
+        node
+    }
+
+    /// Like [`Node::with`], and creates no context.
+    pub async fn without_contexts(change: impl FnOnce(&mut Config)) -> Self {
         let mut config = Config {
             address: ([127, 0, 0, 1], 0).into(),
             ..Config::default()
@@ -80,6 +92,13 @@ pub async fn slow_channel(node: &Node) -> Channel {
     soon(endpoint.initial_stream_window_size(65_535).connect())
         .await
         .unwrap()
+}
+
+/// Names the context of a call.
+pub fn in_context<T>(context: &'static str, mut request: Request<T>) -> Request<T> {
+    let context = MetadataValue::from_static(context);
+    request.metadata_mut().insert("lamport-context", context);
+    request
 }
 
 /// The code and the reason of a failed call.
@@ -181,19 +200,29 @@ impl Handler {
     }
 
     pub async fn try_silent(client: &Client) -> Result<Self, Status> {
+        Self::try_silent_in(client, "default").await
+    }
+
+    /// Opens a stream in `context` without a message.
+    pub async fn try_silent_in(client: &Client, context: &'static str) -> Result<Self, Status> {
         let (said, messages) = mpsc::channel(1);
-        let messages =
-            futures_util::stream::unfold(messages, async |mut messages| Some((messages.recv().await?, messages)));
-        let told = soon(client.clone().handle(messages)).await?.into_inner();
+        let messages = stream::unfold(messages, async |mut messages| Some((messages.recv().await?, messages)));
+        let request = in_context(context, messages.into_streaming_request());
+        let told = soon(client.clone().handle(request)).await?.into_inner();
         Ok(Self { said: Some(said), told })
     }
 
     /// Opens the stream of the handler `name`.
     pub async fn opened(client: &Client, name: &str) -> Self {
         let mut handler = Self::silent(client).await;
-        handler.say(open(name)).await;
-        assert!(matches!(handler.told().await, Told::Opened(_)));
+        handler.open(name).await;
         handler
+    }
+
+    /// Opens the stream under `name`.
+    pub async fn open(&mut self, name: &str) {
+        self.say(open(name)).await;
+        assert!(matches!(self.told().await, Told::Opened(_)));
     }
 
     /// Opens the stream of the handler `name`, subscribed to `command` and with `permits`.

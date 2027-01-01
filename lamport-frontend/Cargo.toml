@@ -24,6 +24,7 @@ tonic-prost = { workspace = true }
 tonic-types = { workspace = true }
 tracing = { workspace = true }
 
+lamport-eventstore = { workspace = true }
 lamport-gateway = { workspace = true }
 lamport-persistence = { workspace = true }
 

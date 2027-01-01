@@ -120,6 +120,15 @@ impl Store {
         self.engine.delete_context(name).await
     }
 
+    /// Returns whether a context exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn has_context(&self, name: &str) -> Result<bool> {
+        self.engine.has_context(name).await
+    }
+
     /// Lists the names of all contexts, in the order of their bytes.
     ///
     /// # Errors

@@ -6,5 +6,4 @@
 mod contexts;
 mod files;
 mod lost_database;
-mod relay;
 mod subject;

@@ -27,6 +27,8 @@ async fn a_context_is_created_once(subject: Subject) {
     assert!(store.create_context("orders").await.unwrap());
     assert!(!store.create_context("orders").await.unwrap());
     assert_eq!(store.contexts().await.unwrap(), ["orders"]);
+    assert!(store.has_context("orders").await.unwrap());
+    assert!(!store.has_context("Orders").await.unwrap());
 }
 
 async fn contexts_are_listed_in_the_order_of_their_bytes(subject: Subject) {
@@ -41,6 +43,7 @@ async fn a_deleted_context_is_gone_and_its_name_is_free(subject: Subject) {
     let store = subject.open().await;
     assert!(store.create_context("orders").await.unwrap());
     assert!(store.delete_context("orders").await.unwrap());
+    assert!(!store.has_context("orders").await.unwrap());
     assert_eq!(store.contexts().await.unwrap(), [""; 0]);
     assert!(!store.delete_context("orders").await.unwrap());
     assert!(store.create_context("orders").await.unwrap());

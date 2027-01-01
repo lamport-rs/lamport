@@ -67,4 +67,7 @@ enum ErrorReason {
 
   // UNAVAILABLE: the node can't reach its database or sign in to it. It can have executed the call.
   DATABASE_AWAY = 13;
+
+  // NOT_FOUND: the context doesn't exist, or it was deleted, which ends the stream of a handler.
+  CONTEXT_MISSING = 14;
 }

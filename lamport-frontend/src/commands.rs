@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{Empty, iter};
+use lamport_eventstore::EventStore;
 use lamport_gateway::{Commands, Handler, NotRun, Outcome, Unknown};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -29,6 +30,7 @@ pub(crate) type Bus = Commands<Command, answer::Outcome>;
 /// The service `lamport.commands.v1.CommandsService`.
 pub(crate) struct Service {
     pub(crate) bus: Arc<Bus>,
+    pub(crate) events: Arc<EventStore>,
     pub(crate) sending: Arc<Sending>,
     /// The longest timeout of a command.
     pub(crate) timeout: Duration,
@@ -61,7 +63,15 @@ impl CommandsService for Service {
     }
 
     async fn handle(&self, request: Request<Streaming<HandleRequest>>) -> Result<Response<Self::HandleStream>, Status> {
-        handle::<Handler<_, _>>(&self.bus, &request, &self.sending, &self.stopping, &self.running)
+        let Self {
+            bus,
+            events,
+            sending,
+            stopping,
+            running,
+            ..
+        } = self;
+        handle::<Handler<_, _>>(bus, events, request, sending, stopping, running).await
     }
 }
 
