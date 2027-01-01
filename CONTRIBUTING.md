@@ -53,9 +53,8 @@ The workflow `CI` runs these jobs:
 3. Wait for the check `checks`. It fails if any job of the pull request fails.
 4. If `main` has moved since the branch last took it in, bring the branch up to date with
    `gh pr update-branch` or the "Update branch" button, and wait for `checks` again.
-5. Leave the merge to the reviewer. The reviewer merges by squash, the only way the repository allows.
+5. Leave the merge to the reviewer.
 
-`main` accepts a pull request only after `checks` succeeded on a branch that is up to date with `main`.
 `main` rejects every push without a pull request, including a push by an administrator.
 
 ## The title is the commit
@@ -82,8 +81,8 @@ type(scope): description
 - **Description**: what the change does, as a command: "reject", not "rejected". No full stop at the
   end, and 72 characters at most for the whole title.
 
-The job `title` checks this on every pull request. Dependabot's titles are exempt from the length
-limit. A pull request made with GitHub's "Revert" button needs its title rewritten as `revert: ...`.
+Dependabot's titles are exempt from the length limit. A pull request made with GitHub's "Revert" button needs its title
+rewritten as `revert: ...`.
 
 ## The description
 

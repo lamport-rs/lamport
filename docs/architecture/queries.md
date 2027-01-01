@@ -7,8 +7,8 @@ any node, and streams the results to the sender. A live query stays open and als
 
 ### Query
 
-A query is answered by one handler, with any number of results, including none. Queries have names, and queries with
-the same name are distributed in turn across all handlers registered for that name.
+A query returns any number of results, including none. Queries have names, and queries with the same name are
+distributed in turn across all handlers registered for that name.
 
 ### Live query
 
@@ -62,7 +62,7 @@ failures, see [Answers and failures](./protocol.md#answers-and-failures).
 4. The handler ends the query, and the sender receives the outcome after the last result.
 
 A query stays with its handler. If the handler disconnects, neither its queued nor its delivered queries are routed to
-another handler. The sender can repeat the query, because queries don't change state.
+another handler. The sender can repeat the query.
 
 If a handler unsubscribes from a name, the queries of that name that are already queued for it stay in its queue. The
 handler still receives them if it has permits.
@@ -118,8 +118,8 @@ An update can repeat data that the results already contain. Updates must therefo
 change. A handler must send an update only after queries can return the new state. Otherwise, a live query that opens
 after the update can return the old state, and doesn't receive the update.
 
-Updates are not stored. Updates can be missing after a handler disconnects, until a slow handler has received the
-announcement, or while the node of a handler is unreachable. The sender receives no notification in these cases.
+Updates are not stored. They can also be missing after a handler disconnects, or while its node is unreachable. The
+sender receives no notification of missing updates.
 
 A live query can be silent for a long time. The client must therefore send [keepalive
 pings](./protocol.md#client-keepalive) to detect a lost connection.
@@ -152,9 +152,8 @@ opens a new stream receives the open live queries again when it subscribes to th
 The handlers that received the live query are notified of its end, except the handler that completed the updates. They
 can have sent updates before the notification arrives, and the node ignores these.
 
-A live query has no timeout after the current results. The node keeps the query in memory for handlers that connect
-later. The [limits on queued data](./flow-control.md#limits-on-queued-data) and the [limit on
-calls](./flow-control.md#limits-on-connections) apply until the live query ends.
+The [limits on queued data](./flow-control.md#limits-on-queued-data) and the [limit on
+calls](./flow-control.md#limits-on-connections) apply to a live query until it ends.
 
 ## Design decisions
 
@@ -177,17 +176,14 @@ calls](./flow-control.md#limits-on-connections) apply until the live query ends.
 
 ### No retry on another handler
 
-- **Reason**: with a retry by the server, a query that crashes its handler could crash all handlers in sequence. The
-  sender can repeat a query at any time.
-- **Cost**: the restart of a handler is visible to senders. A query that the handler hasn't completed when it
-  disconnects fails, and the sender must repeat it. A handler that stops as planned unsubscribes first and completes
-  the queries that it still receives. It can't detect whether more queries are queued for it.
+- **Reason**: with a retry by the server, a query that crashes its handler could crash all handlers in sequence.
+- **Cost**: the restart of a handler is visible to senders. A handler that stops as planned unsubscribes first and
+  completes the queries that it still receives. It can't detect whether more queries are queued for it.
 
 ### No recovery of lost updates
 
 - **Benefit**: a slow or disconnected sender doesn't cause updates to accumulate on the server without a limit.
-- **Cost**: updates can be lost without a notification. A sender that needs complete state must therefore repeat the
-  query periodically.
+- **Cost**: a sender that needs complete state must repeat the query periodically.
 
 ## Related reading
 

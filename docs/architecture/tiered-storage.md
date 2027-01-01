@@ -1,11 +1,10 @@
 # Tiered storage
 
-Tiered storage moves the bodies of old events from PostgreSQL to object storage, such as Amazon S3 or Azure Blob
-Storage. Recent bodies stay in PostgreSQL. Lamport copies whole segments to object storage as they age and verifies the
-copies. If eviction is enabled, Lamport later removes the bodies from PostgreSQL. Clients read archived events through
-the same API as recent events.
+Tiered storage moves the bodies of old events from the database to object storage, such as Amazon S3 or Azure Blob
+Storage. Lamport copies whole segments to object storage as they age and verifies the copies. If eviction is enabled,
+Lamport later removes the bodies from the database. Clients read archived events through the same API as recent events.
 
-By default, Lamport stores all events in PostgreSQL only.
+By default, Lamport stores all events in the database only.
 
 <img src="../_assets/tiered-storage.svg">
 
@@ -42,13 +41,13 @@ the revision changes.
 
 ### Manifest
 
-The manifest is the PostgreSQL record of the published segments. For each segment, it contains the range, the object
+The manifest is the database record of the published segments. For each segment, it contains the range, the object
 key and version, the block locations, the checksums and the publication time. Published ranges of a context never
 overlap.
 
 ### Local retention and grace period
 
-Local retention is the minimum time that event bodies stay in PostgreSQL after their segment closes. The grace period
+Local retention is the minimum time that event bodies stay in the database after their segment closes. The grace period
 is the minimum time between the publication of a segment and its eviction.
 
 ### Restore window
@@ -60,7 +59,7 @@ object for at least this period:
 | Object | Start of the period |
 | --- | --- |
 | Object of a deleted context | Deletion of the context |
-| Orphan | Upload. An object whose claim is still active isn't an orphan |
+| Orphan | Upload |
 
 The setting has no default. Without a value, Lamport deletes no objects. The setting applies to all contexts, because a
 backup contains the whole database.
@@ -71,7 +70,7 @@ backup contains the whole database.
 
 ## Data placement
 
-| PostgreSQL | Object storage |
+| Database | Object storage |
 | --- | --- |
 | Context and history identifiers, positions, head | Immutable objects with consecutive ranges of committed event bodies |
 | Event identifiers, names, timestamps, tags, indexes | Original serialized bytes, embedded metadata included |
@@ -79,11 +78,8 @@ backup contains the whole database.
 | Manifest and archive progress of each context | Exact object version referenced by the manifest |
 
 Every retained event has at least one durable, readable body at all times. Archival, eviction and recovery don't change
-which event a published position identifies. The positions of [lost commits](../admin/postgresql.md#durability) are
-reused.
-
-Appends keep their ordering and acknowledgement rules. The leader checks [conditions](./event-store.md#condition) and
-reports conflicts from the metadata in PostgreSQL. No append or condition check waits for object storage.
+which event a published position identifies. Only [lost commits](../admin/postgresql.md#durability) free positions for
+reuse.
 
 ## Object storage providers
 
@@ -117,14 +113,14 @@ Claimed --> Published: copy verified,<br>manifest entry committed
 Published --> Evicted: grace period over,<br>eviction enabled
 ```
 
-| State | Bodies in PostgreSQL | Bodies in object storage |
+| State | Bodies in the database | Bodies in object storage |
 | --- | --- | --- |
 | Open, Closed, Claimed | Yes | No published copy |
 | Published | Yes | Yes |
 | Evicted | No | Yes |
 
-Client timestamps, backdated imports and the frequency of reads don't affect the local retention. Events in a segment
-that fills slowly stay in PostgreSQL for longer than the local retention, by up to the maximum age of a segment.
+Events in a segment that fills slowly stay in the database for longer than the local retention, by up to the maximum age
+of a segment.
 
 A read never changes the state of a segment. Tiered storage never expires history. Only the [deletion of the
 context](#deletion-of-a-context) removes it.
@@ -141,7 +137,7 @@ gantt
     tickInterval 10millisecond
     todayMarker off
 
-    section PostgreSQL
+    section Database
     Bodies, local retention :active, 0, 30
     Bodies, grace period    :30, 37
     Positions, tags :done, 0, 60
@@ -154,14 +150,14 @@ If the segment is published on day 34, the earliest eviction is on day 41.
 
 ## Archival and eviction
 
-The nodes with the [role](./node-roles.md) `archiver` share the work. A worker claims a segment in PostgreSQL
+The nodes with the [role](./node-roles.md) `archiver` share the work. A worker claims a segment in the database
 with a lease of limited duration. If the lease expires, another worker can claim the segment.
 
 ```mermaid
 sequenceDiagram
 
 participant worker as Archive worker
-participant db as PostgreSQL
+participant db as Database
 participant store as Object storage
 
 worker->>db: claim a closed segment
@@ -183,7 +179,7 @@ worker->>db: check again, remove bodies
 
 1. **Select**: the worker selects a closed segment that is older than the current local retention of its context.
 2. **Copy**: the worker reads the original records in pages of limited size and uploads them. Each upload uses a new
-   object key, so a retry never overwrites an object. The worker releases its PostgreSQL connection before each call
+   object key, so a retry never overwrites an object. The worker releases its database connection before each call
    to object storage.
 3. **Verify**: the worker reads the uploaded object version back, and compares the event identities, their order, the
    lengths and the checksums with the source. Upload checksums of the provider, such as those of [Amazon
@@ -207,7 +203,7 @@ An object is divided into blocks that can be verified independently, so a read d
 
 ```mermaid
 flowchart LR
-    subgraph db["PostgreSQL"]
+    subgraph db["Database"]
         M["Manifest entry<br>range, object key, version"]
     end
     subgraph object["Object"]
@@ -227,8 +223,8 @@ block is stored uncompressed if compression doesn't make it smaller.
 
 ```mermaid
 flowchart TD
-    A["Select matching positions in PostgreSQL"] --> B{"Body in PostgreSQL?"}
-    B -->|Yes| C["Read body from PostgreSQL"]
+    A["Select matching positions in the database"] --> B{"Body in the database?"}
+    B -->|Yes| C["Read body from the database"]
     B -->|No| D["Read byte range of the mapped object version"]
     D --> E{"Checksum valid?"}
     E -->|Yes| F["Return events in requested order"]
@@ -243,7 +239,7 @@ again.
 The node combines adjacent ranges and limits the number of concurrent requests.
 
 A projection can start at position 0, read the archived history, continue with recent events and follow new appends in
-one stream. Filters, page limits, reverse reads and subscription positions work as for events in PostgreSQL. Neither
+one stream. Filters, page limits, reverse reads and subscription positions work as for events in the database. Neither
 the next position of a read nor a subscription position advances past a matching event whose body can't be read.
 
 ### Resource limits
@@ -319,7 +315,7 @@ Segments of the context `payments` become eligible for archival after 90 days, a
 
 - `local_retention` and `eviction_enabled` can be set for each context. The value of a context replaces the value in
   `archive`.
-- A longer local retention applies to the bodies that are still in PostgreSQL. Evicted bodies stay in object storage.
+- A longer local retention applies to the bodies that are still in the database. Evicted bodies stay in object storage.
 - With `enabled: false`, no new segments are archived. Archived events remain readable.
 
 ### Storage class
@@ -350,11 +346,10 @@ The operator configures the bucket and its access as follows:
 - **Credentials**: short-lived, separate for reading, uploading and cleanup, each with only the permissions it needs.
   See [Node roles](./node-roles.md#access-to-object-storage) for the credentials of each node
 - **Lifecycle rules**: no expiration of referenced objects or versions
-- **Monitoring**: access logs, stored encrypted, and metrics of the provider
+- **Monitoring**: access logs, stored encrypted, and metrics of the provider. On Amazon S3, also CloudTrail data events
 
 On Amazon S3, a bucket policy that grants access to an AWS service, such as log delivery, must restrict the access with
-`aws:SourceAccount` or `aws:SourceArn`. Monitoring consists of access logs, CloudTrail data events and CloudWatch
-metrics. See [S3 security
+`aws:SourceAccount` or `aws:SourceArn`. See [S3 security
 practices](https://docs.aws.amazon.com/AmazonS3/latest/userguide/security-best-practices.html) and [S3
 monitoring](https://docs.aws.amazon.com/AmazonS3/latest/userguide/monitoring-overview.html).
 
@@ -362,16 +357,16 @@ monitoring](https://docs.aws.amazon.com/AmazonS3/latest/userguide/monitoring-ove
 
 | Failure | Behavior |
 | --- | --- |
-| Object storage unavailable | Appends and reads from PostgreSQL continue. Eviction paused. Retryable error for reads of archived events |
+| Object storage unavailable | Appends and reads from the database continue. Eviction paused. Retryable error for reads of archived events |
 | Worker crashed or lease lost | Segment claimed again after the lease expires. Publication by the old owner rejected |
-| Object missing or corrupt | Verified body in PostgreSQL used, if there is one. Otherwise, read stopped at that position and alert raised. Object recovery required |
-| PostgreSQL failover | Segments with a lost manifest entry archived again, incomplete work retried. Published segments unaffected by a change of [context leader](./leadership.md) |
+| Object missing or corrupt | Verified body in the database used, if there is one. Otherwise, read stopped at that position and alert raised. Object recovery required |
+| Database failover | Segments with a lost manifest entry archived again, incomplete work retried. Published segments unaffected by a change of [context leader](./leadership.md) |
 | Database restored to an earlier time | Object versions of that time used. Eviction and object deletion disabled by the operator until the coverage is verified. See [Restored databases](#restored-databases) |
 
 ### Backups
 
 > [!WARNING]
-> After eviction, object storage holds the only live copy of the evicted bodies. A PostgreSQL
+> After eviction, object storage holds the only live copy of the evicted bodies. A database
 > backup taken after the eviction doesn't contain them.
 
 A deployment with eviction needs:
@@ -405,20 +400,20 @@ Eviction is enabled in stages:
 
 | Stage | Required evidence |
 | --- | --- |
-| 1. Copy and verify | All bodies still in PostgreSQL. Conflict replies answered from metadata only. Byte-for-byte equality, complete coverage, safe retries after a worker failure |
-| 2. Test archive reads | Replay results and subscription positions equal to a PostgreSQL-only baseline. Filters, page boundaries, corruption, outages and context recreation tested |
+| 1. Copy and verify | All bodies still in the database. Conflict replies answered from metadata only. Byte-for-byte equality, complete coverage, safe retries after a worker failure |
+| 2. Test archive reads | Replay results and subscription positions equal to a baseline without object storage. Filters, page boundaries, corruption, outages and context recreation tested |
 | 3. Evict one context, with a long local retention to limit the range | Both stores restored successfully. p99 latency of live calls and of quiet contexts, archive lag, replay speed, WAL volume and cost measured |
 | 4. Expand by context | Agreed targets for latency, recovery and cost met under sustained traffic. Rollback demonstrated before each expansion |
 
 To roll back, disable eviction first, and pause archival if necessary. Archived events are still read from object
-storage. To return to PostgreSQL only:
+storage. To store all bodies in the database again:
 
-1. Restore every evicted body to PostgreSQL.
+1. Restore every evicted body.
 2. Verify that the coverage is complete.
 3. Remove the `archive` section from the configuration. The objects stay in the bucket.
 
 > #### TODO
-> How evicted bodies are restored to PostgreSQL is not decided.
+> How evicted bodies are restored is not decided.
 
 ## Design decisions
 
@@ -429,18 +424,18 @@ storage. To return to PostgreSQL only:
   credentials and tests.
 - **Alternative**: Amazon S3 only. Rejected, because it ties tiered storage to one provider.
 
-### Metadata stays in PostgreSQL
+### Metadata stays in the database
 
-- **Reason**: appends, conditions and conflict replies never depend on the availability of object
-  storage.
-- **Cost**: PostgreSQL still grows with the number of events, because it stores the metadata and indexes of all events.
+- **Reason**: appends, conditions and conflict replies never depend on the availability of object storage.
+- **Cost**: the database still grows with the number of events, because it stores the metadata and indexes of all
+  events.
 
 ### Eviction by age
 
-- **Benefit**: the time that a body stays in PostgreSQL follows from the configuration, not from the read pattern.
+- **Benefit**: the time that a body stays in the database follows from the configuration, not from the read pattern.
 - **Cost**: a read of an archived event needs object storage, unless the node has the body
-  [cached](./reading-events.md#memory). A read never moves a body back to PostgreSQL.
-- **Alternative**: access counters per event with automatic promotion to PostgreSQL, eviction under storage pressure,
+  [cached](./reading-events.md#memory).
+- **Alternative**: access counters per event with automatic promotion to the database, eviction under storage pressure,
   or a cache on local NVMe disks. Not included unless production measurements show an unmet requirement.
 
 ### Small segments closed after one day
@@ -459,13 +454,7 @@ storage. To return to PostgreSQL only:
 ### Objects deleted with their context
 
 - **Reason**: otherwise, the events of a deleted context would remain readable in the bucket.
-- **Cost**: deleted events remain in the bucket for the length of the restore window, and indefinitely if
-  `restore_window` isn't set.
-
-### Restore window set by the operator
-
-- **Reason**: Lamport has no access to the backup schedule, and deleting an object too early loses events.
-- **Cost**: Lamport can't detect a value that is too short.
+- **Cost**: deleted events remain in the bucket for the length of the restore window.
 
 ### Restore window as the only waiting period
 
@@ -475,7 +464,7 @@ storage. To return to PostgreSQL only:
 
 ### Verification by reading back
 
-- **Reason**: eviction removes the PostgreSQL copy, so the stored object must be proven equal to the source first.
+- **Reason**: eviction removes the copy in the database, so the stored object must be proven equal to the source first.
 - **Cost**: each uploaded segment is also downloaded once.
 
 ### Archival as a node role
@@ -487,7 +476,7 @@ storage. To return to PostgreSQL only:
 
 ### Bodies removed from existing rows
 
-- **Cost**: the freed space is reused by PostgreSQL, but [ordinary
+- **Cost**: the freed space is reused by the database, but [ordinary
   vacuuming](https://www.postgresql.org/docs/18/routine-vacuuming.html) generally doesn't return it to the operating
   system.
 

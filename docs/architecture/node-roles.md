@@ -1,8 +1,7 @@
 # Node roles
 
 A node role is a kind of work that a node performs. The roles of a node are configured, and a node can have any
-combination of them. By default, each node has all roles, so a cluster needs no role configuration. Applications
-connect to the nodes directly, and an application can connect to any node, whatever its roles.
+combination of them. By default, each node has all roles, so a cluster needs no role configuration.
 
 Separate nodes for a role isolate its CPU, memory and network use from the other roles, and allow the number of nodes
 to be chosen per role.
@@ -16,7 +15,7 @@ roles](./security.md#roles) of a caller.
 
 | Role | Work of the node |
 | --- | --- |
-| `events` | Appends, reads, streams, subscriptions, snapshots, [leadership](./leadership.md) |
+| `events` | Appends, reads, streams, subscriptions, snapshots, [leadership](./leadership.md), removal of the rows of [deleted contexts](./contexts.md#deletion) |
 | `messaging` | Routing of commands and queries, connections of handlers |
 | `archiver` | [Archival, eviction](./tiered-storage.md#archival-and-eviction) and deletion of archived objects |
 
@@ -28,20 +27,9 @@ of their roles. A node forwards the calls of the JSON API like all other calls.
 Only nodes with the role `events` lead replication groups. A node without the role never acquires the lock of a group
 and isn't included in [leader balancing](./leadership.md#balancing).
 
-These nodes also delete the stored rows of [deleted contexts](./contexts.md#deletion).
-
-The role includes reads of archived events. These nodes therefore need read access to object storage while tiered
-storage is enabled or archived events exist.
-
 ### Messaging
 
-Only nodes with the role `messaging` keep the [handler registry](./clustering.md#handler-registry) in memory. Commands
-and queries are routed between these nodes only.
-
-### Archiver
-
-Any number of nodes can have the role `archiver`. They [share the
-work](./tiered-storage.md#archival-and-eviction).
+Commands and queries are routed between nodes with the role `messaging` only.
 
 ## Calls to a node without the role
 
@@ -105,9 +93,9 @@ a-->>client: new nodes for each role
 
 The client opens its streams on the new node first. It then [closes](./commands.md#closing-a-handler-stream) the old
 streams, which end when their running handlers have finished. The nodes never end a stream because of a change of
-nodes or roles. A node that [shuts down](./health.md#shutdown) tells its clients in advance to connect to other nodes.
+nodes or roles.
 
-The control channel is optional. A client without it can make every call, and the nodes forward the calls.
+The control channel is optional.
 
 The control channel requires the same authentication as other calls. A client that uses TLS connects to the other
 nodes with TLS too, so the certificate of each node must be valid for its address.
@@ -119,12 +107,9 @@ node:
   roles: [events, messaging]
 ```
 
-The environment variable is `LAMPORT_NODE_ROLES`, with a comma-separated list. The default is all roles. The server
-doesn't start if `node.roles` is an empty list or if a role is unknown. An empty `LAMPORT_NODE_ROLES` is [treated as
-unset](./configuration.md#precedence). The development server (`lamport start-dev`) is a single node and always has
-all roles.
-
-Roles are read at startup, so a change requires a restart.
+The environment variable is `LAMPORT_NODE_ROLES`, with a comma-separated list. The server doesn't start if `node.roles`
+is an empty list or if a role is unknown. An empty `LAMPORT_NODE_ROLES` is [treated as
+unset](../admin/configuration.md#override-a-setting). The development server (`lamport start-dev`) always has all roles.
 
 ### Deployments
 
@@ -135,9 +120,8 @@ Roles are read at startup, so a change requires a restart.
 | Separate messaging | `events, archiver` and `messaging` | Many handler connections, or a high rate of commands and queries |
 | Fully separate | One role per node | Independent number of nodes for each role |
 
-High availability requires at least two nodes with
-`events`, and at least two with `messaging` if the cluster routes commands or queries. A single `archiver` node is
-sufficient, because archival can be delayed.
+High availability requires at least two nodes with `events`, and at least two with `messaging` if the cluster routes
+commands or queries. A single `archiver` node is sufficient, because archival can be delayed.
 
 ### Access to object storage
 
@@ -147,8 +131,7 @@ sufficient, because archival can be delayed.
 | `archiver` | Read, upload, delete |
 | `messaging` | None |
 
-With separate archiver nodes, the other nodes
-need no credentials that can change or delete archived objects.
+Nodes with the role `events` need read access while tiered storage is enabled or archived events exist.
 
 ## Missing roles
 
@@ -159,7 +142,7 @@ includes it.
 | --- | --- |
 | `events` | No appends, reads, subscriptions or snapshots. [Write readiness](./health.md#write-readiness) is `DOWN` |
 | `messaging` | Commands and queries rejected. Events unaffected |
-| `archiver` | No archival, eviction or object deletion. Bodies that are not evicted yet stay in PostgreSQL. Archived events remain readable |
+| `archiver` | No archival, eviction or object deletion. Bodies that are not evicted yet stay in the database. Archived events remain readable |
 
 If tiered storage is enabled and no node has the role `archiver`, each node logs a warning. To move a role to other
 nodes, start the new nodes before the role is removed from the old ones.
@@ -206,13 +189,10 @@ nodes, start the new nodes before the role is removed from the old ones.
 - **Benefit**: archival continues after the failure of an archiver if another node has the role.
 - **Cost**: archivers must coordinate through [claims and leases](./tiered-storage.md#archival-and-eviction) in the
   database.
-- **Alternative**: one designated archiver, as in KurrentDB. There, the archiver is an additional read-only replica
-  with its own copy of the data. Lamport nodes store no events, so an archiver needs no replica, and the leases allow
-  several archivers.
 
 ### Roles don't separate the database
 
-- **Cost**: all roles use the same PostgreSQL database. A separate role doesn't reduce the load that its work puts on
+- **Cost**: all roles use the same database. A separate role doesn't reduce the load that its work puts on
   the database, and each additional node opens its own [database
   connections](./persistence.md#connections-to-postgresql).
 

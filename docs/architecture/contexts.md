@@ -10,9 +10,7 @@ context, and access can be granted for a single context. All contexts share the 
 Clients address a context by name. The database also assigns each context an immutable identifier. An identifier is
 reused only if the database [was restored](./tiered-storage.md#history-identifier) to an earlier time. Events, tags,
 snapshots and append receipts reference the identifier. Each statement resolves the name to the identifier. A read or
-stream keeps the identifier it started with, so it never continues in another context with the same name.
-
-A context that is deleted and created again with the same name is a new context.
+stream keeps the identifier it started with, so it never continues in a new context with the same name.
 
 ### Revision
 
@@ -55,11 +53,6 @@ context](./protocol.md#no-default-context).
    window](./tiered-storage.md#restore-window) is over.
 4. The context row is deleted last. If a node stops during the deletion, another node continues it.
 
-The [append receipts](./event-store.md#append-receipts) of a deleted context expire like all others. They have no effect
-on a new context with the same name.
-
-On [Turso](./persistence.md#engines), one transaction deletes the context and everything that it stored.
-
 ## Handlers of a context
 
 The [stream of a handler](./commands.md#handler-and-permit), for commands or queries, belongs to one context and needs
@@ -100,7 +93,7 @@ sender.
 
 ### Shared tables
 
-- **Benefit**: creating a context requires no DDL and no new connections.
+- **Benefit**: creating a context requires no new connections.
 - **Cost**: contexts share the CPU and write-ahead log of the database, so a busy context slows down the others.
 - **Alternative**: one database per context. Rejected. If a single database ever limits many contexts, the next step
   is an optional database per replication group, based on a measurement.
