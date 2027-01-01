@@ -60,7 +60,7 @@ of the call has passed.
 | `POSITION_BEYOND_HEAD` | `OUT_OF_RANGE` | Position of an [event stream](./reading-events.md#following), a [snapshot](./snapshots.md#storing) or a [subscription](./subscriptions.md#management) beyond the head of the context |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) or [waiting appends and snapshots](./flow-control.md#limits-on-queued-data) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
-| `INTERNAL` | `INTERNAL` | Failure of the server, or [large answer dropped](./flow-control.md#limits-on-unread-messages) before the client had read it |
+| `INTERNAL` | `INTERNAL` | Failure of the server, or [large answer or response dropped](./flow-control.md#limits-on-unread-messages) before the client had read it |
 
 After some failures, the client can't determine whether an append was stored. For safe
 retries, see [Append receipts](./event-store.md#append-receipts). For commands, see [Repeating a

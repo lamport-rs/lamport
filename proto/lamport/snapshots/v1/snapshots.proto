@@ -34,7 +34,7 @@ service SnapshotsService {
   // `NODE_BUSY` if too many appends and snapshots wait for the database. Nothing is stored then.
   rpc Store(StoreRequest) returns (StoreResponse);
 
-  // Returns the snapshot of a key, without events. A read that starts from the snapshot returns both, see
+  // Returns the snapshot of a key, without events. To receive the events after it in the same call, see
   // `ReadRequest` in `lamport/events/v1/events.proto`.
   rpc Get(GetRequest) returns (GetResponse);
 
@@ -103,7 +103,8 @@ message GetRequest {
 
 // The outcome of `Get`.
 message GetResponse {
-  // Absent if the key has no snapshot, if it has another version, or if its position is beyond the head.
+  // Absent if the key has no snapshot, or if the snapshot has another version or a position beyond the head.
+  // It is at most 4 MiB.
   Snapshot snapshot = 1;
 }
 
