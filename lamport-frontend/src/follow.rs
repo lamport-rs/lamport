@@ -111,19 +111,52 @@ impl Follow {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use lamport_eventstore::EventStore;
-    use lamport_persistence::{AppendSettings, Database, EventPage, Store, StoredEvent};
+    use lamport_persistence::{Append, AppendSettings, Database, EventPage, NewEvent, Store, StoredEvent};
+    use tokio::time::timeout;
     use tonic::Code;
 
     use super::Follow;
     use crate::append::EventLimits;
     use crate::proto::events::FollowRequest;
 
-    async fn follow() -> Follow {
+    async fn event_store() -> EventStore {
         let store = Store::open(&Database::Embedded { path: None }, AppendSettings::default());
-        let events = EventStore::new(store.await.unwrap());
+        EventStore::new(store.await.unwrap())
+    }
+
+    fn follow_in(events: &EventStore) -> Follow {
         let request = FollowRequest::default();
-        Follow::new("orders".to_owned(), request, &EventLimits::default(), &events).unwrap()
+        Follow::new("orders".to_owned(), request, &EventLimits::default(), events).unwrap()
+    }
+
+    async fn follow() -> Follow {
+        follow_in(&event_store().await)
+    }
+
+    /// Otherwise, a follower misses an event that is stored between its first page and the start of the watch.
+    #[tokio::test]
+    async fn a_follower_watches_the_context_before_it_reads_the_first_page() {
+        let events = event_store().await;
+        events.store().create_context("orders").await.unwrap();
+        let mut follow = follow_in(&events);
+        let event = NewEvent {
+            timestamp: 0,
+            name: "Placed".to_owned(),
+            tags: Vec::new(),
+            body: Vec::new(),
+        };
+        let append = Append {
+            events: vec![event],
+            ..Append::default()
+        };
+        events.store().append("orders", append).await.unwrap();
+        let first = follow.page(&events).await.unwrap();
+        assert_eq!(step(&mut follow, first), [(1, 1)]);
+        let woken = timeout(Duration::from_secs(5), follow.ready()).await;
+        woken.expect("the watch has the append from before the first page");
     }
 
     fn page(head: i64, events: &[i64], more: bool) -> EventPage {

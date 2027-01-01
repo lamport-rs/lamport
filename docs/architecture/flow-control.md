@@ -28,7 +28,7 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 | --- | ---: | --- |
 | Events per append | 10,000 | `LAMPORT_LIMIT_APPEND_EVENTS` |
 | Bytes of the events per append. Each tag and each metadata entry counts 128 bytes more | 64 MiB | `LAMPORT_LIMIT_APPEND_BYTES` |
-| Tags and names in the criteria of an append or a read. A criterion without any counts as one | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
+| Tags and names in the criteria of an append, a read or an event stream. A criterion without any counts as one | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
 | Segments per subscription | 1024 | `LAMPORT_LIMIT_STREAM_SEGMENTS` |
 | Names per handler | 10,000 | `LAMPORT_LIMIT_SUBSCRIPTIONS` |
 | Bytes per command, answer, query or update | 4 MiB minus 64 KiB | Fixed |
@@ -120,8 +120,8 @@ The node keeps a large message in memory until its receiver has read it.
   query of 4 MiB can disconnect handlers if its name has more than about 65 handlers. For a live query of 1 MiB, the
   number is about 250.
 - **Reads and event streams**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message.
-- **Commands, queries and reads share this limit.** Unread query results or events can cause the loss of a command's
-  answer.
+- **Commands, queries, reads and event streams share this limit.** Unread query results or events can cause the loss of
+  a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
   `INTERNAL`.
 - **Dropped query result or update**: the call fails with `LEFT_UNREAD`, and the handlers of the query are notified.

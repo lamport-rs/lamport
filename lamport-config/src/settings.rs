@@ -269,7 +269,7 @@ pub struct Limits {
     // PostgreSQL accepts no message over 1 GiB.
     #[schemars(range(min = 1, max = 536_870_912), extend("x-env" = "LAMPORT_LIMIT_APPEND_BYTES"))]
     pub append_bytes: u64,
-    /// Tags and names in the criteria of one append or read.
+    /// Tags and names in the criteria of one append, read or event stream.
     // Each criterion is a query within a query. The stack of PostgreSQL holds 6,000 of them, and not 8,192.
     #[schemars(range(min = 1, max = 4_096), extend("x-env" = "LAMPORT_LIMIT_CRITERIA_TERMS"))]
     pub criteria_terms: u64,

@@ -54,7 +54,7 @@ of the call has passed.
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
 | `DATABASE_AWAY` | `UNAVAILABLE` | Database unreachable, or sign-in refused. The node can have executed the call |
 | `CONTEXT_MISSING` | `NOT_FOUND` | Context of an append, a read, an [event stream](./reading-events.md#following) or a [handler](./contexts.md#handlers-of-a-context) doesn't exist, or was deleted |
-| `POSITION_BEYOND_HEAD` | `OUT_OF_RANGE` | Start position of an [event stream](./reading-events.md#following) beyond the head of the context |
+| `POSITION_BEYOND_HEAD` | `OUT_OF_RANGE` | Position of an [event stream](./reading-events.md#following) beyond the head of the context, at the start or after lost commits |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) or [waiting appends](./flow-control.md#limits-on-queued-data) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
 | `INTERNAL` | `INTERNAL` | Failure of the server, or [large answer dropped](./flow-control.md#limits-on-unread-messages) before the client had read it |

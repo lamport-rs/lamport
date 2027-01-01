@@ -30,7 +30,8 @@ uses the database`.
 - **Connection lost**: the server detects the loss within 10 seconds, and takes the lock again after it has reconnected.
   If another server has the lock by then, the first one waits 20 seconds for it, and then exits with an error. Calls in
   progress are cut off. Until the exit, appends on both servers keep one order of positions and respect their
-  conditions. Commands and queries reach only the handlers that are connected to the same server as the sender.
+  conditions. Commands and queries reach only the handlers that are connected to the same server as the sender. Event
+  streams don't receive the appends of the other server.
 
 ## Connection poolers
 

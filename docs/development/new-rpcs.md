@@ -24,7 +24,8 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
      take it from the message.
    - **Deleted context**: watch the context of a handler stream with `EventStore::watch`, and end the stream with
      `CONTEXT_MISSING` when the context is deleted.
-   - **New events**: begin an `EventStore::watch_appends` before the first read, and read again after each change.
+   - **New events**: begin an `EventStore::watch_appends` before the first read, and read again after each change. Pass
+     the `context_id` of the first page to each later read, which then fails with `CONTEXT_MISSING` after a deletion.
 5. **Outcomes and failures**: return expected outcomes in the response. Assign each failure a reason from the contract.
 6. **Leader**: send writes through leader [forwarding](../architecture/leadership.md#forwarding), and make them safe to
    retry.

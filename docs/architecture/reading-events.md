@@ -100,23 +100,28 @@ node-->>client: matching events, next position
 stored. Each event is returned once, in position order. A request can select events by criteria, and request tags.
 
 - **First response**: sent at once, also without an event.
-- **Next position**: in every response. The client has received every matching event below it, and continues from it
-  after a failure.
-- **Response without an event**: only the next position changed, because the new events don't match.
+- **Next position**: in every response. The client has received every matching event from the start position up to it,
+  and continues from it after a failure or a lost connection.
+- **Later response without an event**: only the next position changed, because the new events don't match.
 - **Response size**: as for a [read](#reading-up-to-the-head).
 
 A stream starts to watch the context before its first read. Events appended between the two steps are therefore not
-missed. An append wakes the stream also if the client that sent the append has disconnected.
+missed.
 
 A stream never ends without a failure. These failures end it:
 
 | Failure | Cause | Continue |
 | --- | --- | --- |
 | `CONTEXT_MISSING` | Context deleted, also if a new context has the same name | From the start of a new context |
-| `POSITION_BEYOND_HEAD` | Context deleted and created again before the call, or [commits lost](../admin/postgresql.md#durability) by the database | From the start, without the events received before |
+| `POSITION_BEYOND_HEAD` | Position beyond the head, because the context was deleted and created again before the call, or the database [lost commits](../admin/postgresql.md#durability) | From the start, without the events received before |
 | `LEFT_UNREAD` | [Large response](./flow-control.md#limits-on-unread-messages) left unread by the client | From the next position |
 | `DATABASE_AWAY` | Database unreachable while the node reads new events | From the next position |
-| `NODE_STOPPING` | Node shut down, after its running handlers and calls have ended | From the next position |
+| `NODE_STOPPING` | Node [shutting down](./health.md#shutdown) | From the next position |
+| `INTERNAL` | Fault in the node or the database | From the next position |
+
+> [!WARNING]
+> If the context was created again, or the database lost commits, and the head has reached the next position again, a
+> new call doesn't fail. The client then misses the events that were stored below its position.
 
 A stream without new events stays open while the database is unreachable. The client must send its own [keepalive
 pings](./protocol.md#client-keepalive) to detect a lost connection.

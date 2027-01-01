@@ -52,8 +52,13 @@ service EventsService {
   // The first response arrives at once, also without an event. After any failure or a lost connection, the
   // client follows again from `next` of the last response. Two failures need more than that:
   //
-  //   - `CONTEXT_MISSING`: the context was deleted, also if a new context has the same name.
-  //   - `POSITION_BEYOND_HEAD`: the position is not one of this context.
+  //   - `CONTEXT_MISSING`: the context was deleted, also if a new context has the same name. The client
+  //     discards what it has received.
+  //   - `POSITION_BEYOND_HEAD`: the context was deleted and created again, or the database lost commits. The
+  //     client discards what it has received, and follows from 0.
+  //
+  // In both cases, a new call doesn't fail if the head has reached `from` again. The client then misses the
+  // events that were stored below `from`.
   //
   // The call also fails with `LEFT_UNREAD`, as `Read` does, and with `NODE_STOPPING` at the end of a shutdown.
   //
@@ -234,10 +239,10 @@ message FollowRequest {
 message FollowResponse {
   // At most 1 MiB, or one larger event. The client library has to allow messages of that size.
   //
-  // Empty if only events that don't match were stored.
+  // The first response can be empty. A later one is empty if the new events don't match.
   repeated StoredEvent events = 1;
 
-  // The client has received every matching event below this position, and follows again from it.
+  // The client has received every matching event from `from` up to this position, and follows again from it.
   int64 next = 2;
 }
 

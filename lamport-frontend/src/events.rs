@@ -142,8 +142,8 @@ async fn next_events(events: Arc<EventStore>, mut follow: Follow) -> Result<(Vec
     Ok((responses, follow))
 }
 
-/// Reads a page in a task of its own. The stream of a response is polled only while the client has room, and would keep a
-/// connection to the database otherwise.
+/// Reads a page in a task of its own. The stream of a response is polled only while the client has room, and would
+/// keep a connection to the database otherwise.
 async fn apart<T: Send + 'static>(page: impl Future<Output = T> + Send + 'static) -> Result<T, Status> {
     let read = tokio::spawn(page).await;
     read.map_err(|_panicked| failed(ErrorReason::Internal, "the server failed"))

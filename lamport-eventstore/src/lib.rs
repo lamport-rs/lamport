@@ -4,8 +4,8 @@
 //! follows the changes in the database ([`EventStore::follow`]), and ends the [`Watch`]es on a deleted context.
 //! Meanwhile, it removes what deleted contexts stored, and old append receipts.
 //!
-//! A follower of a context waits for an [`AppendWatch`], and then reads what is new. A node notifies the followers of the
-//! appends that it stores itself, because only one server uses a database.
+//! A follower of a context waits for an [`AppendWatch`], and then reads what is new. A node notifies the followers of
+//! the appends that it stores itself, because only one server uses a database.
 
 pub mod record;
 
@@ -54,8 +54,8 @@ impl Watch {
 pub struct AppendWatch(watch::Receiver<()>);
 
 impl AppendWatch {
-    /// Waits until the context can have changed since this was last called, or since the watch began: by an append, or by
-    /// its deletion.
+    /// Waits until the context can have changed since this was last called, or since the watch began: by an append, or
+    /// by its deletion.
     pub async fn changed(&mut self) {
         if self.0.changed().await.is_err() {
             // The sender stays for as long as the event store, and nothing changes after that.

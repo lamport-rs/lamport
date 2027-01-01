@@ -27,6 +27,7 @@ service ContextsService {
   // once.
   //
   // A running read of its events fails with `CONTEXT_MISSING`, unless the node has read the last ones already.
+  // A call that follows its events fails with `CONTEXT_MISSING`, also if the context was created again.
   //
   // On every node, the handlers of commands and queries in the context are disconnected with
   // `CONTEXT_MISSING`. A node that is cut off from the database does this once it has connected again, unless
