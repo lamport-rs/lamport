@@ -124,7 +124,7 @@ mod tests {
         };
         for password in [fixed, command] {
             let shown = format!("{password:?}");
-            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(!shown.contains("hunter2"));
         }
     }
 }
