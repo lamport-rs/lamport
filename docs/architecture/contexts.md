@@ -31,8 +31,8 @@ Clients manage contexts with `lamport.admin.v1.ContextsService`:
 | `ListContexts` | Returns all contexts, sorted by name | Safe |
 | `DeleteContext` | Deletes a context, and returns whether it existed | Deletes a new context with the same name |
 
-If the database is unreachable, these calls fail with `DATABASE_AWAY` after up to 30 seconds. The node can have executed
-the call. A [shutdown](./health.md#shutdown) doesn't wait for these calls.
+If the database is unreachable or refuses the sign-in, these calls fail with `DATABASE_AWAY` after up to 30 seconds. The
+node can have executed the call. A [shutdown](./health.md#shutdown) doesn't wait for these calls.
 
 ## Creation
 

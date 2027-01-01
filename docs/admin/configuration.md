@@ -14,8 +14,8 @@ database:
   user: lamport
 ```
 
-Without a port, the server uses port 5432. For a Unix socket, `address` is the absolute path of its folder, such as
-`/run/postgresql`.
+Without a port, the server uses port 5432. An IPv6 address needs brackets and quotes, such as `"[::1]:5432"`. For a Unix
+socket, `address` is the absolute path of its folder, such as `/run/postgresql`.
 
 Set the password with an environment variable, or with `database.password` in the file:
 
@@ -30,19 +30,20 @@ Configure the container runtime to restart the server.
 
 ### Password command
 
-A program can print the password, in place of `database.password` or `LAMPORT_DATABASE_PASSWORD`. Use a
-password command for passwords and tokens that expire:
+A program can print the password, in place of `database.password` or `LAMPORT_DATABASE_PASSWORD`. Use a password command
+for passwords and tokens that expire:
 
 ```yaml
 database:
   password_command:
     command: /usr/local/bin/database-password
-    args: [--user, lamport]
+    args: [--user, lamport, --port, "5432"]
 ```
 
 - **Output**: the server uses the standard output as the password, without the line breaks at its end.
 - **Shell**: none. Variables and pipes in `args` have no effect.
-- **Time limit**: 30 seconds.
+- **Numbers in `args`**: in quotes.
+- **Time limit**: 30 seconds. The server then ends the program, but not the processes that the program started.
 - **Renewal**: the server runs the program at the start and every 5 minutes. New connections use the latest password.
   Open connections continue.
 - **Failure at the start**: the server exits.
@@ -50,8 +51,9 @@ database:
   after 30 seconds.
 - **Log**: after a failure, the server logs the error output of the program. The program must not write secrets to it.
 
-After a password is changed, new connections can fail for up to 5 minutes. A password or token must be valid for longer
-than 5 minutes. In a container, the image must contain the program.
+After a password is changed, new connections can fail until the next renewal, and calls that need one fail with
+`DATABASE_AWAY`. A password or token must be valid for at least 10 minutes when the program prints it. In a container,
+the image must contain the program.
 
 ### TLS
 
@@ -72,8 +74,19 @@ database:
 | `require` | Always | No |
 | `verify-full` | Always | Authority and host name |
 
-The server trusts the certificate authorities of the operating system, and those in `ca_file`. `cert_file` and
-`key_file` specify a client certificate.
+The server trusts the certificate authorities of the operating system, and those in `ca_file`. With `verify-full`, the
+certificate must contain the host of `database.address`. `cert_file` and `key_file` specify a client certificate.
+
+The server reads the files for each new connection, so a renewed certificate doesn't require a restart.
+
+### Variables of PostgreSQL clients
+
+The PostgreSQL driver also reads environment variables of PostgreSQL's own clients:
+
+- `PGPASSWORD`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY`, if the setting of Lamport is missing
+- `PGOPTIONS` and `PGAPPNAME`
+
+Remove these variables from the environment of the server if they are meant for other programs.
 
 ### Development server
 
@@ -117,10 +130,10 @@ a single node, and is not supported in production.
    lamport config check lamport.yaml
    ```
 
-4. Start the server:
+4. Start the server with the password of the database:
 
    ```bash
-   lamport --config-file lamport.yaml
+   LAMPORT_DATABASE_PASSWORD=secret lamport --config-file lamport.yaml
    ```
 
 `LAMPORT_CONFIG_FILE` can contain the path in place of `--config-file`. If both are present, the server reads the file
@@ -175,7 +188,8 @@ Each setting has a key in the file, with its sections before the dots. All setti
 `database.password_command` also have an environment variable. Write numbers with decimal digits only, without leading
 zeros.
 
-The list is complete. The server ignores the variable of any other setting, and doesn't start with its key.
+The list is complete, except for the [variables of PostgreSQL clients](#variables-of-postgresql-clients). The server
+ignores the variable of any other setting, and doesn't start with its key.
 
 <!-- Generated from lamport-config: start -->
 

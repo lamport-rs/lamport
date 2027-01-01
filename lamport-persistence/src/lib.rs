@@ -91,7 +91,9 @@ impl Store {
     /// can't be opened or is open in another process, or its schema is not the one of this version.
     pub async fn open(database: &Database) -> Result<Self> {
         let engine: Arc<dyn Engine> = match database {
-            Database::Postgres(server) => Arc::new(postgres::Postgres::connect(server).await?),
+            Database::Postgres(server) => {
+                Arc::new(postgres::Postgres::connect(server, postgres::sign_in::RENEWAL).await?)
+            }
             Database::Embedded { path } => Arc::new(turso::Turso::open(path.as_deref()).await?),
         };
         Ok(Self { engine })

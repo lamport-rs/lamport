@@ -14,8 +14,8 @@ For the address, the password and TLS, see [Specify the database](./configuratio
 - **Extensions and parameters**: none.
 - **Connections**: 30 per node with default settings, and 2 more on nodes that archive events. See [Connections to
   PostgreSQL](../architecture/persistence.md#connections-to-postgresql).
-- **Encryption**: TLS is used if the database supports it. Otherwise, the connection is unencrypted, without a warning.
-  To require TLS, see [TLS](./configuration.md#tls).
+- **Encryption**: by default, TLS is used if the database supports it. Otherwise, the connection is unencrypted, without
+  a warning. To require TLS, see [TLS](./configuration.md#tls).
 
 ## Connection poolers
 

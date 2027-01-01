@@ -27,9 +27,10 @@ UPDATE_GENERATED_FILES=1 cargo test -p lamport-config
 
 ## Secrets
 
-- A secret is set in the file or with an environment variable. No setting names a file that contains a secret.
-- The password of the database can also come from a [password
-  command](../admin/configuration.md#password-command), for tokens that expire.
+- A secret is set in the file or with an environment variable. The only secret in a file of
+  its own is the private key of a client certificate, `database.tls.key_file`.
+- The password of the database can also come from a [password command](../admin/configuration.md#password-command), for
+  tokens that expire.
 - Secrets never appear in messages. The YAML library can quote the lines around an error, which may contain a secret.
   Lamport disables these quotes. Error messages still state the problem and its position.
 

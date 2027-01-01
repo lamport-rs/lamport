@@ -1,6 +1,6 @@
 //! What the `lamport` command prints and how it exits.
 
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
@@ -306,17 +306,12 @@ fn stops_while_its_start_blocks_a_thread() {
     let pipe = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("pipe-{}", std::process::id()));
     let pipe = pipe.to_str().unwrap();
     assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
-    let database = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = Process::start(
         lamport(&[])
-            .env("LAMPORT_DATABASE_ADDRESS", database.local_addr().unwrap().to_string())
+            .env("LAMPORT_DATABASE_ADDRESS", "localhost")
             .env("LAMPORT_DATABASE_TLS_MODE", "verify-full")
             .env("LAMPORT_DATABASE_TLS_CA_FILE", pipe),
     );
-    let (mut connection, _) = database.accept().unwrap();
-    connection.read_exact(&mut [0; 8]).unwrap();
-    // The answer to the request for TLS. The driver then reads the certificate.
-    connection.write_all(b"S").unwrap();
     // Returns when the other end is open.
     let _silent = std::fs::File::options().write(true).open(pipe).unwrap();
     std::fs::remove_file(pipe).unwrap();

@@ -65,6 +65,6 @@ enum ErrorReason {
   // one was not delivered.
   QUERY_ID_TAKEN = 12;
 
-  // UNAVAILABLE: the node can't reach its database. It can have executed the call.
+  // UNAVAILABLE: the node can't reach its database or sign in to it. It can have executed the call.
   DATABASE_AWAY = 13;
 }

@@ -14,7 +14,7 @@ use crate::{DatabaseError, Error, Password, PostgresServer, Result, TlsMode};
 
 /// How often a password command runs. Tokens of the cloud providers are valid for at least 15 minutes, so that one
 /// failure and the next attempts fit in.
-pub(super) const RENEWAL: Duration = Duration::from_mins(5);
+pub(crate) const RENEWAL: Duration = Duration::from_mins(5);
 
 /// How long a node waits after a password command failed.
 const RETRY: Duration = Duration::from_secs(30);
@@ -25,7 +25,15 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Returns the options for connections to `server`, with its password if it has one.
 pub(super) async fn options(server: &PostgresServer) -> Result<PgConnectOptions> {
     let tls = &server.tls;
-    // The file with passwords of PostgreSQL's own clients isn't read.
+    // The driver reads them for each connection, and its errors don't name the file.
+    for file in [&tls.ca_file, &tls.cert_file, &tls.key_file].into_iter().flatten() {
+        if let Err(error) = tokio::fs::read(file).await {
+            let message = format!("cannot read {}: {error}", file.display());
+            return Err(Error::Database(DatabaseError::message(message)));
+        }
+    }
+    // The file with passwords of PostgreSQL's own clients isn't read. Their environment variables are, for what has no
+    // setting or isn't set.
     let mut options = PgConnectOptions::new_without_pgpass()
         .port(server.port)
         .database(&server.name)
@@ -53,7 +61,7 @@ pub(super) async fn options(server: &PostgresServer) -> Result<PgConnectOptions>
     Ok(match &server.password {
         Password::None => options,
         Password::Fixed(password) => options.password(password),
-        Password::Command { program, args } => options.password(&printed(program, args).await?),
+        Password::Command { program, args } => options.password(&printed(program, args, COMMAND_TIMEOUT).await?),
     })
 }
 
@@ -62,7 +70,7 @@ pub(super) async fn renew(connections: Connections, program: String, args: Vec<S
     let mut wait = interval;
     loop {
         tokio::time::sleep(wait).await;
-        wait = match printed(&program, &args).await {
+        wait = match printed(&program, &args, COMMAND_TIMEOUT).await {
             Ok(password) => {
                 connections.sign_in_with(&password);
                 interval
@@ -75,9 +83,9 @@ pub(super) async fn renew(connections: Connections, program: String, args: Vec<S
     }
 }
 
-/// Runs a password command, and returns what it printed. The error contains no output and no argument, because both can
-/// be secret.
-async fn printed(program: &str, args: &[String]) -> Result<String> {
+/// Runs a password command for at most `patience`, and returns what it printed. The error contains no output and no
+/// argument, because both can be secret.
+async fn printed(program: &str, args: &[String], patience: Duration) -> Result<String> {
     let failed = |reason: &str| {
         let message = format!("the password command {program} {reason}");
         Error::Database(DatabaseError::message(message))
@@ -87,9 +95,9 @@ async fn printed(program: &str, args: &[String]) -> Result<String> {
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let Output { status, stdout, stderr } = tokio::time::timeout(COMMAND_TIMEOUT, run)
+    let Output { status, stdout, stderr } = tokio::time::timeout(patience, run)
         .await
-        .map_err(|_elapsed| failed("did not end within 30 seconds"))?
+        .map_err(|_elapsed| failed(&format!("did not end within {patience:?}")))?
         .map_err(|error| failed(&format!("cannot run: {error}")))?;
     if !status.success() {
         let errors = String::from_utf8_lossy(&stderr);
@@ -118,8 +126,14 @@ mod tests {
     use crate::postgres::connections::Connections;
     use crate::{Password, PostgresServer, Tls, TlsMode};
 
+    /// The path of a file of this test.
+    fn temporary(name: &str) -> String {
+        let file = std::env::temp_dir().join(format!("lamport-{name}-{}", std::process::id()));
+        file.to_str().unwrap().to_owned()
+    }
+
     async fn sh(script: &str) -> Result<String, String> {
-        let printed = printed("sh", &["-c".to_owned(), script.to_owned()]).await;
+        let printed = printed("sh", &["-c".to_owned(), script.to_owned()], Duration::from_secs(2)).await;
         printed.map_err(|error| error.to_string())
     }
 
@@ -143,7 +157,7 @@ mod tests {
             let error = sh(script).await.unwrap_err();
             assert_eq!(error, format!("the password command {expected}"));
         }
-        let error = printed("/missing/program", &["hunter2".to_owned()]).await;
+        let error = printed("/missing/program", &["hunter2".to_owned()], Duration::from_secs(2)).await;
         let error = error.unwrap_err().to_string();
         assert!(
             error.starts_with("the password command /missing/program cannot run: "),
@@ -152,14 +166,56 @@ mod tests {
         assert!(!error.contains("hunter2"), "{error}");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_password_command_that_hangs_is_ended() {
-        let error = sh("sleep 600").await.unwrap_err();
-        assert_eq!(error, "the password command sh did not end within 30 seconds");
+        let file = temporary("hanging");
+        let error = sh(&format!("echo $$ > '{file}'; exec sleep 600")).await.unwrap_err();
+        assert_eq!(error, "the password command sh did not end within 2s");
+
+        let process = std::fs::read_to_string(&file).unwrap();
+        let process = process.trim();
+        let gone = async {
+            while sh(&format!("kill -0 {process} && echo alive")).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), gone).await.expect("the process ends");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_cannot_be_read_is_named() {
+        let (present, missing) = (temporary("certificate"), "/missing/file.pem");
+        std::fs::write(&present, "").unwrap();
+        let file = |path: &str| Some(PathBuf::from(path));
+        for (ca_file, cert_file, key_file) in [
+            (file(missing), None, None),
+            (file(&present), file(missing), file(&present)),
+            (None, file(&present), file(missing)),
+        ] {
+            let tls = Tls {
+                mode: TlsMode::VerifyFull,
+                ca_file,
+                cert_file,
+                key_file,
+            };
+            let server = PostgresServer {
+                tls,
+                ..PostgresServer::default()
+            };
+            let error = options(&server).await.unwrap_err().to_string();
+            assert!(error.starts_with("cannot read /missing/file.pem: "), "{error}");
+        }
+        std::fs::remove_file(&present).unwrap();
     }
 
     #[tokio::test]
     async fn the_options_have_everything_of_the_server() {
+        let files = ["ca", "cert", "key"].map(temporary);
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        let [ca_file, cert_file, key_file] = files.clone().map(|file| Some(PathBuf::from(file)));
         let server = PostgresServer {
             host: "db".to_owned(),
             port: 6432,
@@ -167,9 +223,9 @@ mod tests {
             user: "me".to_owned(),
             tls: Tls {
                 mode: TlsMode::VerifyFull,
-                ca_file: Some("/ca.pem".into()),
-                cert_file: Some("/client.pem".into()),
-                key_file: Some("/client.key".into()),
+                ca_file,
+                cert_file,
+                key_file,
             },
             ..PostgresServer::default()
         };
@@ -181,7 +237,7 @@ mod tests {
         assert_eq!((options.get_database(), options.get_username()), (Some("events"), "me"));
         // The driver has no other way to read them.
         let shown = format!("{options:?}");
-        for part in ["VerifyFull", "/ca.pem", "/client.pem", "/client.key"] {
+        for part in files.iter().map(String::as_str).chain(["VerifyFull"]) {
             assert!(shown.contains(part), "{part}: {shown}");
         }
 
@@ -189,6 +245,9 @@ mod tests {
         let server = PostgresServer { host, ..server };
         let options = super::options(&server).await.unwrap();
         assert_eq!(options.get_socket(), Some(&PathBuf::from("/run/postgresql")));
+        for file in &files {
+            std::fs::remove_file(file).unwrap();
+        }
     }
 
     /// Accepts connections, asks each for its password, and refuses it. Returns the passwords.
@@ -216,9 +275,9 @@ mod tests {
     #[tokio::test]
     async fn new_connections_use_the_latest_password_also_after_the_host_was_given_up() {
         let (port, mut heard) = asking().await;
-        let file = std::env::temp_dir().join(format!("lamport-password-{}", std::process::id()));
+        let file = temporary("password");
         std::fs::write(&file, "first\n").unwrap();
-        let (program, args) = ("cat".to_owned(), vec![file.to_str().unwrap().to_owned()]);
+        let (program, args) = ("cat".to_owned(), vec![file.clone()]);
         let server = PostgresServer {
             host: "127.0.0.1".to_owned(),
             port,
