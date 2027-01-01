@@ -27,6 +27,7 @@ file with the suffix `.lock` next to it.
 | Follow pool | 4 | New events, read once for all streams of a context |
 | Archive pool | 2 (`LAMPORT_ARCHIVE_MAX_CONNECTIONS`) | Archival, eviction and object deletion. Opened only on nodes with the role `archiver` while [tiered storage](./tiered-storage.md) is configured |
 | Notifications | 1 | Changes made by other nodes |
+| Server lock | 1 | Limit of [one server per database](../admin/postgresql.md#one-server-per-database) |
 | Leader session | 1 | Locks of the replication groups led by the node |
 
 Lamport configures each session with a statement, because connection poolers drop connection options. PostgreSQL

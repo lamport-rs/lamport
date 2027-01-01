@@ -24,8 +24,10 @@ LAMPORT_DATABASE_PASSWORD=secret lamport --config-file lamport.yaml
 ```
 
 The server creates its tables in an empty database. While the port refuses connections or the database is starting, the
-server retries for 30 seconds and then exits. It exits at once after any other error, such as an unknown host name. A
-database container that is starting can also cause such an error. Configure the container runtime to restart the server.
+server retries for 30 seconds and then exits. The server also exits if [another server uses the
+database](./postgresql.md#one-server-per-database). After any other error, such as an unknown host name, it exits at
+once. A database container that is starting can also cause such an error. Configure the container runtime to restart the
+server.
 
 ### Password command
 

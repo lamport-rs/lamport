@@ -54,6 +54,9 @@ pub enum Error {
     /// The gRPC server failed.
     #[error("the gRPC server failed")]
     Serve(#[from] tonic::transport::Error),
+    /// Another server took the database, after this one lost its connection to it.
+    #[error("another Lamport server took the database while this one had no connection to it")]
+    Replaced,
     /// The gRPC server ended by itself.
     #[error("the gRPC server ended unexpectedly")]
     Ended,
@@ -105,7 +108,8 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// Returns an error if the server ends before `stop` completes, or fails while it shuts down.
+    /// Returns an error if the server ends before `stop` completes, for example because another one took its database, or
+    /// fails while it shuts down.
     pub async fn run(self, stop: impl Future<Output = ()>) -> Result<(), Error> {
         let Config {
             connections,
@@ -148,18 +152,19 @@ impl Server {
         // Until the last connection ends, because handlers stay connected while the server shuts down.
         let mut serving = pin!(async {
             tokio::select! {
-                ended = serving => ended,
+                ended = serving => ended.map_err(Error::Serve),
                 () = events.follow(reclaim_rows) => Ok(()),
+                () = events.store().replaced() => Err(Error::Replaced),
             }
         });
         tokio::select! {
-            ended = &mut serving => return Err(ended.err().map_or(Error::Ended, Error::Serve)),
+            ended = &mut serving => return Err(ended.err().unwrap_or(Error::Ended)),
             () = stop => {}
         }
         tracing::info!(name: "server.stopping", drain = ?drain, "the server is shutting down");
         close.cancel();
         tokio::select! {
-            ended = &mut serving => return Err(ended.err().map_or(Error::Ended, Error::Serve)),
+            ended = &mut serving => return Err(ended.err().unwrap_or(Error::Ended)),
             () = frontend.stop(Instant::now() + drain) => {}
         }
         leave.cancel();

@@ -63,6 +63,9 @@ pub enum Error {
     /// The schema could not be brought up to date.
     #[error(transparent)]
     Migration(DatabaseError),
+    /// Another server uses the database.
+    #[error("another Lamport server uses the database")]
+    DatabaseTaken,
     /// The context doesn't exist, or was deleted.
     #[error("the context {0} doesn't exist")]
     ContextMissing(String),
@@ -96,6 +99,7 @@ impl Error {
             Self::Database(error) => error.0.downcast_ref().is_some_and(postgres::is_away),
             Self::SharedTransaction(error) => error.is_database_away(),
             Self::Migration(_)
+            | Self::DatabaseTaken
             | Self::ContextMissing(_)
             | Self::ConditionNotMet
             | Self::ConditionBeyondHead { .. }
@@ -116,12 +120,14 @@ pub struct Store {
 impl Store {
     /// Opens the store, which appends with `appends`, and brings its schema up to date.
     ///
-    /// A new database has no context.
+    /// A new database has no context. Only one server can use a database at a time. On PostgreSQL, this waits up to 20
+    /// seconds for another one to end.
     ///
     /// # Errors
     ///
-    /// Returns an error if the database is unreachable or refuses the user, its password command fails, its file
-    /// can't be opened or is open in another process, or its schema is not the one of this version.
+    /// Returns [`Error::DatabaseTaken`] if another server uses the PostgreSQL database. Also returns an error if the
+    /// database is unreachable or refuses the user, its password command fails, its file can't be opened or is open in
+    /// another process, or its schema is not the one of this version.
     pub async fn open(database: &Database, appends: AppendSettings) -> Result<Self> {
         let engine: Arc<dyn Engine> = match database {
             Database::Postgres(server) => {
@@ -130,6 +136,13 @@ impl Store {
             Database::Embedded { path } => Arc::new(turso::Turso::open(path.as_deref(), appends).await?),
         };
         Ok(Self { engine })
+    }
+
+    /// Waits until another server has taken the database, and doesn't return before.
+    ///
+    /// This happens only after this server lost its connection to PostgreSQL. What both store in the meantime is correct.
+    pub async fn replaced(&self) {
+        self.engine.replaced().await;
     }
 
     /// Creates a context. Returns `false` if it exists already.

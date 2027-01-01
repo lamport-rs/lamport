@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, MutexGuard};
 
 use crate::append::Appends;
 use crate::changes::ChangeFeed;
-use crate::engine::{Contexts, Notifications};
+use crate::engine::{Contexts, Notifications, Ownership};
 use crate::turso::sql::Sql;
 use crate::{AppendSettings, Change, Changes, DatabaseError, Durability, Error, Reclaimed, Result};
 
@@ -142,6 +142,14 @@ async fn migrate(connection: &Connection) -> Result<()> {
     let version = "INSERT INTO lamport_schema (version) VALUES (";
     sql::execute(connection, Sql::new(version).bind(SCHEMA_VERSION).push(")")).await?;
     sql::run(connection, "COMMIT").await
+}
+
+#[async_trait]
+impl Ownership for Turso {
+    /// The lock of the file lasts as long as the process.
+    async fn replaced(&self) {
+        std::future::pending::<()>().await;
+    }
 }
 
 #[async_trait]
