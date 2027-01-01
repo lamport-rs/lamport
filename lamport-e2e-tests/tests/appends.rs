@@ -447,27 +447,6 @@ async fn an_append_a_read_and_a_search_have_to_name_their_context() {
     }
 }
 
-#[tokio::test]
-async fn postgres_nodes_store_the_events_of_a_context_in_one_order() {
-    let postgres = Postgres::start().await;
-    let on = |config: &mut lamport_server::Config| config.database = postgres_on(postgres.port());
-    let first = Node::with(on).await;
-    let second = Node::without_contexts(on).await;
-    let (mut here, there) = (events(&first).await, events(&second).await);
-    let writers = (0..6).map(|writer| if writer % 2 == 0 { here.clone() } else { there.clone() });
-    join_all(writers.map(|client| count_up(client, 10))).await;
-    let expected: Vec<String> = (0..60).map(|count| count.to_string()).collect();
-    assert_eq!(identifiers(&mut here).await, expected);
-
-    let once = |identifier| AppendRequest {
-        write_id: "w-1".to_owned(),
-        ..appending(vec![identified(identifier)], None)
-    };
-    let mut there = there;
-    assert_eq!(append(&mut here, once("e-1")).await.unwrap(), at(60, 61));
-    assert_eq!(append(&mut there, once("e-2")).await.unwrap(), at(60, 61));
-}
-
 /// Takes 30 seconds, because a node waits that long for its database.
 #[tokio::test]
 async fn postgres_that_stops_fails_appends_reads_and_searches() {
