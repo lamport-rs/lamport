@@ -11,7 +11,15 @@
 Tests of one crate through its public API are in the `tests` folder of that crate. Tests that need a running server are
 in `lamport-e2e-tests`.
 
-`cargo test --workspace` runs all tests. The tests start and remove their own PostgreSQL containers.
+`cargo test --workspace` runs all tests. The tests start and remove their own PostgreSQL containers. To run the tests
+that need no Docker:
+
+```bash
+cargo test --workspace -- --skip postgres
+cargo test -p lamport-persistence --lib
+```
+
+The second command runs the unit tests of the PostgreSQL engine, which the first one skips because of their names.
 
 ## Best practices
 
@@ -28,7 +36,13 @@ standard library, because tests can't control them. End-to-end tests use a real 
 
 ### Test both engines
 
-Write each store test once and run it on PostgreSQL and Turso. Name the engine in tests of engine-specific behavior.
+Write each store test once and run it on PostgreSQL and Turso, with the macro `on_every_engine!` in
+`lamport-persistence/tests/store`. Start the name of a test of engine-specific behavior with `postgres_` or `turso_`.
+
+### Publish containers on fixed ports
+
+Take the host port of a container from `free_port` in `lamport-persistence/tests/store/subject.rs`. Docker can assign a
+port that another program uses on 127.0.0.1, and the test then connects to that program.
 
 ### Control which node leads
 
