@@ -116,6 +116,8 @@ impl Frontend {
         self.running.close();
         // What is left after that time ends with the connections.
         let _in_time = tokio::time::timeout_at(until, self.running.wait()).await;
+        // Last, because they receive updates for as long as their handlers are connected.
+        self.queries.close();
     }
 }
 

@@ -257,7 +257,8 @@ mod tests {
                 "lamport.commands.v1.HandleRequest",
                 "lamport.commands.v1.InvokeRequest",
                 "lamport.queries.v1.AskRequest",
-                "lamport.queries.v1.HandleRequest"
+                "lamport.queries.v1.HandleRequest",
+                "lamport.queries.v1.WatchRequest"
             ]
         );
     }

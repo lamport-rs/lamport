@@ -8,7 +8,12 @@
 //! the sender takes. So a slow sender slows its own query and no other. What a sender leaves unread is
 //! limited in bytes, for each query and for all of them.
 //!
+//! A live query stays open after its results, and its sender then receives what the handlers of its name send
+//! as updates ([`Queries::watch`]).
+//!
 //! Every decision is made under one lock, without I/O.
+
+mod live;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet, LinkedList, VecDeque};
@@ -21,6 +26,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::commands::{Error, LONGEST_TIMEOUT, MAX_PERMITS, MAX_QUEUED, MAX_UNANSWERED};
+use crate::queries::live::{Names, Watched, Watching};
 use crate::queued::QueuedBytes;
 
 /// Number of results that a handler can send for a query before its sender has taken any.
@@ -65,14 +71,30 @@ pub enum QueryDelivery<Q> {
         /// The number of the delivery.
         number: u64,
     },
+    /// A live query of a name that the handler is subscribed to. The handler can send updates for it.
+    LiveQueryStarted {
+        /// Identifies the live query among those of the handler. The first one is 1.
+        number: u64,
+        /// The query.
+        body: Q,
+    },
+    /// A live query is over.
+    LiveQueryEnded {
+        /// The number of the live query.
+        number: u64,
+    },
 }
 
-/// What the sender of a query receives. All but the first are the end of the query.
+/// What the sender of a query receives. All but the first three are the end of the query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply<R, E> {
     /// A result.
     Result(R),
-    /// The handler completed the query.
+    /// All current results of a live query were taken, and updates follow.
+    Current,
+    /// An update of a live query.
+    Update(R),
+    /// The handler completed the query, or the updates of the live query.
     Completed(E),
     /// No handler in the context is subscribed to the name.
     NoHandler,
@@ -160,6 +182,7 @@ impl<Q, R, E> Queries<Q, R, E> {
                 subscribers: HashMap::new(),
                 queries: HashMap::new(),
                 identifiers: HashMap::new(),
+                live: Names::new(),
                 unread: BTreeMap::new(),
                 unread_bytes: 0,
                 queued_bytes,
@@ -196,6 +219,7 @@ impl<Q, R, E> Queries<Q, R, E> {
                 open: HashMap::new(),
                 room: VecDeque::new(),
                 cancelled: VecDeque::new(),
+                watched: Watched::default(),
                 ready: Arc::clone(&ready),
                 settled: Arc::clone(&settled),
             },
@@ -220,14 +244,50 @@ impl<Q, R, E> Queries<Q, R, E> {
     /// Returns [`Error::IdTaken`] if a query of the context with the same identifier is open.
     pub fn ask(self: &Arc<Self>, context: &str, query: Query<Q>, timeout: Duration) -> Result<Asked<Q, R, E>, Error>
     where
-        Q: Send + 'static,
+        Q: Send + Sync + 'static,
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        self.open(context, query, timeout, false)
+    }
+
+    /// Gives `query` to a handler of its name as [`Queries::ask`] does, and then passes on the updates that the
+    /// handlers of the name send for it.
+    ///
+    /// Every handler of the name receives [`QueryDelivery::LiveQueryStarted`], also one that subscribes later.
+    /// The sender receives the results, then [`Reply::Current`], then the updates. There is no timeout after
+    /// the results. If the query ends before these are complete, the live query ends in the same way.
+    ///
+    /// The query counts as queued until the live query ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::IdTaken`] if a query of the context with the same identifier is open.
+    pub fn watch(self: &Arc<Self>, context: &str, query: Query<Q>, timeout: Duration) -> Result<Asked<Q, R, E>, Error>
+    where
+        Q: Send + Sync + 'static,
+        R: Send + 'static,
+        E: Send + 'static,
+    {
+        self.open(context, query, timeout, true)
+    }
+
+    fn open(
+        self: &Arc<Self>,
+        context: &str,
+        query: Query<Q>,
+        timeout: Duration,
+        live: bool,
+    ) -> Result<Asked<Q, R, E>, Error>
+    where
+        Q: Send + Sync + 'static,
         R: Send + 'static,
         E: Send + 'static,
     {
         let timeout = timeout.min(self.limits.timeout);
         let changed = Arc::new(Notify::new());
         let mut state = self.state();
-        let query = state.ask(context, query, timeout, Arc::clone(&changed))?;
+        let query = state.ask(context, query, timeout, live, Arc::clone(&changed))?;
         let waits = !matches!(
             state.queries.get(&query),
             Some(Open {
@@ -257,11 +317,17 @@ impl<Q, R, E> Queries<Q, R, E> {
         })
     }
 
-    /// Stops the delivery of queries: those that are queued, and all new ones, end as [`Reply::Stopping`].
+    /// Stops the delivery of queries: those that are queued, and all new ones, end as [`Reply::Stopping`]. So do
+    /// live queries before [`Reply::Current`].
     ///
-    /// Handlers can still complete the queries that they received.
+    /// Handlers can still complete the queries that they received, and send updates.
     pub fn stop(&self) {
         self.state().stop();
+    }
+
+    /// Ends the live queries that [`Queries::stop`] left open, as [`Reply::Stopping`].
+    pub fn close(&self) {
+        self.state().close();
     }
 }
 
@@ -291,6 +357,11 @@ impl<Q, R, E> Asked<Q, R, E> {
             let taken = self.bus.state().take(self.query);
             match taken {
                 Taken::Reply(reply) => return Some(reply),
+                // Without the lock, because this can be many updates.
+                Taken::End(end, left) => {
+                    drop(left);
+                    return Some(end);
+                }
                 Taken::Nothing => self.changed.notified().await,
                 Taken::Over => return None,
             }
@@ -374,7 +445,10 @@ impl<Q, R, E> QueryHandler<Q, R, E> {
     ///
     /// Call this only when the stream of the handler has room, and from one task at a time. No delivery is
     /// lost if the future is dropped before it completes.
-    pub async fn next(&self) -> QueryDelivery<Q> {
+    pub async fn next(&self) -> QueryDelivery<Q>
+    where
+        Q: Clone,
+    {
         loop {
             if let Some(delivery) = self.try_next() {
                 return delivery;
@@ -387,8 +461,26 @@ impl<Q, R, E> QueryHandler<Q, R, E> {
     ///
     /// Without one, [`QueryHandler::ready`] completes when it is worth another try.
     #[must_use]
-    pub fn try_next(&self) -> Option<QueryDelivery<Q>> {
-        self.bus.state().deliver(self.connection)
+    pub fn try_next(&self) -> Option<QueryDelivery<Q>>
+    where
+        Q: Clone,
+    {
+        let delivery = self.bus.state().deliver(self.connection)?;
+        // Without the lock, because the query of a live one is copied, and can be large.
+        Some(match delivery {
+            QueryDelivery::Query { number, room, body } => QueryDelivery::Query {
+                number,
+                room,
+                body: Arc::unwrap_or_clone(body),
+            },
+            QueryDelivery::LiveQueryStarted { number, body } => QueryDelivery::LiveQueryStarted {
+                number,
+                body: Arc::unwrap_or_clone(body),
+            },
+            QueryDelivery::Room { number, results } => QueryDelivery::Room { number, results },
+            QueryDelivery::Cancelled { number } => QueryDelivery::Cancelled { number },
+            QueryDelivery::LiveQueryEnded { number } => QueryDelivery::LiveQueryEnded { number },
+        })
     }
 
     /// Waits until the handler may receive something, after [`QueryHandler::try_next`] returned none.
@@ -439,18 +531,64 @@ impl<Q, R, E> QueryHandler<Q, R, E> {
     /// Ends the delivery `number`, whose sender receives `end` after the results. `size` is that of `end` in
     /// bytes, which counts like a result.
     ///
+    /// `end` is `Ok` if the handler returned all results. A live query then goes on, and its sender receives
+    /// [`Reply::Current`] in place of `end`.
+    ///
     /// The end of a delivery that is over is ignored.
     ///
     /// # Errors
     ///
     /// Returns [`Error::NeverDelivered`] if the handler received no such delivery.
-    pub fn complete(&self, number: u64, size: usize, end: E) -> Result<(), Error> {
+    pub fn complete(&self, number: u64, size: usize, end: Result<E, E>) -> Result<(), Error> {
         let mut state = self.bus.state();
         let Some(query) = state.delivered(self.connection, number)? else {
             return Ok(());
         };
+        if end.is_ok() && state.becomes_current(query) {
+            return Ok(());
+        }
+        let (Ok(end) | Err(end)) = end;
         let end = |state: &mut State<Q, R, E>| state.end(query, Reply::Completed(end));
         let dropped = state.unless_overrun(query, size, &self.bus.limits, end);
+        drop(state);
+        drop(dropped);
+        Ok(())
+    }
+
+    /// Passes `update` for the live query `number` on to its sender, who receives it after the current results.
+    /// `size` is that of `update` in bytes, which counts like a result.
+    ///
+    /// An update for a live query that is over is ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NeverStarted`] if the handler received no such live query.
+    pub fn update(&self, number: u64, size: usize, update: R) -> Result<(), Error> {
+        let mut state = self.bus.state();
+        let Some(query) = state.watched(self.connection, number)? else {
+            return Ok(());
+        };
+        let dropped = state.update(query, size, update, &self.bus.limits);
+        drop(state);
+        drop(dropped);
+        Ok(())
+    }
+
+    /// Ends the live query `number` for all its handlers. Its sender receives `end` after the current results
+    /// and the updates. `size` is that of `end` in bytes, which counts like a result.
+    ///
+    /// The end of a live query that is over is ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NeverStarted`] if the handler received no such live query.
+    pub fn complete_updates(&self, number: u64, size: usize, end: E) -> Result<(), Error> {
+        let mut state = self.bus.state();
+        let Some(query) = state.watched(self.connection, number)? else {
+            return Ok(());
+        };
+        let by = (self.connection, number);
+        let dropped = state.complete_updates(query, by, size, end, &self.bus.limits);
         drop(state);
         drop(dropped);
         Ok(())
@@ -498,9 +636,10 @@ struct State<Q, R, E> {
     /// Who is subscribed to what, by context and query name.
     subscribers: HashMap<String, HashMap<String, Subscribers>>,
     /// The queries whose senders have not received the end, by number.
-    queries: HashMap<u64, Open<R, E>>,
+    queries: HashMap<u64, Open<Q, R, E>>,
     /// The numbers of the same queries.
     identifiers: HashMap<Arc<Identifier>, u64>,
+    live: Names,
     /// The queries with unread results or an unread end. The first one is that whose sender has taken nothing for the longest
     /// time.
     unread: BTreeMap<u64, u64>,
@@ -543,6 +682,7 @@ struct Connected<Q> {
     room: VecDeque<u64>,
     /// The deliveries whose end it has to be told.
     cancelled: VecDeque<u64>,
+    watched: Watched,
     /// Wakes the stream when it can receive something.
     ready: Arc<Notify>,
     /// Wakes who waits for the end of the last delivery.
@@ -551,7 +691,8 @@ struct Connected<Q> {
 
 struct Waiting<Q> {
     size: usize,
-    body: Q,
+    /// Shared with the live query, if it is one.
+    body: Arc<Q>,
 }
 
 /// Results, each with its size.
@@ -561,7 +702,7 @@ struct Waiting<Q> {
 type Results<R> = LinkedList<(usize, R)>;
 
 /// A query whose sender has not received the end.
-struct Open<R, E> {
+struct Open<Q, R, E> {
     identifier: Arc<Identifier>,
     place: Place<R, E>,
     timeout: Duration,
@@ -569,7 +710,9 @@ struct Open<R, E> {
     until: Instant,
     /// The results that the sender has not taken.
     results: Results<R>,
-    /// The size of these results, and of the end.
+    /// What only a live query has.
+    live: Option<Box<Watching<Q, R, E>>>,
+    /// The size of these results, of updates, and of the end.
     bytes: usize,
     /// The place in [`State::unread`], if the sender has something to read.
     turn: Option<u64>,
@@ -584,20 +727,32 @@ enum Place<R, E> {
     Queued(u64, Turn),
     /// With the connection, under the number of the delivery.
     Delivered(u64, u64),
-    /// The end, which the sender receives after the results.
+    /// With no connection, because the results of the live query are complete.
+    Watching,
+    /// The end, which the sender receives after the results and the updates.
     Over(Reply<R, E>),
 }
 
-impl<R, E> Open<R, E> {
+impl<Q, R, E> Open<Q, R, E> {
     /// Whether the handler can send a result, as far as the sender is concerned.
     fn has_room(&self) -> bool {
         self.results.len() < FIRST_RESULTS as usize
+    }
+
+    /// Returns what the sender can take next before the end, with its size.
+    fn next(&mut self) -> Option<(usize, Reply<R, E>)> {
+        if let Some((size, result)) = self.results.pop_front() {
+            return Some((size, Reply::Result(result)));
+        }
+        self.live.as_mut()?.next()
     }
 }
 
 /// What a sender can take.
 enum Taken<R, E> {
     Reply(Reply<R, E>),
+    /// The end, and the updates that the sender doesn't receive.
+    End(Reply<R, E>, Results<R>),
     /// Nothing yet.
     Nothing,
     /// Nothing, because it received the end.
@@ -625,17 +780,26 @@ impl<Q, R, E> State<Q, R, E> {
     }
 
     /// Opens `query`, gives it to a handler if there is one, and returns its number.
-    fn ask(&mut self, context: &str, query: Query<Q>, timeout: Duration, changed: Arc<Notify>) -> Result<u64, Error> {
+    fn ask(
+        &mut self,
+        context: &str,
+        query: Query<Q>,
+        timeout: Duration,
+        live: bool,
+        changed: Arc<Notify>,
+    ) -> Result<u64, Error> {
         let identifier = Arc::new((context.to_owned(), query.id));
         if self.identifiers.contains_key(&identifier) {
             return Err(Error::IdTaken);
         }
         let number = self.number();
+        let body = Arc::new(query.body);
         let waiting = Waiting {
             size: query.size,
-            body: query.body,
+            body: Arc::clone(&body),
         };
-        let place = self.give(number, context, &query.name, query.priority, waiting);
+        let place = self.give(number, context, &query.name, query.priority, live, waiting);
+        let live = live && matches!(place, Place::Queued(..));
         self.identifiers.insert(Arc::clone(&identifier), number);
         self.queries.insert(
             number,
@@ -645,17 +809,29 @@ impl<Q, R, E> State<Q, R, E> {
                 timeout,
                 until: Instant::now() + timeout,
                 results: Results::new(),
+                live: None,
                 bytes: 0,
                 turn: None,
                 room: 0,
                 changed,
             },
         );
+        if live {
+            self.watch(number, context, query.name, query.size, body);
+        }
         Ok(number)
     }
 
     /// Queues the query `number` for the handler of `name` whose turn it is, and returns its place.
-    fn give(&mut self, number: u64, context: &str, name: &str, priority: i64, waiting: Waiting<Q>) -> Place<R, E> {
+    fn give(
+        &mut self,
+        number: u64,
+        context: &str,
+        name: &str,
+        priority: i64,
+        live: bool,
+        mut waiting: Waiting<Q>,
+    ) -> Place<R, E> {
         if self.stopped {
             return Place::Over(Reply::Stopping);
         }
@@ -666,10 +842,15 @@ impl<Q, R, E> State<Q, R, E> {
             return Place::Over(Reply::NoHandler);
         };
         // A handler that keeps up receives the query at once, so the queues of others don't matter to it.
-        let delivered = handler.waits && handler.can_receive();
+        // The node keeps the query of a live one in any case.
+        let delivered = !live && handler.waits && handler.can_receive();
         if handler.waiting.len() >= MAX_QUEUED || !self.queued_bytes.add(waiting.size, delivered) {
             let handler = Arc::clone(&handler.name);
             return Place::Over(Reply::TooManyWaiting { handler });
+        }
+        if live {
+            // The live query has these bytes, until it ends.
+            waiting.size = 0;
         }
         let turn = (Reverse(priority), number);
         handler.waiting.insert(turn, waiting);
@@ -678,7 +859,7 @@ impl<Q, R, E> State<Q, R, E> {
     }
 
     /// Returns what the handler `connection` receives next, if there is anything.
-    fn deliver(&mut self, connection: u64) -> Option<QueryDelivery<Q>> {
+    fn deliver(&mut self, connection: u64) -> Option<QueryDelivery<Arc<Q>>> {
         let handler = self.handlers.get_mut(&connection)?;
         if let Some(number) = handler.cancelled.pop_front() {
             return Some(QueryDelivery::Cancelled { number });
@@ -690,6 +871,11 @@ impl<Q, R, E> State<Q, R, E> {
                 return Some(QueryDelivery::Room { number, results });
             }
         }
+        // Before a query, because this can be the one for the current results.
+        if let Some(told) = self.tell(connection) {
+            return Some(told);
+        }
+        let handler = self.handlers.get_mut(&connection)?;
         if !handler.can_receive() {
             return None;
         }
@@ -774,17 +960,23 @@ impl<Q, R, E> State<Q, R, E> {
     fn overrun(&mut self, query: u64) -> Option<Results<R>> {
         let results = self.take_results(query)?;
         self.end(query, Reply::LeftUnread);
+        // What the sender reads next is the end, whether or not it knows that it has all results.
+        self.queries.get_mut(&query)?.live = None;
         Some(results)
     }
 
-    /// Takes all unread results of `query`. Nothing of it counts as unread then.
+    /// Takes all unread results and updates of `query`. Nothing of it counts as unread then.
     fn take_results(&mut self, query: u64) -> Option<Results<R>> {
         let open = self.queries.get_mut(&query)?;
         if let Some(turn) = open.turn.take() {
             self.unread.remove(&turn);
         }
         self.unread_bytes -= mem::take(&mut open.bytes);
-        Some(mem::take(&mut open.results))
+        let mut results = mem::take(&mut open.results);
+        if let Some(live) = &mut open.live {
+            results.append(&mut live.updates);
+        }
+        Some(results)
     }
 
     /// Returns the next reply for the sender of `query`, and counts it as read.
@@ -794,16 +986,16 @@ impl<Q, R, E> State<Q, R, E> {
             return Taken::Over;
         };
         let had_room = open.has_room();
-        let Some((size, result)) = open.results.pop_front() else {
+        let Some((size, reply)) = open.next() else {
             if !matches!(open.place, Place::Over(_)) {
                 return Taken::Nothing;
             }
-            self.take_results(query);
+            let left = self.take_results(query).unwrap_or_default();
             return match self.remove(query) {
                 Some(Open {
                     place: Place::Over(end),
                     ..
-                }) => Taken::Reply(end),
+                }) => Taken::End(end, left),
                 _ => Taken::Over,
             };
         };
@@ -828,7 +1020,7 @@ impl<Q, R, E> State<Q, R, E> {
                 handler.ready.notify_one();
             }
         }
-        Taken::Reply(Reply::Result(result))
+        Taken::Reply(reply)
     }
 
     /// Ends `query` if its time is up, and returns when to check it again if it is not over.
@@ -837,7 +1029,7 @@ impl<Q, R, E> State<Q, R, E> {
         let open = self.queries.get(&query)?;
         let connection = match open.place {
             Place::Queued(connection, _) | Place::Delivered(connection, _) => connection,
-            Place::Over(_) => return None,
+            Place::Watching | Place::Over(_) => return None,
         };
         if !open.has_room() {
             // The time starts anew once there is room, so it can't be up before.
@@ -864,6 +1056,7 @@ impl<Q, R, E> State<Q, R, E> {
         let place = mem::replace(&mut open.place, Place::Over(end));
         open.changed.notify_one();
         self.release(&place, completed);
+        self.unwatch(query);
     }
 
     /// Takes a query from its handler, which is told unless it `completed` the query.
@@ -889,20 +1082,21 @@ impl<Q, R, E> State<Q, R, E> {
                 }
                 handler.wake();
             }
-            Place::Over(_) => {}
+            Place::Watching | Place::Over(_) => {}
         }
     }
 
     /// Ends `query`, whose sender is gone, and returns its results.
     fn leave(&mut self, query: u64) -> Option<Results<R>> {
         let results = self.take_results(query)?;
+        self.unwatch(query);
         let open = self.remove(query)?;
         self.release(&open.place, false);
         Some(results)
     }
 
     /// Forgets `query`, which has no results, and frees its identifier.
-    fn remove(&mut self, query: u64) -> Option<Open<R, E>> {
+    fn remove(&mut self, query: u64) -> Option<Open<Q, R, E>> {
         let open = self.queries.remove(&query)?;
         self.identifiers.remove(&open.identifier);
         Some(open)
@@ -924,6 +1118,7 @@ impl<Q, R, E> State<Q, R, E> {
         for query in queued {
             self.end(query, Reply::Stopping);
         }
+        self.stop_watching();
     }
 
     fn subscribe(&mut self, connection: u64, names: HashSet<String>, limit: usize) -> Result<(), Error> {
@@ -934,11 +1129,21 @@ impl<Q, R, E> State<Q, R, E> {
         if handler.subscriptions.len() + added.count() > limit {
             return Err(Error::TooManySubscriptions(limit));
         }
-        let subscribers = self.subscribers.entry(handler.context.clone()).or_default();
+        let context = handler.context.clone();
+        let subscribers = self.subscribers.entry(context.clone()).or_default();
+        let mut added = Vec::new();
         for name in names {
             if handler.subscriptions.insert(name.clone()) {
-                subscribers.entry(name).or_default().connections.push(connection);
+                subscribers
+                    .entry(name.clone())
+                    .or_default()
+                    .connections
+                    .push(connection);
+                added.push(name);
             }
+        }
+        for name in added {
+            self.catch_up(connection, &context, &name);
         }
         Ok(())
     }
@@ -972,9 +1177,10 @@ impl<Q, R, E> State<Q, R, E> {
         };
         let names = handler.subscriptions.clone();
         self.unsubscribe(connection, &names);
-        let Some(handler) = self.handlers.remove(&connection) else {
+        let Some(mut handler) = self.handlers.remove(&connection) else {
             return;
         };
+        self.forget(connection, mem::take(&mut handler.watched));
         for ((_, query), waiting) in handler.waiting {
             self.queued_bytes.remove(waiting.size);
             let handler = Arc::clone(&handler.name);
@@ -1037,8 +1243,11 @@ mod tests {
         Permit(usize),
         Receive(usize),
         Respond(usize, u64, usize),
-        Complete(usize, u64, usize),
+        Complete(usize, u64, usize, bool),
+        Update(usize, u64, usize),
+        CompleteUpdates(usize, u64, usize),
         Ask {
+            live: bool,
             id: u8,
             name: u8,
             priority: i64,
@@ -1048,6 +1257,7 @@ mod tests {
         Leave(usize),
         Wait(u64),
         Stop,
+        Close,
     }
 
     fn step() -> impl Strategy<Value = Step> {
@@ -1060,9 +1270,12 @@ mod tests {
             3 => one().prop_map(Step::Permit),
             6 => one().prop_map(Step::Receive),
             6 => (one(), 1..4_u64, 0..4_usize).prop_map(|(at, number, size)| Step::Respond(at, number, size)),
-            2 => (one(), 1..4_u64, 0..4_usize).prop_map(|(at, number, size)| Step::Complete(at, number, size)),
-            8 => (0..12_u8, 0..3_u8, -1..2_i64, 0..4_usize)
-                .prop_map(|(id, name, priority, size)| Step::Ask { id, name, priority, size }),
+            3 => (one(), 1..4_u64, 0..4_usize, any::<bool>())
+                .prop_map(|(at, number, size, all)| Step::Complete(at, number, size, all)),
+            4 => (one(), 1..5_u64, 0..4_usize).prop_map(|(at, number, size)| Step::Update(at, number, size)),
+            1 => (one(), 1..5_u64, 0..4_usize).prop_map(|(at, number, size)| Step::CompleteUpdates(at, number, size)),
+            8 => (any::<bool>(), 0..12_u8, 0..3_u8, -1..2_i64, 0..4_usize)
+                .prop_map(|(live, id, name, priority, size)| Step::Ask { live, id, name, priority, size }),
             4 => one().prop_map(Step::Read),
             1 => one().prop_map(Step::Leave),
             1 => prop_oneof![Just(1), Just(5), Just(11)].prop_map(Step::Wait),
@@ -1077,7 +1290,7 @@ mod tests {
         let waiting = || state.handlers.values().flat_map(|handler| handler.waiting.iter());
         let open: usize = state.handlers.values().map(|handler| handler.open.len()).sum();
         let sizes: usize = waiting().map(|(_, waiting)| waiting.size).sum();
-        assert_eq!(state.queued_bytes.used(), sizes);
+        assert_eq!(state.queued_bytes.used(), sizes + state.check_live());
         assert!(!state.stopped || waiting().count() == 0);
         assert_eq!(state.identifiers.len(), state.queries.len());
         assert!(state.queries.len() <= senders, "a query outlives its sender");
@@ -1085,7 +1298,8 @@ mod tests {
         let (mut held, mut unread, mut given) = (0, 0, 0);
         for (number, query) in &state.queries {
             assert_eq!(state.identifiers[&query.identifier], *number);
-            let results: usize = query.results.iter().map(|(size, ())| size).sum();
+            let updates = query.live.iter().flat_map(|live| &live.updates);
+            let results: usize = query.results.iter().chain(updates).map(|(size, ())| size).sum();
             assert!(results <= query.bytes);
             assert!(query.bytes <= LIMITS.unread_bytes);
             held += query.bytes;
@@ -1099,7 +1313,12 @@ mod tests {
                 Place::Queued(connection, turn) => assert!(state.handlers[&connection].waiting.contains_key(&turn)),
                 Place::Delivered(connection, delivery) => {
                     assert_eq!(state.handlers[&connection].open[&delivery], *number);
+                    assert!(results == query.bytes || query.live.is_some());
+                }
+                Place::Watching => {
                     assert_eq!(results, query.bytes);
+                    assert!(query.live.is_some());
+                    continue;
                 }
                 Place::Over(_) => continue,
             }
@@ -1156,10 +1375,18 @@ mod tests {
                 Step::Respond(at, number, size) => {
                     let _never = pick(at).map(|handler| handler.respond(number, vec![(size, ())]));
                 }
-                Step::Complete(at, number, size) => {
-                    let _never = pick(at).map(|handler| handler.complete(number, size, ()));
+                Step::Complete(at, number, size, all) => {
+                    let end = if all { Ok(()) } else { Err(()) };
+                    let _never = pick(at).map(|handler| handler.complete(number, size, end));
+                }
+                Step::Update(at, number, size) => {
+                    let _never = pick(at).map(|handler| handler.update(number, size, ()));
+                }
+                Step::CompleteUpdates(at, number, size) => {
+                    let _never = pick(at).map(|handler| handler.complete_updates(number, size, ()));
                 }
                 Step::Ask {
+                    live,
                     id,
                     name,
                     priority,
@@ -1172,15 +1399,25 @@ mod tests {
                         size,
                         body: (),
                     };
-                    senders.extend(bus.ask("context", query, LIMITS.timeout));
+                    senders.extend(if live {
+                        bus.watch("context", query, LIMITS.timeout)
+                    } else {
+                        bus.ask("context", query, LIMITS.timeout)
+                    });
                 }
                 Step::Stop => bus.stop(),
+                Step::Close => {
+                    bus.stop();
+                    bus.close();
+                }
                 Step::Wait(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
             }
             check(&bus, senders.len());
         }
 
         drop(handlers);
+        bus.stop();
+        bus.close();
         for sender in &mut senders {
             while let Poll::Ready(reply) = pin!(sender.next()).poll(&mut context) {
                 if reply.is_none() {
@@ -1192,6 +1429,7 @@ mod tests {
         let state = bus.state();
         assert!(state.queries.is_empty(), "a query outlives its handler");
         assert!(state.subscribers.is_empty());
+        assert!(state.live.is_empty());
     }
 
     proptest! {
@@ -1199,10 +1437,11 @@ mod tests {
         fn the_state_is_consistent_after_every_step(
             mut steps in proptest::collection::vec(step(), 1..120),
             stop in 0..240_usize,
+            close in any::<bool>(),
         ) {
             // Half of the runs have one stop.
             if stop < steps.len() {
-                steps.insert(stop, Step::Stop);
+                steps.insert(stop, if close { Step::Close } else { Step::Stop });
             }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_time()

@@ -18,7 +18,8 @@ import "lamport/common/v1/values.proto";
 
 option java_multiple_files = true;
 
-// Routes each query to one handler and returns its results to the sender. Queries are not stored.
+// Routes each query to one handler and returns its results to the sender. A live query stays open and also
+// returns updates. Neither queries nor updates are stored.
 //
 // A connection can have 1000 calls at once, including the streams of handlers. A further call waits in
 // the client library until another one ends.
@@ -44,12 +45,39 @@ service QueriesService {
   // If the node shuts down before the query is delivered, the call fails with `NODE_STOPPING`.
   rpc Ask(AskRequest) returns (stream AskResponse);
 
+  // Sends a query to one handler as `Ask` does, and then returns the updates that the handlers of its name
+  // send: a live query.
+  //
+  // First the live query is announced to every handler of the name. Then one of them receives the query for
+  // the current results. The responses are these results, then `Current`, then the updates. Updates that
+  // arrive before `Current` are sent after it. If the query for the current results ends in another way
+  // than `Done`, the live query ends with that outcome.
+  //
+  // An update can repeat what the results contain already, because a handler can send it before the query
+  // for the results is answered. An update therefore contains the new state, not the change.
+  //
+  // The live query also receives updates from handlers that subscribe later. It stays open when handlers
+  // disconnect, also after the last one. Updates can then be missing, and the sender is not notified. Data
+  // that must arrive belongs in an event.
+  //
+  // The live query ends when one handler completes its updates, or when the sender cancels the call. It has
+  // no timeout after `Current`.
+  //
+  // `QUERY_ID_TAKEN` and `LEFT_UNREAD` apply as for `Ask`. Queries and live queries share the identifiers,
+  // and updates count like results. If the node shuts down, the call fails with `NODE_STOPPING`:
+  // immediately before `Current`, and otherwise once the node has finished its other calls.
+  rpc Watch(WatchRequest) returns (stream WatchResponse);
+
   // Receives queries and returns their results, for as long as the stream is open.
   //
   // The handler sends `Open` first, then subscribes to query names and grants permits, in any order and
   // at any time. A query is queued for the handler only while it is subscribed to the name. The handler
   // receives a queued query only if it has a permit and fewer than 10,000 open deliveries. A delivery is
   // open until the handler sends `Completed` or receives `Cancelled`.
+  //
+  // The handler also receives `LiveQueryStarted` for each open live query of its names, and sends updates
+  // for it until it receives `LiveQueryEnded`. This needs no permit. The handler keeps its live queries when
+  // it unsubscribes from the name.
   //
   // To stop, the handler unsubscribes from all its names, waits for `Unsubscribed`, completes its
   // deliveries, completes its side of the stream, and reads until the server ends the stream. Queries
@@ -66,12 +94,13 @@ service QueriesService {
   //   - a first message other than `Open`, or a second `Open`
   //   - a message that can't be decoded, or with an invalid value, such as 0 permits
   //   - results or a completion for a delivery that the stream did not receive
+  //   - an update or the end of the updates for a live query that the stream did not receive
   //
   // It ends the stream with `REQUEST_TOO_LARGE` after:
   //
   //   - a grant that brings the stream to more than 10,000 unused permits
   //   - a subscription to more names than the server allows, 10,000 by default
-  //   - results or a completion above the size limit of the message, or a message above 4 MiB or with
+  //   - results, an update or an end above the size limit of the message, or a message above 4 MiB or with
   //     more than 65,536 fields
   //
   // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread, or if the client
@@ -85,8 +114,8 @@ service QueriesService {
   rpc Handle(stream HandleRequest) returns (stream HandleResponse);
 }
 
-// A request for data from an application. At most 4 MiB minus 64 KiB when encoded, so that a `Delivery`
-// fits into the 4 MiB that gRPC clients accept by default.
+// A request for data from an application. At most 4 MiB minus 64 KiB when encoded, so that a `Delivery` or
+// a `LiveQueryStarted` fits into the 4 MiB that gRPC clients accept by default.
 message Query {
   // Identifies the query while it is open. 1 to 128 visible ASCII characters, such as a UUID.
   string id = 1;
@@ -105,7 +134,7 @@ message Query {
   map<string, lamport.common.v1.Value> metadata = 6;
 }
 
-// One result of a query. A query can have any number of them.
+// One result of a query, or one update of a live query. Both can have any number of them.
 message QueryResult {
   // The type of the payload, as the application names it.
   string type = 1;
@@ -142,13 +171,42 @@ message AskResponse {
   }
 }
 
+// A live query to open.
+message WatchRequest {
+  // Required.
+  Query query = 1;
+
+  // The time that the sender waits for the current results, as in `AskRequest`. It ends with `Current`.
+  optional uint32 timeout_ms = 2;
+}
+
+// A message to the sender of a live query.
+message WatchResponse {
+  // Always set. A client ignores a message that it doesn't support.
+  oneof kind {
+    // Before `current` only.
+    Results results = 1;
+
+    Current current = 2;
+
+    // The new state, from any handler of the name. After `current` only.
+    QueryResult update = 3;
+
+    // The last message.
+    Ended ended = 4;
+  }
+}
+
+// All current results were sent. Updates follow.
+message Current {}
+
 // Results of a query, in the order in which the handler sent them.
 message Results {
   // At least one.
   repeated QueryResult results = 1;
 }
 
-// The end of a query.
+// The end of a query or a live query.
 message Ended {
   // Always set. A client treats an outcome that it doesn't support as `unanswered`.
   oneof outcome {
@@ -160,10 +218,10 @@ message Ended {
   }
 }
 
-// The handler returned all results. There can be none.
+// The handler returned all results, or sent all updates. There can be none.
 message Done {}
 
-// A rule of the application rejected the query.
+// A rule of the application rejected the query, or ended the live query.
 message Refused {
   // The rule, for people.
   string message = 1;
@@ -172,7 +230,7 @@ message Refused {
   QueryResult detail = 2;
 }
 
-// The handler did not return all results. A repeated query can succeed.
+// The handler did not return all results, or not all updates. A repeated query can succeed.
 message Failed {
   // The cause, for people.
   string message = 1;
@@ -192,7 +250,7 @@ message NotRun {
     REASON_NO_HANDLER = 1;
 
     // Too many queries are queued for the handler, or the queued commands and queries of the node use too
-    // much memory.
+    // much memory. The open live queries count as well.
     REASON_TOO_MANY_WAITING = 2;
 
     // Until the timeout, the handler had no permit, no room on its stream, or 10,000 open deliveries.
@@ -238,6 +296,8 @@ message HandleRequest {
     Permits permits = 4;
     DeliveryResults results = 5;
     Completed completed = 6;
+    Update update = 7;
+    UpdatesCompleted updates_completed = 8;
   }
 }
 
@@ -258,6 +318,8 @@ message Subscribe {
 }
 
 // Removes subscriptions. The server confirms them with `Unsubscribed`, in the order of the requests.
+//
+// The handler keeps the live queries of these names, and can still send updates for them.
 //
 // Queries of these names that are queued for the handler stay in its queue. It still receives them if it
 // has permits.
@@ -299,6 +361,38 @@ message Completed {
   }
 }
 
+// The new state that a live query is about. At most 4 MiB minus 64 KiB when encoded.
+//
+// The handler sends an update once queries can return the new state, and not before. Otherwise a sender could
+// receive older results after the update.
+//
+// The server ignores updates for a live query that is over, because they can have been sent before the
+// handler received `LiveQueryEnded`.
+message Update {
+  // The `id` of the live query.
+  uint64 live_query_id = 1;
+
+  // Required.
+  QueryResult update = 2;
+}
+
+// The end of the updates of a live query, for all handlers. At most 4 MiB minus 64 KiB when encoded. The
+// server ignores it for a live query that is over.
+//
+// The sender receives this outcome after the current results and the updates. The other handlers receive
+// `LiveQueryEnded`.
+message UpdatesCompleted {
+  // The `id` of the live query.
+  uint64 live_query_id = 1;
+
+  // Required.
+  oneof outcome {
+    Done done = 2;
+    Refused refused = 3;
+    Failed failed = 4;
+  }
+}
+
 // A message from the server to a handler.
 message HandleResponse {
   // Always set. A client ignores a message that it doesn't support.
@@ -310,6 +404,8 @@ message HandleResponse {
     Room room = 5;
     Cancelled cancelled = 6;
     Closing closing = 7;
+    LiveQueryStarted live_query_started = 8;
+    LiveQueryEnded live_query_ended = 9;
   }
 }
 
@@ -351,7 +447,25 @@ message Cancelled {
   uint64 delivery_id = 1;
 }
 
-// The node is shutting down. No delivery follows.
+// A live query of a name that the handler is subscribed to. From now on, the handler sends an `Update` for
+// each change that the query is about.
+//
+// One of the handlers of the name also receives the query as a `Delivery`, for the current results. If it is
+// this handler, the `Delivery` follows.
+message LiveQueryStarted {
+  // Identifies the live query on this stream. Live queries and deliveries are numbered separately.
+  uint64 id = 1;
+
+  Query query = 2;
+}
+
+// A live query is over. The handler sends no further updates for it, and need not send `UpdatesCompleted`.
+message LiveQueryEnded {
+  // The `id` of the live query.
+  uint64 live_query_id = 1;
+}
+
+// The node is shutting down. No delivery and no live query follows.
 //
 // The handler completes its deliveries and opens a stream to another node. The stream ends with
 // `NODE_STOPPING` once every delivery is over or the time has passed.

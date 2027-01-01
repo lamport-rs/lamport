@@ -3,9 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt as _;
 use futures_util::stream::{Empty, empty, unfold};
-use lamport_gateway::{Error, Queries, QueryDelivery, QueryHandler, Reply};
+use futures_util::{Stream, StreamExt as _};
+use lamport_gateway::{Asked, Error, Queries, QueryDelivery, QueryHandler, Reply};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
@@ -20,15 +20,17 @@ use crate::proto::queries::handle_request::Kind as Said;
 use crate::proto::queries::handle_response::Kind;
 use crate::proto::queries::queries_service_server::QueriesService;
 use crate::proto::queries::{
-    self, AskRequest, AskResponse, Cancelled, Closing, Delivery, Ended, HandleRequest, HandleResponse, Opened, Permits,
-    Query, QueryResult, Results, Room, Subscribe, Subscribed, Unsubscribe, Unsubscribed, ask_response, not_run,
-    unanswered,
+    self, AskRequest, AskResponse, Cancelled, Closing, Current, Delivery, Ended, HandleRequest, HandleResponse,
+    LiveQueryEnded, LiveQueryStarted, Opened, Permits, Query, QueryResult, Results, Room, Subscribe, Subscribed,
+    Unsubscribe, Unsubscribed, WatchRequest, WatchResponse, ask_response, not_run, unanswered, watch_response,
 };
 use crate::request;
 use crate::send::{Sending, respond};
 
 /// The bus with the types of the protocol.
 pub(crate) type Bus = Queries<Query, QueryResult, Completion>;
+
+type Replied = Reply<QueryResult, Completion>;
 
 /// The service `lamport.queries.v1.QueriesService`.
 pub(crate) struct Service {
@@ -45,6 +47,7 @@ pub(crate) struct Service {
 #[tonic::async_trait]
 impl QueriesService for Service {
     type AskStream = Empty<Result<AskResponse, Status>>;
+    type WatchStream = Empty<Result<WatchResponse, Status>>;
     type HandleStream = Empty<Result<HandleResponse, Status>>;
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
@@ -55,13 +58,20 @@ impl QueriesService for Service {
         let label = format!("query {} ({})", query.id, query.name);
         let running = self.running.token();
         let asked = self.bus.ask(&context, query, timeout).map_err(rejected)?;
-        // A reply is taken only when HTTP asks for the next bytes, which gives the handler room for another.
-        let replies = unfold((asked, label), async |(mut asked, label)| {
-            let reply = asked.next().await?;
-            Some((response(&label, reply), (asked, label)))
-        });
         // The call is running until the client has read the outcome, which is after the last reply is taken.
-        let replies = Box::pin(replies).inspect(move |_reply| _ = &running);
+        let replies = responses(asked, label, ask_response).inspect(move |_reply| _ = &running);
+        Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), replies))
+    }
+
+    async fn watch(&self, request: Request<WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
+        let context = request::context(request.metadata())?;
+        let WatchRequest { query, timeout_ms } = request.into_inner();
+        let timeout = request::timeout(timeout_ms, self.timeout)?;
+        let query = request::query(query)?;
+        let label = format!("live query {} ({})", query.id, query.name);
+        // Not `running`, because a live query has no end that a stop could wait for.
+        let asked = self.bus.watch(&context, query, timeout).map_err(rejected)?;
+        let replies = responses(asked, label, watch_response);
         Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), replies))
     }
 
@@ -113,7 +123,19 @@ impl Connected for QueryHandler<Query, QueryResult, Completion> {
             }
             Said::Completed(completed) => {
                 let (delivery, size, outcome) = request::completed(completed)?;
-                self.complete(delivery, size, outcome).map_err(rejected)
+                let end = match outcome {
+                    Completion::Done(_) => Ok(outcome),
+                    Completion::Refused(_) | Completion::Failed(_) => Err(outcome),
+                };
+                self.complete(delivery, size, end).map_err(rejected)
+            }
+            Said::Update(update) => {
+                let (live_query, size, update) = request::update(update)?;
+                self.update(live_query, size, update).map_err(rejected)
+            }
+            Said::UpdatesCompleted(completed) => {
+                let (live_query, size, outcome) = request::updates_completed(completed)?;
+                self.complete_updates(live_query, size, outcome).map_err(rejected)
             }
         }
     }
@@ -130,6 +152,11 @@ impl Connected for QueryHandler<Query, QueryResult, Completion> {
                 results,
             }),
             QueryDelivery::Cancelled { number } => Kind::Cancelled(Cancelled { delivery_id: number }),
+            QueryDelivery::LiveQueryStarted { number, body } => Kind::LiveQueryStarted(LiveQueryStarted {
+                id: number,
+                query: Some(body),
+            }),
+            QueryDelivery::LiveQueryEnded { number } => Kind::LiveQueryEnded(LiveQueryEnded { live_query_id: number }),
         });
         Some(HandleResponse { kind })
     }
@@ -167,8 +194,43 @@ fn rejected(error: Error) -> Status {
     }
 }
 
-/// Returns `reply` as the sender of the query receives it. `query` names the query for people.
-fn response(query: &str, reply: Reply<QueryResult, Completion>) -> Result<AskResponse, Status> {
+/// Returns the replies to `asked`, each made with `response`. `query` names the query for people.
+///
+/// A reply is taken only when HTTP asks for the next bytes, which gives the handler room for another result.
+fn responses<T: Send + 'static>(
+    asked: Asked<Query, QueryResult, Completion>,
+    query: String,
+    response: fn(&str, Replied) -> Result<T, Status>,
+) -> impl Stream<Item = Result<T, Status>> + Send + Unpin + 'static {
+    Box::pin(unfold(
+        (asked, query, response),
+        async |(mut asked, query, response)| {
+            let reply = asked.next().await?;
+            Some((response(&query, reply), (asked, query, response)))
+        },
+    ))
+}
+
+fn ask_response(query: &str, reply: Replied) -> Result<AskResponse, Status> {
+    let kind = Some(match reply {
+        Reply::Result(result) => ask_response::Kind::Results(Results { results: vec![result] }),
+        end => ask_response::Kind::Ended(ended(query, end)?),
+    });
+    Ok(AskResponse { kind })
+}
+
+fn watch_response(query: &str, reply: Replied) -> Result<WatchResponse, Status> {
+    let kind = Some(match reply {
+        Reply::Result(result) => watch_response::Kind::Results(Results { results: vec![result] }),
+        Reply::Current => watch_response::Kind::Current(Current {}),
+        Reply::Update(update) => watch_response::Kind::Update(update),
+        end => watch_response::Kind::Ended(ended(query, end)?),
+    });
+    Ok(WatchResponse { kind })
+}
+
+/// Returns the end of a query as its sender receives it.
+fn ended(query: &str, end: Replied) -> Result<Ended, Status> {
     let not_run = |reason: not_run::Reason, message| {
         Outcome::NotRun(queries::NotRun {
             reason: reason.into(),
@@ -181,12 +243,7 @@ fn response(query: &str, reply: Reply<QueryResult, Completion>) -> Result<AskRes
             message,
         })
     };
-    let outcome = match reply {
-        Reply::Result(result) => {
-            let results = vec![result];
-            let kind = Some(ask_response::Kind::Results(Results { results }));
-            return Ok(AskResponse { kind });
-        }
+    let outcome = match end {
         Reply::Completed(Completion::Done(done)) => Outcome::Done(done),
         Reply::Completed(Completion::Refused(refused)) => Outcome::Refused(refused),
         Reply::Completed(Completion::Failed(failed)) => Outcome::Failed(failed),
@@ -220,14 +277,16 @@ fn response(query: &str, reply: Reply<QueryResult, Completion>) -> Result<AskRes
             unanswered::Reason::TimeUp,
             format!("the handler {handler} sent nothing more for the {query} before the timeout"),
         ),
+        Reply::Result(_) | Reply::Current | Reply::Update(_) => {
+            return Err(failed(ErrorReason::Internal, "the query has no end"));
+        }
         Reply::LeftUnread => {
             return Err(failed(
                 ErrorReason::LeftUnread,
-                "the client left too many results of the query unread",
+                format!("the client left too much of the {query} unread"),
             ));
         }
         Reply::Stopping => return Err(node_stopping()),
     };
-    let kind = Some(ask_response::Kind::Ended(Ended { outcome: Some(outcome) }));
-    Ok(AskResponse { kind })
+    Ok(Ended { outcome: Some(outcome) })
 }

@@ -59,6 +59,15 @@ fn ask(bus: &Arc<Bus>, query: Query<String>) -> Sender {
     bus.ask("context", query, TIMEOUT).unwrap()
 }
 
+fn watch(bus: &Arc<Bus>, id: &str) -> Sender {
+    bus.watch("context", query(id, "name"), TIMEOUT).unwrap()
+}
+
+/// Passes `update` on with its length as the size.
+fn update(handler: &Handler, number: u64, update: &'static str) {
+    handler.update(number, update.len(), update).unwrap();
+}
+
 /// Connects the handler `client`, subscribed to `name` and with `permits`.
 fn handler(bus: &Arc<Bus>, client: &str, name: &str, permits: u32) -> Handler {
     let handler = bus.connect("context", client);
@@ -82,6 +91,8 @@ fn sent(handler: &Handler) -> Vec<String> {
         }
         QueryDelivery::Room { number, results } => format!("{number}: room for {results}"),
         QueryDelivery::Cancelled { number } => format!("{number}: cancelled"),
+        QueryDelivery::LiveQueryStarted { number, body } => format!("live {number}: {body}"),
+        QueryDelivery::LiveQueryEnded { number } => format!("live {number}: over"),
     });
     shown.collect()
 }
@@ -123,12 +134,12 @@ async fn a_query_reaches_its_handler_and_the_results_its_sender() {
 
     respond(&handler, 2, "to the second");
     handler.respond(1, vec![(1, "a"), (1, "b")]).unwrap();
-    handler.complete(1, 1, "done").unwrap();
+    handler.complete(1, 1, Ok("done")).unwrap();
     let all = vec![Reply::Result("a"), Reply::Result("b"), Reply::Completed("done")];
     assert_eq!(replies(&mut first), (all, true));
     assert_eq!(replies(&mut second), (vec![Reply::Result("to the second")], false));
     // A query without a result.
-    handler.complete(2, 1, "done").unwrap();
+    handler.complete(2, 1, Ok("done")).unwrap();
     assert_eq!(replies(&mut second), (vec![Reply::Completed("done")], true));
 }
 
@@ -142,7 +153,7 @@ async fn each_side_is_woken_by_what_the_other_one_does() {
         respond(&handler, 1, "a");
         let room = QueryDelivery::Room { number: 1, results: 1 };
         assert_eq!(handler.next().await, room);
-        handler.complete(1, 1, "done").unwrap();
+        handler.complete(1, 1, Ok("done")).unwrap();
         // The next one comes while the handler waits for it.
         assert!(matches!(handler.next().await, QueryDelivery::Query { number: 2, .. }));
         assert_eq!(handler.next().await, QueryDelivery::Cancelled { number: 2 });
@@ -292,7 +303,7 @@ async fn a_handler_that_is_disconnected_receives_and_changes_nothing() {
     handler.subscribe(["name".to_owned()]).unwrap();
     handler.permit(1).unwrap();
     respond(&handler, 1, "late");
-    handler.complete(1, 1, "late").unwrap();
+    handler.complete(1, 1, Ok("late")).unwrap();
     assert_eq!(replies(&mut sender), (vec![lost("one", true)], true));
     assert_eq!(
         replies(&mut ask(&bus, query("q-2", "name"))),
@@ -307,14 +318,14 @@ async fn a_sender_that_stops_waiting_has_its_query_cancelled_where_it_was_sent()
     let handler = handler(&bus, "one", "name", 5);
     let (open, mut completed) = (ask(&bus, query("q-1", "name")), ask(&bus, query("q-2", "name")));
     assert_eq!(sent(&handler), ["1: q-1", "2: q-2"]);
-    handler.complete(2, 1, "done").unwrap();
+    handler.complete(2, 1, Ok("done")).unwrap();
     assert_eq!(replies(&mut completed), (vec![Reply::Completed("done")], true));
     drop((open, completed));
     // Only the one that it has not completed.
     assert_eq!(sent(&handler), ["1: cancelled"]);
     // What crosses with the message is ignored.
     respond(&handler, 1, "late");
-    handler.complete(1, 1, "late").unwrap();
+    handler.complete(1, 1, Ok("late")).unwrap();
     assert_eq!(sent(&handler), NOTHING);
 }
 
@@ -327,7 +338,7 @@ async fn a_number_that_was_never_delivered_is_rejected() {
     for number in [0, 2] {
         let never = Err(Error::NeverDelivered(number));
         assert_eq!(handler.respond(number, vec![(1, "a")]), never);
-        assert_eq!(handler.complete(number, 1, "done"), never);
+        assert_eq!(handler.complete(number, 1, Ok("done")), never);
     }
 }
 
@@ -351,7 +362,7 @@ async fn a_handler_is_allowed_more_results_as_the_sender_takes_them() {
 
     // Room for a delivery that is over is of no use.
     assert_eq!(sender.next().await, Some(Reply::Result("item")));
-    handler.complete(1, 1, "done").unwrap();
+    handler.complete(1, 1, Ok("done")).unwrap();
     assert_eq!(sender.next().await, Some(Reply::Result("item")));
     assert_eq!(sent(&handler), NOTHING);
 }
@@ -368,7 +379,7 @@ async fn a_query_ends_once_its_sender_left_too_much_unread() {
     respond(&handler, 1, "1");
     assert_eq!(sent(&handler), ["1: cancelled"]);
     respond(&handler, 1, "after");
-    handler.complete(1, 1, "done").unwrap();
+    handler.complete(1, 1, Ok("done")).unwrap();
     assert_eq!(replies(&mut sender), (vec![Reply::LeftUnread], true));
 
     // The handler goes on with other queries.
@@ -405,11 +416,11 @@ async fn an_unread_end_counts_like_a_result() {
     let mut senders = ["q-1", "q-2", "q-3"].map(|id| ask(&bus, query(id, "name")));
     sent(&handler);
     respond(&handler, 1, "12345");
-    handler.complete(1, 6, "large").unwrap();
+    handler.complete(1, 6, Ok("large")).unwrap();
     assert_eq!(replies(&mut senders[0]), (vec![Reply::LeftUnread], true));
 
-    handler.complete(2, 8, "first").unwrap();
-    handler.complete(3, 8, "second").unwrap();
+    handler.complete(2, 8, Ok("first")).unwrap();
+    handler.complete(3, 8, Ok("second")).unwrap();
     assert_eq!(replies(&mut senders[1]), (vec![Reply::LeftUnread], true));
     assert_eq!(replies(&mut senders[2]), (vec![Reply::Completed("second")], true));
     // The handler completed them, so there is nothing to cancel but the first.
@@ -530,7 +541,7 @@ async fn an_identifier_is_taken_until_the_query_is_over_for_its_sender() {
     bus.ask("elsewhere", query("q-1", "name"), TIMEOUT).unwrap();
 
     assert_eq!(sent(&handler), ["1: q-1"]);
-    handler.complete(1, 1, "done").unwrap();
+    handler.complete(1, 1, Ok("done")).unwrap();
     assert_eq!(taken(&bus), Some(Error::IdTaken), "the sender has not read the end");
     assert_eq!(replies(&mut first), (vec![Reply::Completed("done")], true));
     let second = ask(&bus, query("q-1", "name"));
@@ -574,7 +585,7 @@ async fn a_handler_has_at_most_ten_thousand_open_deliveries() {
     while poll(pin!(handler.ready())).is_ready() {}
     let mut waits = pin!(handler.ready());
     assert!(poll(waits.as_mut()).is_pending());
-    handler.complete(7, 1, "done").unwrap();
+    handler.complete(7, 1, Ok("done")).unwrap();
     assert!(poll(waits).is_ready(), "the handler is not woken");
     assert_eq!(sent(&handler), ["10001: more"]);
     // One that is cancelled counts no more as well.
@@ -677,7 +688,7 @@ async fn a_bus_that_stops_delivers_nothing_more_and_passes_on_what_handlers_stil
     respond(&handler, 1, "a");
     assert_eq!(delivered.next().await, Some(Reply::Result("a")));
     assert_eq!(sent(&handler), ["1: room for 1"]);
-    handler.complete(1, 1, "done").unwrap();
+    handler.complete(1, 1, Ok("done")).unwrap();
     assert_eq!(replies(&mut delivered), (vec![Reply::Completed("done")], true));
     settled.await;
 }
@@ -720,4 +731,354 @@ async fn a_query_counts_as_queued_while_the_stream_of_its_handler_does_not_wait(
         },
     );
     assert_eq!(sent(&handler), ["2: q-2"]);
+}
+
+#[tokio::test]
+async fn a_live_query_has_the_current_results_and_then_the_updates_of_every_handler() {
+    let bus = bus();
+    let [one, two] = ["one", "two"].map(|client| handler(&bus, client, "name", 5));
+    let mut sender = watch(&bus, "q-1");
+    // It is announced to all before one is asked, and uses no permit.
+    assert_eq!(sent(&one), ["live 1: q-1", "1: q-1"]);
+    assert_eq!(sent(&two), ["live 1: q-1"]);
+
+    // An update waits until the current results are complete.
+    update(&two, 1, "early");
+    respond(&one, 1, "a");
+    assert_eq!(replies(&mut sender), (vec![Reply::Result("a")], false));
+    respond(&one, 1, "b");
+    one.complete(1, 1, Ok("done")).unwrap();
+    let all = vec![Reply::Result("b"), Reply::Current, Reply::Update("early")];
+    assert_eq!(replies(&mut sender), (all, false));
+    update(&one, 1, "first");
+    update(&two, 1, "second");
+    let all = vec![Reply::Update("first"), Reply::Update("second")];
+    assert_eq!(replies(&mut sender), (all, false));
+    assert_eq!(sent(&one), NOTHING);
+
+    drop(sender);
+    for handler in [&one, &two] {
+        assert_eq!(sent(handler), ["live 1: over"]);
+        update(handler, 1, "late");
+        handler.complete_updates(1, 1, "late").unwrap();
+        assert_eq!(sent(handler), NOTHING);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sides_of_a_live_query_are_woken_by_each_other_and_it_has_no_timeout_once_it_is_current() {
+    let bus = bus();
+    let [one, two] = ["one", "two"].map(|client| handler(&bus, client, "name", 5));
+    let handled = async {
+        assert!(matches!(
+            two.next().await,
+            QueryDelivery::LiveQueryStarted { number: 1, .. }
+        ));
+        assert!(matches!(
+            one.next().await,
+            QueryDelivery::LiveQueryStarted { number: 1, .. }
+        ));
+        assert!(matches!(one.next().await, QueryDelivery::Query { number: 1, .. }));
+        tokio::time::sleep(ALMOST).await;
+        one.complete(1, 1, Ok("done")).unwrap();
+        tokio::time::sleep(100 * TIMEOUT).await;
+        update(&two, 1, "a");
+        tokio::time::sleep(MILLISECOND).await;
+        one.complete_updates(1, 1, "no more").unwrap();
+        assert_eq!(two.next().await, QueryDelivery::LiveQueryEnded { number: 1 });
+    };
+    let watched = async {
+        tokio::time::sleep(MILLISECOND).await;
+        let mut sender = watch(&bus, "q-1");
+        assert_eq!(sender.next().await, Some(Reply::Current));
+        assert_eq!(sender.next().await, Some(Reply::Update("a")));
+        assert_eq!(sender.next().await, Some(Reply::Completed("no more")));
+        assert_eq!(sender.next().await, None);
+    };
+    tokio::join!(handled, watched);
+}
+
+#[tokio::test]
+async fn each_message_of_a_live_query_wakes_the_side_that_waits_for_it() {
+    /// Checks that `waits` completes because of `cause`, and not before.
+    fn woken<F: Future>(waits: F, cause: impl FnOnce()) -> F::Output {
+        let mut waits = pin!(waits);
+        assert!(poll(waits.as_mut()).is_pending());
+        cause();
+        match poll(waits) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("not woken"),
+        }
+    }
+
+    let bus = bus();
+    // Without a permit, a handler is woken by live queries only.
+    let (one, two) = (handler(&bus, "one", "name", 5), handler(&bus, "two", "name", 0));
+    let mut sender = None;
+    let started = woken(two.next(), || sender = Some(watch(&bus, "q-1")));
+    assert!(matches!(started, QueryDelivery::LiveQueryStarted { number: 1, .. }));
+    let mut sender = sender.unwrap();
+    sent(&one);
+    let current = woken(sender.next(), || one.complete(1, 1, Ok("done")).unwrap());
+    assert_eq!(current, Some(Reply::Current));
+    let updated = woken(sender.next(), || update(&two, 1, "a"));
+    assert_eq!(updated, Some(Reply::Update("a")));
+    let ended = woken(two.next(), || one.complete_updates(1, 1, "no more").unwrap());
+    assert_eq!(ended, QueryDelivery::LiveQueryEnded { number: 1 });
+    assert_eq!(replies(&mut sender), (vec![Reply::Completed("no more")], true));
+}
+
+#[tokio::test]
+async fn a_handler_that_subscribes_later_receives_the_open_live_queries_of_the_name_once() {
+    let bus = bus();
+    let first = handler(&bus, "one", "name", 0);
+    let mut senders = ["q-1", "q-2", "q-3", "q-4"].map(|id| watch(&bus, id)).into_iter();
+    let mut kept = senders.next().unwrap();
+    drop(senders.next());
+    // One that is over before the handler receives it is not worth a message.
+    assert_eq!(sent(&first), ["live 1: q-1", "live 2: q-3", "live 3: q-4"]);
+    let later = handler(&bus, "two", "name", 0);
+    assert_eq!(sent(&later), ["live 1: q-1", "live 2: q-3", "live 3: q-4"]);
+    update(&later, 1, "a");
+
+    // One that unsubscribes keeps what it has, and doesn't receive it again.
+    later.unsubscribe(["name".to_owned()]);
+    let _not_for_it = watch(&bus, "q-5");
+    update(&later, 1, "b");
+    later.subscribe(["name".to_owned()]).unwrap();
+    assert_eq!(sent(&later), ["live 4: q-5"]);
+    assert_eq!(sent(&first), ["live 4: q-5"]);
+
+    // Other names and contexts have live queries of their own.
+    let other = handler(&bus, "three", "other", 0);
+    let elsewhere = bus.connect("elsewhere", "four");
+    elsewhere.subscribe(["name".to_owned()]).unwrap();
+    assert_eq!(sent(&other), NOTHING);
+    assert_eq!(sent(&elsewhere), NOTHING);
+
+    first.permit(1).unwrap();
+    assert_eq!(sent(&first), ["1: q-1"]);
+    first.complete(1, 1, Ok("done")).unwrap();
+    let all = vec![Reply::Current, Reply::Update("a"), Reply::Update("b")];
+    assert_eq!(replies(&mut kept), (all, false));
+    // It stays open without a handler, and the next one receives it.
+    drop((first, later));
+    assert_eq!(replies(&mut kept), (vec![], false));
+    let next = handler(&bus, "five", "name", 0);
+    assert_eq!(sent(&next), ["live 1: q-1"]);
+    update(&next, 1, "c");
+    assert_eq!(replies(&mut kept), (vec![Reply::Update("c")], false));
+}
+
+#[tokio::test]
+async fn one_handler_completes_the_updates_for_all_also_before_the_results_are_complete() {
+    let bus = bus();
+    let [one, two] = ["one", "two"].map(|client| handler(&bus, client, "name", 5));
+    let mut sender = watch(&bus, "q-1");
+    sent(&one);
+    sent(&two);
+    update(&two, 1, "a");
+    two.complete_updates(1, 1, "no more").unwrap();
+    update(&two, 1, "late");
+    assert_eq!(sent(&one), ["live 1: over"]);
+    assert_eq!(sent(&two), NOTHING);
+    update(&one, 1, "late");
+    respond(&one, 1, "now");
+    assert_eq!(replies(&mut sender), (vec![Reply::Result("now")], false));
+    one.complete(1, 1, Ok("done")).unwrap();
+    let all = vec![Reply::Current, Reply::Update("a"), Reply::Completed("no more")];
+    assert_eq!(replies(&mut sender), (all, true));
+
+    // A handler that comes now doesn't receive it.
+    let later = handler(&bus, "three", "name", 5);
+    assert_eq!(sent(&later), NOTHING);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_query_ends_as_the_query_for_its_results_does() {
+    let bus = bus();
+    assert_eq!(replies(&mut watch(&bus, "q-0")), (vec![Reply::NoHandler], true));
+
+    let one = handler(&bus, "one", "name", 1);
+    let other = handler(&bus, "two", "other", 1);
+    let mut refused = watch(&bus, "q-1");
+    assert_eq!(sent(&one), ["live 1: q-1", "1: q-1"]);
+    respond(&one, 1, "a");
+    update(&one, 1, "of no use");
+    one.complete(1, 1, Err("refused")).unwrap();
+    assert_eq!(
+        replies(&mut refused),
+        (vec![Reply::Result("a"), Reply::Completed("refused")], true)
+    );
+    assert_eq!(sent(&one), ["live 1: over"]);
+
+    // Without a permit, and without an end.
+    let mut queued = watch(&bus, "q-2");
+    tokio::time::sleep(TIMEOUT + MILLISECOND).await;
+    assert_eq!(
+        replies(&mut queued),
+        (vec![Reply::NoPermitInTime { handler: name("one") }], true)
+    );
+    assert_eq!(sent(&one), NOTHING);
+    one.permit(2).unwrap();
+    let mut silent = watch(&bus, "q-3");
+    assert_eq!(sent(&one), ["live 2: q-3", "2: q-3"]);
+    tokio::time::sleep(TIMEOUT + MILLISECOND).await;
+    assert_eq!(
+        replies(&mut silent),
+        (vec![Reply::TimeUp { handler: name("one") }], true)
+    );
+    assert_eq!(sent(&one), ["2: cancelled", "live 2: over"]);
+
+    let mut left = watch(&bus, "q-4");
+    assert_eq!(sent(&one), ["live 3: q-4", "3: q-4"]);
+    let stays = handler(&bus, "three", "name", 1);
+    assert_eq!(sent(&stays), ["live 1: q-4"]);
+    drop(one);
+    assert_eq!(replies(&mut left), (vec![lost("one", true)], true));
+    assert_eq!(sent(&stays), ["live 1: over"]);
+    assert_eq!(sent(&other), NOTHING);
+}
+
+#[tokio::test]
+async fn a_live_query_ends_once_its_sender_left_too_much_unread() {
+    let bus = holding(10, 1000);
+    let handler = handler(&bus, "one", "name", 5);
+    let mut sender = watch(&bus, "q-1");
+    sent(&handler);
+    // Updates that wait for the current results count with these.
+    update(&handler, 1, "12345");
+    respond(&handler, 1, "67890");
+    update(&handler, 1, "1");
+    assert_eq!(sent(&handler), ["1: cancelled", "live 1: over"]);
+    assert_eq!(replies(&mut sender), (vec![Reply::LeftUnread], true));
+
+    let mut sender = watch(&bus, "q-2");
+    sent(&handler);
+    handler.complete(2, 100, Ok("done")).unwrap();
+    for _ in 0..5 {
+        update(&handler, 2, "more than ten bytes");
+        let (seen, _) = replies(&mut sender);
+        assert_eq!(seen.last(), Some(&Reply::Update("more than ten bytes")));
+    }
+    update(&handler, 2, "12345");
+    update(&handler, 2, "678901");
+    update(&handler, 2, "late");
+    assert_eq!(replies(&mut sender), (vec![Reply::LeftUnread], true));
+    assert_eq!(sent(&handler), ["live 2: over"]);
+
+    // Without its results, it isn't said to be current.
+    let mut sender = watch(&bus, "q-3");
+    sent(&handler);
+    respond(&handler, 3, "12345");
+    handler.complete(3, 1, Ok("done")).unwrap();
+    update(&handler, 3, "678901");
+    assert_eq!(replies(&mut sender), (vec![Reply::LeftUnread], true));
+
+    // Above the total, a live query can be the one that ends.
+    let bus = holding(100, 10);
+    let handler = self::handler(&bus, "one", "name", 5);
+    let mut senders = ["q-1", "q-2"].map(|id| watch(&bus, id));
+    sent(&handler);
+    update(&handler, 1, "12345");
+    update(&handler, 2, "123456");
+    assert_eq!(replies(&mut senders[0]), (vec![Reply::LeftUnread], true));
+    assert_eq!(replies(&mut senders[1]), (vec![], false));
+}
+
+#[tokio::test]
+async fn a_live_query_shares_identifiers_and_queued_bytes_until_it_ends() {
+    let bus = bus_with(QueryLimits::default(), 10);
+    let handler = handler(&bus, "one", "name", 10);
+    let sized = |id: &str, size| Query {
+        size,
+        ..query(id, "name")
+    };
+    let open = |id, size| bus.watch("context", sized(id, size), TIMEOUT);
+    let mut live = open("q-1", 6).unwrap();
+    assert!(matches!(open("q-1", 1), Err(Error::IdTaken)));
+    assert!(matches!(
+        bus.ask("context", sized("q-1", 1), TIMEOUT),
+        Err(Error::IdTaken)
+    ));
+
+    // The node keeps the query for handlers that come later, so it counts after the delivery as well.
+    assert_eq!(sent(&handler), ["live 1: q-1", "1: q-1"]);
+    handler.complete(1, 1, Ok("done")).unwrap();
+    assert_eq!(replies(&mut live), (vec![Reply::Current], false));
+    assert_eq!(sent(&handler), NOTHING);
+    // That also holds for a handler that waits for one.
+    let _waits = handler.ready();
+    let too_many = (vec![Reply::TooManyWaiting { handler: name("one") }], true);
+    assert_eq!(replies(&mut open("q-2", 5).unwrap()), too_many);
+    assert_eq!(sent(&handler), NOTHING);
+
+    handler.complete_updates(1, 1, "no more").unwrap();
+    assert!(
+        matches!(open("q-1", 1), Err(Error::IdTaken)),
+        "its sender has not read the end"
+    );
+    assert_eq!(replies(&mut live), (vec![Reply::Completed("no more")], true));
+    let _all = open("q-1", 10).unwrap();
+    assert_eq!(sent(&handler), ["live 2: q-1", "2: q-1"]);
+}
+
+#[tokio::test]
+async fn a_live_query_that_was_never_received_is_rejected() {
+    let bus = bus();
+    let handler = handler(&bus, "one", "name", 1);
+    let _senders = ["q-1", "q-2"].map(|id| watch(&bus, id));
+    assert!(handler.try_next().is_some());
+    for number in [0, 2] {
+        let never = Err(Error::NeverStarted(number));
+        assert_eq!(handler.update(number, 1, "a"), never);
+        assert_eq!(handler.complete_updates(number, 1, "done"), never);
+    }
+}
+
+#[tokio::test]
+async fn a_bus_that_stops_ends_live_queries_before_they_are_current_and_the_others_when_it_closes() {
+    let bus = bus();
+    let handler = handler(&bus, "one", "name", 2);
+    let [mut current, mut delivered, mut queued] = ["q-1", "q-2", "q-3"].map(|id| watch(&bus, id));
+    assert_eq!(sent(&handler).len(), 5);
+    handler.complete(1, 1, Ok("done")).unwrap();
+    let behind = self::handler(&bus, "two", "name", 1);
+    bus.stop();
+    assert_eq!(sent(&behind), NOTHING);
+    let stopping = (vec![Reply::Stopping], true);
+    assert_eq!(replies(&mut delivered), stopping);
+    assert_eq!(replies(&mut queued), stopping);
+    assert_eq!(replies(&mut watch(&bus, "q-4")), stopping);
+    assert_eq!(sent(&handler), ["2: cancelled", "live 3: over", "live 2: over"]);
+    // It holds no delivery, so nothing keeps the node.
+    handler.settled().await;
+
+    update(&handler, 1, "a");
+    assert_eq!(replies(&mut current), (vec![Reply::Current, Reply::Update("a")], false));
+    let later = self::handler(&bus, "three", "name", 1);
+    assert_eq!(sent(&later), NOTHING);
+    bus.close();
+    assert_eq!(replies(&mut current), stopping);
+    assert_eq!(sent(&handler), ["live 1: over"]);
+}
+
+/// A handler that doesn't read delays nobody, and is told of nothing that is over by then.
+#[tokio::test]
+async fn live_queries_go_on_while_one_handler_does_not_read() {
+    let bus = bus();
+    let (reads, silent) = (handler(&bus, "one", "name", 9), handler(&bus, "two", "name", 0));
+    for turn in 0..3 {
+        // Every second query is for the one that doesn't read.
+        let mut sender = watch(&bus, "q-1");
+        let given = sent(&reads);
+        if let [_, delivery] = &*given {
+            let number = delivery.split(':').next().unwrap().parse().unwrap();
+            reads.complete(number, 1, Ok("done")).unwrap();
+            assert_eq!(replies(&mut sender), (vec![Reply::Current], false), "{turn}");
+        }
+        drop(sender);
+        assert_eq!(sent(&reads).len(), 1);
+    }
+    assert_eq!(sent(&silent), NOTHING);
 }
