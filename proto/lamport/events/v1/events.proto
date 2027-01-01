@@ -22,6 +22,7 @@ import "lamport/common/v1/values.proto";
 import "lamport/snapshots/v1/snapshots.proto";
 
 option java_multiple_files = true;
+option java_package = "rs.lamport.events.v1";
 
 // Stores the events of a context, and reads them.
 service EventsService {
