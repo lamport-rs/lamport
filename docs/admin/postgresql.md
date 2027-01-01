@@ -1,7 +1,8 @@
 # PostgreSQL
 
 This page lists what Lamport requires from PostgreSQL, the limit of one server per database, the supported connection
-poolers, and the data that can be lost in a failover. For the design decisions, see [Persistence](../architecture/persistence.md).
+poolers, and the data that can be lost in a failover. For the design decisions, see
+[Persistence](../architecture/persistence.md).
 
 ## Connection
 
