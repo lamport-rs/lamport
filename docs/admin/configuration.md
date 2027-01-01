@@ -101,7 +101,7 @@ lamport start-dev --db-file lamport.db
 The server also creates `lamport.db-wal` and `lamport.db.lock`. To copy the data, stop the server and copy `lamport.db`
 and `lamport.db-wal`.
 
-Before handlers connect or events are stored, [create their contexts](../architecture/contexts.md#management).
+Before a handler connects or an application stores events, [create the context](../architecture/contexts.md#management).
 
 A development server doesn't use the settings of the section `database`, and ignores their environment variables. It is
 a single node, and is not supported in production.
@@ -214,7 +214,7 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `queries.timeout_ms`<br>`LAMPORT_QUERY_TIMEOUT_MS` | Longest timeout that a sender can set for each result of a query, in milliseconds | 300000 | 1 to 31536000000 |
 | `events.append_durability`<br>`LAMPORT_APPEND_DURABILITY` | When an append is confirmed. With `deferred`, a crash of the database can lose the latest appends | `flushed` | `flushed`, `deferred` |
 | `limits.connections`<br>`LAMPORT_LIMIT_CONNECTIONS` | Connections that are open at once, of all clients | 1000 | 1 to 4294967295 |
-| `limits.receiving_bytes`<br>`LAMPORT_LIMIT_RECEIVING_BYTES` | Bytes of incomplete messages, of all clients. The largest append has to fit | 268435456 | At least 4194304 |
+| `limits.receiving_bytes`<br>`LAMPORT_LIMIT_RECEIVING_BYTES` | Bytes of incomplete messages, of all clients. At least the largest append, by default about 68 MiB | 268435456 | At least 4194304 |
 | `limits.sending_bytes`<br>`LAMPORT_LIMIT_SENDING_BYTES` | Bytes of unread messages of more than 32 KiB, of all clients | 268435456 | At least 4194304 |
 | `limits.unread_bytes`<br>`LAMPORT_LIMIT_UNREAD_BYTES` | Bytes of unread results and updates of one query | 67108864 | At least 4194304 |
 | `limits.unread_total_bytes`<br>`LAMPORT_LIMIT_UNREAD_TOTAL_BYTES` | Bytes of unread results and updates of all queries | 268435456 | At least 4194304 |
@@ -224,8 +224,8 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `limits.append_events`<br>`LAMPORT_LIMIT_APPEND_EVENTS` | Events in one append | 10000 | 1 to 2147483647 |
 | `limits.append_bytes`<br>`LAMPORT_LIMIT_APPEND_BYTES` | Bytes of the events in one append. Each tag and each entry of the metadata counts 128 bytes more | 67108864 | 1 to 536870912 |
 | `limits.criteria_terms`<br>`LAMPORT_LIMIT_CRITERIA_TERMS` | Tags and names in the criteria of one append or read | 1024 | 1 to 4096 |
-| `reclaim.batch_rows`<br>`LAMPORT_RECLAIM_BATCH_ROWS` | Rows that one transaction removes at most | 5000 | 1 to 9223372036854775807 |
-| `shutdown.drain_ms`<br>`LAMPORT_SHUTDOWN_DRAIN_MS` | Longest time for running commands and queries to finish during a shutdown, in milliseconds | 10000 | 1 to 31536000000 |
+| `reclaim.batch_rows`<br>`LAMPORT_RECLAIM_BATCH_ROWS` | Rows of a deleted context that one transaction removes at most | 5000 | 1 to 9223372036854775807 |
+| `shutdown.drain_ms`<br>`LAMPORT_SHUTDOWN_DRAIN_MS` | Longest time for running calls to finish during a shutdown, in milliseconds | 10000 | 1 to 31536000000 |
 
 <!-- Generated from lamport-config: end -->
 

@@ -3,7 +3,7 @@
 //! The transaction locks the row of the context, which orders the appends of all nodes. It has as few statements as
 //! possible, because other appends to the context wait for each round trip.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use sqlx::Row as _;
@@ -146,8 +146,9 @@ async fn store_events(
         names.push(event.name.as_str());
         bodies.push(event.body.as_slice());
         first_tags.push(array_index(tag_keys.len() + 1));
-        for (index, tag) in event.tags.iter().enumerate() {
-            if event.tags[..index].contains(tag) {
+        let mut stored = HashSet::with_capacity(event.tags.len());
+        for tag in &event.tags {
+            if !stored.insert(tag) {
                 continue;
             }
             tag_positions.push(*position);

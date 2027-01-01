@@ -241,7 +241,7 @@ pub struct Limits {
     /// Connections that are open at once, of all clients.
     #[schemars(range(min = 1, max = u32::MAX), extend("x-env" = "LAMPORT_LIMIT_CONNECTIONS"))]
     pub connections: u32,
-    /// Bytes of incomplete messages, of all clients. The largest append has to fit.
+    /// Bytes of incomplete messages, of all clients. At least the largest append, by default about 68 MiB.
     #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_RECEIVING_BYTES"))]
     pub receiving_bytes: u64,
     /// Bytes of unread messages of more than 32 KiB, of all clients.
@@ -304,7 +304,7 @@ impl Limits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Reclaim {
-    /// Rows that one transaction removes at most.
+    /// Rows of a deleted context that one transaction removes at most.
     #[schemars(range(min = 1, max = i64::MAX), extend("x-env" = "LAMPORT_RECLAIM_BATCH_ROWS"))]
     pub batch_rows: i64,
 }
@@ -319,7 +319,7 @@ impl Default for Reclaim {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Shutdown {
-    /// Longest time for running commands and queries to finish during a shutdown, in milliseconds.
+    /// Longest time for running calls to finish during a shutdown, in milliseconds.
     #[schemars(range(min = 1, max = LONGEST_MS), extend("x-env" = "LAMPORT_SHUTDOWN_DRAIN_MS"))]
     pub drain_ms: u64,
 }

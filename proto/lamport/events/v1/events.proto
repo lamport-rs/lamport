@@ -24,8 +24,8 @@ option java_multiple_files = true;
 service EventsService {
   // Stores events together, or none of them if the condition doesn't hold.
   //
-  // After `DATABASE_AWAY`, `INTERNAL` or a lost connection, the events can be stored. The client can
-  // repeat the append safely if it has a `write_id`.
+  // After `DATABASE_AWAY`, `INTERNAL`, a lost connection or a passed deadline, the events can be stored. A
+  // repetition with the same `write_id` within 10 minutes doesn't store them again.
   //
   // The call fails with `REQUEST_TOO_LARGE` above these limits, which the server can change:
   //
@@ -39,10 +39,10 @@ service EventsService {
   // Reads the events up to the head of the context, and ends. Events that are stored in the meantime are
   // not returned.
   //
-  // If the context is deleted during the read, the call fails with `CONTEXT_MISSING`, also if a new context
-  // has the same name. The client discards what it has read.
+  // If the context is deleted before the node has read the last events, the call fails with
+  // `CONTEXT_MISSING`, also if a new context has the same name. The client discards what it has read.
   //
-  // The node reads further events from the database only after the client has received the previous ones. The
+  // The node reads further events from the database only when the send buffer of the client has space. The
   // call fails with `LEFT_UNREAD` if the client doesn't read a large response and the node needs its memory.
   rpc Read(ReadRequest) returns (stream ReadResponse);
 
@@ -89,7 +89,8 @@ message StoredEvent {
   Event event = 2;
 }
 
-// Selects the events that have all of the tags and, if there are names, one of the names.
+// Selects the events that have all of the tags and, if there are names, one of the names. Without tags and
+// names, it selects every event, and counts as one towards the limit for tags and names.
 message Criterion {
   repeated Tag tags = 1;
   repeated string names = 2;
@@ -97,7 +98,7 @@ message Criterion {
 
 // Holds if no event at or after a position matches one of the criteria.
 message Condition {
-  // The position: `next` of the read that the append is based on.
+  // The position, at least 0: `next` of the read that the append is based on.
   int64 next = 1;
 
   // Without criteria, every event matches.
@@ -164,10 +165,10 @@ message ReadRequest {
   // can have 1024 tags and names, unless the server has another limit.
   repeated Criterion criteria = 1;
 
-  // The lowest position to return.
+  // The lowest position to return, at least 0.
   int64 from = 2;
 
-  // Only events below this position are returned.
+  // Only events below this position are returned. At least 0.
   optional int64 before = 3;
 
   // Returns the events with the highest positions first, from the head or from below `before`.
@@ -176,7 +177,7 @@ message ReadRequest {
   // it received. The `next` for a condition or a later read is the one of the first of these reads.
   bool backward = 4;
 
-  // The number of events to return at most. 0 is no limit.
+  // The number of events to return at most, not negative. 0 is no limit.
   int64 limit = 5;
 
   // Returns the events with their tags.
@@ -188,14 +189,16 @@ message ReadResponse {
   // At most 1 MiB, or one larger event. The client library has to allow messages of that size.
   repeated StoredEvent events = 1;
 
-  // The next position: the client has received every matching event below it. A condition of an append that is
-  // based on the read starts here, and so does a later read.
+  // The next position, at which the condition of an append or a later read starts.
   //
-  // It is the position after the last event if `limit` ended the read. Otherwise it is the head at the start
-  // of the read, or `before` if that is lower. It can be lower than `from`.
+  // A forward read has it in the last response, and without it, events are missing. The client has received
+  // every matching event from `from` up to it. It is the position after the last event if `limit` ended the
+  // read. Otherwise it is the head at the start of the read, or `before` if that is lower. It can be lower
+  // than `from`.
   //
-  // It is in the last response. Without it, events are missing. A backward read has it in the first response,
-  // and the client has then received every matching event between the last one and this position.
+  // A backward read has it in the first response. It is the head at the start of the read, or `before` if
+  // that is lower. Once the call has ended without a failure, the client has received every matching event
+  // between the last one that it received and this position.
   optional int64 next = 2;
 }
 
@@ -208,13 +211,12 @@ message FindRequest {
   oneof of {
     Head head = 1;
 
-    // The position of the last event that is not after this time, in milliseconds since the Unix epoch: the
-    // event with the latest time, and the highest position among equal times. If no event is after this time,
-    // it is the head. If every event is, it is 0.
+    // A time in milliseconds since the Unix epoch. If no event is after it, the position is the head. If every
+    // event is, the position is 0. Otherwise it is that of the event with the latest time that is not after it,
+    // and the highest one among equal times.
     //
     // The times are those that the clients set, so an event before the position can have the same time or a
-    // later one. To read the events from a time on, a client searches for an earlier time and compares the
-    // times of the events.
+    // later one. A read from the position doesn't return it.
     int64 time_ms = 2;
   }
 }

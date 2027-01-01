@@ -47,9 +47,9 @@ A small request can decode to a much larger structure in memory: two bytes on th
 bytes. The node therefore checks the events, bytes and criteria of an append, and the bytes and fields of any other
 message, before decoding the request. It checks the other limits after decoding.
 
-A message announces its length first, so the node rejects an oversized message before its content arrives. The largest
-append has `LAMPORT_LIMIT_APPEND_BYTES`, 6 bytes for each of the `LAMPORT_LIMIT_APPEND_EVENTS` events, and 4 MiB for the
-condition. With the default settings, this is about 68 MiB.
+A message announces its length first, so the node rejects an oversized message before its content arrives. The size of
+the largest append is the sum of `LAMPORT_LIMIT_APPEND_BYTES`, 6 bytes for each of the `LAMPORT_LIMIT_APPEND_EVENTS`
+events, and 4 MiB for everything else. With the default settings, this is about 68 MiB.
 
 A name, tag or identifier that is too long is an invalid value (`REQUEST_INVALID`). All other limits in this table
 return `REQUEST_TOO_LARGE`.
@@ -133,9 +133,11 @@ The node keeps a large message in memory until its receiver has read it.
   number of messages dropped since the previous warning, and their bytes.
 
 > [!WARNING]
-> The unread memory of a node has no total limit. The 1000 calls of one connection can hold up to about 63 MiB that is
-> not counted. The limit on connections doesn't protect the memory from clients that leave messages unread. A call can
-> hold up to 32 KiB of a small answer, 64 KiB of a large message, or about 48 KiB of small messages on a stream.
+> The unread memory of a node has no total limit. The 1000 calls of one connection can hold up to about 63 MiB of
+> messages that are not counted. The limit on connections doesn't protect the memory from clients that leave messages
+> unread. A call can hold up to 32 KiB of a small answer, 64 KiB of a large message, or about 48 KiB of small messages
+> on a stream. An unread read of events also holds its criteria, up to about 2 MiB with the default limit, which are not
+> counted either.
 
 ## Limits on a handler stream
 

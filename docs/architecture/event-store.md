@@ -51,7 +51,8 @@ client must read from the start.
 
 An append can include a write identifier with 1 to 128 visible ASCII characters. The leader stores the write identifier
 and the resulting positions in the same transaction as the events. An append with the same write identifier within 10
-minutes returns the recorded result, and its events are not stored again.
+minutes returns the recorded result, and its events are not stored again. The result of an append without events is not
+recorded, so its condition is checked each time.
 
 A node that forwards an append without a write identifier generates one. A lost connection between two nodes therefore
 can't cause the events to be stored twice.

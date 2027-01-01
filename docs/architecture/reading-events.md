@@ -12,15 +12,15 @@ Nodes cache events in memory, because many readers follow the same context.
 
 ### Head and next position
 
-The head is the position that the next event will receive. A read returns the next position, and the reader has
-received every matching event below it. The next position is the starting point for a
-[condition](./event-store.md#condition) or for a later read.
+The head is the position that the next event will receive. A read returns the next position, which is the starting point
+for a [condition](./event-store.md#condition) or for a later read. Oldest first, the reader has received every matching
+event up to the next position. Newest first, the reader has received every matching event between the last one that it
+received and the next position.
 
 ### Page
 
 A read takes its events from the database in pages. A page ends at 256 events or at 4 MiB, whichever comes first. A
-single event larger than 4 MiB is a page of its own. The database states for each page whether more events follow,
-because a short page isn't necessarily the last one.
+single event larger than 4 MiB is a page of its own.
 
 ## Reading up to the head
 
@@ -39,26 +39,26 @@ select:
 | Oldest first, ended by the limit | After the last event | Last response |
 | Newest first | Head at the start of the read, or the end of the range if it is lower | First response |
 
-A read with the newest event first and a limit of 1 is sufficient for a decision that depends only on the latest
-matching event. Its next position is valid for the condition of the append.
+For a decision that depends only on the latest matching event, a read of the newest event with a limit of 1 is
+sufficient. Its next position is valid for the condition of the append.
 
 - **Response size**: at most 1 MiB, or one larger event. gRPC client libraries reject messages of more than 4 MiB by
   default, so a client that reads larger events must raise this limit.
-- **Deleted context**: a read fails with `CONTEXT_MISSING` if its context is deleted, also if a new context has the same
-  name. The client must discard the events that it has received.
+- **Deleted context**: a read fails with `CONTEXT_MISSING` if its context is deleted before the node has read the last
+  page, also if a new context has the same name. The client must discard the events that it has received.
 
 ## Finding a position
 
-`Find` returns the head, or the position at a time. For a time, it returns the position of the event with the latest
-timestamp that is not after this time. Among equal timestamps, it returns the highest position.
+`Find` returns the head, or the position at a time:
 
-| Case | Position |
+| Events of the context | Position |
 | --- | --- |
-| No event after the time | Head |
-| All events after the time | 0 |
+| None after the time | Head |
+| All after the time | 0 |
+| Some after the time, others not | Event with the latest timestamp that is not after the time. Highest position among equal timestamps |
 
 Clients set the timestamps, so they don't have to increase with the positions. An event before the returned position can
-have the same timestamp or a later one.
+have the same timestamp or a later one. A read from that position doesn't return it.
 
 ## Memory
 
