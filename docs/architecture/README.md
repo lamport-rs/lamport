@@ -97,7 +97,7 @@ sequenceDiagram
 participant app as Application
 participant node as Node
 participant leader as Context leader
-participant db as PostgreSQL
+participant db as Database
 
 app->>node: append events, with conditions
 node->>leader: forward, if another node leads

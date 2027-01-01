@@ -46,7 +46,7 @@ sequenceDiagram
 
 participant client as Client
 participant node as Node
-participant db as PostgreSQL
+participant db as Database
 
 client->>node: follow, with criteria and start position
 node->>db: read up to the head

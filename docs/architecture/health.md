@@ -8,7 +8,7 @@ Lamport has separate health checks for liveness, readiness and write readiness.
 | `GET /health`, gRPC health service | Whether the node can serve requests | Readiness probe |
 | `GET /health/write` | Whether events can be written | Operators, alerts |
 
-The endpoints require no authentication. The HTTP endpoints are available on the HTTP port and the metrics port. The
+The HTTP endpoints are available on the HTTP port and the metrics port. The
 gRPC health service is available on the gRPC port.
 
 ## Checks

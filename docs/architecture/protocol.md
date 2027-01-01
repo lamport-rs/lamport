@@ -7,7 +7,7 @@ of the server. It contains access checks, request limits and metrics.
 flowchart LR
     app["Application"] -->|gRPC| frontend
     subgraph node["Node"]
-        frontend["Frontend<br>access checks,<br>limits, metrics"] --> bus["Command and query bus"]
+        frontend["Frontend"] --> bus["Command and query bus"]
         frontend --> store["Event store"]
     end
 ```
@@ -65,9 +65,9 @@ command](./commands.md#repeating-a-command). For queries, see
 ## Client keepalive
 
 A node pings a client connection after 5 seconds without traffic and closes the connection if no response arrives within
-10 seconds. The pings start after the HTTP/2 handshake, which a client must begin within 10 seconds. The node also
-closes a connection that accepts no data for 10 seconds. A client that pauses for that long, for example in a debugger
-or during garbage collection, loses its calls.
+10 seconds. The pings start after the HTTP/2 handshake. A client that doesn't respond in time, for example while paused
+in a debugger or during garbage collection, loses its calls. For the other time limits, see [Limits on
+connections](./flow-control.md#limits-on-connections).
 
 The client of a handler or of a live query must send its own ping after at most 10 seconds without traffic. Otherwise,
 the client doesn't detect a lost connection, and waits for commands, queries or updates that can't arrive.

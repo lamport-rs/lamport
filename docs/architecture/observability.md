@@ -41,7 +41,7 @@ includes network latency and queuing in the application, so it overstates the ex
 - **Reason**: quantiles from several nodes can't be aggregated, but histogram buckets can.
 - **Cost**: the accuracy of quantiles depends on the buckets.
 
-### No metrics for PostgreSQL itself
+### No metrics for the database itself
 
 - **Reason**: database size, write-ahead log and replication belong to database monitoring.
 - **Cost**: operators need a second source of metrics.
