@@ -678,3 +678,43 @@ async fn a_bus_that_stops_delivers_nothing_more_and_passes_on_what_handlers_stil
     assert_eq!(replies(&mut delivered), (vec![Reply::Completed("done")], true));
     settled.await;
 }
+
+/// A stream without room for more doesn't wait, whatever it sent last.
+#[tokio::test]
+async fn a_query_counts_as_queued_while_the_stream_of_its_handler_does_not_wait() {
+    let bus = bus_with(QueryLimits::default(), 2);
+    let handler = handler(&bus, "one", "name", 5);
+    let too_many = |id| {
+        let handler = name("one");
+        replies(&mut ask(
+            &bus,
+            Query {
+                size: 3,
+                ..query(id, "name")
+            },
+        )) == (vec![Reply::TooManyWaiting { handler }], true)
+    };
+    let left = ask(&bus, query("q-1", "name"));
+    assert_eq!(sent(&handler), ["1: q-1"]);
+    drop(left);
+    assert!(matches!(
+        handler.try_next(),
+        Some(QueryDelivery::Cancelled { number: 1 })
+    ));
+    assert!(too_many("after a cancelled one"));
+
+    assert!(handler.try_next().is_none());
+    drop(handler.ready());
+    assert!(too_many("after the stream did something else"));
+
+    assert!(handler.try_next().is_none());
+    let _waits = handler.ready();
+    let _delivered = ask(
+        &bus,
+        Query {
+            size: 3,
+            ..query("q-2", "name")
+        },
+    );
+    assert_eq!(sent(&handler), ["2: q-2"]);
+}

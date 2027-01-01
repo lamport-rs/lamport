@@ -11,7 +11,7 @@
 //! Every decision is made under one lock, without I/O.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, LinkedList, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use std::{fmt, mem};
@@ -392,8 +392,13 @@ impl<Q, R, E> QueryHandler<Q, R, E> {
     }
 
     /// Waits until the handler may receive something, after [`QueryHandler::try_next`] returned none.
-    pub async fn ready(&self) {
-        self.ready.notified().await;
+    pub fn ready(&self) -> impl Future<Output = ()> {
+        let waits = Waits(self);
+        async move {
+            // All of it, not only the reference in it, so that it is dropped with the future.
+            let waits = waits;
+            waits.0.ready.notified().await;
+        }
     }
 
     /// Waits until the handler has no open delivery. Call this from one task at a time.
@@ -456,6 +461,17 @@ impl<Q, R, E> Drop for QueryHandler<Q, R, E> {
     /// Ends every query that the handler was given, as [`Reply::HandlerLost`].
     fn drop(&mut self) {
         self.disconnect();
+    }
+}
+
+/// A stream that waits for its handler. Once it is dropped, nothing may take the next delivery soon.
+struct Waits<'a, Q, R, E>(&'a QueryHandler<Q, R, E>);
+
+impl<Q, R, E> Drop for Waits<'_, Q, R, E> {
+    fn drop(&mut self) {
+        if let Some(handler) = self.0.bus.state().handlers.get_mut(&self.0.connection) {
+            handler.asks = false;
+        }
     }
 }
 
@@ -527,6 +543,12 @@ struct Waiting<Q> {
     body: Q,
 }
 
+/// Results, each with its size.
+///
+/// Each has its own memory, which is free once it is read. A `VecDeque` would keep the memory of the most
+/// results that it ever had, and no limit would count it.
+type Results<R> = LinkedList<(usize, R)>;
+
 /// A query whose sender has not received the end.
 struct Open<R, E> {
     identifier: Arc<Identifier>,
@@ -534,8 +556,8 @@ struct Open<R, E> {
     timeout: Duration,
     /// When the time for the next result is up. It counts only while the handler has room.
     until: Instant,
-    /// The results that the sender has not taken, each with its size.
-    results: VecDeque<(usize, R)>,
+    /// The results that the sender has not taken.
+    results: Results<R>,
     /// The size of these results, and of the end.
     bytes: usize,
     /// The place in [`State::unread`], if the sender has something to read.
@@ -611,7 +633,7 @@ impl<Q, R, E> State<Q, R, E> {
                 place,
                 timeout,
                 until: Instant::now() + timeout,
-                results: VecDeque::new(),
+                results: Results::new(),
                 bytes: 0,
                 turn: None,
                 room: 0,
@@ -647,6 +669,7 @@ impl<Q, R, E> State<Q, R, E> {
     /// Returns what the handler `connection` receives next, if there is anything.
     fn deliver(&mut self, connection: u64) -> Option<QueryDelivery<Q>> {
         let handler = self.handlers.get_mut(&connection)?;
+        handler.asks = false;
         if let Some(number) = handler.cancelled.pop_front() {
             return Some(QueryDelivery::Cancelled { number });
         }
@@ -689,7 +712,7 @@ impl<Q, R, E> State<Q, R, E> {
     }
 
     /// Passes a result on to the sender of `query`, unless the query is over.
-    fn pass(&mut self, query: u64, size: usize, result: R, limits: &QueryLimits) -> Vec<VecDeque<(usize, R)>> {
+    fn pass(&mut self, query: u64, size: usize, result: R, limits: &QueryLimits) -> Vec<Results<R>> {
         self.unless_overrun(query, size, limits, |state| {
             if let Some(open) = state.queries.get_mut(&query) {
                 open.results.push_back((size, result));
@@ -708,7 +731,7 @@ impl<Q, R, E> State<Q, R, E> {
         size: usize,
         limits: &QueryLimits,
         add: impl FnOnce(&mut Self),
-    ) -> Vec<VecDeque<(usize, R)>> {
+    ) -> Vec<Results<R>> {
         let turn = self.number();
         let mut dropped = Vec::new();
         let Some(open) = self.queries.get_mut(&query) else {
@@ -739,14 +762,14 @@ impl<Q, R, E> State<Q, R, E> {
     }
 
     /// Ends `query` because its sender left too much unread, and returns its results.
-    fn overrun(&mut self, query: u64) -> Option<VecDeque<(usize, R)>> {
+    fn overrun(&mut self, query: u64) -> Option<Results<R>> {
         let results = self.take_results(query)?;
         self.end(query, Reply::LeftUnread);
         Some(results)
     }
 
     /// Takes all unread results of `query`. Nothing of it counts as unread then.
-    fn take_results(&mut self, query: u64) -> Option<VecDeque<(usize, R)>> {
+    fn take_results(&mut self, query: u64) -> Option<Results<R>> {
         let open = self.queries.get_mut(&query)?;
         if let Some(turn) = open.turn.take() {
             self.unread.remove(&turn);
@@ -862,7 +885,7 @@ impl<Q, R, E> State<Q, R, E> {
     }
 
     /// Ends `query`, whose sender is gone, and returns its results.
-    fn leave(&mut self, query: u64) -> Option<VecDeque<(usize, R)>> {
+    fn leave(&mut self, query: u64) -> Option<Results<R>> {
         let results = self.take_results(query)?;
         let open = self.remove(query)?;
         self.release(&open.place, false);

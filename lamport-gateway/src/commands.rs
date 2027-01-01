@@ -368,8 +368,13 @@ impl<C, R> Handler<C, R> {
     }
 
     /// Waits until the handler may receive a command, after [`Handler::try_next`] returned none.
-    pub async fn ready(&self) {
-        self.ready.notified().await;
+    pub fn ready(&self) -> impl Future<Output = ()> {
+        let waits = Waits(self);
+        async move {
+            // All of it, not only the reference in it, so that it is dropped with the future.
+            let waits = waits;
+            waits.0.ready.notified().await;
+        }
     }
 
     /// Waits until the handler has answered every command that it received.
@@ -418,6 +423,17 @@ impl<C, R> Drop for Handler<C, R> {
     /// [`Unknown::HandlerLost`].
     fn drop(&mut self) {
         self.disconnect();
+    }
+}
+
+/// A stream that waits for its handler. Once it is dropped, nothing may take the next delivery soon.
+struct Waits<'a, C, R>(&'a Handler<C, R>);
+
+impl<C, R> Drop for Waits<'_, C, R> {
+    fn drop(&mut self) {
+        if let Some(handler) = self.0.bus.state().handlers.get_mut(&self.0.connection) {
+            handler.waits = false;
+        }
     }
 }
 
