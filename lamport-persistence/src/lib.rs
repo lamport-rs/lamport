@@ -137,7 +137,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database doesn't accept the subscription within 10 seconds.
+    /// Returns an error if the database doesn't accept the subscription within 10 seconds, or within 45 seconds if it
+    /// refuses the password and the password command runs.
     pub async fn changes(&self) -> Result<Changes> {
         self.engine.changes().await
     }

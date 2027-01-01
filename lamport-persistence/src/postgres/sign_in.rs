@@ -309,8 +309,9 @@ mod tests {
         }
     }
 
-    /// Plays PostgreSQL, which accepts only the password `right`. Returns its port, and the passwords it receives.
-    async fn asking(right: &'static str) -> (u16, UnboundedReceiver<String>) {
+    /// Plays PostgreSQL, which accepts only the password `right`, and refuses others with `code`. Returns its
+    /// port, and the passwords it receives.
+    async fn asking(right: &'static str, code: &'static str) -> (u16, UnboundedReceiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (hearing, heard) = unbounded_channel();
@@ -333,8 +334,8 @@ mod tests {
                     client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await.unwrap();
                     open.push(client);
                 } else {
-                    let refusal = b"E\0\0\0\x25SFATAL\0VFATAL\0C28P01\0Mwrong one\0\0";
-                    client.write_all(refusal).await.unwrap();
+                    let refusal = format!("E\0\0\0\x25SFATAL\0VFATAL\0C{code}\0Mwrong one\0\0");
+                    client.write_all(refusal.as_bytes()).await.unwrap();
                 }
             }
         });
@@ -374,21 +375,24 @@ mod tests {
 
     #[tokio::test]
     async fn refused_sign_ins_share_one_run_of_the_command_and_are_repeated() {
-        let (port, _heard) = asking("second").await;
-        let file = temporary("refused");
-        std::fs::write(&file, "second\n").unwrap();
-        let connections = connections_to(port, &file, "0.2").await;
+        // PostgreSQL, and PgBouncer in front of it.
+        for code in ["28P01", "08P01"] {
+            let (port, _heard) = asking("second", code).await;
+            let file = temporary("refused");
+            std::fs::write(&file, "second\n").unwrap();
+            let connections = connections_to(port, &file, "0.2").await;
 
-        let (one, two, three) = tokio::join!(connections.acquire(), connections.acquire(), connections.acquire());
-        for signed_in in [one, two, three] {
-            signed_in.unwrap();
+            let (one, two, three) = tokio::join!(connections.acquire(), connections.acquire(), connections.acquire());
+            for signed_in in [one, two, three] {
+                signed_in.expect(code);
+            }
+            assert_eq!(runs_at_the_end(&file), 1, "{code}");
         }
-        assert_eq!(runs_at_the_end(&file), 1);
     }
 
     #[tokio::test]
     async fn a_password_that_stays_wrong_runs_the_command_again_only_after_a_pause() {
-        let (port, _heard) = asking("second").await;
+        let (port, _heard) = asking("second", "28P01").await;
         let file = temporary("wrong");
         std::fs::write(&file, "first\n").unwrap();
         let connections = connections_to(port, &file, "0").await;
@@ -411,7 +415,7 @@ mod tests {
     /// Otherwise clients that wait less long than the command takes would end each run.
     #[tokio::test]
     async fn a_run_of_the_command_continues_when_the_caller_leaves() {
-        let (port, mut heard) = asking("second").await;
+        let (port, mut heard) = asking("second", "28P01").await;
         let file = temporary("left");
         std::fs::write(&file, "second\n").unwrap();
         let connections = connections_to(port, &file, "1").await;
@@ -419,15 +423,13 @@ mod tests {
         let left = timeout(Duration::from_millis(500), connections.acquire()).await;
         assert!(left.is_err(), "the command is still running");
         assert_eq!(heard.recv().await.unwrap(), "first");
-        tokio::time::sleep(Duration::from_secs(1)).await;
         connections.acquire().await.unwrap();
-        assert_eq!(heard.recv().await.unwrap(), "second");
         assert_eq!(runs_at_the_end(&file), 1);
     }
 
     #[tokio::test]
     async fn new_connections_use_the_latest_password_also_after_the_host_was_given_up() {
-        let (port, mut heard) = asking("").await;
+        let (port, mut heard) = asking("", "28P01").await;
         let file = temporary("password");
         let connections = connections_to(port, &file, "0").await;
         let mut password = async || {

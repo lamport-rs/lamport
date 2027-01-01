@@ -41,9 +41,14 @@ pub(crate) fn is_away(error: &sqlx::Error) -> bool {
     }
 }
 
-/// Whether PostgreSQL refused the sign-in.
+/// Whether `error`, from a new connection, is a refused sign-in. `PgBouncer` refuses it as a violation of the protocol.
 fn is_refused(error: &sqlx::Error) -> bool {
-    matches!(error, sqlx::Error::Database(refused) if refused.code().is_some_and(|code| code.starts_with("28")))
+    let sqlx::Error::Database(refused) = error else {
+        return false;
+    };
+    refused
+        .code()
+        .is_some_and(|code| code.starts_with("28") || code == "08P01")
 }
 
 /// Whether PostgreSQL says with `code` that it has no session for the node, or ends the current one.
@@ -281,17 +286,10 @@ mod tests {
         let change = "ALTER USER lamport PASSWORD 'changed'";
         sqlx::query(change).execute(&store.pool).await.unwrap();
 
-        // The notifications have a connection of their own, which is a new one.
-        let refused = store.changes().await.expect_err("the command prints the old password");
-        assert!(refused.is_database_away(), "{refused:?}");
         std::fs::write(&file, "changed").unwrap();
-        let subscribed = async {
-            while store.changes().await.is_err() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        };
-        let subscribed = timeout(Duration::from_secs(20), subscribed).await;
-        subscribed.expect("the command runs again");
+
+        // The notifications have a connection of their own, which is a new one.
+        store.changes().await.unwrap();
         std::fs::remove_file(&file).unwrap();
     }
 
