@@ -42,8 +42,8 @@ A context is created in a [replication group](./leadership.md#replication-group)
 be named `lamport-system`, because a [permission](./security.md#roles) with that name grants a system-wide role.
 Creating an existing context has no effect. The reply states whether the context is in the requested group.
 
-A new database has no context, and Lamport creates none automatically. Each call [names its
-context](./protocol.md#call-metadata), because there is no default.
+A new database has no context, and Lamport creates none automatically. There is [no default
+context](./protocol.md#no-default-context).
 
 ## Deletion
 

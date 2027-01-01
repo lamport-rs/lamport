@@ -2,8 +2,8 @@
 //
 // A context isolates the commands and queries of its applications from those of other contexts.
 //
-// Each request names its context in the message. The call metadata `lamport-context` has no effect on
-// these calls.
+// A request to create or delete a context names it in the message. The call metadata `lamport-context`
+// has no effect on the calls of this service.
 //
 // A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. A call that needs
 // the unreachable database can take 30 seconds to fail with `DATABASE_AWAY`.
