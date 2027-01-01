@@ -346,6 +346,100 @@ async fn postgres_an_append_that_another_node_is_storing_is_stored_once() {
     assert_eq!(store.head("c").await.unwrap(), 2);
 }
 
+/// The condition is checked before the other node's event is visible, and the append then waits for its transaction.
+#[tokio::test]
+async fn postgres_a_condition_sees_an_event_that_another_node_is_storing() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    append(&store, vec![event("a", &[])]).await;
+    let mut other = subject.connection().await;
+    other
+        .execute(
+            "BEGIN; UPDATE contexts SET next_position = 2 WHERE name = 'c'; \
+             INSERT INTO events (context_id, position, timestamp, name, body, tag_keys, tag_values) \
+             SELECT id, 1, 0, 'b', 'b', '{}', '{}' FROM contexts WHERE name = 'c'",
+        )
+        .await
+        .unwrap();
+    let appending = store.clone();
+    let refused = tokio::spawn(async move {
+        let condition = [criterion(&["b"], &[])];
+        appending
+            .append("c", unless(0, &condition, vec![event("x", &[])]))
+            .await
+    });
+    subject.waits_for_a_lock().await;
+    other.execute("COMMIT").await.unwrap();
+    let refused = refused.await.unwrap();
+    assert!(matches!(refused, Err(Error::ConditionNotMet)), "{refused:?}");
+    assert_eq!(store.head("c").await.unwrap(), 2);
+}
+
+/// As after a failover to a standby that had not received the last append.
+#[tokio::test]
+async fn postgres_an_append_after_lost_commits_takes_their_positions() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    append(&store, vec![event("a", &[])]).await;
+    let lost = store
+        .append("c", named("lost", plain(vec![event("b", &[tag("k", "1")])])))
+        .await;
+    assert_eq!(lost.unwrap(), Appended { first: 1, next: 2 });
+    subject
+        .connection()
+        .await
+        .execute(
+            "UPDATE contexts SET next_position = 1; DELETE FROM events WHERE position = 1; DELETE FROM event_tags; \
+             DELETE FROM append_receipts",
+        )
+        .await
+        .unwrap();
+
+    let by_tag = [criterion(&[], &[tag("k", "1")])];
+    let beyond = store.append("c", unless(2, &by_tag, vec![event("c", &[])])).await;
+    assert!(
+        matches!(beyond, Err(Error::ConditionBeyondHead { position: 2, head: 1 })),
+        "{beyond:?}"
+    );
+    let repeated = named("lost", unless(0, &by_tag, vec![event("b", &[tag("k", "1")])]));
+    assert_eq!(
+        store.append("c", repeated).await.unwrap(),
+        Appended { first: 1, next: 2 }
+    );
+    let found = store.read("c", page(&by_tag)).await.unwrap();
+    assert_eq!((positions(&found), found.head), (vec![1], 2));
+}
+
+/// The setting applies to the transaction of the append, so the database records it when the append commits.
+#[tokio::test]
+async fn postgres_each_append_commits_with_its_durability() {
+    let subject = Subject::postgres().await;
+    drop(subject.store().await);
+    let mut database = subject.connection().await;
+    database
+        .execute(
+            "CREATE TABLE commits (number serial, setting text); \
+             CREATE FUNCTION record() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN INSERT INTO commits (setting) VALUES (current_setting('synchronous_commit')); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER record AFTER INSERT ON events DEFERRABLE INITIALLY DEFERRED \
+             FOR EACH ROW EXECUTE FUNCTION record()",
+        )
+        .await
+        .unwrap();
+    for durability in [Durability::Deferred, Durability::Flushed] {
+        let settings = AppendSettings {
+            durability,
+            ..AppendSettings::default()
+        };
+        append(&subject.open_with(settings).await, vec![event("a", &[])]).await;
+    }
+    let recorded: Vec<String> = sqlx::query_scalar("SELECT setting FROM commits ORDER BY number")
+        .fetch_all(&mut database)
+        .await
+        .unwrap();
+    assert_eq!(recorded, ["off", "on"]);
+}
+
 /// A full disk fails the appends, and a later one is stored.
 #[tokio::test]
 async fn postgres_without_space_refuses_appends_until_it_has_space_again() {

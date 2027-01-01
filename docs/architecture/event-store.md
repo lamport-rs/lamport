@@ -34,13 +34,13 @@ of the first event and the next position. The leader of the context processes it
 
 1. The leader groups concurrent appends to a context into one transaction. Each append is accepted or rejected
    individually.
-2. The leader checks the conditions in memory where it can prove that they hold, and otherwise in the database.
-3. One statement advances the position of the context, checks the [epoch](./leadership.md#term-and-epoch), and stores
-   the events and tags. The statement takes effect only if the context is still in the state left by this node's own
-   last append.
-4. If the statement doesn't match, the leader locks the context row, reads the current state, checks the conditions
-   again and stores the events of the accepted appends.
-5. After the commit, the leader replies to the callers and notifies the other nodes.
+2. One statement checks the conditions, the write identifiers and the [epoch](./leadership.md#term-and-epoch), moves
+   the head, and stores the events and tags. The statement is a transaction of its own. It takes effect only if every
+   append of the group can be stored.
+3. If the statement stored nothing, the leader locks the context row in a transaction, checks each append, and stores
+   the events of the accepted ones. The same applies to a group with more than 1000 events, or with more than 4096
+   criteria and tags in its conditions.
+4. After the commit, the leader replies to the callers and notifies the other nodes.
 
 A condition that doesn't hold is reported in the reply, not as an error. The reply identifies the first conflicting
 event by its position, name and tags. The reply also contains the head. If the head is below the position of the
@@ -85,6 +85,12 @@ With `deferred`, an append is never lost while a later one survives.
 - **Cost**: transactions that append to the same context run one after another.
 - **Alternative**: two concurrent transactions per context. Rejected, because smaller batches cost more than the
   concurrency saves.
+
+### Appends in one statement
+
+- **Reason**: appends to a context wait for each other, so every round trip to the database limits their rate.
+- **Cost**: a group with an append that is refused takes an additional statement. If the connection is lost during the
+  statement, the node can't determine whether the events were stored, and doesn't repeat the append.
 
 ### One stored record for all protocols
 

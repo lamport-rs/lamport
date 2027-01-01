@@ -32,14 +32,14 @@ impl Range {
 
 /// How a query refers to its context.
 #[derive(Debug, Clone, Copy)]
-enum ContextRef {
+pub(super) enum ContextRef {
     /// By its identifier.
     Id(i64),
     /// As the `head` of the query found it.
     Head,
 }
 
-fn push_context(query: &mut QueryBuilder<'_, Pg>, context: ContextRef) {
+pub(super) fn push_context(query: &mut QueryBuilder<'_, Pg>, context: ContextRef) {
     match context {
         ContextRef::Id(id) => query.push_bind(id),
         ContextRef::Head => query.push("(SELECT id FROM head)"),
@@ -114,7 +114,7 @@ fn push_matches<'a>(query: &mut QueryBuilder<'a, Pg>, context: ContextRef, crite
 }
 
 /// Appends whether a stored event violates `condition`.
-fn push_violated<'a>(query: &mut QueryBuilder<'a, Pg>, context: ContextRef, condition: &'a Condition) {
+pub(super) fn push_violated<'a>(query: &mut QueryBuilder<'a, Pg>, context: ContextRef, condition: &'a Condition) {
     let range = Range {
         from: condition.position,
         before: None,

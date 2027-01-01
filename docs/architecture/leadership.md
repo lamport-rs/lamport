@@ -115,8 +115,7 @@ leader session is open.
 
 ### One writer per context
 
-- **Benefit**: the leader keeps the position of its last append in memory, which enables an [append in one
-  statement](./event-store.md#append).
+- **Benefit**: the leader [groups the concurrent appends](./event-store.md#append) of all clients into one transaction.
 - **Cost**: a write through another node requires an additional network hop. A context without a leader accepts no
   writes.
 
