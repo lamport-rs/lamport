@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Sending and handling queries.
 //
 // The call metadata `lamport-context` names the context of a call, with 1 to 255 visible ASCII

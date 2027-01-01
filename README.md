@@ -32,6 +32,9 @@ Helpful links to get started:
 share it for any purpose except offering it to others as a competing commercial product or service. Each
 version also becomes available under the MIT license 2 years after it is made available.
 
+The files in [`proto/`](proto) are under the [MIT license](proto/LICENSE) instead, so a client can ship these files,
+and the code generated from them, under MIT terms.
+
 ## Why the name Lamport?
 
 Named in honor of Dr. [Leslie Lamport](https://en.wikipedia.org/wiki/Leslie_Lamport), whose paper
