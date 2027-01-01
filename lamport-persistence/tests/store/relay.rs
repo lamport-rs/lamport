@@ -20,6 +20,8 @@ enum State {
     Silent,
     /// They are closed.
     Closed,
+    /// The one with this number is reset. The others stay open, and nothing is relayed any more.
+    Reset(usize),
 }
 
 pub(crate) struct Relay {
@@ -30,6 +32,8 @@ pub(crate) struct Relay {
     state: watch::Sender<State>,
     /// How many more connections are relayed. Every other one is accepted and never answered.
     admits: Arc<AtomicUsize>,
+    /// How many connections were relayed.
+    relayed: Arc<AtomicUsize>,
     accepting: JoinHandle<()>,
 }
 
@@ -41,12 +45,20 @@ impl Relay {
         let upstream = subject.port();
         let state = watch::Sender::new(State::Open);
         let admits = Arc::new(AtomicUsize::new(usize::MAX));
-        let accepting = accept(listener, upstream, state.subscribe(), Arc::clone(&admits));
+        let relayed = Arc::new(AtomicUsize::new(0));
+        let accepting = accept(
+            listener,
+            upstream,
+            state.subscribe(),
+            Arc::clone(&admits),
+            Arc::clone(&relayed),
+        );
         let relay = Self {
             port,
             upstream,
             state,
             admits,
+            relayed,
             accepting,
         };
         let store = Store::open(&relay.database(None)).await.expect("the store opens");
@@ -84,6 +96,13 @@ impl Relay {
         self.admit().await;
     }
 
+    /// The host restarts at once, and knows no connection any more. It resets the latest one, as if that one had sent
+    /// something. The others wait for an answer, so they don't learn of it.
+    pub(crate) fn forget(&self) {
+        let latest = self.relayed.load(Ordering::SeqCst) - 1;
+        self.state.send_replace(State::Reset(latest));
+    }
+
     /// Closes the open connections.
     pub(crate) fn close(&self) {
         self.state.send_replace(State::Closed);
@@ -109,6 +128,7 @@ impl Relay {
             self.upstream,
             self.state.subscribe(),
             Arc::clone(&self.admits),
+            Arc::clone(&self.relayed),
         );
     }
 }
@@ -124,13 +144,15 @@ fn accept(
     upstream: u16,
     state: watch::Receiver<State>,
     admits: Arc<AtomicUsize>,
+    relayed: Arc<AtomicUsize>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut unanswered = Vec::new();
         while let Ok((client, _)) = listener.accept().await {
             let admitted = admits.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
             if admitted.is_ok() {
-                tokio::spawn(relay(client, upstream, state.clone()));
+                let number = relayed.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(relay(client, number, upstream, state.clone()));
             } else {
                 unanswered.push(client);
             }
@@ -139,15 +161,17 @@ fn accept(
 }
 
 /// Relays one connection until either end closes it or the state changes.
-async fn relay(mut client: TcpStream, upstream: u16, mut state: watch::Receiver<State>) {
+async fn relay(mut client: TcpStream, number: usize, upstream: u16, mut state: watch::Receiver<State>) {
     let Ok(mut server) = TcpStream::connect((Ipv4Addr::LOCALHOST, upstream)).await else {
         return;
     };
-    let silent = tokio::select! {
-        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => false,
-        Ok(state) = state.wait_for(|state| *state != State::Open) => *state == State::Silent,
+    let state = tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => State::Closed,
+        Ok(state) = state.wait_for(|state| *state != State::Open) => *state,
     };
-    if silent {
-        std::future::pending::<()>().await;
+    match state {
+        State::Open | State::Closed => {}
+        State::Reset(reset) if reset == number => client.set_zero_linger().unwrap(),
+        State::Silent | State::Reset(_) => std::future::pending().await,
     }
 }

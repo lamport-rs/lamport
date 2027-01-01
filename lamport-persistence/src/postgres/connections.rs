@@ -319,8 +319,8 @@ impl<'c> Executor<'c> for &'c mut Session {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, ErrorKind};
-    use std::sync::Arc;
+    use std::io::{self, ErrorKind, Read as _};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use sqlx::Executor;
@@ -480,5 +480,25 @@ mod tests {
         connections.give_up();
         let rows = tokio::time::timeout(Duration::from_secs(1), rows).await;
         assert!(is_lost(&rows.expect("the wait ends").unwrap()));
+    }
+
+    /// While the host stays away, each attempt to reach it gives the connections up again. A warning for each would
+    /// hide the others.
+    #[tokio::test]
+    async fn a_lost_database_is_logged_once_until_it_was_used_again() {
+        let (mut log, writer) = io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt().with_writer(Mutex::new(writer)).finish();
+        let logging = tracing::subscriber::set_default(subscriber);
+        let (connections, _heard, _let_begin) = played().await;
+        for _ in 0..2 {
+            connections.acquire().await.unwrap();
+            connections.give_up();
+            connections.give_up();
+        }
+        drop(logging);
+
+        let mut logged = String::new();
+        log.read_to_string(&mut logged).unwrap();
+        assert_eq!(logged.matches("stopped responding").count(), 2, "{logged}");
     }
 }

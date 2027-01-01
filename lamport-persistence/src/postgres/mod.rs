@@ -1,6 +1,6 @@
 //! The PostgreSQL engine, for every deployment.
 //!
-//! Nodes learn of each other's writes through notifications.
+//! Nodes learn of contexts that another node deleted through notifications.
 
 mod connections;
 mod notifications;
@@ -72,14 +72,13 @@ async fn answered_within<T>(patience: Duration, answer: impl Future<Output = sql
 ///
 /// Without them, a node that vanished or stalled in a transaction keeps its row locks, and its idle sessions use
 /// up the connections of the database. PostgreSQL ends a transaction that is idle for 5 seconds, and a session
-/// whose node doesn't answer for 40 seconds. That is longer than a node waits for the database, so no session ends
+/// whose node doesn't answer for 30 seconds. That is longer than a node waits for the database, so no session ends
 /// while its node still counts on it.
 ///
 /// Set with a statement, because connection poolers drop connection options without an error.
 const SESSION_SETTINGS: &str = "\
     SET tcp_keepalives_idle = '10'; \
     SET tcp_keepalives_interval = '10'; \
-    SET tcp_keepalives_count = '3'; \
     SET tcp_user_timeout = '30000'; \
     SET idle_in_transaction_session_timeout = '5000'";
 
@@ -161,5 +160,56 @@ impl Contexts for Postgres {
             .fetch_all(&self.pool)
             .await?;
         Ok(names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use sqlx::postgres::{PgConnectOptions, PgSslMode};
+    use sqlx::{ConnectOptions as _, PgConnection};
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::TcpListener;
+
+    use super::{is_away, is_leaving};
+
+    #[test]
+    fn a_database_that_is_away_is_told_from_one_that_answers() {
+        for code in ["08006", "57P01", "57P02", "57P03", "53300", "25006"] {
+            assert!(is_leaving(code), "{code}");
+        }
+        // Invalid data, a full disk, a canceled statement, a deadlock.
+        for code in ["22021", "53100", "57014", "40P01"] {
+            assert!(!is_leaving(code), "{code}");
+        }
+        assert!(is_away(&sqlx::Error::PoolTimedOut));
+        assert!(is_away(&sqlx::Error::Io(ErrorKind::TimedOut.into())));
+        assert!(!is_away(&sqlx::Error::RowNotFound));
+        // The server answers, and asks for what the driver doesn't have.
+        let unknown = "unknown authentication method: 7".to_owned();
+        assert!(!is_away(&sqlx::Error::Protocol(unknown)));
+    }
+
+    /// The error has no kind of its own, only a text of the driver, which an update can change.
+    #[tokio::test]
+    async fn a_load_balancer_without_a_database_is_a_database_that_is_away() {
+        let balancer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = balancer.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = balancer.accept().await {
+                // Reads the whole request, because closing before that would reset the connection.
+                client.read_exact(&mut [0; 8]).await.unwrap();
+            }
+        });
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(port)
+            .username("lamport")
+            .ssl_mode(PgSslMode::Prefer);
+
+        let closed: sqlx::Result<PgConnection> = options.connect().await;
+        let closed = closed.expect_err("no database answers");
+        assert!(is_away(&closed), "{closed:?}");
     }
 }

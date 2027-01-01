@@ -5,7 +5,7 @@ use ::turso::{Connection, Value};
 use crate::{DatabaseError, Error, Result};
 
 /// A statement under construction: its text, with a `?` for every bound value.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Sql {
     text: String,
     params: Vec<Value>,

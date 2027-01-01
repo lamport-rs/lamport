@@ -24,8 +24,8 @@ impl From<::turso::Error> for Error {
     }
 }
 
-/// Version of the schema in `schema.sql`.
-const SCHEMA_VERSION: i64 = 1;
+/// Version of the schema in `schema.sql`. Databases with version 1 exist, from before the first release.
+const SCHEMA_VERSION: i64 = 2;
 
 /// Number of changes that a subscriber can be behind before its subscription ends.
 const CHANGE_BUFFER: usize = 4096;

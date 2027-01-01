@@ -167,7 +167,7 @@ impl Store {
         self.engine.contexts().await
     }
 
-    /// Subscribes to the changes made through any connection to the database, by any node.
+    /// Subscribes to the deletions of contexts, by any node that shares the database.
     ///
     /// On PostgreSQL, the subscription also detects that the host of the database vanished. Statements that wait
     /// for that host then fail, and later ones use new connections. Without an open subscription, they can wait

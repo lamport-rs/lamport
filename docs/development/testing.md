@@ -16,7 +16,10 @@ that need no Docker:
 
 ```bash
 cargo test --workspace -- --skip postgres
+cargo test -p lamport-persistence --lib
 ```
+
+The second command runs the unit tests of the PostgreSQL engine, which the first one skips because of their names.
 
 ## Best practices
 

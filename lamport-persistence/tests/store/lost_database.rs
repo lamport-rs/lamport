@@ -125,6 +125,49 @@ async fn postgres_statements_on_a_vanished_host_fail_and_later_ones_use_the_next
     store.changes().await.unwrap();
 }
 
+/// A host that restarts within seconds doesn't know the connections. It says so only on one that is used, and not
+/// on those that wait for an answer.
+#[tokio::test]
+async fn postgres_statements_fail_when_the_host_resets_the_subscription() {
+    let subject = Subject::postgres().await;
+    let (relay, store) = Relay::start(&subject).await;
+    let mut lock = Lock::on(&subject).await;
+    let waiting = listing(&store);
+    lock.holds_up(1).await;
+    // Its connection is the latest.
+    let mut changes = store.changes().await.unwrap();
+
+    relay.forget();
+    let interrupted = next_change(&mut changes, Duration::from_secs(1)).await;
+    assert_eq!(interrupted, Change::Interrupted);
+    let ended = timeout(Duration::from_secs(1), waiting).await;
+    ended.expect("the statement ends").unwrap().unwrap_err();
+}
+
+/// PostgreSQL ends the transaction after 5 seconds, which releases its locks.
+#[tokio::test]
+async fn postgres_a_node_that_vanished_in_a_transaction_blocks_no_other_node() {
+    let subject = Subject::postgres().await;
+    let (relay, store) = Relay::start(&subject).await;
+    let other = subject.open().await;
+    // The connection knows the statement from now on, and sends it in one message. Otherwise the node would vanish while
+    // PostgreSQL prepares the statement, before it locks the row.
+    store.create_context("orders").await.unwrap();
+    store.delete_context("orders").await.unwrap();
+    store.create_context("orders").await.unwrap();
+    let mut lock = Lock::on(&subject).await;
+    let _never_answered = tokio::spawn(async move { store.delete_context("orders").await });
+    lock.holds_up(1).await;
+
+    relay.vanish();
+    lock.release().await;
+    let deleted = timeout(Duration::from_secs(10), other.delete_context("orders")).await;
+    assert!(
+        deleted.expect("the row is released").unwrap(),
+        "the other deletion was rolled back"
+    );
+}
+
 /// The host can vanish while the node has no subscription that would detect it.
 #[tokio::test]
 async fn postgres_statements_fail_when_a_vanished_host_accepts_no_subscription() {
