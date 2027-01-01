@@ -281,8 +281,8 @@ impl<H: Connected> Session<H> {
                 }
                 state.handler.clone()
             };
-            // The body looks for another message after each one, even if the client has no room for it. That
-            // isn't a wait, so the first look ends here. Only a body that has room polls again.
+            // The body looks for another message to send together with the last one. That isn't a wait, so the
+            // first look ends here. The body polls again only once everything has left for the client.
             if !looked {
                 looked = true;
                 tokio::task::yield_now().await;

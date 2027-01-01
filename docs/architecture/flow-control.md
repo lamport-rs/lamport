@@ -115,9 +115,9 @@ The node keeps a large message in memory until its receiver has read it.
   number of messages dropped since the previous warning, and their bytes.
 
 > [!WARNING]
-> The unread memory of a node has no total limit. The 1000 calls of one connection can hold up to about 190 MiB that is
+> The unread memory of a node has no total limit. The 1000 calls of one connection can hold up to about 63 MiB that is
 > not counted. The limit on connections doesn't protect the memory from clients that leave messages unread. A call can
-> hold up to 32 KiB of a small answer, 64 KiB of a large message, or about 190 KiB of small messages on a stream.
+> hold up to 32 KiB of a small answer, 64 KiB of a large message, or about 48 KiB of small messages on a stream.
 
 ## Limits on a handler stream
 

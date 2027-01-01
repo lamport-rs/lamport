@@ -224,7 +224,8 @@ async fn a_query_waits_if_the_stream_of_its_handler_is_full() {
 
     let _full = Answerer::connect(&slow, "two", "find", 10).await;
     let mut open = Vec::new();
-    for id in 0..6 {
+    // Only a part of the last one fits.
+    for id in 0..5 {
         open.push(Asker::ask(&client, sized(&id.to_string(), 16_000)).await);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -640,6 +641,27 @@ async fn a_server_that_stops_waits_for_a_sender_that_still_reads() {
     assert!(!ended.is_finished(), "the server doesn't wait for the sender");
     let (read, outcome) = asker.rest().await;
     assert_eq!((read.len(), outcome.unwrap()), (11, DONE));
+    soon(ended).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_server_that_stops_waits_until_the_last_result_has_left() {
+    let node = Node::with(|config| config.drain = Duration::from_secs(4)).await;
+    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let mut handler = Answerer::connect(&client, "one", "find", 1).await;
+    let asker = Asker::ask(&slow, question("q-1", "find")).await;
+    let (number, _) = handler.received().await;
+    // Only a part of the last one fits.
+    for _ in 0..5 {
+        handler.answer(number, &[large(16_000)]).await;
+    }
+    handler.done(number).await;
+    tokio::time::sleep(SETTLE).await;
+    let ended = node.stop();
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    assert!(!ended.is_finished(), "the server doesn't wait for the sender");
+    let (read, outcome) = asker.rest().await;
+    assert_eq!((read.len(), outcome.unwrap()), (5, DONE));
     soon(ended).await.unwrap().unwrap();
 }
 

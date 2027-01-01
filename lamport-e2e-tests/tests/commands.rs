@@ -188,7 +188,8 @@ async fn a_command_waits_if_the_stream_of_its_handler_is_full() {
     pause().await;
 
     let _full = Handler::connect(&slow, "two", "name", 10).await;
-    for id in 0..6 {
+    // Only a part of the last one fits.
+    for id in 0..5 {
         let _open = send(&client, sized(&id.to_string(), 16_000));
         pause().await;
     }
