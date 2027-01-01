@@ -7,12 +7,15 @@ use crate::engine::Subscriptions;
 use crate::turso::Turso;
 use crate::turso::events::find_context;
 use crate::turso::sql::{self, Sql};
-use crate::{DatabaseError, Error, NewSubscription, Result, Segment, Subscription, SubscriptionChange};
+use crate::{
+    DatabaseError, Error, Generation, NewSubscription, Progress, Result, Segment, Subscription, SubscriptionChange,
+};
 
 /// A subscription, and what its rows are found by.
 struct Found {
     context_id: i64,
-    id: i64,
+    generation: Generation,
+    resets: i64,
     /// Head of the context.
     head: i64,
     subscription: Subscription,
@@ -21,7 +24,7 @@ struct Found {
 /// Returns the subscription `name`, if it exists.
 async fn find(connection: &Connection, context: &str, name: &str) -> Result<Option<Found>> {
     let (context_id, head) = find_context(connection, context, None).await?;
-    let mut select = Sql::new("SELECT id, selection, paused FROM subscriptions WHERE context_id = ");
+    let mut select = Sql::new("SELECT id, selection, paused, epoch, resets FROM subscriptions WHERE context_id = ");
     select.bind(context_id).push(" AND name = ").bind(name);
     let rows = sql::query(connection, &select).await?;
     let Some(row) = rows.first() else {
@@ -39,7 +42,8 @@ async fn find(connection: &Connection, context: &str, name: &str) -> Result<Opti
     });
     Ok(Some(Found {
         context_id,
-        id,
+        generation: Generation { id, epoch: row.int(3)? },
+        resets: row.int(4)?,
         head,
         subscription: Subscription {
             selection: row.blob(1)?,
@@ -54,6 +58,24 @@ async fn commit(tx: &Connection, context: &str, name: &str) -> Result<Subscripti
     let stored = find(tx, context, name).await?;
     sql::run(tx, "COMMIT").await?;
     Ok(stored.ok_or_else(missing)?.subscription)
+}
+
+/// Returns the identifier and the head of the context, if the subscription `name` is of `generation`.
+async fn find_generation(
+    tx: &Connection,
+    context: &str,
+    name: &str,
+    generation: Generation,
+) -> Result<Option<(i64, i64)>> {
+    let (context_id, head) = match find_context(tx, context, None).await {
+        Err(Error::ContextMissing(_)) => return Ok(None),
+        found => found?,
+    };
+    let mut select = Sql::new("SELECT 1 FROM subscriptions WHERE context_id = ");
+    select.bind(context_id).push(" AND name = ").bind(name);
+    select.push(" AND id = ").bind(generation.id);
+    let rows = sql::query(tx, select.push(" AND epoch = ").bind(generation.epoch)).await?;
+    Ok(rows.first().map(|_| (context_id, head)))
 }
 
 fn missing() -> Error {
@@ -78,7 +100,7 @@ impl Found {
         delete
             .bind(self.context_id)
             .push(" AND subscription_id = ")
-            .bind(self.id);
+            .bind(self.generation.id);
         sql::execute(tx, &delete).await?;
         Ok(())
     }
@@ -137,10 +159,6 @@ impl Subscriptions for Turso {
         if found.subscription.selection != change.expected {
             return Ok(Some((false, found.subscription)));
         }
-        let mut update = Sql::new("UPDATE subscriptions SET selection = ");
-        update.bind(change.selection.to_vec());
-        update.push(" WHERE context_id = ").bind(found.context_id);
-        sql::execute(&tx, update.push(" AND name = ").bind(name)).await?;
         let segments = &found.subscription.segments;
         let count = change
             .segments
@@ -148,7 +166,13 @@ impl Subscriptions for Turso {
         if let Some(count) = count {
             let lowest = segments.iter().map(|segment| segment.position).min().unwrap_or(0);
             found.delete_segments(&tx).await?;
-            add_segments(&tx, found.context_id, found.id, count, lowest).await?;
+            add_segments(&tx, found.context_id, found.generation.id, count, lowest).await?;
+        }
+        if count.is_some() || change.selection != change.expected {
+            let mut update = Sql::new("UPDATE subscriptions SET epoch = epoch + 1, selection = ");
+            update.bind(change.selection.to_vec());
+            update.push(" WHERE context_id = ").bind(found.context_id);
+            sql::execute(&tx, update.push(" AND name = ").bind(name)).await?;
         }
         Ok(Some((true, commit(&tx, context, name).await?)))
     }
@@ -162,12 +186,16 @@ impl Subscriptions for Turso {
         if position > head {
             return Err(Error::PositionBeyondHead { position, head });
         }
+        let mut update =
+            Sql::new("UPDATE subscriptions SET epoch = epoch + 1, resets = resets + 1 WHERE context_id = ");
+        update.bind(found.context_id);
+        sql::execute(&tx, update.push(" AND name = ").bind(name)).await?;
         let mut update = Sql::new("UPDATE subscription_segments SET next_position = ");
         update
             .bind(position)
             .push(", failure = '' WHERE context_id = ")
             .bind(found.context_id);
-        sql::execute(&tx, update.push(" AND subscription_id = ").bind(found.id)).await?;
+        sql::execute(&tx, update.push(" AND subscription_id = ").bind(found.generation.id)).await?;
         sql::run(&tx, "COMMIT").await?;
         Ok(true)
     }
@@ -194,6 +222,73 @@ impl Subscriptions for Turso {
         sql::execute(&tx, delete.bind(found.context_id).push(" AND name = ").bind(name)).await?;
         sql::run(&tx, "COMMIT").await?;
         Ok(true)
+    }
+
+    async fn progress(&self, context: &str, name: &str) -> Result<Option<Progress>> {
+        // Waits for a change under way, as every transaction here does.
+        let tx = self.db.begin().await?;
+        let Some(found) = find(&tx, context, name).await? else {
+            return Ok(None);
+        };
+        let Subscription {
+            selection,
+            paused,
+            segments,
+        } = found.subscription;
+        Ok(Some(Progress {
+            context_id: found.context_id,
+            head: found.head,
+            generation: found.generation,
+            resets: found.resets,
+            selection,
+            paused,
+            positions: segments.iter().map(|segment| segment.position).collect(),
+        }))
+    }
+
+    async fn confirm(
+        &self,
+        context: &str,
+        name: &str,
+        generation: Generation,
+        positions: &[(i32, i64)],
+    ) -> Result<bool> {
+        let tx = self.db.begin().await?;
+        let Some((context_id, head)) = find_generation(&tx, context, name, generation).await? else {
+            return Ok(false);
+        };
+        if positions.iter().any(|(_, position)| *position > head) {
+            return Ok(false);
+        }
+        for (segment, position) in positions {
+            let mut update = Sql::new("UPDATE subscription_segments SET failure = '', next_position = ");
+            update.bind(*position).push(" WHERE context_id = ").bind(context_id);
+            update.push(" AND subscription_id = ").bind(generation.id);
+            update.push(" AND segment = ").bind(i64::from(*segment));
+            sql::execute(&tx, update.push(" AND next_position < ").bind(*position)).await?;
+        }
+        sql::run(&tx, "COMMIT").await?;
+        Ok(true)
+    }
+
+    async fn report_failure(
+        &self,
+        context: &str,
+        name: &str,
+        generation: Generation,
+        segment: i32,
+        failure: &str,
+    ) -> Result<bool> {
+        let tx = self.db.begin().await?;
+        let Some((context_id, _head)) = find_generation(&tx, context, name, generation).await? else {
+            return Ok(false);
+        };
+        let mut update = Sql::new("UPDATE subscription_segments SET failure = ");
+        update.bind(failure).push(" WHERE context_id = ").bind(context_id);
+        update.push(" AND subscription_id = ").bind(generation.id);
+        let updated = sql::execute(&tx, update.push(" AND segment = ").bind(i64::from(segment))).await?;
+        sql::run(&tx, "COMMIT").await?;
+        Ok(updated == 1)
     }
 }
 

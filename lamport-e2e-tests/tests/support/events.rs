@@ -11,6 +11,8 @@ use lamport_frontend::proto::events::{
 };
 use lamport_server::{Database, Password, PostgresServer};
 use lamport_testing::{PASSWORD, Postgres};
+use sqlx::Connection as _;
+use sqlx::postgres::{PgConnectOptions, PgConnection};
 use tonic::{Request, Status, Streaming};
 
 use super::{InDefault, Node, channel, in_default, soon};
@@ -45,14 +47,14 @@ pub(crate) use on_both_databases;
 pub struct Storage {
     database: Database,
     /// Removed when this is dropped.
-    _postgres: Option<Postgres>,
+    postgres: Option<Postgres>,
 }
 
 impl Storage {
     pub fn turso() -> Self {
         Self {
             database: Database::Embedded { path: None },
-            _postgres: None,
+            postgres: None,
         }
     }
 
@@ -60,8 +62,13 @@ impl Storage {
         let postgres = Postgres::start().await;
         Self {
             database: postgres_on(postgres.port()),
-            _postgres: Some(postgres),
+            postgres: Some(postgres),
         }
+    }
+
+    /// The port of PostgreSQL, unless the database is Turso.
+    pub fn port(&self) -> Option<u16> {
+        self.postgres.as_ref().map(Postgres::port)
     }
 
     pub async fn node(&self) -> Node {
@@ -86,6 +93,17 @@ pub fn postgres_on(port: u16) -> Database {
         password: Password::Fixed(PASSWORD.to_owned()),
         ..PostgresServer::default()
     })
+}
+
+/// A connection to PostgreSQL on `port`, beside the one of the server.
+pub async fn connection(port: u16) -> PgConnection {
+    let options = PgConnectOptions::new_without_pgpass()
+        .host("127.0.0.1")
+        .port(port)
+        .username("lamport")
+        .password(PASSWORD)
+        .database("lamport");
+    PgConnection::connect_with(&options).await.unwrap()
 }
 
 /// A client that accepts messages of any size.

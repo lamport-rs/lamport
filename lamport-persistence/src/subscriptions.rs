@@ -20,6 +20,35 @@ pub struct Segment {
     pub failure: String,
 }
 
+/// A subscription between two changes after which earlier confirmations no longer count: a reset, another number of
+/// segments, and another selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Generation {
+    /// Identifier of the subscription. A later one with the same name has another.
+    pub id: i64,
+    /// Number of such changes.
+    pub epoch: i64,
+}
+
+/// What the delivery of a subscription depends on, at one point in time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    /// Identifier of the context.
+    pub context_id: i64,
+    /// Head of the context.
+    pub head: i64,
+    /// What confirmations have to be for.
+    pub generation: Generation,
+    /// How often the subscription was reset.
+    pub resets: i64,
+    /// As in [`Subscription`].
+    pub selection: Vec<u8>,
+    /// As in [`Subscription`].
+    pub paused: bool,
+    /// The position of each segment.
+    pub positions: Vec<i64>,
+}
+
 /// A subscription to create.
 #[derive(Debug, Clone, Copy)]
 pub struct NewSubscription<'a> {

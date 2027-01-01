@@ -3,7 +3,9 @@
 //! The store compares the stored bytes, and the version of a subscription is a hash of them. So the same criteria have
 //! to be encoded in the same way, in whatever sequence and however often a client lists them.
 
+use lamport_eventstore::delivery::stable_hash;
 use lamport_eventstore::record::{self, Selection, selection};
+use lamport_persistence::{Criterion, Tag};
 use prost::Message as _;
 use tonic::Status;
 
@@ -69,13 +71,6 @@ pub(crate) fn version(stored: &[u8]) -> String {
     format!("{:016x}", stable_hash(stored))
 }
 
-/// FNV-1a, a hash that is the same in every version of Lamport.
-fn stable_hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
 pub(crate) fn decode(stored: &[u8]) -> Result<Selection, Status> {
     Selection::decode(stored).map_err(|error| {
         tracing::error!(
@@ -85,6 +80,16 @@ pub(crate) fn decode(stored: &[u8]) -> Result<Selection, Status> {
         );
         failed(ErrorReason::Internal, "a stored subscription can't be decoded")
     })
+}
+
+/// Returns stored criteria for a read.
+pub(crate) fn selected(criteria: Vec<record::Criterion>) -> Vec<Criterion> {
+    let tag = |record::Tag { key, value }| Tag { key, value };
+    let criteria = criteria.into_iter().map(|criterion| Criterion {
+        names: criterion.names,
+        tags: criterion.tags.into_iter().map(tag).collect(),
+    });
+    criteria.collect()
 }
 
 /// Returns a stored selection as a client receives it.

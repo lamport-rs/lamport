@@ -230,14 +230,15 @@ mod tests {
     use crate::proto::common::{Binary, Value, value};
 
     #[test]
-    fn only_handlers_send_more_than_one_message() {
+    fn only_handlers_and_consumers_send_more_than_one_message() {
         let mut streams: Vec<_> = CONTRACT.streams.iter().collect();
         streams.sort_unstable();
         assert_eq!(
             streams,
             [
                 "/lamport.commands.v1.CommandsService/Handle",
-                "/lamport.queries.v1.QueriesService/Handle"
+                "/lamport.queries.v1.QueriesService/Handle",
+                "/lamport.subscriptions.v1.SubscriptionsService/Consume"
             ]
         );
     }
@@ -289,6 +290,7 @@ mod tests {
                 "lamport.snapshots.v1.DeleteRequest",
                 "lamport.snapshots.v1.StoreRequest",
                 "lamport.subscriptions.v1.ChangeRequest",
+                "lamport.subscriptions.v1.ConsumeRequest",
                 "lamport.subscriptions.v1.CreateRequest",
                 "lamport.subscriptions.v1.DeleteRequest",
                 "lamport.subscriptions.v1.ListRequest",

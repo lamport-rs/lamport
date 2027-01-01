@@ -63,6 +63,10 @@ CREATE TABLE subscriptions (
     -- The criteria and the order, encoded.
     selection  bytea   NOT NULL,
     paused     boolean NOT NULL DEFAULT false,
+    -- Raised by each change after which earlier confirmations no longer count: a reset, another number of segments,
+    -- and another selection.
+    epoch      bigint  NOT NULL DEFAULT 0,
+    resets     bigint  NOT NULL DEFAULT 0,
     PRIMARY KEY (context_id, name)
 );
 

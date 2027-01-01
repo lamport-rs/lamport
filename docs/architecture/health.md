@@ -88,9 +88,9 @@ a-->>client: close remaining connections
    streams](./commands.md#closing-a-handler-stream) to new commands and queries. It then waits until no handler is
    running and no accepted call is in progress, for at most `LAMPORT_SHUTDOWN_DRAIN_MS` (10,000 by default, at most
    one year). For the handlers of subscriptions, the limit is never more than 30 seconds. Event streams, live
-   queries and calls that [manage contexts](./contexts.md#management) don't extend the wait. During the wait, the node
-   still accepts calls on existing connections, except new handler streams, and forwards writes to the new leaders, so
-   that running handlers can store their events.
+   queries, consumers without unconfirmed events and calls that [manage contexts](./contexts.md#management) don't
+   extend the wait. During the wait, the node still accepts calls on existing connections, except new streams of
+   handlers and consumers. It forwards writes to the new leaders, so that running handlers can store their events.
 5. The node ends the remaining streams, sends the last outcomes for at most 1 second, and closes the remaining
    connections.
 

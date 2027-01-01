@@ -1,6 +1,6 @@
 [package]
 name = "lamport-eventstore"
-description = "The event store of a Lamport node: the storage, the watches on its contexts, and the removal of old data."
+description = "The event store of a Lamport node: the storage, the delivery of subscriptions, and the removal of old data."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,8 +12,9 @@ keywords = ["event-sourcing"]
 categories = ["database"]
 
 [dependencies]
+futures-util = { workspace = true }
 prost = { workspace = true }
-tokio = { workspace = true, features = ["macros", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
 
 lamport-persistence = { workspace = true }
@@ -24,7 +25,7 @@ tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
 sqlx = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 lamport-testing = { workspace = true }
 

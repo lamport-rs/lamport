@@ -10,7 +10,7 @@ use sqlx::{Executor, Postgres as Pg, Row as _};
 use crate::engine::Subscriptions;
 use crate::postgres::Postgres;
 use crate::postgres::connections::Session;
-use crate::{Error, NewSubscription, Result, Segment, Subscription, SubscriptionChange};
+use crate::{Error, Generation, NewSubscription, Progress, Result, Segment, Subscription, SubscriptionChange};
 
 /// A subscription whose row is locked until the transaction ends.
 struct Locked {
@@ -99,8 +99,9 @@ async fn add_segments(tx: &mut Session, context_id: i64, id: i64, count: i32, po
 }
 
 impl Locked {
-    /// Sets another number of segments, which all start at the lowest position. The same number changes nothing.
-    async fn divide(&self, tx: &mut Session, count: i32) -> Result<()> {
+    /// Sets another number of segments, which all start at the lowest position. Returns `false` for the same number,
+    /// which changes nothing.
+    async fn divide(&self, tx: &mut Session, count: i32) -> Result<bool> {
         let (current, lowest): (i64, i64) = sqlx::query_as(
             "SELECT count(*), COALESCE(min(next_position), 0) FROM subscription_segments \
              WHERE context_id = $1 AND subscription_id = $2",
@@ -110,10 +111,11 @@ impl Locked {
         .fetch_one(&mut *tx)
         .await?;
         if current == i64::from(count) {
-            return Ok(());
+            return Ok(false);
         }
         self.delete_segments(tx).await?;
-        add_segments(tx, self.context_id, self.id, count, lowest).await
+        add_segments(tx, self.context_id, self.id, count, lowest).await?;
+        Ok(true)
     }
 
     async fn delete_segments(&self, tx: &mut Session) -> Result<()> {
@@ -187,14 +189,19 @@ impl Subscriptions for Postgres {
         };
         let expected = locked.selection == change.expected;
         if expected {
-            sqlx::query("UPDATE subscriptions SET selection = $3 WHERE context_id = $1 AND name = $2")
+            let divided = match change.segments {
+                Some(segments) => locked.divide(&mut tx, segments).await?,
+                None => false,
+            };
+            if divided || change.selection != change.expected {
+                sqlx::query(
+                    "UPDATE subscriptions SET selection = $3, epoch = epoch + 1 WHERE context_id = $1 AND name = $2",
+                )
                 .bind(locked.context_id)
                 .bind(name)
                 .bind(change.selection)
                 .execute(&mut tx)
                 .await?;
-            if let Some(segments) = change.segments {
-                locked.divide(&mut tx, segments).await?;
             }
         }
         let stored = find(&mut tx, context, name).await?;
@@ -213,6 +220,13 @@ impl Subscriptions for Postgres {
                 head: locked.head,
             });
         }
+        sqlx::query(
+            "UPDATE subscriptions SET epoch = epoch + 1, resets = resets + 1 WHERE context_id = $1 AND name = $2",
+        )
+        .bind(locked.context_id)
+        .bind(name)
+        .execute(&mut tx)
+        .await?;
         sqlx::query(
             "UPDATE subscription_segments SET next_position = $3, failure = '' \
                  WHERE context_id = $1 AND subscription_id = $2",
@@ -254,5 +268,102 @@ impl Subscriptions for Postgres {
             .await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    async fn progress(&self, context: &str, name: &str) -> Result<Option<Progress>> {
+        let mut tx = self.pool.begin().await?;
+        let (context_id, _head) = lock_context(&mut tx, context).await?;
+        // Shared, so that confirmations don't wait. The next statement sees what a change under way has stored.
+        sqlx::query("SELECT FROM subscriptions WHERE context_id = $1 AND name = $2 FOR SHARE")
+            .bind(context_id)
+            .bind(name)
+            .execute(&mut tx)
+            .await?;
+        let row = sqlx::query(
+            "SELECT c.id, c.next_position, s.id, s.epoch, s.resets, s.selection, s.paused, \
+                 ARRAY(SELECT g.next_position FROM subscription_segments g \
+                     WHERE g.context_id = s.context_id AND g.subscription_id = s.id ORDER BY g.segment) \
+             FROM contexts c JOIN subscriptions s ON s.context_id = c.id WHERE c.name = $1 AND s.name = $2",
+        )
+        .bind(context)
+        .bind(name)
+        .fetch_optional(&mut tx)
+        .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(Progress {
+            context_id: row.try_get(0)?,
+            head: row.try_get(1)?,
+            generation: Generation {
+                id: row.try_get(2)?,
+                epoch: row.try_get(3)?,
+            },
+            resets: row.try_get(4)?,
+            selection: row.try_get(5)?,
+            paused: row.try_get(6)?,
+            positions: row.try_get(7)?,
+        }))
+    }
+
+    async fn confirm(
+        &self,
+        context: &str,
+        name: &str,
+        generation: Generation,
+        positions: &[(i32, i64)],
+    ) -> Result<bool> {
+        let (segments, positions): (Vec<i32>, Vec<i64>) = positions.iter().copied().unzip();
+        // A change that commits while this waits for its lock has raised the epoch, which the lock looks at again.
+        let confirmed = sqlx::query_scalar(
+            "WITH subscription AS MATERIALIZED ( \
+                 SELECT s.context_id, s.id FROM contexts c JOIN subscriptions s ON s.context_id = c.id \
+                 WHERE c.name = $1 AND s.name = $2 AND s.id = $3 AND s.epoch = $4 \
+                     AND c.next_position >= ALL ($6::bigint[]) \
+                 FOR KEY SHARE OF c FOR SHARE OF s \
+             ), confirmed AS ( \
+                 UPDATE subscription_segments g SET next_position = done.position, failure = '' \
+                 FROM subscription s, unnest($5::integer[], $6::bigint[]) done(segment, position) \
+                 WHERE g.context_id = s.context_id AND g.subscription_id = s.id AND g.segment = done.segment \
+                     AND g.next_position < done.position \
+             ) SELECT EXISTS (SELECT FROM subscription)",
+        )
+        .bind(context)
+        .bind(name)
+        .bind(generation.id)
+        .bind(generation.epoch)
+        .bind(segments)
+        .bind(positions)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(confirmed)
+    }
+
+    async fn report_failure(
+        &self,
+        context: &str,
+        name: &str,
+        generation: Generation,
+        segment: i32,
+        failure: &str,
+    ) -> Result<bool> {
+        let reported = sqlx::query(
+            "WITH subscription AS MATERIALIZED ( \
+                 SELECT s.context_id, s.id FROM contexts c JOIN subscriptions s ON s.context_id = c.id \
+                 WHERE c.name = $1 AND s.name = $2 AND s.id = $3 AND s.epoch = $4 \
+                 FOR KEY SHARE OF c FOR SHARE OF s \
+             ) UPDATE subscription_segments g SET failure = $6 FROM subscription s \
+             WHERE g.context_id = s.context_id AND g.subscription_id = s.id AND g.segment = $5",
+        )
+        .bind(context)
+        .bind(name)
+        .bind(generation.id)
+        .bind(generation.epoch)
+        .bind(segment)
+        .bind(failure)
+        .execute(&self.pool)
+        .await?;
+        Ok(reported.rows_affected() == 1)
     }
 }

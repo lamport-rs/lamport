@@ -46,6 +46,8 @@ CREATE TABLE subscriptions (
     id         INTEGER NOT NULL,
     selection  BLOB    NOT NULL,
     paused     INTEGER NOT NULL DEFAULT 0,
+    epoch      INTEGER NOT NULL DEFAULT 0,
+    resets     INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (context_id, name)
 );
 

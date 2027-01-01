@@ -1,4 +1,4 @@
-// Managing subscriptions.
+// Managing and consuming subscriptions.
 //
 // A subscription is a read of events whose position the server stores. Its events are divided into segments, and
 // each segment has its own position.
@@ -9,6 +9,8 @@
 //
 // A request is at most 4 MiB when encoded and has at most 65,536 fields, including those of the messages in
 // it.
+//
+// The same limits apply to each message of a consumer.
 //
 // A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. What a client has to
 // expect, such as a name that exists, is an outcome in the response. A call that needs the unreachable
@@ -27,7 +29,7 @@ import "lamport/events/v1/events.proto";
 
 option java_multiple_files = true;
 
-// Manages the subscriptions of a context.
+// Manages the subscriptions of a context, and delivers their events.
 service SubscriptionsService {
   // Creates a subscription, unless the name exists. Every instance of an application can call it at every
   // start, because it never changes a stored subscription.
@@ -72,6 +74,21 @@ service SubscriptionsService {
   // The server reads one subscription after the other. The responses can therefore show different points in
   // time.
   rpc List(ListRequest) returns (stream ListResponse);
+
+  // Delivers the events of a subscription for as long as the stream is open.
+  //
+  // The consumers of a subscription share its segments. Each gets the same number, and those that connected first
+  // get the remainder. A consumer without a segment waits for one.
+  //
+  // Events are delivered at least once, and in order within a segment. Two consumers can have the same event at
+  // the same time, for example after a lost connection. Handlers must tolerate duplicates.
+  //
+  // The first message is `Open`. The client must read the stream at all times, also while its handlers run.
+  // If messages wait for 30 seconds without being read, the stream ends with `LEFT_UNREAD`.
+  //
+  // After the end of the client's side, the server stores and answers the confirmations that it has received, and
+  // ends the stream with `OK`. After a failure, the client can open the subscription again.
+  rpc Consume(stream ConsumeRequest) returns (stream ConsumeResponse);
 }
 
 // Selects the events that match one of the criteria, or every event if there are none.
@@ -163,6 +180,9 @@ message Segment {
   // Why a consumer can't handle the next event of the segment. Empty if none reported a failure since the last
   // confirmation, reset or change of the number of segments.
   string failure = 3;
+
+  // The name of the consumer that has the segment. Empty if none has it.
+  string consumer = 4;
 }
 
 // The change to make.
@@ -263,4 +283,177 @@ message ListRequest {}
 // One of the subscriptions.
 message ListResponse {
   Subscription subscription = 1;
+}
+
+// A message of a consumer.
+message ConsumeRequest {
+  // Required.
+  oneof kind {
+    // The first message, and no other one.
+    Open open = 1;
+
+    Confirm confirm = 2;
+    Failed failed = 3;
+    Release release = 4;
+  }
+}
+
+// Opens a subscription.
+message Open {
+  // The name of the subscription, 1 to 255 bytes without a null character.
+  string name = 1;
+
+  // The version of the subscription that the handlers support. Required.
+  string version = 2;
+
+  // The name of the consumer, for `List`: 1 to 255 bytes without a null character. Several consumers can have the
+  // same name.
+  string consumer = 3;
+
+  // The number of events of a segment that can be delivered and not confirmed, 1 to 10,000. The server delivers
+  // no more events of the segment until the consumer confirms some.
+  int32 window = 4;
+
+  // Whether the events are delivered with their tags.
+  bool tags = 5;
+}
+
+// Confirms that every event of a grant below a position is done.
+//
+// The server answers with `Confirmed` once the position is stored. One answer can be for several confirmations. If a
+// grant ends before the answer, the position can be stored or not.
+message Confirm {
+  int64 grant = 1;
+
+  // The position after the last event that is done. Required, and at most the position after the last delivered
+  // event.
+  optional int64 next = 2;
+}
+
+// Reports that the consumer can't handle the first event that it hasn't confirmed.
+//
+// `List` returns the reason until the next confirmation. The segment stays at the event, and the server doesn't
+// deliver it again on this stream.
+message Failed {
+  int64 grant = 1;
+
+  // The reason. The server keeps the first 1024 bytes.
+  string failure = 2;
+}
+
+// Gives back a grant that is being revoked. Events that aren't confirmed are delivered to the next consumer.
+//
+// The client can send it directly after the last `Confirm`.
+message Release {
+  int64 grant = 1;
+}
+
+// A message for a consumer.
+message ConsumeResponse {
+  // One of them is always set.
+  oneof kind {
+    Opened opened = 1;
+    Granted granted = 2;
+    Delivery delivery = 3;
+    Confirmed confirmed = 4;
+    Revoking revoking = 5;
+    Ended ended = 6;
+
+    // The last message.
+    Closed closed = 7;
+  }
+}
+
+// The subscription is open. The consumer can still be without a segment.
+message Opened {}
+
+// The consumer has a segment until `Ended`, or until the end of the stream.
+//
+// The end of a grant doesn't stop a handler. The client must start the events of a new grant only after its handlers
+// are done with the events of all earlier grants that have ended.
+message Granted {
+  // Identifies this assignment of the segment. A number is used once on a stream. The server ignores messages
+  // for a grant that has ended.
+  int64 grant = 1;
+
+  int32 segment = 2;
+
+  // The position from which events are delivered. Its event can have been handled before without being confirmed.
+  int64 next = 3;
+
+  // Identifies the subscription between two resets. An event with the same identifier and the same source is a
+  // duplicate. With another source, the application is meant to handle the event again.
+  string source = 4;
+}
+
+// Events of a grant, in the order of their positions. They have at most 1 MiB, or are a single larger event.
+message Delivery {
+  int64 grant = 1;
+  repeated lamport.events.v1.StoredEvent events = 2;
+}
+
+// Every event of the grant below `next` is done, and the position is stored.
+message Confirmed {
+  int64 grant = 1;
+
+  // At least the confirmed position.
+  int64 next = 2;
+}
+
+// The consumer is about to lose the segment. No more events of the grant follow.
+//
+// The client drops the events that no handler has started, finishes the others, and sends `Confirm` and `Release`.
+// The message is sent a second time for a grant if the server stops and less time is left.
+message Revoking {
+  int64 grant = 1;
+  Ended.Reason reason = 2;
+
+  // The time until the grant ends without `Release`, in milliseconds.
+  int64 left_ms = 3;
+}
+
+// The grant has ended. Without unconfirmed events, no `Revoking` comes before it.
+message Ended {
+  // Why a grant ends.
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+
+    // Another consumer gets the segment, or the server stops. Confirmations count until the end.
+    REASON_MOVED = 1;
+
+    // The subscription was reset or has another number of segments, or the database lost its latest commits.
+    // Confirmations no longer count. The consumer can get the segment again.
+    REASON_RESTARTED = 2;
+
+    // The subscription has other criteria. Confirmations no longer count. `Closed` follows after the end of all
+    // grants.
+    REASON_CHANGED = 3;
+
+    // The subscription is paused. Confirmations count until the end. The consumer can get the segment again after
+    // `Resume`.
+    REASON_PAUSED = 4;
+  }
+  int64 grant = 1;
+
+  // It can differ from the one in `Revoking`, if the subscription was changed or reset in between.
+  Reason reason = 2;
+}
+
+// The server ends the stream with `OK`. The client reports it to the application and doesn't open the subscription
+// again by itself.
+message Closed {
+  // Why the stream ends.
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+
+    // The subscription doesn't exist.
+    REASON_MISSING = 1;
+
+    // The subscription has another version than the one in `Open`.
+    REASON_CHANGED = 2;
+
+    // The subscription was deleted.
+    REASON_DELETED = 3;
+  }
+  Reason reason = 1;
 }

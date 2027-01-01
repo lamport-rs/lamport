@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use lamport_persistence::{Error, NewSubscription, Result, Segment, Store, Subscription, SubscriptionChange};
+use lamport_persistence::{
+    Error, Generation, NewSubscription, Progress, Result, Segment, Store, Subscription, SubscriptionChange,
+};
 use sqlx::Executor as _;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -23,6 +25,11 @@ on_every_engine!(
     calls_at_once_leave_a_complete_subscription,
     a_new_context_has_no_subscription_of_a_deleted_one,
     a_subscription_needs_its_context,
+    a_confirmation_moves_positions_up_and_removes_their_failures,
+    a_confirmation_from_before_a_change_is_not_stored,
+    a_position_beyond_the_head_is_not_confirmed,
+    a_reset_wins_over_a_confirmation_at_the_same_time,
+    confirmations_and_changes_at_once_all_succeed,
 );
 
 /// A store with the context `c`, which has 5 events.
@@ -324,6 +331,7 @@ async fn a_subscription_needs_its_context(subject: Subject) {
         store.reset_subscription("missing", "s", 0).await.err(),
         store.pause_subscription("missing", "s", true).await.err(),
         store.delete_subscription("missing", "s").await.err(),
+        store.progress("missing", "s").await.err(),
     ];
     for failure in failures {
         assert!(matches!(failure, Some(Error::ContextMissing(_))), "{failure:?}");
@@ -425,4 +433,206 @@ async fn postgres_a_subscription_is_not_changed_in_a_context_that_is_being_delet
     };
     let (paused, ()) = tokio::join!(store.pause_subscription("c", "s", true), commit);
     assert!(matches!(paused, Err(Error::ContextMissing(_))), "{paused:?}");
+}
+
+async fn progress(store: &Store) -> Progress {
+    store
+        .progress("c", "s")
+        .await
+        .unwrap()
+        .expect("the subscription exists")
+}
+
+async fn confirm(store: &Store, generation: Generation, positions: &[(i32, i64)]) -> bool {
+    store.confirm("c", "s", generation, positions).await.unwrap()
+}
+
+async fn a_confirmation_moves_positions_up_and_removes_their_failures(subject: Subject) {
+    let store = store(&subject).await;
+    assert_eq!(store.progress("c", "s").await.unwrap(), None);
+    store.create_subscription("c", new(1)).await.unwrap();
+    let first = progress(&store).await;
+    assert_eq!((first.head, first.resets, first.paused), (5, 0, false));
+    assert_eq!(
+        (first.selection.as_slice(), first.positions.as_slice()),
+        (b"one".as_slice(), [1, 1].as_slice())
+    );
+
+    for segment in 0..2 {
+        let reported = store.report_failure("c", "s", first.generation, segment, "no such order");
+        assert!(reported.await.unwrap());
+    }
+    assert!(confirm(&store, first.generation, &[(0, 1), (1, 4)]).await);
+    let segments = stored(&store).await.unwrap().segments;
+    let shown: Vec<_> = segments
+        .iter()
+        .map(|one| (one.position, one.failure.as_str()))
+        .collect();
+    assert_eq!(shown, [(1, "no such order"), (4, "")], "the first one is as before");
+
+    // The order of the segments doesn't count, and a late confirmation moves nothing back.
+    assert!(confirm(&store, first.generation, &[(1, 2), (0, 5)]).await);
+    let expected = Progress {
+        positions: vec![5, 4],
+        ..first
+    };
+    assert_eq!(progress(&store).await, expected);
+}
+
+async fn a_confirmation_from_before_a_change_is_not_stored(subject: Subject) {
+    let store = store(&subject).await;
+    store.create_subscription("c", new(1)).await.unwrap();
+    let mut before = progress(&store).await;
+
+    // These leave the positions as they are, and what is done is done.
+    for paused in [true, false] {
+        store.pause_subscription("c", "s", paused).await.unwrap();
+        let change = change(b"one", b"one", Some(2));
+        store.change_subscription("c", "s", change).await.unwrap();
+        assert_eq!(
+            progress(&store).await,
+            Progress {
+                paused,
+                ..before.clone()
+            }
+        );
+    }
+
+    for step in 0..5 {
+        match step {
+            0 => assert!(store.reset_subscription("c", "s", 1).await.unwrap()),
+            1 | 2 => {
+                let change = [change(b"one", b"two", None), change(b"two", b"two", Some(3))][step - 1];
+                assert!(store.change_subscription("c", "s", change).await.unwrap().unwrap().0);
+            }
+            _ => {
+                if step == 3 {
+                    store.delete_subscription("c", "s").await.unwrap();
+                } else {
+                    store.delete_context("c").await.unwrap();
+                    store.create_context("c").await.unwrap();
+                    append(&store, vec![event("a", &[]); 5]).await;
+                }
+                assert!(!confirm(&store, before.generation, &[(0, 2)]).await, "nothing is there");
+                store.create_subscription("c", new(1)).await.unwrap();
+            }
+        }
+        let after = progress(&store).await;
+        assert_ne!(after.generation, before.generation, "step {step}");
+        assert!(!confirm(&store, before.generation, &[(0, 2)]).await, "step {step}");
+        assert!(
+            !store
+                .report_failure("c", "s", before.generation, 0, "late")
+                .await
+                .unwrap()
+        );
+        assert_eq!(progress(&store).await, after, "step {step}");
+        assert_eq!(stored(&store).await.unwrap().segments[0].failure, "");
+        assert_eq!(after.resets, i64::from(step < 3), "only a reset counts, step {step}");
+        before = after;
+    }
+}
+
+async fn a_position_beyond_the_head_is_not_confirmed(subject: Subject) {
+    let store = store(&subject).await;
+    store.create_subscription("c", new(1)).await.unwrap();
+    let before = progress(&store).await;
+    assert!(!confirm(&store, before.generation, &[(0, 2), (1, 6)]).await);
+    assert_eq!(progress(&store).await, before, "neither of both is stored");
+}
+
+async fn a_reset_wins_over_a_confirmation_at_the_same_time(subject: Subject) {
+    let store = store(&subject).await;
+    store.create_subscription("c", new(1)).await.unwrap();
+    for _ in 0..50 {
+        let before = progress(&store).await.generation;
+        let (_, reset) = tokio::join!(
+            confirm(&store, before, &[(0, 5), (1, 5)]),
+            store.reset_subscription("c", "s", 2)
+        );
+        assert!(reset.unwrap());
+        assert_eq!(progress(&store).await.positions, [2, 2]);
+    }
+}
+
+async fn confirmations_and_changes_at_once_all_succeed(subject: Subject) {
+    let store = store(&subject).await;
+    store.create_subscription("c", new(1)).await.unwrap();
+    let mut calls = JoinSet::new();
+    for index in 0..240 {
+        let store = store.clone();
+        calls.spawn(async move {
+            match index % 4 {
+                0 => store.reset_subscription("c", "s", 1).await.map(|_| ()),
+                1 => {
+                    let segments = if index % 8 == 1 { 4 } else { 2 };
+                    let change = change(b"one", b"one", Some(segments));
+                    store.change_subscription("c", "s", change).await.map(|_| ())
+                }
+                _ => {
+                    let generation = store.progress("c", "s").await?.unwrap().generation;
+                    // Two consumers never confirm the same segment.
+                    let segment = index % 2;
+                    let positions = [(segment, 3), (segment + 2, 4)];
+                    store.confirm("c", "s", generation, &positions).await.map(|_| ())
+                }
+            }
+        });
+    }
+    for done in calls.join_all().await {
+        done.unwrap();
+    }
+}
+
+/// Otherwise a consumer could start from what was stored before a change whose caller is gone.
+#[tokio::test]
+async fn postgres_progress_and_confirmations_wait_for_a_change_under_way() {
+    let subject = Subject::postgres().await;
+    let store = store(&subject).await;
+    store.create_subscription("c", new(1)).await.unwrap();
+    let before = progress(&store).await;
+    let mut changing = subject.connection().await;
+    for resets in [1, 2] {
+        let reset = "BEGIN; \
+             UPDATE subscriptions SET epoch = epoch + 1, resets = resets + 1; \
+             UPDATE subscription_segments SET next_position = 3";
+        changing.execute(reset).await.unwrap();
+        let commit = async {
+            subject.waits_for_a_lock().await;
+            changing.execute("COMMIT").await.unwrap();
+        };
+        if resets == 1 {
+            let (after, ()) = tokio::join!(progress(&store), commit);
+            assert_eq!((after.resets, after.positions.as_slice()), (1, [3, 3].as_slice()));
+            assert_eq!(after.generation.epoch, before.generation.epoch + 1);
+        } else {
+            let late = Generation {
+                epoch: before.generation.epoch + 1,
+                ..before.generation
+            };
+            let (stored, ()) = tokio::join!(confirm(&store, late, &[(0, 5)]), commit);
+            assert!(!stored);
+            assert_eq!(progress(&store).await.positions, [3, 3]);
+        }
+    }
+}
+
+/// Otherwise the confirmation could write a row that the removal of the context has already passed.
+#[tokio::test]
+async fn postgres_nothing_is_confirmed_in_a_context_that_is_being_deleted() {
+    let subject = Subject::postgres().await;
+    let store = store(&subject).await;
+    store.create_subscription("c", new(1)).await.unwrap();
+    let generation = progress(&store).await.generation;
+    let mut deleting = subject.connection().await;
+    deleting
+        .execute("BEGIN; UPDATE contexts SET former_name = name, name = NULL, deleted_at = now()")
+        .await
+        .unwrap();
+    let commit = async {
+        subject.waits_for_a_lock().await;
+        deleting.execute("COMMIT").await.unwrap();
+    };
+    let (stored, ()) = tokio::join!(confirm(&store, generation, &[(0, 2)]), commit);
+    assert!(!stored);
 }

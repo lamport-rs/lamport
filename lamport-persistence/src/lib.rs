@@ -29,7 +29,7 @@ pub use crate::events::{
     StoredEvent, Tag,
 };
 pub use crate::snapshots::{FoundSnapshot, Snapshot};
-pub use crate::subscriptions::{NewSubscription, Segment, Subscription, SubscriptionChange};
+pub use crate::subscriptions::{Generation, NewSubscription, Progress, Segment, Subscription, SubscriptionChange};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -371,6 +371,56 @@ impl Store {
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn delete_subscription(&self, context: &str, name: &str) -> Result<bool> {
         self.engine.delete_subscription(context, name).await
+    }
+
+    /// Returns what the delivery of the subscription `name` depends on, if it exists.
+    ///
+    /// Waits for a change of the subscription that is under way, also if its caller is gone, and then returns what it
+    /// has changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn progress(&self, context: &str, name: &str) -> Result<Option<Progress>> {
+        self.engine.progress(context, name).await
+    }
+
+    /// Stores that every event of a segment below a position is done, for each of `positions`, and removes the failures
+    /// of these segments. A position that isn't higher than the stored one changes nothing.
+    ///
+    /// Returns `false`, and stores nothing, if the subscription `name` isn't of `generation` any more, or a position is
+    /// beyond the head.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails. The positions can be stored then.
+    pub async fn confirm(
+        &self,
+        context: &str,
+        name: &str,
+        generation: Generation,
+        positions: &[(i32, i64)],
+    ) -> Result<bool> {
+        self.engine.confirm(context, name, generation, positions).await
+    }
+
+    /// Stores why a consumer can't handle the next event of `segment`. Returns `false`, and stores nothing, if the
+    /// subscription `name` isn't of `generation` any more.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails. The failure can be stored then.
+    pub async fn report_failure(
+        &self,
+        context: &str,
+        name: &str,
+        generation: Generation,
+        segment: i32,
+        failure: &str,
+    ) -> Result<bool> {
+        self.engine
+            .report_failure(context, name, generation, segment, failure)
+            .await
     }
 
     /// Subscribes to the deletions of contexts, by any node that shares the database.
