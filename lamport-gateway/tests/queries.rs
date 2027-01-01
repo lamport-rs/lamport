@@ -572,8 +572,10 @@ async fn a_handler_has_at_most_ten_thousand_open_deliveries() {
     asked.push(ask(&bus, query("more", "name")));
     assert_eq!(sent(&handler), NOTHING);
     while poll(pin!(handler.ready())).is_ready() {}
+    let mut waits = pin!(handler.ready());
+    assert!(poll(waits.as_mut()).is_pending());
     handler.complete(7, 1, "done").unwrap();
-    assert!(poll(pin!(handler.ready())).is_ready(), "the handler is not woken");
+    assert!(poll(waits).is_ready(), "the handler is not woken");
     assert_eq!(sent(&handler), ["10001: more"]);
     // One that is cancelled counts no more as well.
     asked.push(ask(&bus, query("last", "name")));
