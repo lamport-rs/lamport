@@ -57,12 +57,13 @@ The workflow `CI` runs these jobs:
 | --- | --- | --- |
 | `title` | The title of the pull request, as described under [The title is the commit](#the-title-is-the-commit) | On a pull request |
 | `lint` | Formatting, Clippy with warnings as errors, a build without default features | On a pull request and after its merge into `main` |
-| `test` | All tests, divided over four machines by [cargo-nextest](https://nexte.st), which runs each test in its own process | On a pull request and after its merge into `main` |
+| `build` | The tests compile, and the documentation tests pass | On a pull request and after its merge into `main` |
+| `test` | All other tests, compiled by `build` and divided over four machines by [cargo-nextest](https://nexte.st), which runs each test in its own process | On a pull request and after its merge into `main` |
 | `dependencies` | `cargo deny check`: advisories, bans, licences and sources | On a pull request, after its merge into `main`, and daily |
 | `contracts` | `buf lint` and `buf format` for the proto files | On a pull request and after its merge into `main` |
 | `image` | The [container image](#container-image) on Intel and ARM: its build, and its start with and without PostgreSQL | On a pull request and after its merge into `main` |
 | `latest` | None. Publishes the image if all other jobs succeed and `main` has no newer commit | After a merge into `main` |
-| `checks` | The result of `title`, `lint`, `test`, `dependencies`, `contracts` and `image` | On a pull request |
+| `checks` | The result of `title`, `lint`, `build`, `test`, `dependencies`, `contracts` and `image` | On a pull request |
 
 ## From a branch to `main`
 

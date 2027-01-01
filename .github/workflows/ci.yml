@@ -26,6 +26,9 @@ env:
   # Line tables keep backtraces readable at a fraction of the size of full debug information.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUST_BACKTRACE: 1
+  # cargo-nextest. Not named CARGO_, because rust-cache starts a new cache when such a variable changes.
+  TEST_RUNNER_VERSION: 0.9.154
+  TEST_RUNNER_SHA256: 20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1
   IMAGE: ghcr.io/lamport-rs/lamport-server
 
 jobs:
@@ -78,23 +81,14 @@ jobs:
       - name: check
         run: cargo check --locked --workspace --all-targets --no-default-features
 
-  # All tests, divided over four machines. cargo-nextest runs each test in a process of its own.
-  test:
-    name: test (${{ matrix.part }}/4)
+  # Compiles the tests once, for all parts of the job "test".
+  build:
+    name: build
     if: github.event_name != 'schedule'
-    strategy:
-      # A failure in one part leaves the others running, so that a run names every test that fails.
-      fail-fast: false
-      matrix:
-        part: [1, 2, 3, 4]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: read
-    env:
-      # cargo-nextest. Not named CARGO_, because rust-cache starts a new cache when such a variable changes.
-      TEST_RUNNER_VERSION: 0.9.154
-      TEST_RUNNER_SHA256: 20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1
     steps:
       - name: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,13 +96,12 @@ jobs:
           persist-credentials: false
       - name: toolchain
         run: rustup toolchain install
-      # One cache for the four parts, which compile the same. The first part saves it.
       - name: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: test
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 1 }}
-      - name: install nextest
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - &install-nextest
+        name: install nextest
         run: |
           archive="cargo-nextest-${TEST_RUNNER_VERSION}-x86_64-unknown-linux-musl.tar.gz"
           curl -sSfL -o "$RUNNER_TEMP/$archive" \
@@ -118,13 +111,52 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: build
-        run: cargo nextest run --locked --workspace --no-run
-      - name: test
-        run: cargo nextest run --locked --workspace --no-fail-fast --partition slice:${{ matrix.part }}/4
+        run: cargo nextest archive --locked --workspace --archive-file "$RUNNER_TEMP/tests.tar.zst"
       # cargo-nextest runs no documentation tests.
       - name: doctest
-        if: matrix.part == 1
         run: cargo test --locked --workspace --doc
+      - name: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests
+          path: ${{ runner.temp }}/tests.tar.zst
+          if-no-files-found: error
+          # The archive is compressed already.
+          compression-level: 0
+          retention-days: 1
+
+  # All tests, divided over four machines. cargo-nextest runs each test in a process of its own.
+  test:
+    name: test (${{ matrix.part }}/4)
+    if: github.event_name != 'schedule'
+    needs: build
+    strategy:
+      # A failure in one part leaves the others running, so that a run names every test that fails.
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *install-nextest
+      - name: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests
+          path: ${{ runner.temp }}
+      # In place, because the tests contain the paths of the job "build". The archive lacks the folder for temporary
+      # files. Without "cargo" in front, no Rust is installed.
+      - name: test
+        run: |
+          mkdir -p target/tmp
+          cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst" --extract-to . --extract-overwrite \
+            --no-fail-fast --partition slice:${{ matrix.part }}/4
 
   dependencies:
     name: dependencies
@@ -253,7 +285,7 @@ jobs:
   latest:
     name: latest
     if: github.event_name == 'push'
-    needs: [lint, test, dependencies, contracts, image]
+    needs: [lint, build, test, dependencies, contracts, image]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -280,7 +312,7 @@ jobs:
   checks:
     name: checks
     if: always() && github.event_name == 'pull_request'
-    needs: [title, lint, test, dependencies, contracts, image]
+    needs: [title, lint, build, test, dependencies, contracts, image]
     runs-on: ubuntu-latest
     steps:
       - name: results
