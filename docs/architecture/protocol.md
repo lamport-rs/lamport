@@ -65,8 +65,8 @@ command](./commands.md#repeating-a-command). For queries, see
 ## Client keepalive
 
 A node pings a client connection after 5 seconds without traffic and closes the connection if no response arrives within
-10 seconds. The pings start after the HTTP/2 handshake. A client that pauses for that long, for example in a debugger or
-during garbage collection, loses its calls. For the other time limits, see [Limits on
+10 seconds. The pings start after the HTTP/2 handshake. A client that doesn't respond in time, for example while paused
+in a debugger or during garbage collection, loses its calls. For the other time limits, see [Limits on
 connections](./flow-control.md#limits-on-connections).
 
 The client of a handler or of a live query must send its own ping after at most 10 seconds without traffic. Otherwise,

@@ -14,7 +14,7 @@ For the address, the password and TLS, see [Specify the database](./configuratio
 - **Extensions and parameters**: none.
 - **Connections**: 30 per node with default settings, and 2 more on nodes that archive events. See [Connections to
   PostgreSQL](../architecture/persistence.md#connections-to-postgresql).
-- **Encryption**: optional. See [TLS](./configuration.md#tls).
+- **Encryption**: not required by default. See [TLS](./configuration.md#tls).
 
 ## Connection poolers
 
@@ -36,8 +36,8 @@ Transaction and statement pooling don't support session-level advisory locks or 
 Appends with `deferred` durability don't wait for the standby. See [Event
 store](../architecture/event-store.md#durability).
 
-After data loss, the positions of the lost events are reused. The nodes detect the new history at the first append and
-clear their caches. Until then, a node can return a lost event from its cache. A client with a stored position beyond
+After data loss, the positions of the lost events are reused. Until the first append to its context, a node can
+[return a lost event from its cache](../architecture/reading-events.md#memory). A client with a stored position beyond
 the new head receives an error and must start over.
 
 > [!WARNING]

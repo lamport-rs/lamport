@@ -89,8 +89,7 @@ connections work.
 
 ### Loss of the database detected by the node
 
-- **Reason**: the statement timeout of the database is enforced by its server, so it has no effect if the server is
-  unreachable.
+- **Reason**: a statement timeout is enforced by the database server, so it has no effect if the server is unreachable.
 - **Cost**: one additional connection per node, because the notification connection can't come from a pool.
 - **Alternative**: a patched database driver with timeouts. Rejected, because the patch would have to be maintained.
 

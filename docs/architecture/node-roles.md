@@ -29,8 +29,7 @@ and isn't included in [leader balancing](./leadership.md#balancing).
 
 ### Messaging
 
-Only nodes with the role `messaging` keep the [handler registry](./clustering.md#handler-registry) in memory. Commands
-and queries are routed between these nodes only.
+Commands and queries are routed between nodes with the role `messaging` only.
 
 ## Calls to a node without the role
 
@@ -132,7 +131,7 @@ commands or queries. A single `archiver` node is sufficient, because archival ca
 | `archiver` | Read, upload, delete |
 | `messaging` | None |
 
-Nodes with the role `events` need the access while tiered storage is enabled or archived events exist.
+Nodes with the role `events` need read access while tiered storage is enabled or archived events exist.
 
 ## Missing roles
 
@@ -190,7 +189,6 @@ nodes, start the new nodes before the role is removed from the old ones.
 - **Benefit**: archival continues after the failure of an archiver if another node has the role.
 - **Cost**: archivers must coordinate through [claims and leases](./tiered-storage.md#archival-and-eviction) in the
   database.
-- **Alternative**: one designated archiver. Not needed, because the leases allow several archivers.
 
 ### Roles don't separate the database
 

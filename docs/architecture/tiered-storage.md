@@ -59,7 +59,7 @@ object for at least this period:
 | Object | Start of the period |
 | --- | --- |
 | Object of a deleted context | Deletion of the context |
-| Orphan | Upload. An object whose claim is still active isn't an orphan |
+| Orphan | Upload |
 
 The setting has no default. Without a value, Lamport deletes no objects. The setting applies to all contexts, because a
 backup contains the whole database.
@@ -78,7 +78,8 @@ backup contains the whole database.
 | Manifest and archive progress of each context | Exact object version referenced by the manifest |
 
 Every retained event has at least one durable, readable body at all times. Archival, eviction and recovery don't change
-which event a published position identifies.
+which event a published position identifies. Only [lost commits](../admin/postgresql.md#durability) free positions for
+reuse.
 
 ## Object storage providers
 
@@ -345,11 +346,10 @@ The operator configures the bucket and its access as follows:
 - **Credentials**: short-lived, separate for reading, uploading and cleanup, each with only the permissions it needs.
   See [Node roles](./node-roles.md#access-to-object-storage) for the credentials of each node
 - **Lifecycle rules**: no expiration of referenced objects or versions
-- **Monitoring**: access logs, stored encrypted, and metrics of the provider
+- **Monitoring**: access logs, stored encrypted, and metrics of the provider. On Amazon S3, also CloudTrail data events
 
 On Amazon S3, a bucket policy that grants access to an AWS service, such as log delivery, must restrict the access with
-`aws:SourceAccount` or `aws:SourceArn`. Monitoring consists of access logs, CloudTrail data events and CloudWatch
-metrics. See [S3 security
+`aws:SourceAccount` or `aws:SourceArn`. See [S3 security
 practices](https://docs.aws.amazon.com/AmazonS3/latest/userguide/security-best-practices.html) and [S3
 monitoring](https://docs.aws.amazon.com/AmazonS3/latest/userguide/monitoring-overview.html).
 

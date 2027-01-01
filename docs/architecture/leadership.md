@@ -81,7 +81,7 @@ takes longer if the leader fails during an append of many MiB, because the conte
 that transaction after 5 seconds plus 1 second for each MiB.
 
 `LAMPORT_LEADER_WAIT_MS` must be longer than the failover time for an unreachable host. A failover during a large append
-can exceed it.
+can exceed `LAMPORT_LEADER_WAIT_MS`.
 
 ## Balancing
 

@@ -58,8 +58,8 @@ so that it is renewed before it expires. In a container, the image must contain 
 
 ### TLS
 
-By default, the server connects without TLS, and without a warning, if the database doesn't support TLS. To require TLS
-and check the certificate:
+By default, the server uses TLS if the database supports it. Otherwise, it connects without TLS and without a warning.
+To require TLS and check the certificate:
 
 ```yaml
 database:

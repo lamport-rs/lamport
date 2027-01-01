@@ -152,9 +152,8 @@ opens a new stream receives the open live queries again when it subscribes to th
 The handlers that received the live query are notified of its end, except the handler that completed the updates. They
 can have sent updates before the notification arrives, and the node ignores these.
 
-The node keeps a live query in memory for handlers that connect later. The [limits on queued
-data](./flow-control.md#limits-on-queued-data) and the [limit on calls](./flow-control.md#limits-on-connections) apply
-until the live query ends.
+The [limits on queued data](./flow-control.md#limits-on-queued-data) and the [limit on
+calls](./flow-control.md#limits-on-connections) apply to a live query until it ends.
 
 ## Design decisions
 

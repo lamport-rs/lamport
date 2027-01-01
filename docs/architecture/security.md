@@ -15,7 +15,8 @@ authorizer, with contexts in place of namespaces.
 | Shared tokens | Development and tests | Application token, and optional admin token (`LAMPORT_ADMIN_TOKEN`) |
 | Identity provider (OIDC) | Production | Claims of a signed token |
 
-Without an admin token, the application token also grants administration.
+Shared tokens apply to every context. The application token has the role `write`. Without an admin token, it also grants
+administration.
 
 Identity provider tokens are JSON Web Tokens signed with `RS256` or `ES256`. The node reads the signing keys from JWKS
 documents at startup and at every refresh interval. Tokens must have an expiration time.

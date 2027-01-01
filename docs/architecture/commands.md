@@ -115,7 +115,7 @@ must tolerate duplicates.
   append its own write identifier, derived from the command identifier, and the repetition appends within 10 minutes of
   the first append. See [Append receipts](./event-store.md#append-receipts).
 - **`COMMAND_ID_TAKEN`**: the first command still [counts as running](#identifier). The sender waits and tries again.
-- **An accepted repetition doesn't show that the first run has ended.** The first handler can still be working.
+- **An accepted repetition doesn't show that the first run has ended.**
 - **Each result describes one call.** A repetition that isn't run says nothing about an earlier call with an unknown
   outcome.
 
