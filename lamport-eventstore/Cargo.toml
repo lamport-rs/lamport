@@ -1,6 +1,6 @@
 [package]
 name = "lamport-eventstore"
-description = "The event store of a Lamport node: the storage, and the watches on its contexts."
+description = "The event store of a Lamport node: the storage, the watches on its contexts, and the removal of old data."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,7 +18,10 @@ tracing = { workspace = true }
 lamport-persistence = { workspace = true }
 
 [dev-dependencies]
+sqlx = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
+
+lamport-testing = { workspace = true }
 
 [lints]
 workspace = true

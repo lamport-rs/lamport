@@ -1,22 +1,30 @@
 //! The storage of a Lamport node.
 //!
-//! [`Store`] is the single entry point. It holds the contexts, in one of two database engines:
+//! [`Store`] is the single entry point. It holds the contexts and their events, in one of two database engines:
 //! PostgreSQL for every deployment, and Turso, inside the process, for development. [`Database`] selects the
 //! engine. Once a store is open, both engines behave the same.
 
+mod append;
 mod changes;
 mod database;
 mod engine;
+mod events;
+mod page;
 mod postgres;
 mod turso;
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::engine::Engine;
 
 pub use crate::changes::{Change, Changes};
 pub use crate::database::{Database, Password, PostgresServer, Tls, TlsMode};
+pub use crate::events::{
+    Append, AppendSettings, Appended, Condition, Criterion, Durability, EventPage, NewEvent, PageQuery, Reclaimed,
+    StoredEvent, Tag,
+};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -55,6 +63,26 @@ pub enum Error {
     /// The schema could not be brought up to date.
     #[error(transparent)]
     Migration(DatabaseError),
+    /// The context doesn't exist, or was deleted.
+    #[error("the context {0} doesn't exist")]
+    ContextMissing(String),
+    /// An event violates the condition of the append. Nothing was stored.
+    #[error("an event violates the condition of the append")]
+    ConditionNotMet,
+    /// The condition starts beyond the head of the context. Nothing was stored.
+    #[error("the condition starts at {position}, beyond the head {head} of the context")]
+    ConditionBeyondHead {
+        /// Position of the condition.
+        position: i64,
+        /// Head of the context.
+        head: i64,
+    },
+    /// Too many appends wait for the database. Nothing was stored.
+    #[error("too many appends wait for the database")]
+    TooManyAppends,
+    /// The transaction of the append failed, which can have contained other appends.
+    #[error(transparent)]
+    SharedTransaction(Arc<Error>),
 }
 
 impl Error {
@@ -66,7 +94,12 @@ impl Error {
     pub fn is_database_away(&self) -> bool {
         match self {
             Self::Database(error) => error.0.downcast_ref().is_some_and(postgres::is_away),
-            Self::Migration(_) => false,
+            Self::SharedTransaction(error) => error.is_database_away(),
+            Self::Migration(_)
+            | Self::ContextMissing(_)
+            | Self::ConditionNotMet
+            | Self::ConditionBeyondHead { .. }
+            | Self::TooManyAppends => false,
         }
     }
 }
@@ -81,7 +114,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens the store and brings its schema up to date.
+    /// Opens the store, which appends with `appends`, and brings its schema up to date.
     ///
     /// A new database has no context.
     ///
@@ -89,12 +122,12 @@ impl Store {
     ///
     /// Returns an error if the database is unreachable or refuses the user, its password command fails, its file
     /// can't be opened or is open in another process, or its schema is not the one of this version.
-    pub async fn open(database: &Database) -> Result<Self> {
+    pub async fn open(database: &Database, appends: AppendSettings) -> Result<Self> {
         let engine: Arc<dyn Engine> = match database {
             Database::Postgres(server) => {
-                Arc::new(postgres::Postgres::connect(server, postgres::sign_in::RENEWAL).await?)
+                Arc::new(postgres::Postgres::connect(server, appends, postgres::sign_in::RENEWAL).await?)
             }
-            Database::Embedded { path } => Arc::new(turso::Turso::open(path.as_deref()).await?),
+            Database::Embedded { path } => Arc::new(turso::Turso::open(path.as_deref(), appends).await?),
         };
         Ok(Self { engine })
     }
@@ -111,7 +144,7 @@ impl Store {
     /// Deletes a context. Returns `false` if it did not exist.
     ///
     /// Every subscription to the changes receives [`Change::Deleted`]. The name can be used for a new context at
-    /// once.
+    /// once. On PostgreSQL, the events stay stored until [`Self::reclaim`] removes them, but no call returns them.
     ///
     /// # Errors
     ///
@@ -136,6 +169,75 @@ impl Store {
     /// Returns an error if the database fails.
     pub async fn contexts(&self) -> Result<Vec<String>> {
         self.engine.contexts().await
+    }
+
+    /// Removes up to `rows` rows that deleted contexts stored, in one transaction.
+    ///
+    /// Call it until it returns [`Reclaimed::Nothing`]. Several nodes can call it at once, and work on different
+    /// contexts. On Turso, a deletion removes everything by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn reclaim(&self, rows: i64) -> Result<Reclaimed> {
+        self.engine.reclaim(rows).await
+    }
+
+    /// Appends events to a context, and returns their positions.
+    ///
+    /// Concurrent appends to a context share a transaction, and each passes or fails by itself. An append whose caller
+    /// stops waiting is stored or not.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and stores nothing, if the context doesn't exist, the condition doesn't hold, or too many
+    /// appends wait. If the database fails, the events can be stored.
+    pub async fn append(&self, context: &str, append: Append) -> Result<Appended> {
+        self.engine.append(context, append).await
+    }
+
+    /// Removes the receipts of appends that were stored at least `age` ago, and returns their number.
+    ///
+    /// A later append with the write identifier of one of them is stored again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn remove_receipts(&self, age: Duration) -> Result<u64> {
+        self.engine.remove_receipts(age).await
+    }
+
+    /// Reads a page of events.
+    ///
+    /// A page ends at the limit of `query` or at 4 MiB, whichever comes first. A larger event is a page of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist, was deleted since the page that `query` continues, or the
+    /// database fails.
+    pub async fn read(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
+        self.engine.read(context, query).await
+    }
+
+    /// Returns the position that the next event of a context receives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn head(&self, context: &str) -> Result<i64> {
+        self.engine.head(context).await
+    }
+
+    /// Returns the position of the last event that is not after `timestamp`, in milliseconds since the Unix epoch.
+    ///
+    /// Of these events, it is the one with the latest timestamp, and the highest position among equal timestamps. If no
+    /// event is after `timestamp`, returns the head. If every event is, returns 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn position_at(&self, context: &str, timestamp: i64) -> Result<i64> {
+        self.engine.position_at(context, timestamp).await
     }
 
     /// Subscribes to the deletions of contexts, by any node that shares the database.

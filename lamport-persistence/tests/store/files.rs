@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use lamport_persistence::{Database, Error, Store};
+use lamport_persistence::{AppendSettings, Database, Error, Store};
 
 /// A folder for one test, which is removed when the test ends.
 struct Folder(PathBuf);
@@ -26,10 +26,10 @@ impl Drop for Folder {
 }
 
 async fn open(path: &Path) -> Result<Store, Error> {
-    Store::open(&Database::Embedded {
+    let database = Database::Embedded {
         path: Some(path.to_owned()),
-    })
-    .await
+    };
+    Store::open(&database, AppendSettings::default()).await
 }
 
 #[tokio::test]

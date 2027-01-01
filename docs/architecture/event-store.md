@@ -10,7 +10,7 @@ exist.
 
 An event has an identifier, a name, a version, a timestamp, a payload, metadata and tags. The client must set the name
 and the version. The server doesn't set a missing timestamp. The payload is opaque to Lamport. Events are indexed by
-name and tags.
+name and tags. Lamport stores a repeated tag of an event once, and returns the tags in the order of the append.
 
 ### Position
 
@@ -20,9 +20,12 @@ loses commits, the positions of the lost events are reused.
 ### Condition
 
 A condition consists of criteria and a position. The condition holds if no event at or after the position matches the
-criteria. A client uses the [next position](./reading-events.md#head-and-next-position) of a read in the condition of
-an append that is based on that read. Conditions implement the Dynamic Consistency Boundary
-([DCB](https://dcb.events)) pattern: the client selects the events that a decision depends on.
+criteria. Without criteria, every event matches. A client uses the [next
+position](./reading-events.md#head-and-next-position) of a read in the condition of an append that is based on that
+read. Conditions implement the Dynamic Consistency Boundary ([DCB](https://dcb.events)) pattern: the client selects the
+events that a decision depends on.
+
+An append has at most one condition. An append without events only checks its condition.
 
 ## Append
 
@@ -52,13 +55,8 @@ result, and its events are not stored again.
 A node that forwards an append without a write identifier generates one. A lost connection between two nodes therefore
 can't cause the events to be stored twice.
 
-> #### TODO
-> A different append with an already used write identifier returns the result of the first append, and its events are not
-> stored. Rejecting it would require a stored hash for each append with a write
-> identifier. Not decided.
-
-> #### TODO
-> All conditions of an append must have the same position. Support for different values is not decided.
+Lamport doesn't compare the events of the two appends. A different append with a used write identifier also returns the
+result of the first append, and its events are not stored.
 
 ## Durability
 

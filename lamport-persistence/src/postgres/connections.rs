@@ -1,9 +1,9 @@
 //! The connections of a node to one database host, and how they are replaced when that host is gone.
 //!
 //! Nothing else ends the wait for a host that vanished in the middle of a statement: the connection stays open on
-//! this side, and TCP doesn't give up a request that was acknowledged. So only [`Connections`] holds the pool. When
-//! the node detects that the host is gone, [`Connections::give_up`] replaces the pool and ends every wait on the
-//! old one with an error. A statement has no time limit of its own: a slow one on a database that answers
+//! this side, and TCP doesn't give up a request that was acknowledged. So only [`Connections`] holds the pools. When
+//! the node detects that the host is gone, [`Connections::give_up`] replaces the pools and ends every wait on the
+//! old ones with an error. A statement has no time limit of its own: a slow one on a database that answers
 //! continues.
 //!
 //! While the database refuses connections, the pool retries less and less often, and its next attempt can come 6
@@ -33,13 +33,44 @@ use crate::postgres::sign_in::PasswordCommand;
 type Waiting<'e, T> = Pin<Box<dyn Future<Output = sqlx::Result<T>> + Send + 'e>>;
 type Rows<'e> = Pin<Box<dyn Stream<Item = sqlx::Result<Either<PgQueryResult, PgRow>>> + Send + 'e>>;
 
-/// The pool of connections to a database host, which is replaced when the host is gone. Cloning is cheap and
-/// shares it.
+/// The pools of connections to a database host, which are replaced when the host is gone. Cloning is cheap and
+/// shares them. Statements run on one of the pools.
 #[derive(Clone)]
-pub(super) struct Connections(Arc<Shared>);
+pub(super) struct Connections {
+    shared: Arc<Shared>,
+    /// The pool that statements run on.
+    pool: fn(&Pools) -> &PgPool,
+}
+
+/// The pools of a node. All connect to the same host in the same way.
+#[derive(Debug, Clone)]
+pub(super) struct Pools {
+    pub(super) main: PgPool,
+    /// For appends, so that reads, which can take all connections of the main pool, don't hold them up.
+    pub(super) appends: PgPool,
+}
+
+impl Pools {
+    fn each(&self) -> [&PgPool; 2] {
+        [&self.main, &self.appends]
+    }
+
+    /// Creates empty pools with the same options.
+    fn renewed(&self) -> Self {
+        // The connection options as they are now, so that no new password is lost.
+        let renewed = |pool: &PgPool| {
+            let options = (*pool.connect_options()).clone();
+            pool.options().clone().connect_lazy_with(options)
+        };
+        Self {
+            main: renewed(&self.main),
+            appends: renewed(&self.appends),
+        }
+    }
+}
 
 struct Shared {
-    pool: watch::Sender<PgPool>,
+    pools: watch::Sender<Pools>,
     /// Notified when the database is back, for those that wait for a connection.
     back: Notify,
     /// Whether anybody got a connection since they were last given up.
@@ -50,30 +81,43 @@ struct Shared {
 
 impl fmt::Debug for Connections {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Connections").field(&*self.0.pool.borrow()).finish()
+        let pools = self.shared.pools.borrow();
+        f.debug_tuple("Connections").field((self.pool)(&pools)).finish()
     }
 }
 
 impl Connections {
-    pub(super) fn new(pool: PgPool, password: Option<PasswordCommand>) -> Self {
-        Self(Arc::new(Shared {
-            pool: watch::Sender::new(pool),
-            back: Notify::new(),
-            used: AtomicBool::new(false),
-            password: password.map(Arc::new),
-        }))
+    /// The connections of `pools`, with statements on the main pool.
+    pub(super) fn new(pools: Pools, password: Option<PasswordCommand>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                pools: watch::Sender::new(pools),
+                back: Notify::new(),
+                used: AtomicBool::new(false),
+                password: password.map(Arc::new),
+            }),
+            pool: |pools| &pools.main,
+        }
+    }
+
+    /// The same connections, with statements on the pool for appends.
+    pub(super) fn for_appends(&self) -> Self {
+        Self {
+            pool: |pools| &pools.appends,
+            ..self.clone()
+        }
     }
 
     /// How the connections are made.
     pub(super) fn options(&self) -> PgConnectOptions {
-        (*self.0.pool.borrow().connect_options()).clone()
+        (*self.shared.pools.borrow().main.connect_options()).clone()
     }
 
     /// Gives up every connection, and ends each wait on one or for one with an error. Later statements use new
     /// connections.
     pub(super) fn give_up(&self) {
         // While the host stays away, this runs again with every attempt to reach it.
-        if self.0.used.swap(false, Ordering::Relaxed) {
+        if self.shared.used.swap(false, Ordering::Relaxed) {
             let options = self.options();
             tracing::warn!(
                 name: "store.database.given_up",
@@ -82,26 +126,26 @@ impl Connections {
                 "the database stopped responding, so its connections are replaced",
             );
         }
-        self.0.pool.send_modify(|pool| {
-            // The options as they are now, so that no new password is lost.
-            let options = (*pool.connect_options()).clone();
-            let next = pool.options().clone().connect_lazy_with(options);
-            let gone = std::mem::replace(pool, next);
+        self.shared.pools.send_modify(|pools| {
+            let renewed = pools.renewed();
+            let gone = std::mem::replace(pools, renewed);
             // Closing says goodbye to a host that may not answer. It ends when TCP gives up.
-            tokio::spawn(async move { gone.close().await });
+            tokio::spawn(async move { tokio::join!(gone.main.close(), gone.appends.close()) });
         });
     }
 
     /// Uses `password` for new connections. Open ones stay.
     pub(super) fn sign_in_with(&self, password: &str) {
-        // Borrowed until the end, so that the pool isn't replaced in between.
-        let pool = self.0.pool.borrow();
-        pool.set_connect_options((*pool.connect_options()).clone().password(password));
+        // Borrowed until the end, so that the pools aren't replaced in between.
+        let pools = self.shared.pools.borrow();
+        for pool in pools.each() {
+            pool.set_connect_options((*pool.connect_options()).clone().password(password));
+        }
     }
 
     /// Runs the password command every `interval`. Returns only if there is none.
     pub(super) async fn renew_every(&self, interval: Duration) {
-        if let Some(password) = &self.0.password {
+        if let Some(password) = &self.shared.password {
             password.repeat(self, interval).await;
         }
     }
@@ -109,7 +153,7 @@ impl Connections {
     /// Whether a sign-in that began at `began` and ended with `error` can succeed now, because the database refused a
     /// password that has been renewed since. Runs the password command if nobody else did.
     pub(super) async fn renewed_after(&self, error: &sqlx::Error, began: Instant) -> bool {
-        let Some(password) = self.0.password.clone().filter(|_| is_refused(error)) else {
+        let Some(password) = self.shared.password.clone().filter(|_| is_refused(error)) else {
             return false;
         };
         let connections = self.clone();
@@ -122,7 +166,7 @@ impl Connections {
     /// Starts every wait for a connection again, because the database is known to accept connections. Those that
     /// wait lose their places in the queue.
     pub(super) fn start_over(&self) {
-        self.0.back.notify_waiters();
+        self.shared.back.notify_waiters();
     }
 
     /// Starts a transaction.
@@ -152,11 +196,11 @@ impl Connections {
 
     /// Waits for a connection, for at most the timeout of the pool, however often the wait starts again.
     async fn connection(&self) -> sqlx::Result<(PoolConnection<Postgres>, Host)> {
-        let patience = self.0.pool.borrow().options().get_acquire_timeout();
+        let patience = self.current().1.options().get_acquire_timeout();
         let taken = tokio::time::timeout(patience, async {
             loop {
                 // Before the pool is asked, so that no notification is missed in between.
-                let back = self.0.back.notified();
+                let back = self.shared.back.notified();
                 let began = Instant::now();
                 let (mut host, pool) = self.current();
                 tokio::select! {
@@ -170,21 +214,21 @@ impl Connections {
             }
         });
         let taken = taken.await.unwrap_or(Err(sqlx::Error::PoolTimedOut))?;
-        self.0.used.store(true, Ordering::Relaxed);
+        self.shared.used.store(true, Ordering::Relaxed);
         Ok(taken)
     }
 
     /// Returns the pool and what tells that it was given up, both as of one moment.
     fn current(&self) -> (Host, PgPool) {
-        let mut host = self.0.pool.subscribe();
-        let pool = host.borrow_and_update().clone();
+        let mut host = self.shared.pools.subscribe();
+        let pool = (self.pool)(&host.borrow_and_update()).clone();
         (Host(host), pool)
     }
 }
 
 /// The host as of the moment a pool of connections to it was taken.
 #[derive(Debug)]
-struct Host(watch::Receiver<PgPool>);
+struct Host(watch::Receiver<Pools>);
 
 impl Host {
     /// Returns once the connections to it are given up, at once if they were.
@@ -373,7 +417,7 @@ mod tests {
     use tokio::sync::Semaphore;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-    use super::Connections;
+    use super::{Connections, Pools};
 
     /// Returns a pool of at most one connection to `listener`.
     fn one_connection_to(listener: &TcpListener, patience: Duration) -> Connections {
@@ -383,7 +427,11 @@ mod tests {
             .username("lamport")
             .ssl_mode(PgSslMode::Disable);
         let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(patience);
-        Connections::new(pool.connect_lazy_with(options), None)
+        let pools = Pools {
+            main: pool.clone().connect_lazy_with(options.clone()),
+            appends: pool.connect_lazy_with(options),
+        };
+        Connections::new(pools, None)
     }
 
     /// Plays PostgreSQL to one client. Every statement succeeds, and `BEGIN` waits for a permit of `begins`.

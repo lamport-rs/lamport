@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use lamport_eventstore::EventStore;
 use lamport_frontend::Frontend;
-use lamport_persistence::Store;
+use lamport_persistence::{AppendSettings, Store};
 use tokio::net::TcpListener;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -76,7 +76,7 @@ impl Server {
     ///
     /// Returns [`Error::Database`] if the database can't be opened, and [`Error::Listen`] if the address can't be used.
     pub async fn bind(config: Config) -> Result<Self, Error> {
-        let store = Store::open(&config.database).await?;
+        let store = Store::open(&config.database, AppendSettings::default()).await?;
         let failed = |source| Error::Listen {
             address: config.address,
             source,

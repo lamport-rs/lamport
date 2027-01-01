@@ -2,11 +2,14 @@
 
 use std::time::Duration;
 
-use lamport_persistence::{Change, Changes, Database, Password, PostgresServer, Store};
+use lamport_persistence::{
+    Append, AppendSettings, Appended, Change, Changes, Condition, Criterion, Database, EventPage, NewEvent, PageQuery,
+    Password, PostgresServer, Store, Tag,
+};
 use lamport_testing::{PASSWORD, Postgres};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection as _, Executor as _, PgConnection};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 /// Runs each of the named tests on every engine, as `turso::<test>` and `postgres::<test>`.
 macro_rules! on_every_engine {
@@ -58,7 +61,19 @@ impl Subject {
 
     /// Opens a store on the database. A Turso database in memory belongs to one store.
     pub(crate) async fn open(&self) -> Store {
-        Store::open(&self.database).await.expect("the store opens")
+        self.open_with(AppendSettings::default()).await
+    }
+
+    /// Opens a store that appends with `appends`.
+    pub(crate) async fn open_with(&self, appends: AppendSettings) -> Store {
+        Store::open(&self.database, appends).await.expect("the store opens")
+    }
+
+    /// Opens a store, and creates the context `c`.
+    pub(crate) async fn store(&self) -> Store {
+        let store = self.open().await;
+        assert!(store.create_context("c").await.unwrap());
+        store
     }
 
     /// The container of PostgreSQL.
@@ -68,12 +83,33 @@ impl Subject {
 
     /// Opens a connection of its own to PostgreSQL.
     pub(crate) async fn connection(&self) -> PgConnection {
+        self.connection_to("lamport").await
+    }
+
+    /// Waits until a session waits for a lock.
+    pub(crate) async fn waits_for_a_lock(&self) {
+        let mut watching = self.connection().await;
+        let waiting = timeout(Duration::from_secs(10), async {
+            while sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                .fetch_one(&mut watching)
+                .await
+                .unwrap()
+                == 0
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        });
+        waiting.await.expect("a session waits for a lock");
+    }
+
+    /// Opens a connection to another database on the same server.
+    pub(crate) async fn connection_to(&self, database: &str) -> PgConnection {
         let options = PgConnectOptions::new_without_pgpass()
             .host("127.0.0.1")
             .port(self.server().port())
             .username("lamport")
             .password(PASSWORD)
-            .database("lamport");
+            .database(database);
         PgConnection::connect_with(&options).await.unwrap()
     }
 }
@@ -86,6 +122,90 @@ pub(crate) fn server_on(port: u16) -> PostgresServer {
         password: Password::Fixed(PASSWORD.to_owned()),
         ..PostgresServer::default()
     }
+}
+
+/// Counts the rows of events and tags that PostgreSQL has read so far, in the database that `database` is connected to.
+///
+/// Ends all other sessions in the database, because a session reports what it read when it ends.
+pub(crate) async fn rows_read(database: &mut PgConnection) -> i64 {
+    let others = "FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()";
+    let end = format!("SELECT pg_terminate_backend(pid) {others}");
+    database.execute(end.as_str()).await.unwrap();
+    while sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) {others}"))
+        .fetch_one(&mut *database)
+        .await
+        .unwrap()
+        > 0
+    {
+        sleep(Duration::from_millis(10)).await;
+    }
+    let read = "SELECT (sum(seq_tup_read) + sum(idx_tup_fetch))::bigint FROM pg_stat_user_tables \
+                WHERE relname IN ('events', 'event_tags')";
+    sqlx::query_scalar(read).fetch_one(database).await.unwrap()
+}
+
+pub(crate) fn tag(key: &str, value: &str) -> Tag {
+    Tag {
+        key: key.as_bytes().to_vec(),
+        value: value.as_bytes().to_vec(),
+    }
+}
+
+/// An event with its name as the body.
+pub(crate) fn event(name: &str, tags: &[Tag]) -> NewEvent {
+    NewEvent {
+        timestamp: 1000,
+        name: name.to_owned(),
+        tags: tags.to_vec(),
+        body: name.as_bytes().to_vec(),
+    }
+}
+
+pub(crate) fn criterion(names: &[&str], tags: &[Tag]) -> Criterion {
+    Criterion {
+        names: names.iter().map(|name| (*name).to_owned()).collect(),
+        tags: tags.to_vec(),
+    }
+}
+
+/// An append of `events` without a condition.
+pub(crate) fn plain(events: Vec<NewEvent>) -> Append {
+    Append {
+        events,
+        ..Append::default()
+    }
+}
+
+/// An append of `events`, unless an event from `position` on matches one of `criteria`.
+pub(crate) fn unless(position: i64, criteria: &[Criterion], events: Vec<NewEvent>) -> Append {
+    Append {
+        condition: Some(Condition {
+            position,
+            criteria: criteria.to_vec(),
+        }),
+        ..plain(events)
+    }
+}
+
+/// Appends `events` to the context `c`.
+pub(crate) async fn append(store: &Store, events: Vec<NewEvent>) -> Appended {
+    store.append("c", plain(events)).await.unwrap()
+}
+
+/// A page of up to 100 events from the start.
+pub(crate) fn page(criteria: &[Criterion]) -> PageQuery<'_> {
+    PageQuery {
+        context_id: None,
+        criteria,
+        from: 0,
+        before: None,
+        limit: 100,
+        newest_first: false,
+    }
+}
+
+pub(crate) fn positions(page: &EventPage) -> Vec<i64> {
+    page.events.iter().map(|event| event.position).collect()
 }
 
 /// Returns the next change, which has to arrive within `patience`.

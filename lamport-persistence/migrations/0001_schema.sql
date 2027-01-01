@@ -1,7 +1,54 @@
 -- The schema of the PostgreSQL engine.
 
--- Clients know a context by its name. The identifier tells a context from a deleted one that had the same name.
+-- Clients know a context by its name, and rows refer to it by its identifier, which no other context receives.
+--
+-- A deletion frees the name at once. The row stays without a name until everything that the context stored is removed.
+-- A new context with the same name has another identifier.
 CREATE TABLE contexts (
-    id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    name text   NOT NULL UNIQUE
+    id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name          text UNIQUE,
+    -- The position that the next event receives. Appends lock the row, so positions have no gaps, and events become
+    -- visible in order.
+    next_position bigint NOT NULL DEFAULT 0,
+    former_name   text,
+    deleted_at    timestamptz,
+    CHECK ((name IS NULL) = (deleted_at IS NOT NULL))
 );
+
+-- The tables below have no foreign key to the context. PostgreSQL would check it for each row, and remove all rows in
+-- the transaction that deletes the context.
+
+CREATE TABLE events (
+    context_id bigint  NOT NULL,
+    position   bigint  NOT NULL,
+    timestamp  bigint  NOT NULL,
+    name       text    NOT NULL,
+    body       bytea   NOT NULL,
+    -- The tags, in the order of the append. A read returns them from the rows that it reads anyway.
+    tag_keys   bytea[] NOT NULL,
+    tag_values bytea[] NOT NULL,
+    PRIMARY KEY (context_id, position)
+);
+CREATE INDEX events_name ON events (context_id, name, position);
+CREATE INDEX events_timestamp ON events (context_id, timestamp, position);
+
+-- The same tags, to find events by.
+CREATE TABLE event_tags (
+    context_id bigint NOT NULL,
+    position   bigint NOT NULL,
+    key        bytea  NOT NULL,
+    value      bytea  NOT NULL,
+    PRIMARY KEY (context_id, key, value, position)
+);
+
+-- The positions of appends with a write identifier, so that a repeated append isn't stored again. The nodes remove
+-- old rows, also those of deleted contexts.
+CREATE TABLE append_receipts (
+    context_id     bigint      NOT NULL,
+    write_id       text        NOT NULL,
+    first_position bigint      NOT NULL,
+    next_position  bigint      NOT NULL,
+    written_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (context_id, write_id)
+);
+CREATE INDEX append_receipts_written_at ON append_receipts (written_at);

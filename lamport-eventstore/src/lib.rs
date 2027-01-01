@@ -2,7 +2,9 @@
 //!
 //! The stream of a handler belongs to a context, and has to end when any node deletes that context. So each node
 //! follows the changes in the database ([`EventStore::follow`]), and ends the [`Watch`]es on a deleted context.
+//! Meanwhile, it removes what deleted contexts stored, and old append receipts.
 
+mod cleanup;
 mod watches;
 
 use std::time::Duration;
@@ -23,6 +25,8 @@ pub struct EventStore {
     watches: Watches,
     /// Notified when the node is subscribed to changes again, and can have missed some.
     subscribed: Notify,
+    /// Notified when a context was deleted, and what it stored can be removed.
+    deleted: Notify,
 }
 
 /// A watch on a context that existed when the watch began.
@@ -44,6 +48,7 @@ impl EventStore {
             store,
             watches: Watches::default(),
             subscribed: Notify::new(),
+            deleted: Notify::new(),
         }
     }
 
@@ -72,14 +77,21 @@ impl EventStore {
     pub async fn delete_context(&self, name: &str) -> Result<bool> {
         let deleted = self.store.delete_context(name).await?;
         self.watches.remove(name);
+        self.deleted.notify_one();
         Ok(deleted)
     }
 
-    /// Ends the watches on contexts that other nodes delete. Never returns.
+    /// Ends the watches on contexts that other nodes delete, and removes what deleted contexts stored and old append
+    /// receipts. Never returns.
     ///
     /// Run it once per store.
     pub async fn follow(&self) {
-        tokio::join!(self.listen(), self.end_deleted());
+        tokio::join!(
+            self.listen(),
+            self.end_deleted(),
+            cleanup::reclaim(&self.store, &self.deleted),
+            cleanup::remove_receipts(&self.store),
+        );
     }
 
     /// Subscribes to changes, again whenever the subscription is lost, and ends the watches on deleted contexts.
@@ -135,7 +147,7 @@ impl EventStore {
 mod tests {
     use std::time::Duration;
 
-    use lamport_persistence::{Database, Store};
+    use lamport_persistence::{AppendSettings, Database, Store};
     use tokio::time::timeout;
 
     use super::{EventStore, Watch};
@@ -144,7 +156,9 @@ mod tests {
 
     /// An event store with the contexts `orders` and `invoices`.
     async fn with_contexts() -> EventStore {
-        let store = Store::open(&Database::Embedded { path: None }).await.unwrap();
+        let store = Store::open(&Database::Embedded { path: None }, AppendSettings::default())
+            .await
+            .unwrap();
         for name in ["orders", "invoices"] {
             store.create_context(name).await.unwrap();
         }

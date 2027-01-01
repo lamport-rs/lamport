@@ -1863,6 +1863,8 @@ name = "lamport-eventstore"
 version = "0.1.0"
 dependencies = [
  "lamport-persistence",
+ "lamport-testing",
+ "sqlx",
  "tokio",
  "tracing",
 ]
