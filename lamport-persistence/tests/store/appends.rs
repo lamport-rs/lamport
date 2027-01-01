@@ -2,12 +2,16 @@
 
 use std::time::Duration;
 
-use lamport_persistence::{Append, AppendSettings, Appended, Durability, Error, Store};
+use lamport_persistence::{
+    Append, AppendSettings, Appended, Database, Durability, Error, PageQuery, PostgresServer, Store,
+};
 use sqlx::Executor as _;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep};
+use tokio::time::timeout;
 
-use crate::subject::{Subject, append, criterion, event, on_every_engine, page, plain, positions, tag, unless};
+use crate::subject::{
+    Subject, append, criterion, event, on_every_engine, page, plain, positions, server_on, tag, unless,
+};
 
 on_every_engine!(
     appends_receive_positions_without_gaps_and_keep_their_conditions,
@@ -21,6 +25,7 @@ on_every_engine!(
     a_receipt_of_a_deleted_context_has_no_effect_in_a_new_one,
     a_removed_receipt_has_no_effect,
     an_append_with_invalid_text_fails_alone,
+    an_append_of_many_events_is_stored_whole,
     a_store_with_deferred_durability_stores_and_reads,
 );
 
@@ -227,6 +232,60 @@ async fn an_append_with_invalid_text_fails_alone(subject: Subject) {
     }
 }
 
+async fn an_append_of_many_events_is_stored_whole(subject: Subject) {
+    let store = subject.store().await;
+    let tags = |index: i64| [tag("index", &index.to_string()), tag("all", "1")];
+    let events = (0..2500).map(|index| event(&format!("e{index}"), &tags(index)));
+    let appended = store.append("c", named("id", plain(events.collect()))).await.unwrap();
+    assert_eq!(appended, Appended { first: 0, next: 2500 });
+    assert_eq!(
+        store.append("c", named("id", Append::default())).await.unwrap(),
+        appended
+    );
+    let all = PageQuery {
+        limit: 2500,
+        ..page(&[])
+    };
+    let found = store.read("c", all).await.unwrap();
+    assert_eq!(found.events.len(), 2500);
+    for (index, event) in (0..).zip(&found.events) {
+        assert_eq!(
+            (event.position, event.body.as_slice()),
+            (index, format!("e{index}").as_bytes())
+        );
+        assert_eq!(event.tags, tags(index));
+    }
+}
+
+/// Reads and other statements can wait for each other on all connections of the node.
+#[tokio::test]
+async fn postgres_an_append_does_not_wait_for_other_statements() {
+    let subject = Subject::postgres().await;
+    let server = PostgresServer {
+        connections: 1,
+        ..server_on(subject.server().port())
+    };
+    let store = Store::open(&Database::Postgres(server), AppendSettings::default())
+        .await
+        .unwrap();
+    for context in ["c", "locked"] {
+        store.create_context(context).await.unwrap();
+    }
+    let mut other = subject.connection().await;
+    other
+        .execute("BEGIN; SELECT FROM contexts WHERE name = 'locked' FOR UPDATE")
+        .await
+        .unwrap();
+    let waiting = store.clone();
+    let waiting = tokio::spawn(async move { waiting.delete_context("locked").await });
+    subject.waits_for_a_lock().await;
+
+    let appended = timeout(Duration::from_secs(5), append(&store, vec![event("a", &[])])).await;
+    assert_eq!(appended.expect("the append doesn't wait").first, 0);
+    other.execute("ROLLBACK").await.unwrap();
+    assert!(waiting.await.unwrap().unwrap());
+}
+
 async fn a_store_with_deferred_durability_stores_and_reads(subject: Subject) {
     let settings = AppendSettings {
         durability: Durability::Deferred,
@@ -260,17 +319,7 @@ async fn postgres_an_append_that_another_node_is_storing_is_stored_once() {
         .unwrap();
     let repeating = store.clone();
     let repeated = tokio::spawn(async move { repeating.append("c", named("id", plain(vec![event("a", &[])]))).await });
-    let mut watching = subject.connection().await;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_locks WHERE NOT granted")
-        .fetch_one(&mut watching)
-        .await
-        .unwrap()
-        == 0
-    {
-        assert!(Instant::now() < deadline, "the append doesn't wait for the other node");
-        sleep(Duration::from_millis(5)).await;
-    }
+    subject.waits_for_a_lock().await;
     other.execute("COMMIT").await.unwrap();
     assert_eq!(repeated.await.unwrap().unwrap(), Appended { first: 1, next: 2 });
     assert_eq!(store.head("c").await.unwrap(), 2);

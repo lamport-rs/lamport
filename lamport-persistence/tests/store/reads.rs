@@ -1,14 +1,11 @@
 //! Reads: criteria, pages in both directions, and the position at a time.
 
-use std::time::Duration;
-
 use lamport_persistence::{
     AppendSettings, Criterion, Database, Error, EventPage, NewEvent, PageQuery, PostgresServer, Store,
 };
 use sqlx::Executor as _;
-use tokio::time::sleep;
 
-use crate::subject::{Subject, append, criterion, event, on_every_engine, page, positions, server_on, tag};
+use crate::subject::{Subject, append, criterion, event, on_every_engine, page, positions, rows_read, server_on, tag};
 
 on_every_engine!(
     events_are_found_by_names_and_tags,
@@ -301,21 +298,7 @@ async fn rows_read_under_a_plan_for_empty_tables(
     assert_eq!(i64::try_from(found.events.len()).unwrap(), MATCHES);
     drop(store);
 
-    // A session reports what it read when it ends.
-    let others = "FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()";
-    let end = format!("SELECT pg_terminate_backend(pid) {others}");
-    database.execute(end.as_str()).await.unwrap();
-    while sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) {others}"))
-        .fetch_one(&mut database)
-        .await
-        .unwrap()
-        > 0
-    {
-        sleep(Duration::from_millis(10)).await;
-    }
-    let read = "SELECT (sum(seq_tup_read) + sum(idx_tup_fetch))::bigint FROM pg_stat_user_tables \
-                WHERE relname IN ('events', 'event_tags')";
-    sqlx::query_scalar(read).fetch_one(&mut database).await.unwrap()
+    rows_read(&mut database).await
 }
 
 /// PostgreSQL can keep the plan that it made while a table was empty, when reading all of it looked as cheap as a
@@ -344,15 +327,9 @@ async fn postgres_reads_by_criteria_look_events_up_by_key_however_empty_the_tabl
         ("large", page(&by_tag), 17_000),
     ] {
         let rows = rows_read_under_a_plan_for_empty_tables(&subject, name, query, size).await;
-        // Each match is looked up in the tags, by name, and as an event. The matches of a name alone can be found by
-        // one scan of the context.
-        let scanned = if query.criteria.iter().any(|one| one.tags.is_empty()) {
-            MANY
-        } else {
-            0
-        };
-        // The preparation reads and deletes two rows at most.
-        if rows > scanned + MATCHES * 5 + 100 {
+        // Each match is looked up in the tags, by name, and as an event. The preparation reads and deletes two rows at
+        // most.
+        if rows > MATCHES * 5 + 100 {
             scans.push((name, rows));
         }
     }

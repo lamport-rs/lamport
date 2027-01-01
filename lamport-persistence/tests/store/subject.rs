@@ -9,7 +9,7 @@ use lamport_persistence::{
 use lamport_testing::{PASSWORD, Postgres};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection as _, Executor as _, PgConnection};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 /// Runs each of the named tests on every engine, as `turso::<test>` and `postgres::<test>`.
 macro_rules! on_every_engine {
@@ -86,6 +86,22 @@ impl Subject {
         self.connection_to("lamport").await
     }
 
+    /// Waits until a session waits for a lock.
+    pub(crate) async fn waits_for_a_lock(&self) {
+        let mut watching = self.connection().await;
+        let waiting = timeout(Duration::from_secs(10), async {
+            while sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                .fetch_one(&mut watching)
+                .await
+                .unwrap()
+                == 0
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        });
+        waiting.await.expect("a session waits for a lock");
+    }
+
     /// Opens a connection to another database on the same server.
     pub(crate) async fn connection_to(&self, database: &str) -> PgConnection {
         let options = PgConnectOptions::new_without_pgpass()
@@ -106,6 +122,26 @@ pub(crate) fn server_on(port: u16) -> PostgresServer {
         password: Password::Fixed(PASSWORD.to_owned()),
         ..PostgresServer::default()
     }
+}
+
+/// Counts the rows of events and tags that PostgreSQL has read so far, in the database that `database` is connected to.
+///
+/// Ends all other sessions in the database, because a session reports what it read when it ends.
+pub(crate) async fn rows_read(database: &mut PgConnection) -> i64 {
+    let others = "FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()";
+    let end = format!("SELECT pg_terminate_backend(pid) {others}");
+    database.execute(end.as_str()).await.unwrap();
+    while sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) {others}"))
+        .fetch_one(&mut *database)
+        .await
+        .unwrap()
+        > 0
+    {
+        sleep(Duration::from_millis(10)).await;
+    }
+    let read = "SELECT (sum(seq_tup_read) + sum(idx_tup_fetch))::bigint FROM pg_stat_user_tables \
+                WHERE relname IN ('events', 'event_tags')";
+    sqlx::query_scalar(read).fetch_one(database).await.unwrap()
 }
 
 pub(crate) fn tag(key: &str, value: &str) -> Tag {

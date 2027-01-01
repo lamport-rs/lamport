@@ -2,7 +2,9 @@
 
 use lamport_persistence::{Error, Reclaimed, Store};
 
-use crate::subject::{Subject, append, criterion, event, on_every_engine, page, tag};
+use sqlx::Executor as _;
+
+use crate::subject::{Subject, append, criterion, event, on_every_engine, page, rows_read, tag};
 
 on_every_engine!(a_new_context_with_the_name_of_a_deleted_one_starts_empty);
 
@@ -60,4 +62,32 @@ async fn postgres_what_a_deleted_context_stored_is_removed_in_batches() {
     let steps = reclaim_all(&store, 3).await;
     assert_eq!(steps, [&batches[..], &[Reclaimed::Context]].concat());
     assert_eq!(rows().await, (0, 0, 0));
+}
+
+/// The rows of other contexts come first in the tables.
+#[tokio::test]
+async fn postgres_the_removal_does_not_read_the_rows_of_other_contexts() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    store.create_context("deleted").await.unwrap();
+    store.delete_context("deleted").await.unwrap();
+    let mut database = subject.connection().await;
+    database
+        .execute(
+            "INSERT INTO events (context_id, position, timestamp, name, body, tag_keys, tag_values) \
+             SELECT c, g, g, 'a', '', '{}', '{}' FROM generate_series(1, 2) c, generate_series(1, 20000) g; \
+             INSERT INTO event_tags (context_id, position, key, value) \
+             SELECT c, g, 'k', 'v' FROM generate_series(1, 2) c, generate_series(1, 20000) g",
+        )
+        .await
+        .unwrap();
+    database.execute("ANALYZE").await.unwrap();
+    for table in ["event_tags", "events"] {
+        for _ in 0..8 {
+            assert_eq!(store.reclaim(100).await.unwrap(), Reclaimed::Rows(100), "{table}");
+        }
+        database.execute("TRUNCATE event_tags").await.unwrap();
+    }
+    let read = rows_read(&mut database).await;
+    assert!(read <= 2 * 8 * 100, "{read} rows read to remove 1600");
 }

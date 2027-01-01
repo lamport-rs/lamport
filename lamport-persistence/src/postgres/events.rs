@@ -55,8 +55,9 @@ fn push_bounds(query: &mut QueryBuilder<'_, Pg>, alias: &str, range: Range) {
 
 /// Appends a subquery in parentheses for the positions in `range` that match `criterion`, which has a name or a tag.
 ///
-/// It starts from an index that has the matches in order: by the first tag, or by the names. Otherwise it would read
-/// every event in the range, however few match. Each other term is looked up per match, in a subquery that returns a
+/// It starts from an index that has the matches in order: by the first tag, or by the name if there is only one.
+/// Otherwise it would read every event in the range, however few match. With several names and no tag, PostgreSQL
+/// chooses between reading the range and sorting the matches. Each other term is looked up per match, in a subquery that returns a
 /// value. PostgreSQL can turn `EXISTS` into a join, see [`push_read`].
 fn push_matches<'a>(query: &mut QueryBuilder<'a, Pg>, context: ContextRef, criterion: &'a Criterion, range: Range) {
     let alias = if let Some((first, others)) = criterion.tags.split_first() {
@@ -92,10 +93,14 @@ fn push_matches<'a>(query: &mut QueryBuilder<'a, Pg>, context: ContextRef, crite
     } else {
         query.push("(SELECT n.position FROM events n WHERE n.context_id = ");
         push_context(query, context);
-        query
-            .push(" AND n.name = ANY(")
-            .push_bind(criterion.names.as_slice())
-            .push(")");
+        if let [name] = criterion.names.as_slice() {
+            query.push(" AND n.name = ").push_bind(name);
+        } else {
+            query
+                .push(" AND n.name = ANY(")
+                .push_bind(criterion.names.as_slice())
+                .push(")");
+        }
         push_bounds(query, "n", range);
         "n"
     };

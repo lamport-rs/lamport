@@ -248,9 +248,13 @@ impl Contexts for Postgres {
             tx.rollback().await?;
             return Ok(Reclaimed::Nothing);
         };
-        for table in ["event_tags", "events"] {
+        // In the order of the primary key, so that PostgreSQL uses its index. Otherwise it can read the whole table for
+        // each batch, with the rows of all other contexts.
+        for (table, order) in [("event_tags", "key, value, position"), ("events", "position")] {
             let removed = sqlx::query(&format!(
-                "DELETE FROM {table} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {table} WHERE context_id = $1 LIMIT $2))"
+                "DELETE FROM {table} WHERE ctid = ANY(ARRAY( \
+                     SELECT ctid FROM {table} WHERE context_id = $1 ORDER BY {order} LIMIT $2 \
+                 ))"
             ))
             .bind(id)
             .bind(rows)

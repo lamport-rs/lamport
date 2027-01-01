@@ -16,6 +16,12 @@ use crate::{Append, Appended, Durability, Error, NewEvent, Result};
 /// Number of bytes that reach the database per second at least.
 const SLOWEST_TRANSFER: usize = 1 << 20;
 
+/// Number of events that one statement stores at most.
+///
+/// The statement cuts the tags of each event out of the array of all tags, and PostgreSQL walks the array from its start
+/// each time. So the time for a statement grows with the square of the number of events.
+const STATEMENT_EVENTS: usize = 1000;
+
 /// Writes appends to PostgreSQL.
 #[derive(Debug)]
 pub(super) struct Writer {
@@ -111,14 +117,30 @@ async fn receipts(tx: &mut Session, context: i64, write_ids: &[&str]) -> sqlx::R
         .collect()
 }
 
-/// Stores the accepted events with their tags and receipts, and moves the head, in one statement.
+/// Stores the accepted events with their tags and receipts, and moves the head. Takes one statement, unless there are
+/// more than [`STATEMENT_EVENTS`].
 async fn store(tx: &mut Session, context: i64, decision: &Decision<'_>) -> sqlx::Result<()> {
+    let mut receipts = decision.receipts.as_slice();
+    for events in decision.accepted.chunks(STATEMENT_EVENTS) {
+        store_events(tx, context, events, std::mem::take(&mut receipts), decision.head).await?;
+    }
+    Ok(())
+}
+
+/// Stores `events` with their tags, and `receipts`, and moves the head of the context to `head`, in one statement.
+async fn store_events(
+    tx: &mut Session,
+    context: i64,
+    events: &[(i64, &NewEvent)],
+    receipts: &[(&str, Appended)],
+    head: i64,
+) -> sqlx::Result<()> {
     let (mut positions, mut timestamps, mut names, mut bodies) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut tag_positions, mut tag_keys, mut tag_values) = (Vec::new(), Vec::new(), Vec::new());
     // Where the tags of each event are in the arrays of all tags, from first to last, counted from one. For an event
     // without tags, the last is before the first.
     let (mut first_tags, mut last_tags) = (Vec::new(), Vec::new());
-    for (position, event) in &decision.accepted {
+    for (position, event) in events {
         positions.push(*position);
         timestamps.push(event.timestamp);
         names.push(event.name.as_str());
@@ -134,9 +156,9 @@ async fn store(tx: &mut Session, context: i64, decision: &Decision<'_>) -> sqlx:
         }
         last_tags.push(array_index(tag_keys.len()));
     }
-    let write_ids: Vec<&str> = decision.receipts.iter().map(|(id, _)| *id).collect();
-    let firsts: Vec<i64> = decision.receipts.iter().map(|(_, appended)| appended.first).collect();
-    let nexts: Vec<i64> = decision.receipts.iter().map(|(_, appended)| appended.next).collect();
+    let write_ids: Vec<&str> = receipts.iter().map(|(id, _)| *id).collect();
+    let firsts: Vec<i64> = receipts.iter().map(|(_, appended)| appended.first).collect();
+    let nexts: Vec<i64> = receipts.iter().map(|(_, appended)| appended.next).collect();
     sqlx::query(
         "WITH new_events AS ( \
              INSERT INTO events (context_id, position, timestamp, name, body, tag_keys, tag_values) \
@@ -166,7 +188,7 @@ async fn store(tx: &mut Session, context: i64, decision: &Decision<'_>) -> sqlx:
     .bind(write_ids)
     .bind(firsts)
     .bind(nexts)
-    .bind(decision.head)
+    .bind(head)
     .execute(tx)
     .await?;
     Ok(())
@@ -229,8 +251,13 @@ mod tests {
         BrokenPipe, ConnectionAborted, ConnectionReset, HostUnreachable, TimedOut, UnexpectedEof,
     };
 
-    use super::{before_commit, is_data_refused, without_connection};
+    use sqlx::{Executor as _, Row as _};
+
+    use super::{allow_transfer, before_commit, is_data_refused, lock, without_connection};
     use crate::append::{Failure, Link};
+    use crate::engine::Contexts as _;
+    use crate::postgres::{Postgres, sign_in};
+    use crate::{AppendSettings, Durability, Password, PostgresServer};
 
     #[test]
     fn a_refusal_is_of_one_append_only_for_what_an_append_can_cause() {
@@ -249,6 +276,34 @@ mod tests {
         );
         let too_many = before_commit(sqlx::Error::Protocol("too many arguments for query".to_owned()));
         assert!(matches!(too_many, Failure::BeforeCommit(_)), "{too_many:?}");
+    }
+
+    #[tokio::test]
+    async fn a_large_or_deferred_append_changes_the_settings_of_its_transaction_only() {
+        let postgres = lamport_testing::Postgres::start().await;
+        let server = PostgresServer {
+            host: "127.0.0.1".to_owned(),
+            port: postgres.port(),
+            password: Password::Fixed(lamport_testing::PASSWORD.to_owned()),
+            ..PostgresServer::default()
+        };
+        let engine = Postgres::connect(&server, AppendSettings::default(), sign_in::RENEWAL)
+            .await
+            .unwrap();
+        engine.create_context("c").await.unwrap();
+        let settings = "SELECT current_setting('idle_in_transaction_session_timeout'), \
+                        current_setting('synchronous_commit')";
+        for (bytes, durability, expected) in [
+            (10 << 20, Durability::Deferred, ["15s", "off"]),
+            (1000, Durability::Flushed, ["5s", "on"]),
+        ] {
+            let mut tx = engine.pool.for_appends().begin().await.unwrap();
+            allow_transfer(&mut tx, bytes).await.unwrap();
+            assert_eq!(lock(&mut tx, "c", durability).await.unwrap(), Some((1, 0)));
+            let row = tx.fetch_one(settings).await.unwrap();
+            assert_eq!([row.get::<String, _>(0), row.get(1)], expected);
+            tx.commit().await.unwrap();
+        }
     }
 
     #[test]
