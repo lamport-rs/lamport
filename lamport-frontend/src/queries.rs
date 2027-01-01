@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures_util::stream::{Empty, empty, unfold};
 use futures_util::{Stream, StreamExt as _};
+use lamport_eventstore::EventStore;
 use lamport_gateway::{Asked, Error, Queries, QueryDelivery, QueryHandler, Reply};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -35,6 +36,7 @@ type Replied = Reply<QueryResult, Completion>;
 /// The service `lamport.queries.v1.QueriesService`.
 pub(crate) struct Service {
     pub(crate) bus: Arc<Bus>,
+    pub(crate) events: Arc<EventStore>,
     pub(crate) sending: Arc<Sending>,
     /// The longest timeout of a query.
     pub(crate) timeout: Duration,
@@ -76,7 +78,15 @@ impl QueriesService for Service {
     }
 
     async fn handle(&self, request: Request<Streaming<HandleRequest>>) -> Result<Response<Self::HandleStream>, Status> {
-        handle::<QueryHandler<_, _, _>>(&self.bus, &request, &self.sending, &self.stopping, &self.running)
+        let Self {
+            bus,
+            events,
+            sending,
+            stopping,
+            running,
+            ..
+        } = self;
+        handle::<QueryHandler<_, _, _>>(bus, events, request, sending, stopping, running).await
     }
 }
 

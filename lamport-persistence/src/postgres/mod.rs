@@ -185,6 +185,14 @@ impl Contexts for Postgres {
         Ok(true)
     }
 
+    async fn has_context(&self, name: &str) -> Result<bool> {
+        let found = sqlx::query_scalar("SELECT EXISTS (SELECT FROM contexts WHERE name = $1)")
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(found)
+    }
+
     async fn contexts(&self) -> Result<Vec<String>> {
         // The collation of the database can differ from the order of the bytes, which Turso sorts by.
         let names = sqlx::query_scalar("SELECT name FROM contexts ORDER BY name COLLATE \"C\"")

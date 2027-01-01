@@ -27,6 +27,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["ansi", "fmt"] }
 
 lamport-config = { workspace = true }
+lamport-eventstore = { workspace = true }
 lamport-frontend = { workspace = true }
 lamport-gateway = { workspace = true }
 lamport-persistence = { workspace = true }

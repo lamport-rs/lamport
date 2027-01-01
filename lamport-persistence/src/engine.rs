@@ -20,6 +20,7 @@ impl<T: Contexts + Notifications + Debug + Send + Sync + 'static> Engine for T {
 pub(crate) trait Contexts {
     async fn create_context(&self, name: &str) -> Result<bool>;
     async fn delete_context(&self, name: &str) -> Result<bool>;
+    async fn has_context(&self, name: &str) -> Result<bool>;
     async fn contexts(&self) -> Result<Vec<String>>;
 }
 

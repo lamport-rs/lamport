@@ -2,8 +2,8 @@
 //
 // A context isolates the commands and queries of its applications from those of other contexts.
 //
-// Each request names its context in the message. The call metadata `lamport-context` has no effect on
-// these calls, so a call without it never changes the context `default`.
+// A request to create or delete a context names it in the message. The call metadata `lamport-context`
+// has no effect on the calls of this service.
 //
 // A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. A call that needs
 // the unreachable database can take 30 seconds to fail with `DATABASE_AWAY`.
@@ -24,6 +24,10 @@ service ContextsService {
   rpc ListContexts(ListContextsRequest) returns (ListContextsResponse);
 
   // Deletes a context. Its name can be used for a new context at once.
+  //
+  // On every node, the handlers of commands and queries in the context are disconnected with
+  // `CONTEXT_MISSING`. A node that is cut off from the database does this once it has connected again, unless
+  // the context was created again in the meantime.
   //
   // A client must not repeat the call automatically if another client can create the context again:
   // the repetition would delete the new context.

@@ -42,8 +42,8 @@ A context is created in a [replication group](./leadership.md#replication-group)
 be named `lamport-system`, because a [permission](./security.md#roles) with that name grants a system-wide role.
 Creating an existing context has no effect. The reply states whether the context is in the requested group.
 
-A new database has no context. Lamport doesn't create `default`, the context of [calls that name
-none](./protocol.md#call-metadata), automatically.
+A new database has no context, and Lamport creates none automatically. There is [no default
+context](./protocol.md#no-default-context).
 
 ## Deletion
 
@@ -55,7 +55,37 @@ none](./protocol.md#call-metadata), automatically.
    window](./tiered-storage.md#restore-window) is over.
 4. The context row is deleted last. If a node stops during the deletion, another node continues it.
 
+## Handlers of a context
+
+The [stream of a handler](./commands.md#handler-and-permit), for commands or queries, belongs to one context and needs
+it to exist. Senders don't need the context:
+
+| Case | Result |
+| --- | --- |
+| Handler connects, context missing | `CONTEXT_MISSING` |
+| Handler connects, database unreachable or sign-in refused | `DATABASE_AWAY` after up to 30 seconds |
+| Context deleted | Streams of its handlers ended with `CONTEXT_MISSING` on all nodes, as if the handlers had disconnected |
+| Command, query or live query sent, context missing | Not run, with the reason `NO_HANDLER` |
+| Database unreachable while a handler is connected | Stream stays open, and the handler still receives commands and queries |
+
+A node receives the deletion as a [notification](./clustering.md#notifications), normally within a second. A
+node that lost its connection for notifications ends the streams after it has connected again. If the context was
+created again in the meantime, the handlers stay connected, now to the new context.
+
+A handler that connects immediately after its context was deleted and created again can still be disconnected with
+`CONTEXT_MISSING`, by the notification of the deletion. It can connect again.
+
+A live query that has returned its current results [stays open](./queries.md#handlers-of-a-live-query) after the
+deletion. If a context with the same name is created, its handlers receive the live query, and their updates reach the
+sender.
+
 ## Design decisions
+
+### Handlers need the context
+
+- **Benefit**: an application that names a context that doesn't exist fails when it connects. Otherwise it would wait
+  for commands that never arrive.
+- **Cost**: a handler can't connect while the database is unreachable.
 
 ### Deletion in the background
 

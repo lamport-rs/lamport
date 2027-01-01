@@ -6,10 +6,18 @@ use std::time::Duration;
 
 use lamport_frontend::proto::commands::answer::Outcome as Answered;
 use lamport_frontend::proto::commands::invoke_response::Outcome;
-use support::{Client, Handler, Node, answer, command, done, outcome, send, soon};
+use support::contexts::Contexts;
+use support::{Client, Handler, Node, answer, channel, command, done, in_default, outcome, send, soon};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tonic::transport::Endpoint;
+
+/// A client that creates `default`, because a connection for that would count towards the limit.
+async fn first_client(node: &Node) -> Client {
+    let channel = channel(node.address).await;
+    Contexts::on(channel.clone()).create("default").await.unwrap();
+    Client::new(in_default(channel))
+}
 
 /// Opens a connection. Returns it if the server keeps it.
 async fn connect(node: &Node) -> Option<TcpStream> {
@@ -28,8 +36,8 @@ async fn place(node: &Node) {
 
 #[tokio::test]
 async fn a_connection_above_the_limit_is_closed_until_another_one_ends() {
-    let node = Node::with(|config| config.connections = 3).await;
-    let client = node.client().await;
+    let node = Node::without_contexts(|config| config.connections = 3).await;
+    let client = first_client(&node).await;
     let mut handler = Handler::connect(&client, "one", "name", 1).await;
     let first = connect(&node).await.expect("the second connection fits");
     let _second = connect(&node).await.expect("the third connection fits");
@@ -70,13 +78,13 @@ async fn a_connection_that_does_not_start_http_in_time_is_closed() {
 /// buffers of the system any more.
 #[tokio::test]
 async fn a_client_that_freezes_while_it_receives_gives_its_connection_back() {
-    let node = Node::with(|config| {
+    let node = Node::without_contexts(|config| {
         config.connections = 2;
         config.keepalive.interval = Duration::from_millis(300);
         config.keepalive.timeout = Duration::from_secs(1);
     })
     .await;
-    let sender = node.client().await;
+    let sender = first_client(&node).await;
     let address = node.address;
     // Nothing runs on this runtime after the block, as in a process that is stopped.
     let frozen = tokio::task::spawn_blocking(move || {
@@ -90,7 +98,7 @@ async fn a_client_that_freezes_while_it_receives_gives_its_connection_back() {
             let endpoint = endpoint
                 .initial_stream_window_size(1 << 30)
                 .initial_connection_window_size(1 << 30);
-            let client = Client::new(endpoint.connect().await.unwrap());
+            let client = Client::new(in_default(endpoint.connect().await.unwrap()));
             let mut handler = Handler::connect(&client, "one", "name", 1_000).await;
             // The answer shows that the server has the permits.
             handler.subscribe(&[("other", 0)]).await;

@@ -127,6 +127,12 @@ impl Contexts for Turso {
         Ok(deleted == 1)
     }
 
+    async fn has_context(&self, name: &str) -> Result<bool> {
+        let connection = self.connection.lock().await;
+        let found = sql::query(&connection, Sql::new("SELECT 1 FROM contexts WHERE name = ").bind(name)).await?;
+        Ok(found.first().is_some())
+    }
+
     async fn contexts(&self) -> Result<Vec<String>> {
         let connection = self.connection.lock().await;
         let rows = sql::query(&connection, &Sql::new("SELECT name FROM contexts ORDER BY name")).await?;

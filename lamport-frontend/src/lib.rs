@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::body::Body;
 use axum::response::{IntoResponse as _, Response};
+use lamport_eventstore::EventStore;
 use lamport_gateway::{Limits, QueryLimits};
-use lamport_persistence::Store;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
@@ -35,7 +35,7 @@ use crate::send::Sending;
 
 /// The services of a node for its clients.
 pub struct Frontend {
-    store: Store,
+    events: Arc<EventStore>,
     commands: Arc<commands::Bus>,
     queries: Arc<queries::Bus>,
     limits: Limits,
@@ -58,14 +58,14 @@ impl fmt::Debug for Frontend {
 
 impl Frontend {
     /// Creates the services with a command bus that has `limits` and a query bus that has `query_limits`. The contexts
-    /// are in `store`.
+    /// are in `events`.
     ///
     /// What is queued on both counts towards [`Limits::queued_bytes`].
     ///
     /// Large messages that clients don't read have at most `sending_bytes` in sum.
     #[must_use]
     pub fn new(
-        store: Store,
+        events: Arc<EventStore>,
         limits: Limits,
         query_limits: QueryLimits,
         receive: ReceiveLimits,
@@ -74,7 +74,7 @@ impl Frontend {
         let commands = commands::Bus::new(limits);
         let queries = queries::Bus::new(query_limits, commands.queued_bytes());
         Self {
-            store,
+            events,
             commands: Arc::new(commands),
             queries: Arc::new(queries),
             limits,
@@ -90,6 +90,7 @@ impl Frontend {
     pub fn routes(&self) -> Routes {
         let commands = commands::Service {
             bus: Arc::clone(&self.commands),
+            events: Arc::clone(&self.events),
             sending: Arc::clone(&self.sending),
             timeout: self.limits.timeout,
             stopping: self.stopping.subscribe(),
@@ -98,6 +99,7 @@ impl Frontend {
         let commands = CommandsServiceServer::new(commands).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
         let queries = queries::Service {
             bus: Arc::clone(&self.queries),
+            events: Arc::clone(&self.events),
             sending: Arc::clone(&self.sending),
             timeout: self.query_limits.timeout,
             stopping: self.stopping.subscribe(),
@@ -105,7 +107,7 @@ impl Frontend {
         };
         let queries = QueriesServiceServer::new(queries).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
         let contexts = contexts::Service {
-            store: self.store.clone(),
+            events: Arc::clone(&self.events),
             sending: Arc::clone(&self.sending),
         };
         let contexts = ContextsServiceServer::new(contexts).max_decoding_message_size(request::MAX_MESSAGE_BYTES);

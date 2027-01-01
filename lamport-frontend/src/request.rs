@@ -44,7 +44,9 @@ const RESERVED_CONTEXT: &str = "lamport-system";
 pub(crate) fn context(metadata: &MetadataMap) -> Result<String, Status> {
     let mut contexts = metadata.get_all(CONTEXT).iter();
     let Some(context) = contexts.next() else {
-        return Ok("default".to_owned());
+        return Err(invalid(format!(
+            "the metadata `{CONTEXT}`, which names the context, is missing"
+        )));
     };
     let context = context.as_bytes();
     if contexts.next().is_some() || !visible(context, MAX_CONTEXT_CHARACTERS) {
@@ -346,7 +348,7 @@ mod tests {
             }
             context(&metadata).map_err(|status| status.code())
         };
-        assert_eq!(named(&[]).as_deref(), Ok("default"));
+        assert_eq!(named(&[]), Err(Code::InvalidArgument), "a call names its context");
         assert_eq!(named(&[b"orders-2"]).as_deref(), Ok("orders-2"));
         assert_eq!(named(&[&[b'c'; 255]]), Ok("c".repeat(255)));
         for wrong in [&b""[..], b"two words", b"tab\there", "\u{e9}".as_bytes(), &[b'c'; 256]] {

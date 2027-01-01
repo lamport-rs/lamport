@@ -6,8 +6,10 @@ mod settings;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
+use std::sync::Arc;
 use std::time::Duration;
 
+use lamport_eventstore::EventStore;
 use lamport_frontend::Frontend;
 use lamport_persistence::Store;
 use tokio::net::TcpListener;
@@ -114,7 +116,8 @@ impl Server {
             sending_bytes,
             ..
         } = self.config;
-        let frontend = Frontend::new(self.store, limits, queries, receive, sending_bytes);
+        let events = Arc::new(EventStore::new(self.store));
+        let frontend = Frontend::new(Arc::clone(&events), limits, queries, receive, sending_bytes);
         let accept = listener::Limits {
             connections,
             timeout: keepalive.timeout,
@@ -122,18 +125,23 @@ impl Server {
         // Two signals: the library tells clients to make no further calls once it shuts down, but the
         // handlers of a node that closed its listener can still make them.
         let (close, leave) = (CancellationToken::new(), CancellationToken::new());
-        let mut serving = pin!(
-            tonic::transport::Server::builder()
-                .initial_connection_window_size(CONNECTION_WINDOW)
-                .max_concurrent_streams(CONNECTION_CALLS)
-                .http2_keepalive_interval(Some(keepalive.interval))
-                .http2_keepalive_timeout(Some(keepalive.timeout))
-                .add_routes(frontend.routes())
-                .serve_with_incoming_shutdown(
-                    listener::connections(self.listener, accept, close.clone()),
-                    leave.clone().cancelled_owned(),
-                )
-        );
+        let serving = tonic::transport::Server::builder()
+            .initial_connection_window_size(CONNECTION_WINDOW)
+            .max_concurrent_streams(CONNECTION_CALLS)
+            .http2_keepalive_interval(Some(keepalive.interval))
+            .http2_keepalive_timeout(Some(keepalive.timeout))
+            .add_routes(frontend.routes())
+            .serve_with_incoming_shutdown(
+                listener::connections(self.listener, accept, close.clone()),
+                leave.clone().cancelled_owned(),
+            );
+        // Until the last connection ends, because handlers stay connected while the server shuts down.
+        let mut serving = pin!(async {
+            tokio::select! {
+                ended = serving => ended,
+                () = events.follow() => Ok(()),
+            }
+        });
         tokio::select! {
             ended = &mut serving => return Err(ended.err().map_or(Error::Ended, Error::Serve)),
             () = stop => {}

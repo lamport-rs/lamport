@@ -1,7 +1,7 @@
 // Sending and handling commands.
 //
 // The call metadata `lamport-context` names the context of a call, with 1 to 255 visible ASCII
-// characters. Without it, the context is `default`.
+// characters. It is required. A call without it fails with `REQUEST_INVALID`.
 //
 // A request, and a message of a handler, is at most 4 MiB when encoded and has at most 65,536 fields,
 // including those of the messages in it. A handler with more names sends several `Subscribe`.
@@ -71,6 +71,11 @@ service CommandsService {
   // A handler that completes its side before it has unsubscribed from all names and answered all
   // deliveries counts as disconnected. The server sends the confirmations that are left and ends the
   // stream with `OK`.
+  //
+  // The context must exist. Otherwise the call fails with `CONTEXT_MISSING`. If the context is deleted, the
+  // server ends the stream with `CONTEXT_MISSING`, and the handler counts as disconnected. If the node can't
+  // reach its database or sign in to it, a new `Handle` fails with `DATABASE_AWAY` after up to 30 seconds.
+  // Open streams continue.
   //
   // Once the node has sent `Closing` to its handlers, it rejects a new `Handle` with `NODE_STOPPING`.
   // On the open streams, it still confirms `Subscribe` and `Unsubscribe` and accepts permits, but no

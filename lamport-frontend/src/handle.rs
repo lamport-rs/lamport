@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::Stream;
 use futures_util::stream::{Empty, empty, unfold};
+use lamport_eventstore::{EventStore, Watch};
 use prost::{Message, Name};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -16,7 +17,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::Passed;
-use crate::failure::{failed, invalid, node_stopping, with_reason};
+use crate::failure::{failed, invalid, node_stopping, storage, with_reason};
 use crate::proto::common::ErrorReason;
 use crate::receive::Inbound;
 use crate::request;
@@ -63,32 +64,41 @@ type Responses<H> = Pin<Box<dyn Stream<Item = Result<<H as Connected>::Response,
 /// Number of confirmations that can wait for a client to read them.
 const MAX_UNREAD: usize = 100;
 
-/// Serves the handler that sends `request`. `running` has one task for each stream until it ends.
+/// Serves the handler that sends `request`, until the context is deleted at the latest. `running` has one task for
+/// each stream until it ends.
 ///
 /// # Errors
 ///
 /// Returns the status of a stream that isn't opened.
-pub(crate) fn handle<H: Connected>(
+pub(crate) async fn handle<H: Connected>(
     bus: &Arc<H::Bus>,
-    request: &Request<Streaming<H::Request>>,
+    events: &EventStore,
+    request: Request<Streaming<H::Request>>,
     sending: &Arc<Sending>,
     stopping: &watch::Receiver<Option<Instant>>,
     running: &TaskTracker,
 ) -> Result<Accepted<H>, Status> {
     let context = request::context(request.metadata())?;
-    if stopping.borrow().is_some() {
-        return Err(node_stopping());
-    }
+    let mut stopping = stopping.clone();
+    let watched = tokio::select! {
+        biased;
+        // Without a sender the server is gone, which is a stop as well. A stop doesn't wait for the database.
+        _ = stopping.wait_for(Option::is_some) => return Err(node_stopping()),
+        watched = events.watch(&context) => watched.map_err(storage)?,
+    };
+    let Some(watched) = watched else {
+        return Err(failed(ErrorReason::ContextMissing, "the context doesn't exist"));
+    };
     let inbound = request.extensions().get::<Passed<Inbound>>().and_then(Passed::take);
     let Some(inbound) = inbound else {
         return Err(failed(ErrorReason::Internal, "the server failed"));
     };
-    let (bus, stopping) = (Arc::clone(bus), stopping.clone());
+    let bus = Arc::clone(bus);
     let session = Arc::new(Session::<H>::default());
     let ending = Ending(Arc::clone(&session));
     // If the client is gone, gRPC drops the responses, which stops the task.
     let task = AbortOnDropHandle::new(running.spawn(async move {
-        let end = receive(&ending.0, &bus, &context, inbound, stopping).await;
+        let end = receive(&ending.0, &bus, &context, watched, inbound, stopping).await;
         ending.0.end(end.err());
     }));
     let responses: Responses<H> = Box::pin(unfold((session, task), async |(session, task)| {
@@ -116,6 +126,7 @@ async fn receive<H: Connected>(
     session: &Session<H>,
     bus: &Arc<H::Bus>,
     context: &str,
+    mut watched: Watch,
     mut inbound: Inbound,
     mut stopping: watch::Receiver<Option<Instant>>,
 ) -> Result<(), Status> {
@@ -151,6 +162,9 @@ async fn receive<H: Connected>(
                     // The stream ends in both cases.
                     let _in_time = tokio::time::timeout_at(until, handler.settled()).await;
                 });
+            }
+            () = watched.deleted() => {
+                return Err(failed(ErrorReason::ContextMissing, "the context was deleted"));
             }
             () = &mut finished => return Err(node_stopping()),
         }

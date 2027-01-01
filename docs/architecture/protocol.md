@@ -27,8 +27,8 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 ## Call metadata
 
 The call metadata `lamport-context` names the [context](./contexts.md), with 1 to 255 visible ASCII characters.
-Without it, the context is `default`. Calls that [manage contexts](./contexts.md#management) name the context in the
-request and ignore the metadata.
+A command, a query, a live query and a handler require it. Without it, the call fails with `REQUEST_INVALID`. Calls that
+[manage contexts](./contexts.md#management) name the context in the request and ignore the metadata.
 
 ## Answers and failures
 
@@ -42,7 +42,7 @@ of the call has passed.
 
 | Reason | Status | Meaning |
 | --- | --- | --- |
-| `REQUEST_INVALID` | `INVALID_ARGUMENT` | Invalid value, or request not decodable |
+| `REQUEST_INVALID` | `INVALID_ARGUMENT` | Invalid value, request not decodable, or call without a [context](#call-metadata) |
 | `REQUEST_TOO_LARGE` | `RESOURCE_EXHAUSTED` | Limit of the server exceeded |
 | `FIELD_UNKNOWN` | `UNIMPLEMENTED` | Field not supported by the server |
 | `METHOD_UNKNOWN` | `UNIMPLEMENTED` | Method not supported by the server |
@@ -52,6 +52,7 @@ of the call has passed.
 | `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, too many [query results or updates](./flow-control.md#limits-on-unread-query-results), or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client |
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
 | `DATABASE_AWAY` | `UNAVAILABLE` | Database unreachable, or sign-in refused. The node can have executed the call |
+| `CONTEXT_MISSING` | `NOT_FOUND` | [Context of a handler](./contexts.md#handlers-of-a-context) doesn't exist, or was deleted |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
 | `INTERNAL` | `INTERNAL` | Failure of the server, or [large answer dropped](./flow-control.md#limits-on-unread-messages) before the client had read it |
@@ -72,6 +73,12 @@ The client of a handler or of a live query must send its own ping after at most 
 the client doesn't detect a lost connection, and waits for commands, queries or updates that can't arrive.
 
 ## Design decisions
+
+### No default context
+
+- **Benefit**: a client whose context isn't configured fails at its first call. With a default, its calls would go to
+  another context than intended.
+- **Cost**: every client must configure a context, also if the database has only one.
 
 ### One package per subject
 

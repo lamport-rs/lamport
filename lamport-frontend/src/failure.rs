@@ -31,6 +31,16 @@ pub(crate) fn node_stopping() -> Status {
     failed(ErrorReason::NodeStopping, "the node is shutting down")
 }
 
+/// Returns the status of a call whose storage operation failed.
+#[expect(clippy::needless_pass_by_value, reason = "used with map_err")]
+pub(crate) fn storage(error: lamport_persistence::Error) -> Status {
+    tracing::error!(name: "storage.failed", error = %error, "a storage operation failed");
+    if error.is_database_away() {
+        return failed(ErrorReason::DatabaseAway, "the node can't reach its database");
+    }
+    failed(ErrorReason::Internal, "a storage operation failed")
+}
+
 /// The status code of each reason, as `errors.proto` defines it.
 fn code(reason: ErrorReason) -> Code {
     match reason {
@@ -38,6 +48,7 @@ fn code(reason: ErrorReason) -> Code {
         ErrorReason::RequestTooLarge | ErrorReason::LeftUnread | ErrorReason::NodeBusy => Code::ResourceExhausted,
         ErrorReason::FieldUnknown | ErrorReason::MethodUnknown | ErrorReason::CompressionUnknown => Code::Unimplemented,
         ErrorReason::RequestTooSlow => Code::DeadlineExceeded,
+        ErrorReason::ContextMissing => Code::NotFound,
         ErrorReason::CommandIdTaken | ErrorReason::QueryIdTaken => Code::AlreadyExists,
         ErrorReason::NodeStopping | ErrorReason::DatabaseAway => Code::Unavailable,
         ErrorReason::Internal | ErrorReason::Unspecified => Code::Internal,
@@ -71,9 +82,17 @@ pub(crate) fn with_reason(status: Status) -> Status {
 
 #[cfg(test)]
 mod tests {
+    use lamport_persistence::{Database, Store};
     use tonic::Code;
 
-    use super::{ErrorReason, code};
+    use super::{ErrorReason, code, storage};
+
+    #[tokio::test]
+    async fn a_database_that_fails_is_not_reported_as_away() {
+        let path = Some("/missing/lamport.db".into());
+        let error = Store::open(&Database::Embedded { path }).await.unwrap_err();
+        assert_eq!(storage(error).code(), Code::Internal);
+    }
 
     /// `errors.proto` starts the comment of each reason with its status code.
     #[test]
@@ -98,7 +117,7 @@ mod tests {
             assert_eq!(name, expected, "{reason:?}");
             checked += 1;
         }
-        assert_eq!(checked, 13, "every reason is checked");
+        assert_eq!(checked, 14, "every reason is checked");
         assert_eq!(code(ErrorReason::Unspecified), Code::Internal);
     }
 }

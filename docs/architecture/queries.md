@@ -191,5 +191,6 @@ calls](./flow-control.md#limits-on-connections) apply until the live query ends.
 
 ## Related reading
 
+- [Contexts](./contexts.md#handlers-of-a-context): handlers of a missing or deleted context
 - [Commands](./commands.md)
 - [Flow control](./flow-control.md): limits for unread results and updates

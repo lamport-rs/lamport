@@ -3,18 +3,27 @@
 use std::time::Duration;
 
 use lamport_persistence::{Change, Database, PostgresServer, Store};
+use lamport_testing::Relay;
 use sqlx::Executor as _;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
-use crate::relay::Relay;
-use crate::subject::{Lock, Subject, next_change};
+use crate::subject::{Lock, Subject, next_change, server_on};
 
 /// Longer than a node takes to detect that its database is silent, which is 10 seconds.
 const DETECTED: Duration = Duration::from_secs(15);
 
 /// Longer than a connection can be idle and still be used without a check that it is alive.
 const CHECKED: Duration = Duration::from_millis(1500);
+
+/// Opens a store that reaches the database of `subject` through a relay.
+async fn relayed(subject: &Subject) -> (Relay, Store) {
+    let relay = Relay::start(subject.server().port()).await;
+    let store = Store::open(&Database::Postgres(server_on(relay.port())))
+        .await
+        .expect("the store opens");
+    (relay, store)
+}
 
 /// Lists the contexts in a task of its own.
 fn listing(store: &Store) -> JoinHandle<lamport_persistence::Result<Vec<String>>> {
@@ -25,7 +34,7 @@ fn listing(store: &Store) -> JoinHandle<lamport_persistence::Result<Vec<String>>
 #[tokio::test]
 async fn postgres_a_store_reconnects_after_its_database_was_restarted() {
     let subject = Subject::postgres().await;
-    let (mut relay, store) = Relay::start(&subject).await;
+    let (mut relay, store) = relayed(&subject).await;
     let mut changes = store.changes().await.unwrap();
     store.create_context("orders").await.unwrap();
 
@@ -59,7 +68,7 @@ async fn postgres_a_store_reconnects_after_its_database_was_restarted() {
 #[tokio::test]
 async fn postgres_a_subscription_ends_when_the_database_is_silent() {
     let subject = Subject::postgres().await;
-    let (relay, store) = Relay::start(&subject).await;
+    let (relay, store) = relayed(&subject).await;
     let mut changes = store.changes().await.unwrap();
 
     relay.vanish();
@@ -88,10 +97,10 @@ async fn postgres_a_subscription_without_changes_stays_open() {
 #[tokio::test]
 async fn postgres_an_idle_connection_to_a_vanished_host_is_replaced() {
     let subject = Subject::postgres().await;
-    let (mut relay, _) = Relay::start(&subject).await;
+    let mut relay = Relay::start(subject.server().port()).await;
     let database = Database::Postgres(PostgresServer {
         connections: 1,
-        ..relay.server()
+        ..server_on(relay.port())
     });
     let store = Store::open(&database).await.unwrap();
     sleep(CHECKED).await;
@@ -107,11 +116,11 @@ async fn postgres_an_idle_connection_to_a_vanished_host_is_replaced() {
 #[tokio::test]
 async fn postgres_statements_on_a_vanished_host_fail_and_later_ones_use_the_next_host() {
     let subject = Subject::postgres().await;
-    let (mut relay, store) = Relay::start(&subject).await;
+    let (mut relay, store) = relayed(&subject).await;
     let mut changes = store.changes().await.unwrap();
     store.create_context("orders").await.unwrap();
     let mut lock = Lock::on(&subject).await;
-    let connections = relay.server().connections;
+    let connections = server_on(relay.port()).connections;
     let waiting: Vec<_> = (0..connections).map(|_| listing(&store)).collect();
     lock.holds_up(i64::from(connections)).await;
 
@@ -135,7 +144,7 @@ async fn postgres_statements_on_a_vanished_host_fail_and_later_ones_use_the_next
 #[tokio::test]
 async fn postgres_statements_fail_when_the_host_resets_the_subscription() {
     let subject = Subject::postgres().await;
-    let (relay, store) = Relay::start(&subject).await;
+    let (relay, store) = relayed(&subject).await;
     let mut lock = Lock::on(&subject).await;
     let waiting = listing(&store);
     lock.holds_up(1).await;
@@ -153,7 +162,7 @@ async fn postgres_statements_fail_when_the_host_resets_the_subscription() {
 #[tokio::test]
 async fn postgres_a_node_that_vanished_in_a_transaction_blocks_no_other_node() {
     let subject = Subject::postgres().await;
-    let (relay, store) = Relay::start(&subject).await;
+    let (relay, store) = relayed(&subject).await;
     let other = subject.open().await;
     // The connection knows the statement from now on, and sends it in one message. Otherwise the node would vanish
     // while PostgreSQL prepares the statement, before it locks the row.
@@ -177,7 +186,7 @@ async fn postgres_a_node_that_vanished_in_a_transaction_blocks_no_other_node() {
 #[tokio::test]
 async fn postgres_statements_fail_when_a_vanished_host_accepts_no_subscription() {
     let subject = Subject::postgres().await;
-    let (relay, store) = Relay::start(&subject).await;
+    let (relay, store) = relayed(&subject).await;
     store.create_context("orders").await.unwrap();
     let mut lock = Lock::on(&subject).await;
     let waiting = listing(&store);
@@ -215,7 +224,7 @@ async fn postgres_a_closed_subscription_ends_no_statement() {
 #[tokio::test]
 async fn postgres_a_refused_subscription_ends_no_statement() {
     let subject = Subject::postgres().await;
-    let (mut relay, store) = Relay::start(&subject).await;
+    let (mut relay, store) = relayed(&subject).await;
     store.create_context("orders").await.unwrap();
     let mut lock = Lock::on(&subject).await;
     let waiting = listing(&store);
@@ -231,7 +240,7 @@ async fn postgres_a_refused_subscription_ends_no_statement() {
 #[tokio::test]
 async fn postgres_a_subscription_without_an_answer_ends_no_statement_if_the_host_accepted_a_connection() {
     let subject = Subject::postgres().await;
-    let (relay, store) = Relay::start(&subject).await;
+    let (relay, store) = relayed(&subject).await;
     store.create_context("orders").await.unwrap();
     let mut lock = Lock::on(&subject).await;
     let waiting = listing(&store);
@@ -248,7 +257,7 @@ async fn postgres_a_subscription_without_an_answer_ends_no_statement_if_the_host
 #[tokio::test]
 async fn postgres_statements_that_wait_for_the_database_continue_as_soon_as_it_is_back() {
     let subject = Subject::postgres().await;
-    let (mut relay, store) = Relay::start(&subject).await;
+    let (mut relay, store) = relayed(&subject).await;
     store.create_context("orders").await.unwrap();
     relay.refuse().await;
     relay.close();

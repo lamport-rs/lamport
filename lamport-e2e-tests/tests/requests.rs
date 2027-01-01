@@ -61,7 +61,7 @@ impl Decoder for Raw {
 
 /// Calls `method` with `messages`, and returns how the call fails.
 async fn failure(channel: &Channel, method: &'static str, messages: Request<Vec<Vec<u8>>>) -> (Code, String) {
-    let mut client = Grpc::new(channel.clone());
+    let mut client = Grpc::new(support::in_default(channel.clone()));
     client.ready().await.unwrap();
     let call = async {
         let messages = messages.map(futures_util::stream::iter);
@@ -301,7 +301,7 @@ async fn a_handler_that_leaves_confirmations_unread_loses_its_stream() {
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{}", node.address)).unwrap();
     // The smallest window that HTTP/2 starts with, so that few confirmations fit into it.
     let narrow = endpoint.initial_stream_window_size(65_535);
-    let client = support::Client::new(narrow.connect().await.unwrap());
+    let client = support::Client::new(support::in_default(narrow.connect().await.unwrap()));
     let mut handler = Handler::opened(&client, "one").await;
     // About 9,400 confirmations of 7 bytes fit into the window, and 100 more can wait. Far more messages
     // after the end would make the HTTP/2 library close the connection.

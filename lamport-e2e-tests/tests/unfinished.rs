@@ -40,6 +40,7 @@ fn start(channel: &Channel, path: &'static str, sent: Vec<u8>) -> JoinHandle<Opt
     let request = http::Request::post(path)
         .header("content-type", "application/grpc")
         .header("te", "trailers")
+        .header("lamport-context", "default")
         .body(tonic::body::Body::new(body))
         .unwrap();
     let mut channel = channel.clone();
