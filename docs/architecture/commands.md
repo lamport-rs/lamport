@@ -76,7 +76,8 @@ with a new token:
    has permits. At a shutdown, their calls fail with `NODE_STOPPING`.
 3. The handler finishes what it has already received, and the stream ends. At a shutdown, the time for this is
    [limited](./health.md#shutdown). Commands without an answer by then have an unknown outcome, and delivered queries
-   that aren't completed end as [unanswered](./queries.md#outcome).
+   that aren't completed end as [unanswered](./queries.md#outcome). Open live queries don't keep the stream open. They
+   continue with the other handlers of their name.
 
 If a command has no handler left because the node shuts down, the call fails with `NODE_STOPPING` in place of the
 outcome "not run". The command was not delivered, and the sender can send it to another node.

@@ -258,7 +258,7 @@ impl<Q, R, E> Queries<Q, R, E> {
     /// The sender receives the results, then [`Reply::Current`], then the updates. There is no timeout after
     /// the results. If the query ends before these are complete, the live query ends in the same way.
     ///
-    /// The query counts as queued until the live query ends.
+    /// The query counts as queued until the live query ends, with 100 bytes more for each handler that has it.
     ///
     /// # Errors
     ///
@@ -1056,7 +1056,7 @@ impl<Q, R, E> State<Q, R, E> {
         let place = mem::replace(&mut open.place, Place::Over(end));
         open.changed.notify_one();
         self.release(&place, completed);
-        self.unwatch(query);
+        self.end_watching(query);
     }
 
     /// Takes a query from its handler, which is told unless it `completed` the query.
@@ -1089,7 +1089,7 @@ impl<Q, R, E> State<Q, R, E> {
     /// Ends `query`, whose sender is gone, and returns its results.
     fn leave(&mut self, query: u64) -> Option<Results<R>> {
         let results = self.take_results(query)?;
-        self.unwatch(query);
+        self.end_watching(query);
         let open = self.remove(query)?;
         self.release(&open.place, false);
         Some(results)
@@ -1180,7 +1180,7 @@ impl<Q, R, E> State<Q, R, E> {
         let Some(mut handler) = self.handlers.remove(&connection) else {
             return;
         };
-        self.forget(connection, mem::take(&mut handler.watched));
+        self.leave_watched(connection, mem::take(&mut handler.watched));
         for ((_, query), waiting) in handler.waiting {
             self.queued_bytes.remove(waiting.size);
             let handler = Arc::clone(&handler.name);
@@ -1343,7 +1343,7 @@ mod tests {
     }
 
     async fn run(steps: Vec<Step>) {
-        let bus = Arc::new(Bus::new(LIMITS, Arc::new(QueuedBytes::new(6))));
+        let bus = Arc::new(Bus::new(LIMITS, Arc::new(QueuedBytes::new(600))));
         let mut handlers: Vec<QueryHandler<(), (), ()>> = Vec::new();
         let mut senders: Vec<Asked<(), (), ()>> = Vec::new();
         let mut context = Context::from_waker(Waker::noop());
@@ -1396,7 +1396,8 @@ mod tests {
                         id: id.to_string(),
                         name: name.to_string(),
                         priority,
-                        size,
+                        // So that both queries and live queries reach the limit.
+                        size: size * 50,
                         body: (),
                     };
                     senders.extend(if live {
@@ -1430,6 +1431,32 @@ mod tests {
         assert!(state.queries.is_empty(), "a query outlives its handler");
         assert!(state.subscribers.is_empty());
         assert!(state.live.is_empty());
+    }
+
+    /// Random steps seldom reach this.
+    #[tokio::test(start_paused = true)]
+    async fn a_handler_that_was_not_told_of_a_live_query_before_a_stop_leaves_nothing() {
+        let live = Step::Ask {
+            live: true,
+            id: 1,
+            name: 1,
+            priority: 0,
+            size: 1,
+        };
+        run(vec![
+            Step::Connect,
+            Step::Subscribe(0, 1),
+            Step::Permit(0),
+            live,
+            Step::Receive(0),
+            Step::Receive(0),
+            Step::Complete(0, 1, 1, true),
+            Step::Connect,
+            Step::Subscribe(1, 1),
+            Step::Stop,
+            Step::Disconnect(1),
+        ])
+        .await;
     }
 
     proptest! {

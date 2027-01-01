@@ -40,6 +40,7 @@ pub struct Frontend {
     sending: Arc<Sending>,
     stopping: watch::Sender<Option<Instant>>,
     running: TaskTracker,
+    watching: TaskTracker,
 }
 
 impl fmt::Debug for Frontend {
@@ -71,6 +72,7 @@ impl Frontend {
             sending: Arc::new(Sending::new(sending_bytes)),
             stopping: watch::Sender::new(None),
             running: TaskTracker::new(),
+            watching: TaskTracker::new(),
         }
     }
 
@@ -90,6 +92,7 @@ impl Frontend {
             timeout: self.query_limits.timeout,
             stopping: self.stopping.subscribe(),
             running: self.running.clone(),
+            watching: self.watching.clone(),
         };
         let queries = QueriesServiceServer::new(queries).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
         let receiving = Arc::clone(&self.receiving);
@@ -114,10 +117,12 @@ impl Frontend {
         self.queries.stop();
         self.stopping.send_replace(Some(until));
         self.running.close();
+        self.watching.close();
         // What is left after that time ends with the connections.
         let _in_time = tokio::time::timeout_at(until, self.running.wait()).await;
-        // Last, because they receive updates for as long as their handlers are connected.
+        // Last, because live queries have no end of their own, and receive updates while handlers are connected.
         self.queries.close();
+        let _in_time = tokio::time::timeout_at(until, self.watching.wait()).await;
     }
 }
 

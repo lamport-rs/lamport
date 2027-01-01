@@ -42,6 +42,8 @@ pub(crate) struct Service {
     pub(crate) stopping: watch::Receiver<Option<Instant>>,
     /// The calls that a stop waits for.
     pub(crate) running: TaskTracker,
+    /// The live queries, which a stop ends after the other calls.
+    pub(crate) watching: TaskTracker,
 }
 
 #[tonic::async_trait]
@@ -69,9 +71,9 @@ impl QueriesService for Service {
         let timeout = request::timeout(timeout_ms, self.timeout)?;
         let query = request::query(query)?;
         let label = format!("live query {} ({})", query.id, query.name);
-        // Not `running`, because a live query has no end that a stop could wait for.
+        let watching = self.watching.token();
         let asked = self.bus.watch(&context, query, timeout).map_err(rejected)?;
-        let replies = responses(asked, label, watch_response);
+        let replies = responses(asked, label, watch_response).inspect(move |_reply| _ = &watching);
         Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), replies))
     }
 

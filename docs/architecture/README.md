@@ -67,8 +67,8 @@ routes commands and queries between applications.
 A node is a single process. By default, it runs all components. [Node roles](./node-roles.md) limit a node to some of
 them.
 
-Applications connect to a node over gRPC. Event streams, command handlers and query handlers use long-lived
-connections.
+Applications connect to a node over gRPC. Event streams, live queries, command handlers and query handlers use
+long-lived connections.
 
 ### Crates
 

@@ -49,9 +49,10 @@ service QueriesService {
   // send: a live query.
   //
   // First the live query is announced to every handler of the name. Then one of them receives the query for
-  // the current results. The responses are these results, then `Current`, then the updates. Updates that
-  // arrive before `Current` are sent after it. If the query for the current results ends in another way
-  // than `Done`, the live query ends with that outcome.
+  // the current results. The node doesn't wait until the others have received the announcement, so a
+  // handler that reads its stream slowly can miss a change at the start. The responses are these results,
+  // then `Current`, then the updates. Updates that arrive before `Current` are sent after it. If the query
+  // for the current results ends in another way than `Done`, the live query ends with that outcome.
   //
   // An update can repeat what the results contain already, because a handler can send it before the query
   // for the results is answered. An update therefore contains the new state, not the change.
@@ -64,8 +65,14 @@ service QueriesService {
   // no timeout after `Current`.
   //
   // `QUERY_ID_TAKEN` and `LEFT_UNREAD` apply as for `Ask`. Queries and live queries share the identifiers,
-  // and updates count like results. If the node shuts down, the call fails with `NODE_STOPPING`:
-  // immediately before `Current`, and otherwise once the node has finished its other calls.
+  // and updates count like results.
+  //
+  // If the node shuts down before `Current`, the call fails with `NODE_STOPPING` immediately. After
+  // `Current`, the call fails once the node has finished its other calls, or after the time that the node
+  // waits for them.
+  //
+  // A live query can be silent for a long time. The client must send a keepalive ping after at most 10
+  // seconds without traffic, because it doesn't detect a lost connection otherwise.
   rpc Watch(WatchRequest) returns (stream WatchResponse);
 
   // Receives queries and returns their results, for as long as the stream is open.
@@ -104,9 +111,9 @@ service QueriesService {
   //     more than 65,536 fields
   //
   // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread, or if the client
-  // doesn't read a large query and the node needs its memory. It ends the stream with `NODE_STOPPING`
-  // when the node shuts down. `REQUEST_TOO_SLOW`, `NODE_BUSY`, `FIELD_UNKNOWN`, `COMPRESSION_UNKNOWN` and
-  // `INTERNAL` can end it as well.
+  // doesn't read a large query or live query and the node needs its memory. It ends the stream with
+  // `NODE_STOPPING` when the node shuts down. `REQUEST_TOO_SLOW`, `NODE_BUSY`, `FIELD_UNKNOWN`,
+  // `COMPRESSION_UNKNOWN` and `INTERNAL` can end it as well.
   //
   // A client must read the stream continuously, also while its handlers run. It must send a keepalive
   // ping after at most 10 seconds without traffic, because it doesn't detect a lost connection
@@ -250,7 +257,7 @@ message NotRun {
     REASON_NO_HANDLER = 1;
 
     // Too many queries are queued for the handler, or the queued commands and queries of the node use too
-    // much memory. The open live queries count as well.
+    // much memory. Open live queries count towards the memory of the node.
     REASON_TOO_MANY_WAITING = 2;
 
     // Until the timeout, the handler had no permit, no room on its stream, or 10,000 open deliveries.
@@ -319,7 +326,8 @@ message Subscribe {
 
 // Removes subscriptions. The server confirms them with `Unsubscribed`, in the order of the requests.
 //
-// The handler keeps the live queries of these names, and can still send updates for them.
+// The handler keeps the live queries of these names, and can still send updates for them. It can still receive
+// `LiveQueryStarted` for those that were open before.
 //
 // Queries of these names that are queued for the handler stay in its queue. It still receives them if it
 // has permits.
@@ -451,7 +459,7 @@ message Cancelled {
 // each change that the query is about.
 //
 // One of the handlers of the name also receives the query as a `Delivery`, for the current results. If it is
-// this handler, the `Delivery` follows.
+// this handler, the `Delivery` follows once the handler has a permit, unless the timeout ends first.
 message LiveQueryStarted {
   // Identifies the live query on this stream. Live queries and deliveries are numbered separately.
   uint64 id = 1;

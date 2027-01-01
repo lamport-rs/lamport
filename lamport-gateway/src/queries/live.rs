@@ -12,10 +12,15 @@ use std::sync::Arc;
 use super::{Open, Place, QueryDelivery, QueryLimits, Reply, Results, State};
 use crate::commands::Error;
 
+/// What the bus keeps for each handler of each live query, in bytes. It counts as queued, like the query.
+const HANDLER_BYTES: usize = 100;
+
 /// What an open query has in addition if it is a live one.
 pub(super) struct Watching<Q, R, E> {
     /// What handlers are told. Absent once the live query is over for them.
     told: Option<Told<Q>>,
+    /// The size of the query, which counts as queued until the live query is over for its sender.
+    size: usize,
     stage: Stage,
     /// The updates that the sender has not taken.
     pub(super) updates: Results<R>,
@@ -38,8 +43,6 @@ enum Stage {
 pub(super) struct Told<Q> {
     context: String,
     name: String,
-    /// The size of the query, which counts as queued for as long as it is kept.
-    size: usize,
     body: Arc<Q>,
     /// The handlers that can send updates, each with its number for the live query once it received it.
     handlers: HashMap<u64, Option<u64>>,
@@ -92,10 +95,10 @@ impl<Q, R, E> State<Q, R, E> {
             told: Some(Told {
                 context: context.to_owned(),
                 name,
-                size,
                 body,
                 handlers: HashMap::new(),
             }),
+            size,
             stage: Stage::Results,
             updates: Results::new(),
             end: None,
@@ -112,6 +115,8 @@ impl<Q, R, E> State<Q, R, E> {
         };
         if let Entry::Vacant(entry) = told.handlers.entry(connection) {
             entry.insert(None);
+            // A handler is never refused for it, and the next live query is.
+            self.queued_bytes.add(HANDLER_BYTES, true);
             handler.watched.starting.insert(query);
             handler.ready.notify_one();
         }
@@ -178,9 +183,7 @@ impl<Q, R, E> State<Q, R, E> {
         end: E,
         limits: &QueryLimits,
     ) -> Vec<Results<R>> {
-        if let Some(told) = told(&mut self.queries, query) {
-            told.handlers.remove(&connection);
-        }
+        self.forget(connection, query);
         if let Some(handler) = self.handlers.get_mut(&connection) {
             handler.watched.open.remove(&number);
         }
@@ -210,18 +213,30 @@ impl<Q, R, E> State<Q, R, E> {
         let end = live.end.take();
         let next = end.map_or(Place::Watching, |end| Place::Over(Reply::Completed(end)));
         let before = mem::replace(&mut open.place, next);
+        let over = matches!(open.place, Place::Over(_));
         open.changed.notify_one();
         self.release(&before, true);
+        if over {
+            self.end_watching(query);
+        }
         true
     }
 
+    /// Ends `query` for its handlers, and counts it as queued no more, if it is a live one.
+    pub(super) fn end_watching(&mut self, query: u64) {
+        self.unwatch(query);
+        if let Some(live) = self.queries.get_mut(&query).and_then(|open| open.live.as_mut()) {
+            self.queued_bytes.remove(mem::take(&mut live.size));
+        }
+    }
+
     /// Has the handlers of `query` told that it is over, if it is a live one and they were not.
-    pub(super) fn unwatch(&mut self, query: u64) {
+    fn unwatch(&mut self, query: u64) {
         let live = self.queries.get_mut(&query).and_then(|open| open.live.as_mut());
         let Some(told) = live.and_then(|live| live.told.take()) else {
             return;
         };
-        self.queued_bytes.remove(told.size);
+        self.queued_bytes.remove(told.handlers.len() * HANDLER_BYTES);
         if let Some(names) = self.live.get_mut(&told.context) {
             if let Some(live) = names.get_mut(&told.name) {
                 live.remove(&query);
@@ -248,11 +263,16 @@ impl<Q, R, E> State<Q, R, E> {
     }
 
     /// Takes the handler `connection`, which is gone, from its live queries. They go on.
-    pub(super) fn forget(&mut self, connection: u64, watched: Watched) {
+    pub(super) fn leave_watched(&mut self, connection: u64, watched: Watched) {
         for query in watched.open.into_values().chain(watched.starting) {
-            if let Some(told) = told(&mut self.queries, query) {
-                told.handlers.remove(&connection);
-            }
+            self.forget(connection, query);
+        }
+    }
+
+    fn forget(&mut self, connection: u64, query: u64) {
+        let handler = told(&mut self.queries, query).and_then(|told| told.handlers.remove(&connection));
+        if handler.is_some() {
+            self.queued_bytes.remove(HANDLER_BYTES);
         }
     }
 
@@ -260,8 +280,12 @@ impl<Q, R, E> State<Q, R, E> {
     pub(super) fn stop_watching(&mut self) {
         let early = |open: &Open<Q, R, E>| matches!(open.place, Place::Delivered(..)) && open.live.is_some();
         self.end_where(early);
-        for handler in self.handlers.values_mut() {
-            handler.watched.starting.clear();
+        let untold = self.handlers.iter_mut().flat_map(|(connection, handler)| {
+            let starting = mem::take(&mut handler.watched.starting);
+            starting.into_iter().map(|query| (*connection, query))
+        });
+        for (connection, query) in untold.collect::<Vec<_>>() {
+            self.forget(connection, query);
         }
     }
 
@@ -297,17 +321,19 @@ impl<Q, R, E> State<Q, R, E> {
                 Place::Watching => assert!(live.stage != Stage::Results && live.told.is_some()),
                 Place::Over(_) => assert!(live.told.is_none()),
             }
+            kept += live.size;
+            assert!(live.size == 0 || !matches!(open.place, Place::Over(_)));
             let Some(told) = &live.told else {
                 continue;
             };
             assert!(live.end.is_none() && !matches!(open.place, Place::Over(_)));
-            kept += told.size;
             assert!(self.live[&told.context][&told.name].contains(query));
+            kept += told.handlers.len() * HANDLER_BYTES;
             for (connection, number) in &told.handlers {
                 let watched = &self.handlers[connection].watched;
                 match number {
                     Some(number) => assert_eq!(watched.open[number], *query),
-                    None => assert!(self.stopped || watched.starting.contains(query)),
+                    None => assert!(watched.starting.contains(query)),
                 }
                 holds += 1;
             }
@@ -324,7 +350,7 @@ impl<Q, R, E> State<Q, R, E> {
         let held: usize = watched()
             .map(|watched| watched.open.len() + watched.starting.len())
             .sum();
-        assert!(held == holds || self.stopped && held < holds);
+        assert_eq!(held, holds);
         for watched in watched() {
             assert!(watched.ended.iter().all(|number| !watched.open.contains_key(number)));
         }

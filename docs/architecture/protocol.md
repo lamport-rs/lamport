@@ -65,8 +65,8 @@ A node pings a client connection after 5 seconds without traffic and closes the 
 closes a connection that accepts no data for 10 seconds. A client that pauses for that long, for example in a debugger
 or during garbage collection, loses its calls.
 
-The client of a handler must send its own ping after at most 10 seconds without traffic. Otherwise, the client doesn't
-detect a lost connection, and the handler waits for commands or queries that can't arrive.
+The client of a handler or of a live query must send its own ping after at most 10 seconds without traffic. Otherwise,
+the client doesn't detect a lost connection, and waits for commands, queries or updates that can't arrive.
 
 ## Design decisions
 

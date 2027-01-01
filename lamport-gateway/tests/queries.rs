@@ -988,14 +988,15 @@ async fn a_live_query_ends_once_its_sender_left_too_much_unread() {
 
 #[tokio::test]
 async fn a_live_query_shares_identifiers_and_queued_bytes_until_it_ends() {
-    let bus = bus_with(QueryLimits::default(), 10);
+    // A live query counts 100 bytes more for each of its handlers.
+    let bus = bus_with(QueryLimits::default(), 200);
     let handler = handler(&bus, "one", "name", 10);
     let sized = |id: &str, size| Query {
         size,
         ..query(id, "name")
     };
     let open = |id, size| bus.watch("context", sized(id, size), TIMEOUT);
-    let mut live = open("q-1", 6).unwrap();
+    let mut live = open("q-1", 60).unwrap();
     assert!(matches!(open("q-1", 1), Err(Error::IdTaken)));
     assert!(matches!(
         bus.ask("context", sized("q-1", 1), TIMEOUT),
@@ -1010,7 +1011,7 @@ async fn a_live_query_shares_identifiers_and_queued_bytes_until_it_ends() {
     // That also holds for a handler that waits for one.
     let _waits = handler.ready();
     let too_many = (vec![Reply::TooManyWaiting { handler: name("one") }], true);
-    assert_eq!(replies(&mut open("q-2", 5).unwrap()), too_many);
+    assert_eq!(replies(&mut open("q-2", 41).unwrap()), too_many);
     assert_eq!(sent(&handler), NOTHING);
 
     handler.complete_updates(1, 1, "no more").unwrap();
@@ -1019,8 +1020,53 @@ async fn a_live_query_shares_identifiers_and_queued_bytes_until_it_ends() {
         "its sender has not read the end"
     );
     assert_eq!(replies(&mut live), (vec![Reply::Completed("no more")], true));
-    let _all = open("q-1", 10).unwrap();
-    assert_eq!(sent(&handler), ["live 2: q-1", "2: q-1"]);
+    // The updates can end before the query for the results, which the node then still keeps.
+    let mut early = open("q-1", 200).unwrap();
+    assert!(matches!(
+        handler.try_next(),
+        Some(QueryDelivery::LiveQueryStarted { number: 2, .. })
+    ));
+    handler.complete_updates(2, 1, "no more").unwrap();
+    assert_eq!(replies(&mut open("q-2", 1).unwrap()), too_many);
+    assert_eq!(sent(&handler), ["2: q-1"]);
+    handler.complete(2, 1, Ok("done")).unwrap();
+    assert!(!replies(&mut open("q-2", 200).unwrap()).1);
+    assert!(replies(&mut early).1);
+}
+
+/// The bus keeps something for each pair of them, and both can be many.
+#[tokio::test]
+async fn each_handler_of_a_live_query_counts_as_queued_while_it_has_the_live_query() {
+    let bus = bus_with(QueryLimits::default(), 1_000);
+    let mut handlers: Vec<_> = ["one", "two", "three", "four"]
+        .map(|client| handler(&bus, client, "name", 0))
+        .into();
+    let refused = |id| matches!(replies(&mut watch(&bus, id)), (seen, true) if matches!(seen[..], [Reply::TooManyWaiting { .. }]));
+    let mut senders: Vec<_> = ["q-1", "q-2"].map(|id| watch(&bus, id)).into();
+    // A handler that subscribes is never refused.
+    handlers.push(handler(&bus, "five", "name", 0));
+    assert!(refused("q-3"));
+    for handler in &handlers[..3] {
+        assert_eq!(sent(handler), ["live 1: q-1", "live 2: q-2"]);
+    }
+
+    // One received them, and one did not.
+    handlers.remove(4);
+    handlers.remove(0);
+    senders.push(watch(&bus, "q-3"));
+    assert!(!replies(&mut senders[2]).1);
+    // It is over for the one that completes the updates and for the others.
+    handlers[0].complete_updates(1, 1, "no more").unwrap();
+    drop((handlers, senders));
+
+    let _handler = handler(&bus, "six", "name", 0);
+    let large = |id, size| Query {
+        size,
+        ..query(id, "name")
+    };
+    let mut all = ask(&bus, large("all", 1_000));
+    assert_eq!(replies(&mut all), (vec![], false), "nothing is counted any more");
+    assert!(replies(&mut ask(&bus, large("more", 1))).1);
 }
 
 #[tokio::test]
