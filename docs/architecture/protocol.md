@@ -46,8 +46,8 @@ of the call has passed.
 | `METHOD_UNKNOWN` | `UNIMPLEMENTED` | Method not supported by the server |
 | `COMPRESSION_UNKNOWN` | `UNIMPLEMENTED` | Compression of the request not supported by the server |
 | `COMMAND_ID_TAKEN` | `ALREADY_EXISTS` | Command with the same identifier still running |
-| `QUERY_ID_TAKEN` | `ALREADY_EXISTS` | Query with the same identifier still open |
-| `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, too many [query results](./flow-control.md#limits-on-unread-query-results), or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client |
+| `QUERY_ID_TAKEN` | `ALREADY_EXISTS` | Query or live query with the same identifier still open |
+| `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, too many [query results or updates](./flow-control.md#limits-on-unread-query-results), or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client |
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |

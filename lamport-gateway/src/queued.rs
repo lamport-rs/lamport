@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Counts the bytes of the commands and queries that are queued on a node, up to a limit.
+/// Counts the bytes of the commands and queries that are queued on a node, and of open live queries, up to a limit.
 ///
 /// The buses of a node share it, so each can use what the other one leaves.
 #[derive(Debug)]

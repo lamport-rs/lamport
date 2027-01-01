@@ -133,10 +133,10 @@ pub struct QueryLimits {
     pub subscriptions: usize,
     /// Longest timeout of a query. 5 minutes by default, and one year at most.
     pub timeout: Duration,
-    /// Size of the results that the sender of a query leaves unread, in bytes. 64 MiB by default. One result
-    /// can have any size.
+    /// Size of the results and updates that the sender of a query leaves unread, in bytes. 64 MiB by default.
+    /// One of them can have any size.
     pub unread_bytes: usize,
-    /// Size of the results that all senders leave unread, in bytes. 256 MiB by default.
+    /// Size of the results and updates that all senders leave unread, in bytes. 256 MiB by default.
     pub unread_total_bytes: usize,
 }
 
@@ -169,7 +169,7 @@ impl<Q, R, E> fmt::Debug for Queries<Q, R, E> {
 }
 
 impl<Q, R, E> Queries<Q, R, E> {
-    /// Creates a bus without handlers. What is queued counts towards `queued_bytes`.
+    /// Creates a bus without handlers. What is queued counts towards `queued_bytes`, and so do open live queries.
     #[must_use]
     pub fn new(limits: QueryLimits, queued_bytes: Arc<QueuedBytes>) -> Self {
         Self {
@@ -643,9 +643,9 @@ struct State<Q, R, E> {
     /// The queries with unread results or an unread end. The first one is that whose sender has taken nothing for the longest
     /// time.
     unread: BTreeMap<u64, u64>,
-    /// The size of all unread results.
+    /// The size of all unread results, updates and ends.
     unread_bytes: usize,
-    /// The size of what is queued on the node.
+    /// The size of what is queued on the node, and of the open live queries.
     queued_bytes: Arc<QueuedBytes>,
     /// The last number that a connection, a query or a place in `unread` got.
     last_number: u64,
