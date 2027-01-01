@@ -103,5 +103,6 @@ The list is complete. The server ignores the variable of any other setting, and 
 ## Related reading
 
 - [Flow control](../architecture/flow-control.md)
-- [Time limits of commands](../architecture/commands.md#time-limits)
+- Time limits of [commands](../architecture/commands.md#time-limits) and
+  [queries](../architecture/queries.md#time-limits)
 - [Health and shutdown](../architecture/health.md)

@@ -10,7 +10,7 @@ which can be connected to any node, and returns the outcome to the sender.
 A handler subscribes to command names and grants permits for the number of commands it accepts. Each delivered command
 uses one permit. Without a permit, commands are queued for the handler. A handler can add and remove subscriptions and
 grant permits at any time. A handler with too many [unanswered
-deliveries](./flow-control.md#limits-on-a-command-handler) receives no further command. A delivered command can stop
+deliveries](./flow-control.md#limits-on-a-handler-stream) receives no further command. A delivered command can stop
 counting without an answer once `LAMPORT_COMMAND_TIMEOUT_MS` has passed since its arrival.
 
 Each instance of an application needs its own handler name. While a client replaces a stream, two streams have the same
@@ -71,9 +71,12 @@ with a new token:
 
 1. The node removes the handler from the [registry](./clustering.md#handler-registry), so the stream gets no new
    commands or queries.
-2. Commands and queries that are queued for this stream are routed to other handlers immediately.
+2. Commands that are queued for this stream are routed to other handlers immediately. Queued queries are not routed to
+   other handlers. If the client replaces the stream, they stay queued for the old one. At a shutdown, their calls fail
+   with `NODE_STOPPING`.
 3. The handler finishes what it has already received, and the stream ends. At a shutdown, the time for this is
-   [limited](./health.md#shutdown). Commands without an answer by then have an unknown outcome.
+   [limited](./health.md#shutdown). Commands without an answer by then have an unknown outcome, and queries that aren't
+   completed end as [unanswered](./queries.md#outcome).
 
 If a command has no handler left because the node shuts down, the call fails with `NODE_STOPPING` in place of the
 outcome "not run". The command was not delivered, and the sender can send it to another node.

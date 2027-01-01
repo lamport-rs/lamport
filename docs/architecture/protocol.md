@@ -20,6 +20,7 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 | Package | Service | Subject |
 | --- | --- | --- |
 | `lamport.commands.v1` | `CommandsService` | Sending and handling [commands](./commands.md) |
+| `lamport.queries.v1` | `QueriesService` | Sending and handling [queries](./queries.md) |
 | `lamport.common.v1` | None | Metadata values, failure reasons |
 
 ## Call metadata
@@ -45,7 +46,8 @@ of the call has passed.
 | `METHOD_UNKNOWN` | `UNIMPLEMENTED` | Method not supported by the server |
 | `COMPRESSION_UNKNOWN` | `UNIMPLEMENTED` | Compression of the request not supported by the server |
 | `COMMAND_ID_TAKEN` | `ALREADY_EXISTS` | Command with the same identifier still running |
-| `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client |
+| `QUERY_ID_TAKEN` | `ALREADY_EXISTS` | Query with the same identifier still open |
+| `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, too many [query results](./flow-control.md#limits-on-unread-query-results), or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client |
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
@@ -53,7 +55,7 @@ of the call has passed.
 
 After some failures, the client can't determine whether an append was stored. For safe
 retries, see [Append receipts](./event-store.md#append-receipts). For commands, see [Repeating a
-command](./commands.md#repeating-a-command).
+command](./commands.md#repeating-a-command). Repeating a query is always safe.
 
 ## Client keepalive
 
@@ -62,8 +64,8 @@ A node pings a client connection after 5 seconds without traffic and closes the 
 closes a connection that accepts no data for 10 seconds. A client that pauses for that long, for example in a debugger
 or during garbage collection, loses its calls.
 
-The client of a command handler must send its own ping after at most 10 seconds without traffic. Otherwise, the client
-doesn't detect a lost connection, and the handler waits for commands that can't arrive.
+The client of a handler must send its own ping after at most 10 seconds without traffic. Otherwise, the client doesn't
+detect a lost connection, and the handler waits for commands or queries that can't arrive.
 
 ## Design decisions
 
