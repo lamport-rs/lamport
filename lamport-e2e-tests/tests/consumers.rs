@@ -1135,6 +1135,25 @@ async fn postgres_a_node_that_stops_tells_its_consumers_during_a_read() {
     soon(ended).await.unwrap().unwrap();
 }
 
+/// The node can look at the subscription only once there is a new one with its name.
+#[tokio::test]
+async fn postgres_a_consumer_of_a_replaced_subscription_hears_only_that_it_was_deleted() {
+    let storage = Storage::postgres().await;
+    let node = storage.node().await;
+    let mut client = subscriptions(&node).await;
+    append(&node, "Placed", [1]).await;
+    let mails = to_everything(&mut client, "mails").await;
+    let mut consumer = Consumer::open(&client, &mails, "mailer", 10).await;
+    consumer.granted().await;
+    consumer.received(1, 1).await;
+    let delete = "DELETE FROM subscription_segments; DELETE FROM subscriptions";
+    connection(storage.port().unwrap()).await.execute(delete).await.unwrap();
+    let mails = to_everything(&mut client, "mails").await;
+    let mut new = Consumer::open(&client, &mails, "new", 10).await;
+    assert_eq!(consumer.closed().await, closed::Reason::Deleted);
+    assert_eq!(new.granted().await.next, 0);
+}
+
 /// With criteria that hardly any event matches, a read can take longer than the time that a revoked segment waits.
 #[tokio::test]
 async fn postgres_a_read_delays_neither_confirmations_nor_changes() {

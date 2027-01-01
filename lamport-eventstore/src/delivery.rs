@@ -306,7 +306,7 @@ impl Service<'_> {
     ) -> Result<std::convert::Infallible, End<E>> {
         let mut store_passed = tokio::time::interval(STORE_PASSED);
         store_passed.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut over = None;
+        let mut changed = false;
         let mut reading: Option<Reading> = None;
         loop {
             let stop = *stopping.borrow_and_update();
@@ -319,11 +319,8 @@ impl Service<'_> {
             }
             let ended = self.grants.end(Instant::now());
             self.tell(ended);
-            match over {
-                Some(Over::Deleted) => return Err(End::Deleted),
-                Some(Over::ContextMissing) => return Err(End::ContextMissing),
-                Some(Over::Changed) if self.grants.is_empty() => return Err(End::Changed),
-                _ => {}
+            if changed && self.grants.is_empty() {
+                return Err(End::Changed);
             }
             if self.grants.is_leaving() && self.grants.is_empty() {
                 return Err(End::Stopping);
@@ -343,8 +340,14 @@ impl Service<'_> {
                     if !divided {
                         return Err(End::Undivided);
                     }
-                    let (claims, now) = self.membership.claims();
-                    over = now;
+                    let (claims, over) = self.membership.claims();
+                    match over {
+                        // The consumer hears nothing more about its grants.
+                        Some(Over::Deleted) => return Err(End::Deleted),
+                        Some(Over::ContextMissing) => return Err(End::ContextMissing),
+                        Some(Over::Changed) => changed = true,
+                        None => {}
+                    }
                     let taken = self.grants.take(&claims);
                     self.tell(taken);
                 }
