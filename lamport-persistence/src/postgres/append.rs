@@ -443,8 +443,8 @@ mod tests {
     use sqlx::{Executor as _, Row as _};
 
     use super::{
-        STATEMENT_EVENTS, Writer, allow_transfer, before_commit, is_data_refused, is_refused, lock, while_committing,
-        without_connection,
+        STATEMENT_EVENTS, STATEMENT_TERMS, Writer, allow_transfer, before_commit, is_data_refused, is_refused, lock,
+        while_committing, without_connection,
     };
     use crate::append::{Batch as _, Failure, Link};
     use crate::engine::{Contexts as _, Events as _};
@@ -577,6 +577,13 @@ mod tests {
 
         // What one statement doesn't decide.
         let many = vec![("a", "1"); STATEMENT_EVENTS + 1];
+        let by_many_tags = Condition {
+            position: 0,
+            criteria: vec![Criterion {
+                names: Vec::new(),
+                tags: (0..STATEMENT_TERMS).map(|number| tag(&number.to_string())).collect(),
+            }],
+        };
         let left = [
             vec![plain(&[("x", "1")]), unless(0, &["a"], "1", plain(&[("x", "1")]))],
             vec![
@@ -596,6 +603,10 @@ mod tests {
             ],
             vec![unless(0, &[], "9", Append::default())],
             vec![plain(&many)],
+            vec![Append {
+                condition: Some(by_many_tags),
+                ..plain(&[("x", "1")])
+            }],
         ];
         for (round, batch) in left.iter().enumerate() {
             let appends: Vec<&Append> = batch.iter().collect();
@@ -643,17 +654,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_large_or_deferred_append_changes_the_settings_of_its_transaction_only() {
-        let postgres = lamport_testing::Postgres::start().await;
-        let server = PostgresServer {
-            host: "127.0.0.1".to_owned(),
-            port: postgres.port(),
-            password: Password::Fixed(lamport_testing::PASSWORD.to_owned()),
-            ..PostgresServer::default()
-        };
-        let engine = Postgres::connect(&server, AppendSettings::default(), sign_in::RENEWAL)
-            .await
-            .unwrap();
-        engine.create_context("c").await.unwrap();
+        let (_postgres, engine) = engine().await;
         let settings = "SELECT current_setting('idle_in_transaction_session_timeout'), \
                         current_setting('synchronous_commit')";
         for (bytes, durability, expected) in [
@@ -662,7 +663,7 @@ mod tests {
         ] {
             let mut tx = engine.pool.for_appends().begin().await.unwrap();
             allow_transfer(&mut tx, bytes).await.unwrap();
-            assert_eq!(lock(&mut tx, "c", durability).await.unwrap(), Some((1, 0)));
+            assert_eq!(lock(&mut tx, "once", durability).await.unwrap(), Some((1, 0)));
             let row = tx.fetch_one(settings).await.unwrap();
             assert_eq!([row.get::<String, _>(0), row.get(1)], expected);
             tx.commit().await.unwrap();

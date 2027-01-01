@@ -34,12 +34,13 @@ of the first event and the next position. The leader of the context processes it
 
 1. The leader groups concurrent appends to a context into one transaction. Each append is accepted or rejected
    individually.
-2. One statement checks the conditions, the write identifiers and the [epoch](./leadership.md#term-and-epoch), moves
-   the head, and stores the events and tags. The statement is a transaction of its own. It takes effect only if every
-   append of the group can be stored.
-3. If the statement stored nothing, the leader locks the context row in a transaction, checks each append, and stores
-   the events of the accepted ones. The same applies to a group with more than 1000 events, or with more than 4096
-   criteria and tags in its conditions.
+2. The leader rejects an append if an event of an earlier append of the group violates its condition. One statement,
+   which is a transaction of its own, then stores the events and tags of the others and moves the head. The statement
+   also checks the conditions against the stored events, the write identifiers, and the
+   [epoch](./leadership.md#term-and-epoch). If one of the checks fails, the statement stores nothing.
+3. If the statement stored nothing, the leader locks the context row in a transaction of several statements, checks each
+   append, and stores the events of the accepted ones. A group without events, with more than 1000 events, or with more
+   than 4096 criteria and tags in its conditions skips step 2.
 4. After the commit, the leader replies to the callers and notifies the other nodes.
 
 A condition that doesn't hold is reported in the reply, not as an error. The reply identifies the first conflicting
@@ -89,8 +90,9 @@ With `deferred`, an append is never lost while a later one survives.
 ### Appends in one statement
 
 - **Reason**: appends to a context wait for each other, so every round trip to the database limits their rate.
-- **Cost**: a group with an append that is refused takes an additional statement. If the connection is lost during the
-  statement, the node can't determine whether the events were stored, and doesn't repeat the append.
+- **Cost**: if a stored event violates a condition of the group, the transaction follows the statement, and the events
+  of the group are sent to the database twice. If the connection to the database is lost during the statement, the node
+  can't determine whether the events were stored, and doesn't repeat the append.
 
 ### One stored record for all protocols
 

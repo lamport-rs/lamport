@@ -15,8 +15,7 @@ stream keeps the identifier it started with, so it never continues in a new cont
 ### Revision
 
 The revision is a random value on the context row. It changes when the database may have lost commits. A database that
-crashed or was restored can lose its latest commits, and new events then reuse their positions. An append replaces the
-revision unless the context is still in the state left by the last append of the same node. Nodes key all [cached
+crashed or was restored can lose its latest commits, and new events then reuse their positions. Nodes key all [cached
 data](./reading-events.md#memory) of a context by its revision.
 
 ## Management
