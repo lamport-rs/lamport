@@ -22,7 +22,7 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 | `lamport.commands.v1` | `CommandsService` | Sending and handling [commands](./commands.md) |
 | `lamport.queries.v1` | `QueriesService` | Sending and handling [queries](./queries.md) |
 | `lamport.events.v1` | `EventsService` | [Appending](./event-store.md#append), [reading](./reading-events.md) and [following](./reading-events.md#following) events |
-| `lamport.snapshots.v1` | `SnapshotsService` | Storing and deleting [snapshots](./snapshots.md) |
+| `lamport.snapshots.v1` | `SnapshotsService` | Storing, returning and deleting [snapshots](./snapshots.md) |
 | `lamport.subscriptions.v1` | `SubscriptionsService` | [Managing](./subscriptions.md#management) and [consuming](./subscriptions.md#consuming) subscriptions |
 | `lamport.admin.v1` | `ContextsService` | Managing [contexts](./contexts.md#management) |
 | `lamport.common.v1` | None | Metadata values, failure reasons |

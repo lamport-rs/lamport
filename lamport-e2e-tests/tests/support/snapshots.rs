@@ -1,7 +1,7 @@
-//! The client that stores and deletes snapshots.
+//! The client that stores, gets and deletes snapshots.
 
 use lamport_frontend::proto::snapshots::snapshots_service_client::SnapshotsServiceClient;
-use lamport_frontend::proto::snapshots::{DeleteRequest, Snapshot, StoreRequest};
+use lamport_frontend::proto::snapshots::{DeleteRequest, GetRequest, Snapshot, StoreRequest};
 use tonic::Status;
 
 use super::{InDefault, Node, channel, in_default};
@@ -32,6 +32,15 @@ pub async fn keep(client: &mut Snapshots, snapshot: Snapshot) -> Result<bool, St
         snapshot: Some(snapshot),
     };
     Ok(client.store(request).await?.into_inner().stored)
+}
+
+/// Gets the snapshot of `key` in `version`.
+pub async fn get(client: &mut Snapshots, key: &[u8], version: &str) -> Result<Option<Snapshot>, Status> {
+    let request = GetRequest {
+        key: key.to_vec(),
+        version: version.to_owned(),
+    };
+    Ok(client.get(request).await?.into_inner().snapshot)
 }
 
 pub async fn delete(client: &mut Snapshots, key: &[u8]) -> Result<(), Status> {

@@ -12,7 +12,9 @@ use crate::event::{MAX_KEY_BYTES, kept_metadata, shown_metadata, undecodable};
 use crate::failure::{invalid, storage};
 use crate::proto::events::SnapshotFilter;
 use crate::proto::snapshots::snapshots_service_server::SnapshotsService;
-use crate::proto::snapshots::{DeleteRequest, DeleteResponse, Snapshot, StoreRequest, StoreResponse};
+use crate::proto::snapshots::{
+    DeleteRequest, DeleteResponse, GetRequest, GetResponse, Snapshot, StoreRequest, StoreResponse,
+};
 use crate::request;
 use crate::send::{Sending, respond_once};
 
@@ -35,6 +37,25 @@ impl SnapshotsService for Service {
         let stored = self.events.store().store_snapshot(&context, &key, snapshot).await;
         let stored = stored.map_err(storage)?;
         Ok(respond_once(&self.sending, StoreResponse { stored }, running))
+    }
+
+    async fn get(&self, request: Request<GetRequest>) -> Result<Response<GetResponse>, Status> {
+        let context = request::context(request.metadata())?;
+        let running = self.running.token();
+        let GetRequest { key, version } = request.into_inner();
+        check_key(&key)?;
+        check_version(&version)?;
+        let store = self.events.store();
+        let found = store.snapshot(&context, &key, &version, i64::MAX).await;
+        let mut snapshot = found.map_err(storage)?.snapshot;
+        // Reading the head first could hide a snapshot that is stored in between.
+        if let Some(persistence::Snapshot { position, .. }) = snapshot
+            && position > store.head(&context).await.map_err(storage)?
+        {
+            snapshot = None;
+        }
+        let snapshot = snapshot.map(shown).transpose()?;
+        Ok(respond_once(&self.sending, GetResponse { snapshot }, running))
     }
 
     async fn delete(&self, request: Request<DeleteRequest>) -> Result<Response<DeleteResponse>, Status> {

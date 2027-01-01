@@ -305,6 +305,7 @@ mod tests {
                 "lamport.queries.v1.HandleRequest",
                 "lamport.queries.v1.WatchRequest",
                 "lamport.snapshots.v1.DeleteRequest",
+                "lamport.snapshots.v1.GetRequest",
                 "lamport.snapshots.v1.StoreRequest",
                 "lamport.subscriptions.v1.ChangeRequest",
                 "lamport.subscriptions.v1.ConsumeRequest",

@@ -1,4 +1,4 @@
-//! Storing and deleting snapshots, and reads that start from one.
+//! Storing, getting and deleting snapshots, and reads that start from one.
 
 mod support;
 
@@ -10,7 +10,8 @@ use lamport_frontend::proto::common::{Binary, Value};
 use lamport_frontend::proto::events::append_response::Outcome;
 use lamport_frontend::proto::events::{ReadRequest, ReadResponse, SnapshotFilter};
 use lamport_frontend::proto::snapshots::snapshots_service_client::SnapshotsServiceClient;
-use lamport_frontend::proto::snapshots::{DeleteRequest, Snapshot, StoreRequest};
+use lamport_frontend::proto::snapshots::{DeleteRequest, GetRequest, Snapshot, StoreRequest};
+use lamport_server::Database;
 use lamport_testing::Postgres;
 use prost::Message as _;
 use sqlx::Executor as _;
@@ -19,7 +20,7 @@ use support::events::{
     Events, Storage, append, appending, connection, criterion, event, events, on_both_databases, postgres_on, read,
     store, unchanged,
 };
-use support::snapshots::{KEY, Snapshots, delete, keep, snapshots, state};
+use support::snapshots::{KEY, Snapshots, delete, get, keep, snapshots, state};
 use support::{Node, channel, reason};
 use tonic::{Code, Request};
 
@@ -28,6 +29,9 @@ const MIB: usize = 1024 * 1024;
 on_both_databases!(
     a_snapshot_is_read_as_it_was_stored,
     the_newest_snapshot_of_a_key_is_kept,
+    get_returns_the_snapshot_that_a_read_starts_from,
+    get_without_a_usable_snapshot_returns_none,
+    an_invalid_get_is_rejected,
     a_deleted_snapshot_is_gone,
     an_invalid_snapshot_or_key_is_rejected,
     a_read_returns_the_snapshot_and_the_events_after_it,
@@ -87,15 +91,15 @@ async fn kept(client: &mut Events) -> Option<Snapshot> {
     found(client, reading()).await.0
 }
 
-async fn a_snapshot_is_read_as_it_was_stored(storage: Storage) {
-    let (_node, mut events, mut snapshots) = started(&storage, 3).await;
+/// A snapshot at the position 3 with a value in every field.
+fn complete() -> Snapshot {
     let value = |kind| Value { kind: Some(kind) };
     let binary = Binary {
         r#type: "Trace".to_owned(),
         version: "3".to_owned(),
         data: vec![9],
     };
-    let snapshot = Snapshot {
+    Snapshot {
         next: 3,
         name: "Order".to_owned(),
         version: "1".to_owned(),
@@ -108,9 +112,55 @@ async fn a_snapshot_is_read_as_it_was_stored(storage: Storage) {
             ("real".to_owned(), value(Kind::Real(1.5))),
             ("binary".to_owned(), value(Kind::Binary(binary))),
         ]),
-    };
+    }
+}
+
+async fn a_snapshot_is_read_as_it_was_stored(storage: Storage) {
+    let (_node, mut events, mut snapshots) = started(&storage, 3).await;
+    let snapshot = complete();
     assert!(keep(&mut snapshots, snapshot.clone()).await.unwrap());
     assert_eq!(kept(&mut events).await, Some(snapshot));
+}
+
+async fn get_returns_the_snapshot_that_a_read_starts_from(storage: Storage) {
+    let (_node, mut events, mut snapshots) = started(&storage, 5).await;
+    // Below the head, and at the head.
+    for snapshot in [complete(), state(5, "the head")] {
+        keep(&mut snapshots, snapshot.clone()).await.unwrap();
+        let got = get(&mut snapshots, KEY, "1").await.unwrap();
+        assert_eq!(got, Some(snapshot));
+        assert_eq!(got, kept(&mut events).await);
+    }
+}
+
+async fn get_without_a_usable_snapshot_returns_none(storage: Storage) {
+    let (_node, _, mut snapshots) = started(&storage, 3).await;
+    assert_eq!(get(&mut snapshots, KEY, "1").await.unwrap(), None, "no snapshot");
+
+    keep(&mut snapshots, state(2, "two")).await.unwrap();
+    for (what, key, version, expected) in [
+        ("the stored one", KEY, "1", Some(state(2, "two"))),
+        ("another version", KEY, "2", None),
+        ("another key", b"order-2", "1", None),
+    ] {
+        assert_eq!(get(&mut snapshots, key, version).await.unwrap(), expected, "{what}");
+    }
+
+    delete(&mut snapshots, KEY).await.unwrap();
+    assert_eq!(get(&mut snapshots, KEY, "1").await.unwrap(), None, "deleted");
+}
+
+async fn an_invalid_get_is_rejected(storage: Storage) {
+    let (_node, _, mut snapshots) = started(&storage, 3).await;
+    for (key, version) in [(KEY, ""), (KEY, "a\0b"), (b"", "1"), (&[1; 2_049], "1")] {
+        let status = get(&mut snapshots, key, version).await.unwrap_err();
+        assert_eq!(
+            reason(&status),
+            refused(Code::InvalidArgument, "REQUEST_INVALID"),
+            "{} bytes, version {version:?}",
+            key.len()
+        );
+    }
 }
 
 async fn the_newest_snapshot_of_a_key_is_kept(storage: Storage) {
@@ -187,6 +237,8 @@ async fn an_invalid_snapshot_or_key_is_rejected(storage: Storage) {
         ..reading()
     };
     assert_eq!(found(&mut events, request).await.0, Some(state(1, "longest")));
+    let got = get(&mut snapshots, &longest, "1").await.unwrap();
+    assert_eq!(got, Some(state(1, "longest")));
     delete(&mut snapshots, &longest).await.unwrap();
 }
 
@@ -304,6 +356,8 @@ async fn the_largest_snapshot_is_read_with_many_events_after_it(storage: Storage
     let (snapshot, positions, next) = found(&mut events, reading()).await;
     assert!(snapshot == largest.snapshot, "the snapshot is complete");
     assert_eq!((positions, next), ((1..600).collect(), 600));
+    let got = get(&mut snapshots, KEY, "1").await.unwrap();
+    assert!(got == largest.snapshot, "the snapshot without events is complete");
 }
 
 /// Turso in memory answers at once, so nothing waits for it.
@@ -338,6 +392,7 @@ async fn a_snapshot_needs_its_context(storage: Storage) {
     contexts.delete("default").await.unwrap();
     for status in [
         keep(&mut snapshots, state(3, "three")).await.unwrap_err(),
+        get(&mut snapshots, KEY, "1").await.unwrap_err(),
         delete(&mut snapshots, KEY).await.unwrap_err(),
         events.read(reading()).await.unwrap_err(),
     ] {
@@ -353,6 +408,7 @@ async fn a_call_about_snapshots_has_to_name_its_context() {
     let mut client = SnapshotsServiceClient::new(channel(node.address).await);
     for status in [
         client.store(Request::new(StoreRequest::default())).await.unwrap_err(),
+        client.get(Request::new(GetRequest::default())).await.unwrap_err(),
         client.delete(Request::new(DeleteRequest::default())).await.unwrap_err(),
     ] {
         assert_eq!(reason(&status), refused(Code::InvalidArgument, "REQUEST_INVALID"));
@@ -362,15 +418,55 @@ async fn a_call_about_snapshots_has_to_name_its_context() {
 
 /// The test sets the head back, as if the database had lost commits after the node found the snapshot.
 #[tokio::test]
-async fn postgres_a_read_does_not_start_from_a_snapshot_beyond_the_head() {
+async fn postgres_a_snapshot_beyond_the_head_is_not_returned() {
     let postgres = Postgres::start().await;
     let node = Node::with(|config| config.database = postgres_on(postgres.port())).await;
     let (mut events, mut snapshots) = (events(&node).await, snapshots(&node).await);
     store(&mut events, vec![event("Placed", "1"); 3]).await;
     keep(&mut snapshots, state(3, "three")).await.unwrap();
+    assert_eq!(get(&mut snapshots, KEY, "1").await.unwrap(), Some(state(3, "three")));
     let mut database = connection(postgres.port()).await;
     let lose = "DELETE FROM events WHERE position = 2; DELETE FROM event_tags WHERE position = 2; \
                 UPDATE contexts SET next_position = 2";
     database.execute(lose).await.unwrap();
     assert_eq!(found(&mut events, reading()).await, (None, vec![0, 1], 2));
+    assert_eq!(get(&mut snapshots, KEY, "1").await.unwrap(), None);
+}
+
+/// As on PostgreSQL. Only the server can open the file while it runs, so the test sets the head back in between.
+#[tokio::test]
+async fn turso_a_snapshot_beyond_the_head_is_not_returned() {
+    let directory =
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("snapshots-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("lamport.db");
+    let database = Database::Embedded {
+        path: Some(file.clone()),
+    };
+    let node = Node::with(|config| config.database = database.clone()).await;
+    let (mut client, mut snapshots_client) = (events(&node).await, snapshots(&node).await);
+    store(&mut client, vec![event("Placed", "1"); 3]).await;
+    keep(&mut snapshots_client, state(3, "three")).await.unwrap();
+    let got = get(&mut snapshots_client, KEY, "1").await.unwrap();
+    assert_eq!(got, Some(state(3, "three")));
+    drop((client, snapshots_client));
+    node.stop().await.unwrap().unwrap();
+
+    let file = ::turso::Builder::new_local(file.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let connection = file.connect().unwrap();
+    let lose = "DELETE FROM events WHERE position = 2; DELETE FROM event_tags WHERE position = 2; \
+                UPDATE contexts SET next_position = 2";
+    connection.execute_batch(lose).await.unwrap();
+    drop((connection, file));
+
+    let node = Node::without_contexts(|config| config.database = database).await;
+    let (mut events, mut snapshots) = (events(&node).await, snapshots(&node).await);
+    assert_eq!(found(&mut events, reading()).await, (None, vec![0, 1], 2));
+    assert_eq!(get(&mut snapshots, KEY, "1").await.unwrap(), None);
+    drop((events, snapshots));
+    node.stop().await.unwrap().unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
 }
