@@ -1,0 +1,226 @@
+//! A PostgreSQL that restarts, vanishes, or refuses connections.
+
+use std::time::Duration;
+
+use lamport_persistence::{Change, Database, Store};
+use sqlx::Executor as _;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{sleep, timeout};
+
+use crate::relay::Relay;
+use crate::subject::{Lock, Subject, next_change};
+
+/// Longer than a node takes to detect that its database is silent, which is 10 seconds.
+const DETECTED: Duration = Duration::from_secs(15);
+
+/// Longer than a connection can be idle and still be used without a check that it is alive.
+const CHECKED: Duration = Duration::from_millis(1500);
+
+/// Lists the contexts in a task of its own.
+fn listing(store: &Store) -> JoinHandle<lamport_persistence::Result<Vec<String>>> {
+    let store = store.clone();
+    tokio::spawn(async move { store.contexts().await })
+}
+
+#[tokio::test]
+async fn postgres_a_store_reconnects_after_its_database_was_restarted() {
+    let subject = Subject::postgres().await;
+    let (mut relay, store) = Relay::start(&subject).await;
+    let mut changes = store.changes().await.unwrap();
+    store.create_context("orders").await.unwrap();
+
+    subject.stop().await;
+    relay.refuse().await;
+    assert_eq!(next_change(&mut changes, DETECTED).await, Change::Interrupted);
+    assert!(store.changes().await.unwrap_err().is_database_away());
+
+    sleep(CHECKED).await;
+    subject.start().await;
+    relay.admit().await;
+    let mut changes = timeout(DETECTED, async {
+        loop {
+            match store.changes().await {
+                Ok(changes) => return changes,
+                Err(error) => assert!(error.is_database_away(), "{error}"),
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the store subscribes again");
+    assert_eq!(store.contexts().await.unwrap(), ["orders"]);
+    store.delete_context("orders").await.unwrap();
+    assert_eq!(
+        next_change(&mut changes, DETECTED).await,
+        Change::Deleted("orders".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn postgres_a_subscription_ends_when_the_database_is_silent() {
+    let subject = Subject::postgres().await;
+    let (relay, store) = Relay::start(&subject).await;
+    let mut changes = store.changes().await.unwrap();
+
+    relay.vanish();
+    assert_eq!(next_change(&mut changes, DETECTED).await, Change::Interrupted);
+    let refused = timeout(Duration::from_secs(10), store.changes())
+        .await
+        .expect("the subscription is given up");
+    assert!(refused.unwrap_err().is_database_away());
+}
+
+#[tokio::test]
+async fn postgres_a_subscription_without_changes_stays_open() {
+    let subject = Subject::postgres().await;
+    let store = subject.open().await;
+    store.create_context("orders").await.unwrap();
+    let mut changes = store.changes().await.unwrap();
+    // Longer than two pings of a quiet subscription.
+    timeout(Duration::from_secs(12), changes.next()).await.unwrap_err();
+    store.delete_context("orders").await.unwrap();
+    assert_eq!(
+        next_change(&mut changes, Duration::from_secs(5)).await,
+        Change::Deleted("orders".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn postgres_an_idle_connection_to_a_vanished_host_is_replaced() {
+    let subject = Subject::postgres().await;
+    let (mut relay, _) = Relay::start(&subject).await;
+    let store = Store::open(&relay.database(Some(1))).await.unwrap();
+    sleep(CHECKED).await;
+
+    relay.replace_host().await;
+    timeout(Duration::from_secs(5), store.contexts())
+        .await
+        .expect("a new connection is used")
+        .unwrap();
+}
+
+/// The host vanishes while every connection of the pool waits for an answer.
+#[tokio::test]
+async fn postgres_statements_on_a_vanished_host_fail_and_later_ones_use_the_next_host() {
+    let subject = Subject::postgres().await;
+    let (mut relay, store) = Relay::start(&subject).await;
+    let mut changes = store.changes().await.unwrap();
+    store.create_context("orders").await.unwrap();
+    let mut lock = Lock::on(&subject).await;
+    let waiting: Vec<_> = (0..Database::DEFAULT_CONNECTIONS).map(|_| listing(&store)).collect();
+    lock.holds_up(i64::from(Database::DEFAULT_CONNECTIONS)).await;
+
+    relay.replace_host().await;
+    lock.release().await;
+    assert_eq!(next_change(&mut changes, DETECTED).await, Change::Interrupted);
+    for statement in waiting {
+        let ended = timeout(Duration::from_secs(1), statement).await;
+        let error = ended.expect("the statement ends").unwrap().unwrap_err();
+        assert!(error.is_database_away(), "{error}");
+    }
+    timeout(Duration::from_secs(5), store.contexts())
+        .await
+        .expect("connections are free")
+        .unwrap();
+    store.changes().await.unwrap();
+}
+
+/// The host can vanish while the node has no subscription that would detect it.
+#[tokio::test]
+async fn postgres_statements_fail_when_a_vanished_host_accepts_no_subscription() {
+    let subject = Subject::postgres().await;
+    let (relay, store) = Relay::start(&subject).await;
+    store.create_context("orders").await.unwrap();
+    let mut lock = Lock::on(&subject).await;
+    let waiting = listing(&store);
+    lock.holds_up(1).await;
+
+    relay.vanish();
+    store.changes().await.unwrap_err();
+    let ended = timeout(Duration::from_secs(1), waiting).await;
+    ended.expect("the statement ends").unwrap().unwrap_err();
+}
+
+/// Only a database that runs closes a single connection.
+#[tokio::test]
+async fn postgres_a_closed_subscription_ends_no_statement() {
+    let subject = Subject::postgres().await;
+    let store = subject.open().await;
+    let mut changes = store.changes().await.unwrap();
+    store.create_context("orders").await.unwrap();
+    let mut lock = Lock::on(&subject).await;
+    let waiting = listing(&store);
+    lock.holds_up(1).await;
+
+    let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'";
+    subject.connection().await.execute(end).await.unwrap();
+    assert_eq!(
+        next_change(&mut changes, Duration::from_secs(5)).await,
+        Change::Interrupted
+    );
+    store.changes().await.unwrap();
+    lock.release().await;
+    assert_eq!(waiting.await.unwrap().unwrap(), ["orders"]);
+}
+
+/// A database that starts, or has no connection left, still works on the statements that it has.
+#[tokio::test]
+async fn postgres_a_refused_subscription_ends_no_statement() {
+    let subject = Subject::postgres().await;
+    let (mut relay, store) = Relay::start(&subject).await;
+    store.create_context("orders").await.unwrap();
+    let mut lock = Lock::on(&subject).await;
+    let waiting = listing(&store);
+    lock.holds_up(1).await;
+
+    relay.refuse().await;
+    store.changes().await.unwrap_err();
+    lock.release().await;
+    assert_eq!(waiting.await.unwrap().unwrap(), ["orders"]);
+}
+
+/// A host that accepted a connection just now still runs, even if the next connection gets no answer.
+#[tokio::test]
+async fn postgres_a_subscription_without_an_answer_ends_no_statement_if_the_host_accepted_a_connection() {
+    let subject = Subject::postgres().await;
+    let (relay, store) = Relay::start(&subject).await;
+    store.create_context("orders").await.unwrap();
+    let mut lock = Lock::on(&subject).await;
+    let waiting = listing(&store);
+    lock.holds_up(1).await;
+
+    relay.admit_only(1);
+    store.changes().await.unwrap_err();
+    assert_eq!(relay.admits(), 0);
+    lock.release().await;
+    assert_eq!(waiting.await.unwrap().unwrap(), ["orders"]);
+}
+
+/// The pool alone would retry only seconds after the database is back.
+#[tokio::test]
+async fn postgres_statements_that_wait_for_the_database_continue_as_soon_as_it_is_back() {
+    let subject = Subject::postgres().await;
+    let (mut relay, store) = Relay::start(&subject).await;
+    store.create_context("orders").await.unwrap();
+    relay.refuse().await;
+    relay.close();
+    sleep(CHECKED).await;
+    let mut waiting = JoinSet::new();
+    let listing = store.clone();
+    waiting.spawn(async move { listing.contexts().await.map(|_| ()) });
+    let deleting = store.clone();
+    waiting.spawn(async move { deleting.delete_context("orders").await.map(|_| ()) });
+    // The pool retries after 5.1 seconds, and then only after 10.2.
+    sleep(Duration::from_millis(5500)).await;
+    assert!(waiting.try_join_next().is_none(), "both wait");
+
+    relay.admit().await;
+    store.changes().await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while let Some(ended) = waiting.join_next().await {
+            ended.unwrap().unwrap();
+        }
+    })
+    .await
+    .expect("both continue");
+}

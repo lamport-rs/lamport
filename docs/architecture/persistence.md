@@ -15,7 +15,7 @@ SQL, such as whether an append is accepted, is shared.
 
 Turso supports a single node. In-process equivalents replace the PostgreSQL features used between nodes: a channel for
 notifications and a set for leader locks. The engine has one connection, which runs one transaction at a time. A
-database file is locked to the process that opened it.
+database file is locked to the process that opened it, through a file with the suffix `.lock` next to it.
 
 ## Connections to PostgreSQL
 
@@ -30,7 +30,13 @@ database file is locked to the process that opened it.
 
 Lamport configures each session with a statement, because connection poolers drop connection options. PostgreSQL
 terminates a transaction that is idle for 5 seconds, or [longer for large appends](./leadership.md#failover), which
-releases the row locks of a stalled node.
+releases the row locks of a stalled node. PostgreSQL also terminates the sessions of a node that is unreachable for 40
+seconds.
+
+Before a statement uses a pooled connection that was idle for more than 1 second, the node checks the connection, and
+replaces it if it is broken. A statement on a connection that broke within that second fails. While PostgreSQL accepts
+no connections, a statement waits up to 30 seconds for one. For a database that stops responding, see
+[Clustering](./clustering.md#loss-of-the-database).
 
 ## Design decisions
 
@@ -61,7 +67,8 @@ releases the row locks of a stalled node.
 ### One migration until the first beta
 
 - **Reason**: no deployment has data to preserve, so upgrade migrations would be unused.
-- **Cost**: a schema change requires an empty database. This decision will be reviewed before the first beta.
+- **Cost**: a schema change requires an empty database. A node doesn't start on a database with the schema of another
+  version. This decision will be reviewed before the first beta.
 
 ### Few connections
 
