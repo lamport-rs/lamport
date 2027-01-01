@@ -281,6 +281,7 @@ mod tests {
                 "lamport.commands.v1.InvokeRequest",
                 "lamport.events.v1.AppendRequest",
                 "lamport.events.v1.FindRequest",
+                "lamport.events.v1.FollowRequest",
                 "lamport.events.v1.ReadRequest",
                 "lamport.queries.v1.AskRequest",
                 "lamport.queries.v1.HandleRequest",

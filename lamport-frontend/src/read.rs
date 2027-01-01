@@ -3,7 +3,7 @@
 //! A read takes a page at a time, and the next page only when the client has received the one before. So what a node
 //! holds for a read doesn't grow with the number of events.
 
-use lamport_persistence::{Criterion, EventPage, PageQuery, Result as Stored, Store};
+use lamport_persistence::{self as persistence, Criterion, EventPage, PageQuery, Store, StoredEvent as Stored};
 use prost::Message as _;
 use tonic::Status;
 
@@ -13,7 +13,7 @@ use crate::failure::invalid;
 use crate::proto::events::{ReadRequest, ReadResponse, StoredEvent};
 
 /// Number of events in a page at most.
-const PAGE_EVENTS: i64 = 256;
+pub(crate) const PAGE_EVENTS: i64 = 256;
 
 /// Size of a response, unless it has a single event. Client libraries accept 4 MiB by default.
 const RESPONSE_BYTES: usize = 1024 * 1024;
@@ -68,7 +68,7 @@ impl Read {
     }
 
     /// Reads the next page.
-    pub(crate) async fn page(&self, store: &Store) -> Stored<EventPage> {
+    pub(crate) async fn page(&self, store: &Store) -> persistence::Result<EventPage> {
         store.read(&self.context, self.query()).await
     }
 
@@ -86,13 +86,8 @@ impl Read {
     /// Takes the next page, and returns the responses with its events.
     pub(crate) fn responses(&mut self, page: EventPage) -> Result<Vec<ReadResponse>, Status> {
         let next = self.advance(&page);
-        let events = page.events.into_iter().map(|mut event| {
-            if !self.tags {
-                event.tags = Vec::new();
-            }
-            event::shown(event)
-        });
-        let mut responses = divide(events.collect::<Result<_, _>>()?);
+        let parts = parts(page.events, self.tags)?.into_iter();
+        let mut responses: Vec<_> = parts.map(|events| ReadResponse { events, next: None }).collect();
         let with_next = if self.backward {
             responses.first_mut()
         } else {
@@ -129,23 +124,34 @@ impl Read {
     }
 }
 
+/// Returns the events of a page for the client, divided into responses. `tags` is whether the client asked for them.
+pub(crate) fn parts(page: Vec<Stored>, tags: bool) -> Result<Vec<Vec<StoredEvent>>, Status> {
+    let events = page.into_iter().map(|mut event| {
+        if !tags {
+            event.tags = Vec::new();
+        }
+        event::shown(event)
+    });
+    Ok(divide(events.collect::<Result<_, _>>()?))
+}
+
 /// Divides `events` into responses. There is always one.
-fn divide(events: Vec<StoredEvent>) -> Vec<ReadResponse> {
-    let mut responses = Vec::new();
-    let mut response = ReadResponse::default();
+fn divide(events: Vec<StoredEvent>) -> Vec<Vec<StoredEvent>> {
+    let mut parts = Vec::new();
+    let mut part = Vec::new();
     // For `next`.
     let mut bytes = FIELD_BYTES;
     for event in events {
         let size = event.encoded_len() + FIELD_BYTES;
-        if bytes + size > RESPONSE_BYTES && !response.events.is_empty() {
-            responses.push(std::mem::take(&mut response));
+        if bytes + size > RESPONSE_BYTES && !part.is_empty() {
+            parts.push(std::mem::take(&mut part));
             bytes = FIELD_BYTES;
         }
         bytes += size;
-        response.events.push(event);
+        part.push(event);
     }
-    responses.push(response);
-    responses
+    parts.push(part);
+    parts
 }
 
 #[cfg(test)]
@@ -155,7 +161,7 @@ mod tests {
 
     use super::{PAGE_EVENTS, RESPONSE_BYTES, Read, divide};
     use crate::append::EventLimits;
-    use crate::proto::events::{self, ReadRequest};
+    use crate::proto::events::{self, ReadRequest, ReadResponse};
 
     fn read(request: ReadRequest) -> Read {
         Read::new("orders".to_owned(), request, &EventLimits::default()).unwrap()
@@ -267,11 +273,14 @@ mod tests {
             (&[larger], &[1]),
             (&[1, larger, 1], &[1, 1, 1]),
         ] {
-            let mut responses = divide(sizes.iter().copied().map(event).collect());
-            let counts: Vec<_> = responses.iter().map(|response| response.events.len()).collect();
+            let parts = divide(sizes.iter().copied().map(event).collect());
+            let counts: Vec<_> = parts.iter().map(Vec::len).collect();
             assert_eq!(counts, expected, "{sizes:?}");
-            for response in &mut responses {
-                response.next = Some(i64::MAX);
+            for events in parts {
+                let response = ReadResponse {
+                    events,
+                    next: Some(i64::MAX),
+                };
                 assert!(response.encoded_len() <= RESPONSE_BYTES || response.events.len() == 1);
             }
         }

@@ -85,18 +85,47 @@ sequenceDiagram
 participant client as Client
 participant node as Node
 participant db as Database
+participant other as Other client
 
-client->>node: follow, with criteria and start position
+client->>node: Follow, with criteria and start position
 node->>db: read up to the head
 node-->>client: events, next position
-note over db: another node appends
-db-->>node: notification
-node->>db: read new events, once for all streams
+other->>node: Append
+node->>db: store the events
+node->>db: read new events
 node-->>client: matching events, next position
 ```
 
-A stream subscribes to change notifications before its first read. Events appended between the two steps are therefore
-not missed.
+`Follow` in `lamport.events.v1.EventsService` returns the events from a position on, and then each new one once it is
+stored. Each event is returned once, in position order. A request can select events by criteria, and request tags.
+
+- **First response**: sent at once, also without an event.
+- **Next position**: in every response. The client has received every matching event from the start position up to it,
+  and continues from it after a lost connection or a failure, except `CONTEXT_MISSING` and `POSITION_BEYOND_HEAD`.
+- **Later response without an event**: only the next position changed, because the new events don't match.
+- **Response size**: as for a [read](#reading-up-to-the-head).
+
+A stream starts to watch the context before its first read. Events appended between the two steps are therefore not
+missed.
+
+A stream never ends without a failure. These failures end it:
+
+| Failure | Cause | Continue |
+| --- | --- | --- |
+| `CONTEXT_MISSING` | Context deleted, also if a new context has the same name | From the start of a new context |
+| `POSITION_BEYOND_HEAD` | Position beyond the head, because the context was deleted and created again before the call, or the database [lost commits](../admin/postgresql.md#durability) | From the start, without the events received before |
+| `LEFT_UNREAD` | [Large response](./flow-control.md#limits-on-unread-messages) left unread by the client | From the next position |
+| `DATABASE_AWAY` | Database unreachable while the node reads new events | From the next position |
+| `NODE_STOPPING` | Node [shutting down](./health.md#shutdown) | From the next position |
+| `INTERNAL` | Fault in the node or the database | From the next position |
+
+> [!WARNING]
+> A call from a stored position doesn't fail if the context was created again and its head has reached that position. If
+> the database lost commits and the head has reached the position again, neither a new call nor a running stream fails.
+> In both cases, the client misses the new events below the position.
+
+A stream without new events stays open while the database is unreachable. The client must send its own [keepalive
+pings](./protocol.md#client-keepalive) to detect a lost connection.
 
 ## Reading from a replica
 

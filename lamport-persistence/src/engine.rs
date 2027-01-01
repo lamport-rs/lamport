@@ -5,11 +5,12 @@
 //! and the same tests check it on both engines.
 
 use std::fmt::Debug;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::{Append, Appended, Changes, EventPage, PageQuery, Reclaimed, Result};
+use crate::{Append, AppendListener, Appended, Changes, EventPage, PageQuery, Reclaimed, Result};
 
 /// A database engine: every concern of the store.
 pub(crate) trait Engine: Ownership + Contexts + Events + Notifications + Debug + Send + Sync + 'static {}
@@ -35,6 +36,7 @@ pub(crate) trait Contexts {
 /// The events of the contexts.
 #[async_trait]
 pub(crate) trait Events {
+    fn listen(&self, listener: Arc<dyn AppendListener>);
     async fn append(&self, context: &str, append: Append) -> Result<Appended>;
     async fn remove_receipts(&self, age: Duration) -> Result<u64>;
     async fn read(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage>;

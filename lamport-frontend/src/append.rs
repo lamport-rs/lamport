@@ -28,7 +28,8 @@ pub struct EventLimits {
     /// Bytes of the events in one append, where each tag and each entry of the metadata counts 128 bytes more. 64 MiB
     /// by default.
     pub append_bytes: usize,
-    /// Tags and names in the criteria of one append or read. A criterion without any counts as one. 1,024 by default.
+    /// Tags and names in the criteria of one append, read or follower. A criterion without any counts as one. 1,024 by
+    /// default.
     pub criteria_terms: usize,
 }
 

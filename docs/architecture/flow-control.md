@@ -28,7 +28,7 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 | --- | ---: | --- |
 | Events per append | 10,000 | `LAMPORT_LIMIT_APPEND_EVENTS` |
 | Bytes of the events per append. Each tag and each metadata entry counts 128 bytes more | 64 MiB | `LAMPORT_LIMIT_APPEND_BYTES` |
-| Tags and names in the criteria of an append or a read. A criterion without any counts as one | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
+| Tags and names in the criteria of an append, a read or an event stream. A criterion without any counts as one | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
 | Segments per subscription | 1024 | `LAMPORT_LIMIT_STREAM_SEGMENTS` |
 | Names per handler | 10,000 | `LAMPORT_LIMIT_SUBSCRIPTIONS` |
 | Bytes per command, answer, query or update | 4 MiB minus 64 KiB | Fixed |
@@ -119,13 +119,13 @@ The node keeps a large message in memory until its receiver has read it.
 - **Large live query**: sent to every handler of its name, and counts once for each. At the default limit, a live
   query of 4 MiB can disconnect handlers if its name has more than about 65 handlers. For a live query of 1 MiB, the
   number is about 250.
-- **Reads of events**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message.
-- **Commands, queries and reads share this limit.** Unread query results or events can cause the loss of a command's
-  answer.
+- **Reads and event streams**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message.
+- **Commands, queries, reads and event streams share this limit.** Unread query results or events can cause the loss of
+  a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
   `INTERNAL`.
 - **Dropped query result or update**: the call fails with `LEFT_UNREAD`, and the handlers of the query are notified.
-- **Dropped page of a read**: the call fails with `LEFT_UNREAD`.
+- **Dropped page of a read or an event stream**: the call fails with `LEFT_UNREAD`.
 - **Dropped command, query or live query on a handler stream**: the node [ends the handler
   stream](#end-of-a-handler-stream) with `LEFT_UNREAD`.
 - **Partly received message**: the client library can report `INTERNAL` in place of `LEFT_UNREAD`.
@@ -136,8 +136,8 @@ The node keeps a large message in memory until its receiver has read it.
 > The unread memory of a node has no total limit. The 1000 calls of one connection can hold up to about 63 MiB of
 > messages that are not counted. The limit on connections doesn't protect the memory from clients that leave messages
 > unread. A call can hold up to 32 KiB of a small answer, 64 KiB of a large message, or about 48 KiB of small messages
-> on a stream. An unread read of events also holds its criteria, up to about 2 MiB with the default limit, which are not
-> counted either.
+> on a stream. An unread read of events and an open event stream also hold their criteria, up to about 2 MiB each with
+> the default limit, which are not counted either.
 
 ## Limits on a handler stream
 

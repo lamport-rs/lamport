@@ -1,10 +1,13 @@
 //! The client that appends and reads events.
 
+use std::time::Duration;
+
 use lamport_frontend::proto::events::append_response::Outcome;
 use lamport_frontend::proto::events::events_service_client::EventsServiceClient;
 use lamport_frontend::proto::events::find_request::Of;
 use lamport_frontend::proto::events::{
-    AppendRequest, Appended, Condition, Criterion, Event, FindRequest, ReadRequest, ReadResponse, StoredEvent, Tag,
+    AppendRequest, Appended, Condition, Criterion, Event, FindRequest, FollowRequest, FollowResponse, ReadRequest,
+    ReadResponse, StoredEvent, Tag,
 };
 use lamport_server::{Database, Password, PostgresServer};
 use lamport_testing::{PASSWORD, Postgres};
@@ -195,6 +198,50 @@ pub async fn positions(client: &mut Events, request: ReadRequest) -> (Vec<i64>, 
     let next = responses[place].next.unwrap();
     let events = responses.iter().flat_map(|response| &response.events);
     (events.map(|stored| stored.position).collect(), next)
+}
+
+pub fn following(from: i64) -> FollowRequest {
+    FollowRequest {
+        from,
+        ..FollowRequest::default()
+    }
+}
+
+/// A call that follows events.
+pub struct Follower(Streaming<FollowResponse>);
+
+impl Follower {
+    /// Starts to follow, which doesn't wait for an event.
+    pub async fn start(client: &mut Events, request: FollowRequest) -> Self {
+        Self(soon(client.follow(request)).await.unwrap().into_inner())
+    }
+
+    pub async fn next(&mut self) -> Result<FollowResponse, Status> {
+        let response = soon(self.0.message()).await?;
+        Ok(response.expect("a follower never ends by itself"))
+    }
+
+    /// The positions in the next response, and where to continue.
+    pub async fn positions(&mut self) -> (Vec<i64>, i64) {
+        let response = self.next().await.unwrap();
+        let events = response.events.iter();
+        (events.map(|event| event.position).collect(), response.next)
+    }
+
+    /// Checks that no response arrives for a while.
+    pub async fn hears_nothing(&mut self) {
+        let response = tokio::time::timeout(Duration::from_millis(200), self.0.message()).await;
+        assert!(response.is_err(), "{response:?}");
+    }
+
+    /// The failure that ends the call, after the responses before it.
+    pub async fn failure(&mut self) -> Status {
+        loop {
+            if let Err(status) = self.next().await {
+                return status;
+            }
+        }
+    }
 }
 
 pub async fn find(client: &mut Events, of: Of) -> Result<i64, Status> {

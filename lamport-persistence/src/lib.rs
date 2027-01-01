@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use crate::engine::Engine;
 
+pub use crate::append::AppendListener;
 pub use crate::changes::{Change, Changes};
 pub use crate::database::{Database, Password, PostgresServer, Tls, TlsMode};
 pub use crate::events::{
@@ -194,6 +195,11 @@ impl Store {
     /// Returns an error if the database fails.
     pub async fn reclaim(&self, rows: i64) -> Result<Reclaimed> {
         self.engine.reclaim(rows).await
+    }
+
+    /// Calls `listener` whenever events are stored. Only the first listener of a store is called.
+    pub fn listen(&self, listener: Arc<dyn AppendListener>) {
+        self.engine.listen(listener);
     }
 
     /// Appends events to a context, and returns their positions.

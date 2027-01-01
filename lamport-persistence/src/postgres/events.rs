@@ -1,5 +1,6 @@
 //! The events on PostgreSQL: the queries that find them by their criteria.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,7 +12,7 @@ use crate::events::selects_everything;
 use crate::page::{Body, Draft, Found, SENT_ALONG};
 use crate::postgres::Postgres;
 use crate::postgres::connections::{Connections, Session};
-use crate::{Append, Appended, Condition, Criterion, Error, EventPage, PageQuery, Result, Tag};
+use crate::{Append, AppendListener, Appended, Condition, Criterion, Error, EventPage, PageQuery, Result, Tag};
 
 /// The positions that a search covers.
 #[derive(Debug, Clone, Copy)]
@@ -236,6 +237,10 @@ async fn bodies(pool: &Connections, context: &str, id: i64, positions: &[i64]) -
 
 #[async_trait]
 impl Events for Postgres {
+    fn listen(&self, listener: Arc<dyn AppendListener>) {
+        self.appends.listen(listener);
+    }
+
     async fn append(&self, context: &str, append: Append) -> Result<Appended> {
         self.appends.submit(context, append).await
     }

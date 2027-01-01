@@ -21,7 +21,7 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 | --- | --- | --- |
 | `lamport.commands.v1` | `CommandsService` | Sending and handling [commands](./commands.md) |
 | `lamport.queries.v1` | `QueriesService` | Sending and handling [queries](./queries.md) |
-| `lamport.events.v1` | `EventsService` | [Appending](./event-store.md#append) and [reading](./reading-events.md) events |
+| `lamport.events.v1` | `EventsService` | [Appending](./event-store.md#append), [reading](./reading-events.md) and [following](./reading-events.md#following) events |
 | `lamport.admin.v1` | `ContextsService` | Managing [contexts](./contexts.md#management) |
 | `lamport.common.v1` | None | Metadata values, failure reasons |
 
@@ -53,7 +53,8 @@ of the call has passed.
 | `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, too many [query results or updates](./flow-control.md#limits-on-unread-query-results), or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client |
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
 | `DATABASE_AWAY` | `UNAVAILABLE` | Database unreachable, or sign-in refused. The node can have executed the call |
-| `CONTEXT_MISSING` | `NOT_FOUND` | Context of an append, a read or a [handler](./contexts.md#handlers-of-a-context) doesn't exist, or was deleted |
+| `CONTEXT_MISSING` | `NOT_FOUND` | Context of an append, a read, an [event stream](./reading-events.md#following) or a [handler](./contexts.md#handlers-of-a-context) doesn't exist, or was deleted |
+| `POSITION_BEYOND_HEAD` | `OUT_OF_RANGE` | Position of an [event stream](./reading-events.md#following) beyond the head of the context, in a new call or after the database lost commits |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) or [waiting appends](./flow-control.md#limits-on-queued-data) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
 | `INTERNAL` | `INTERNAL` | Failure of the server, or [large answer dropped](./flow-control.md#limits-on-unread-messages) before the client had read it |
@@ -70,8 +71,9 @@ A node pings a client connection after 5 seconds without traffic and closes the 
 in a debugger or during garbage collection, loses its calls. For the other time limits, see [Limits on
 connections](./flow-control.md#limits-on-connections).
 
-The client of a handler or of a live query must send its own ping after at most 10 seconds without traffic. Otherwise,
-the client doesn't detect a lost connection, and waits for commands, queries or updates that can't arrive.
+The client of a handler, a live query or an event stream must send its own ping after at most 10 seconds without
+traffic. Otherwise, the client doesn't detect a lost connection, and waits for commands, queries, updates or events that
+can't arrive.
 
 ## Design decisions
 
