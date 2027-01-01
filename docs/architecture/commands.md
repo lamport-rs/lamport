@@ -72,11 +72,11 @@ with a new token:
 1. The node removes the handler from the [registry](./clustering.md#handler-registry), so the stream gets no new
    commands or queries.
 2. Commands that are queued for this stream are routed to other handlers immediately. Queued queries are not routed to
-   other handlers. If the client replaces the stream, they stay queued for the old one. At a shutdown, their calls fail
-   with `NODE_STOPPING`.
+   other handlers. If the client replaces the stream, they stay queued for the old one, which still receives them if it
+   has permits. At a shutdown, their calls fail with `NODE_STOPPING`.
 3. The handler finishes what it has already received, and the stream ends. At a shutdown, the time for this is
-   [limited](./health.md#shutdown). Commands without an answer by then have an unknown outcome, and queries that aren't
-   completed end as [unanswered](./queries.md#outcome).
+   [limited](./health.md#shutdown). Commands without an answer by then have an unknown outcome, and delivered queries
+   that aren't completed end as [unanswered](./queries.md#outcome).
 
 If a command has no handler left because the node shuts down, the call fails with `NODE_STOPPING` in place of the
 outcome "not run". The command was not delivered, and the sender can send it to another node.

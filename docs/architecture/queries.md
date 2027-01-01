@@ -46,8 +46,8 @@ The outcomes "not run" and "unanswered" have a reason:
 | Unanswered | `HANDLER_LOST` | Handler disconnected, or its node shut down, before it completed the query |
 | Unanswered | `TIME_UP` | No further result and no end before the timeout |
 
-Three failures are gRPC statuses in place of an outcome: `QUERY_ID_TAKEN`, `LEFT_UNREAD` and `NODE_STOPPING`. See
-[Answers and failures](./protocol.md#answers-and-failures).
+`QUERY_ID_TAKEN`, `LEFT_UNREAD` and `NODE_STOPPING` are gRPC statuses in place of an outcome. For these and the other
+failures, see [Answers and failures](./protocol.md#answers-and-failures).
 
 ## Asking
 
@@ -70,10 +70,10 @@ notified.
 The timeout applies to each result, not to the whole query. The first period starts when the query arrives at the node
 and includes the time in the queue. A new period starts with each result. The default is 10 seconds. A sender can set a
 different timeout, by default up to 5 minutes (`LAMPORT_QUERY_TIMEOUT_MS`, at most one year). If the setting is shorter
-than 10 seconds, it is also the default timeout.
+than 10 seconds, it is also the default timeout. For a live query, the timeout ends with the current results.
 
-The timeout doesn't run while the handler has no room because 16 results are unread. Such a query stays open until the
-sender reads, cancels the call or disconnects, or until a [limit on unread
+The timeout doesn't run while the handler has no room because the node holds 16 results that the sender hasn't taken.
+Such a query stays open until the sender reads, cancels the call or disconnects, or until a [limit on unread
 results](./flow-control.md#limits-on-unread-query-results) ends the query.
 
 ### Identifier
@@ -132,9 +132,9 @@ unreachable. The client receives no notification in either case.
 
 - **Reason**: with a retry by the server, a query that crashes its handler could crash all handlers in sequence. The
   sender can repeat a query at any time.
-- **Cost**: the restart of a handler is visible to senders. Each of its open queries fails, and the sender must repeat
-  it. A handler that stops as planned unsubscribes first and completes the queries that it still receives. It can't
-  detect whether more queries are queued for it.
+- **Cost**: the restart of a handler is visible to senders. A query that the handler hasn't completed when it
+  disconnects fails, and the sender must repeat it. A handler that stops as planned unsubscribes first and completes
+  the queries that it still receives. It can't detect whether more queries are queued for it.
 
 ### No recovery of lost updates
 

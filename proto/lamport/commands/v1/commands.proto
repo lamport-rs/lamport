@@ -42,9 +42,10 @@ service CommandsService {
   // status with a reason other than `INTERNAL`: the call delivered nothing. This says nothing about an
   // earlier call with the same command.
   //
-  // The node can drop an answer above 32 KiB while too many large ones are on their way to clients. The call
-  // then fails with `INTERNAL`. The node drops first what a client has not read for the longest time, so
-  // the sender must read without a pause, and limit how many commands with large answers it runs at once.
+  // The node can drop an answer above 32 KiB while too many large messages, results of queries included,
+  // are on their way to clients. The call then fails with `INTERNAL`. The node drops first what a client
+  // has not read for the longest time, so the sender must read without a pause, and limit how many
+  // commands with large answers it runs at once.
   //
   // A command whose result is not known can run twice if it is repeated. The sender repeats it with the
   // same identifier, and waits while the node returns `COMMAND_ID_TAKEN`. Once the node accepts the

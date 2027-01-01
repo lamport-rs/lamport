@@ -55,7 +55,8 @@ of the call has passed.
 
 After some failures, the client can't determine whether an append was stored. For safe
 retries, see [Append receipts](./event-store.md#append-receipts). For commands, see [Repeating a
-command](./commands.md#repeating-a-command). Repeating a query is always safe.
+command](./commands.md#repeating-a-command). For queries, see
+[Asking](./queries.md#asking).
 
 ## Client keepalive
 

@@ -38,7 +38,8 @@ service QueriesService {
   // A sender that reads slowly delays the handler of its own query, and no other query. The call fails
   // with `LEFT_UNREAD` if the unread results of the query exceed the limit of the server, 64 MiB by
   // default. The unread results of all queries have a limit as well, and so do large messages in
-  // transit. Above these, the call that has read nothing for the longest time fails with `LEFT_UNREAD`.
+  // transit. Above these, a query whose sender has read nothing for the longest time can fail with
+  // `LEFT_UNREAD`.
   //
   // If the node shuts down before the query is delivered, the call fails with `NODE_STOPPING`.
   rpc Ask(AskRequest) returns (stream AskResponse);
@@ -46,12 +47,13 @@ service QueriesService {
   // Receives queries and returns their results, for as long as the stream is open.
   //
   // The handler sends `Open` first, then subscribes to query names and grants permits, in any order and
-  // at any time. It receives a query only if it has a subscription and a permit, and fewer than 10,000
-  // open deliveries. A delivery is open until the handler sends `Completed` or receives `Cancelled`.
+  // at any time. A query is queued for the handler only while it is subscribed to the name. The handler
+  // receives a queued query only if it has a permit and fewer than 10,000 open deliveries. A delivery is
+  // open until the handler sends `Completed` or receives `Cancelled`.
   //
-  // To stop, the handler unsubscribes from all its names, completes its deliveries, completes its side
-  // of the stream, and reads until the server ends the stream. Queries that are still queued for the
-  // handler then end as `NotRun`, and open deliveries as `Unanswered`.
+  // To stop, the handler unsubscribes from all its names, waits for `Unsubscribed`, completes its
+  // deliveries, completes its side of the stream, and reads until the server ends the stream. Queries
+  // that are still queued for the handler then end as `NotRun`, and open deliveries as `Unanswered`.
   //
   // Once the node has sent `Closing` to its handlers, it rejects a new `Handle` with `NODE_STOPPING`.
   // On the open streams, it still confirms `Subscribe` and `Unsubscribe` and accepts permits, but no
@@ -189,7 +191,8 @@ message NotRun {
     // context exists.
     REASON_NO_HANDLER = 1;
 
-    // Too many queries are queued for the handler, or too many commands and queries on the node.
+    // Too many queries are queued for the handler, or the queued commands and queries of the node use too
+    // much memory.
     REASON_TOO_MANY_WAITING = 2;
 
     // Until the timeout, the handler had no permit, no room on its stream, or 10,000 open deliveries.

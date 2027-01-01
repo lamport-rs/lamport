@@ -61,8 +61,8 @@ The node keeps a message in memory until its last byte arrives.
 - **First 16 KiB of each message**: not counted. Messages of up to 16 KiB are therefore accepted while the limit is
   reached.
 - **Call with a single message**: the 30 seconds start with the call.
-- **Handler stream**: a rejected message ends the stream. The stream's unanswered commands have an unknown outcome, and
-  its open queries are unanswered.
+- **Handler stream**: a rejected message ends the stream. The stream's unanswered commands have an unknown outcome. Its
+  delivered queries that aren't completed are unanswered, and its queued queries are not run.
 
 ## Limits on queued data
 
@@ -84,11 +84,12 @@ The node keeps the results and updates of a query in memory until the sender has
 | Bytes of all queries together | 256 MiB (`LAMPORT_LIMIT_UNREAD_TOTAL_BYTES`, at least 4 MiB) | Query whose sender has taken no result for the longest time ended |
 
 - **Ended query**: the call fails with `LEFT_UNREAD`, and its handler is notified.
-- **What counts**: results and the end of a query, with their size in memory. Metadata with many small entries uses more
-  memory than its encoded size.
+- **What counts**: results, updates and the end of a query, with their size in memory. Metadata with many small
+  entries uses more memory than its encoded size.
 - **Slow sender**: a query can be ended because of the unread results of other queries. The sender can repeat it.
 - **After this limit**: a result of more than 32 KiB that the node has started to send counts towards the limit on
-  unread messages instead. At the default settings, query results can therefore use 512 MiB in total.
+  unread messages instead. At the default settings, the two limits therefore allow 512 MiB of query results. Data that
+  isn't counted adds to this amount, as described in the next section.
 
 ## Limits on unread messages
 
@@ -107,7 +108,8 @@ The node keeps a large message in memory until its receiver has read it.
   `INTERNAL`.
 - **Dropped query result**: the call fails with `LEFT_UNREAD`, and the handler of the query is notified.
 - **Dropped command or query**: the node ends the handler stream with `LEFT_UNREAD`. The stream's unanswered commands
-  have an unknown outcome, and its open queries are unanswered.
+  have an unknown outcome. Its delivered queries that aren't completed are unanswered, and its queued queries are not
+  run.
 - **Partly received message**: the client library can report `INTERNAL` in place of `LEFT_UNREAD`.
 - **Log**: the node writes the warning `frontend.unread.dropped` at most once per minute. The warning contains the
   number of messages dropped since the previous warning, and their bytes.
@@ -122,7 +124,7 @@ The node keeps a large message in memory until its receiver has read it.
 | Limit | Value | When the limit is reached |
 | --- | ---: | --- |
 | Unused permits | 10,000 | Stream ended by a grant above the limit |
-| Commands without an [answer](./commands.md#handler-and-permit), or queries that aren't completed | 10,000 | No further command or query delivered |
+| Commands without an [answer](./commands.md#handler-and-permit), or delivered queries that are neither completed nor cancelled | 10,000 | No further command or query delivered |
 | Unread confirmations of subscriptions | 100 | Stream ended by the next confirmation |
 
 These limits are fixed.
@@ -168,8 +170,8 @@ calls on the connection fail.
 
 - **Reason**: with a limit on the number only, 10,000 waiting commands of 1 MiB would use about 10 GiB for a single
   handler.
-- **Cost**: one stalled handler with large commands can use the whole limit. The node then also rejects commands and
-  queries for other handlers that would have to wait.
+- **Cost**: one stalled handler with large commands or queries can use the whole limit. The node then also rejects
+  commands and queries for other handlers that would have to wait.
 
 ### Room for results is announced but not enforced
 
@@ -180,16 +182,17 @@ calls on the connection fail.
 
 - **Reason**: if the node stopped reading at the limit, incomplete messages could block each other until their time is
   up.
-- **Cost**: a client that sends many large commands at once can get `NODE_BUSY` and must repeat them. A handler with a
-  large answer can lose its stream, and the outcomes of its unanswered commands. All messages that a client sends at
-  once share the 30 seconds: one message of 4 MiB needs about 1.1 Mbit/s, and ten need about 11 Mbit/s.
+- **Cost**: a client that sends many large commands or queries at once can get `NODE_BUSY` and must repeat them. A
+  handler with a large answer or result can lose its stream, and with it the outcomes of its unanswered commands. All
+  messages that a client sends at once share the 30 seconds: one message of 4 MiB needs about 1.1 Mbit/s, and ten need
+  about 11 Mbit/s.
 
 ### The slowest receiver loses its message
 
 - **Reason**: a new message usually belongs to a client that reads. If the node dropped the newest message, clients that
   don't read could block all large answers.
-- **Cost**: a sender can lose the answer of an executed command while too many large messages are in transit, also if it
-  reads without a pause. A slow connection makes this more likely.
+- **Cost**: a sender can lose the answer of an executed command or the results of a query while too many large
+  messages are in transit, also if it reads without a pause. A slow connection makes this more likely.
 
 ## Related reading
 
