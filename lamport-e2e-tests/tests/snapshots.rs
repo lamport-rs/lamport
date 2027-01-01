@@ -11,14 +11,13 @@ use lamport_frontend::proto::events::append_response::Outcome;
 use lamport_frontend::proto::events::{ReadRequest, ReadResponse, SnapshotFilter};
 use lamport_frontend::proto::snapshots::snapshots_service_client::SnapshotsServiceClient;
 use lamport_frontend::proto::snapshots::{DeleteRequest, Snapshot, StoreRequest};
-use lamport_testing::{PASSWORD, Postgres};
+use lamport_testing::Postgres;
 use prost::Message as _;
-use sqlx::postgres::{PgConnectOptions, PgConnection};
-use sqlx::{Connection as _, Executor as _};
+use sqlx::Executor as _;
 use support::contexts::Contexts;
 use support::events::{
-    Events, Storage, append, appending, criterion, event, events, on_both_databases, postgres_on, read, store,
-    unchanged,
+    Events, Storage, append, appending, connection, criterion, event, events, on_both_databases, postgres_on, read,
+    store, unchanged,
 };
 use support::snapshots::{KEY, Snapshots, delete, keep, snapshots, state};
 use support::{Node, channel, reason};
@@ -369,13 +368,7 @@ async fn postgres_a_read_does_not_start_from_a_snapshot_beyond_the_head() {
     let (mut events, mut snapshots) = (events(&node).await, snapshots(&node).await);
     store(&mut events, vec![event("Placed", "1"); 3]).await;
     keep(&mut snapshots, state(3, "three")).await.unwrap();
-    let options = PgConnectOptions::new_without_pgpass()
-        .host("127.0.0.1")
-        .port(postgres.port())
-        .username("lamport")
-        .password(PASSWORD)
-        .database("lamport");
-    let mut database = PgConnection::connect_with(&options).await.unwrap();
+    let mut database = connection(postgres.port()).await;
     let lose = "DELETE FROM events WHERE position = 2; DELETE FROM event_tags WHERE position = 2; \
                 UPDATE contexts SET next_position = 2";
     database.execute(lose).await.unwrap();

@@ -5,6 +5,7 @@ pub mod proto;
 mod append;
 mod codec;
 mod commands;
+mod consume;
 mod contexts;
 mod event;
 mod events;
@@ -148,6 +149,7 @@ impl Frontend {
             events: Arc::clone(&self.events),
             sending: Arc::clone(&self.sending),
             limits: self.event_limits,
+            stopping: self.stopping.subscribe(),
             running: self.running.clone(),
         };
         let subscriptions =
@@ -171,10 +173,10 @@ impl Frontend {
 
     /// Stops the delivery of commands and queries, and returns once no call is running, or at `until`.
     ///
-    /// Handlers can finish what they received until then, and senders can read it. Live queries after `Current` and
-    /// followers of events end with `NODE_STOPPING` once the other calls are over. Calls about contexts don't extend
-    /// the wait. The services still answer new calls: a command or a query that is not delivered fails with
-    /// `NODE_STOPPING`.
+    /// Handlers and consumers can finish what they received until then, and senders can read it. A consumer ends with
+    /// `NODE_STOPPING` once it has confirmed everything. Live queries after `Current` and followers of events end with
+    /// it once the other calls are over. Calls about contexts don't extend the wait. The services still answer new
+    /// calls: a command or a query that is not delivered fails with `NODE_STOPPING`.
     pub async fn stop(&self, until: Instant) {
         // The buses first, so that no delivery follows `Closing`.
         self.commands.stop();

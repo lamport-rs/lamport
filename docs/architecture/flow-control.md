@@ -40,7 +40,7 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 | Bytes per tag, key and value together | 2048 | Fixed |
 | Bytes per key of a snapshot | 2048 | Fixed |
 | Bytes per key of the tag in the order of a subscription | 2048 | Fixed |
-| Bytes per subscription name | 255 | Fixed |
+| Bytes per name of a subscription or a consumer | 255 | Fixed |
 | Characters per write identifier | 128 | Fixed |
 | Bytes per command or query name | 2048 | Fixed |
 | Bytes per handler name | 255 | Fixed |
@@ -70,7 +70,8 @@ The node keeps a message in memory until its last byte arrives.
 - **First 16 KiB of each message**: not counted. Messages of up to 16 KiB are therefore accepted while the limit is
   reached.
 - **Call with a single message**: the 30 seconds start with the call.
-- **Handler stream**: a rejected message [ends the stream](#end-of-a-handler-stream).
+- **Handler stream**: a rejected message [ends the stream](#end-of-a-handler-stream). The same applies to the stream of
+  a consumer.
 
 ## Limits on queued data
 
@@ -125,20 +126,22 @@ The node keeps a large message in memory until its receiver has read it.
 - **Large live query**: sent to every handler of its name, and counts once for each. At the default limit, a live
   query of 4 MiB can disconnect handlers if its name has more than about 65 handlers. For a live query of 1 MiB, the
   number is about 250.
-- **Reads and event streams**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message. The
-  [snapshot](./snapshots.md#reading) that a read starts from counts together with the first page: at most
-  about 8 MiB, or 4 MiB and one larger event.
+- **Reads, event streams and consumers**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message.
+  The [snapshot](./snapshots.md#reading) that a read starts from counts together with the first page: at most about 8
+  MiB, or 4 MiB and one larger event.
 - **List of subscriptions**: each subscription of more than 32 KiB counts as one message of up to 4 MiB. The node reads
   the next one only when the send buffer of the client has space.
 - **`Create` and `Change` of a subscription**: a response of more than 32 KiB counts as one message.
-- **Commands, queries, reads, event streams and calls about subscriptions share this limit.** Unread query results or
-  events can cause the loss of a command's answer.
+- **Commands, queries, reads, event streams, subscriptions and their consumers share this limit.** Unread query results
+  or events can cause the loss of a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
   `INTERNAL`.
 - **Dropped response of `Create` or `Change`**: the subscription can be stored or changed. The call fails with
   `INTERNAL`.
 - **Dropped query result or update**: the call fails with `LEFT_UNREAD`, and the handlers of the query are notified.
 - **Dropped page of a read or an event stream, or dropped subscription of a list**: the call fails with `LEFT_UNREAD`.
+- **Dropped page of a consumer**: the stream ends with `LEFT_UNREAD`. After the consumer opens the subscription again,
+  the events are delivered again.
 - **Dropped command, query or live query on a handler stream**: the node [ends the handler
   stream](#end-of-a-handler-stream) with `LEFT_UNREAD`.
 - **Partly received message**: the client library can report `INTERNAL` in place of `LEFT_UNREAD`.
@@ -150,8 +153,9 @@ The node keeps a large message in memory until its receiver has read it.
 > messages that are not counted. The limit on connections doesn't protect the memory from clients that leave messages
 > unread. A call can hold up to 32 KiB of a small answer, 64 KiB of a large message, or about 48 KiB of small messages
 > on a stream. An unread read of events and an open event stream also hold their criteria, up to about 2 MiB each with
-> the default limit, which are not counted either. An unread list of subscriptions holds the names of all subscriptions
-> of the context, whose number has no limit.
+> the default limit, which are not counted either. The stream of a consumer holds its criteria twice, and 8 bytes for
+> each unconfirmed event. An unread list of subscriptions holds the names of all subscriptions of the context, whose
+> number has no limit.
 
 ## Limits on a handler stream
 
@@ -159,7 +163,7 @@ The node keeps a large message in memory until its receiver has read it.
 | --- | ---: | --- |
 | Unused permits | 10,000 | Stream ended by a grant above the limit |
 | Commands without an [answer](./commands.md#handler-and-permit), or delivered queries that are neither completed nor cancelled | 10,000 | No further command or query delivered |
-| Unread confirmations of subscriptions | 100 | Stream ended by the next confirmation |
+| Unread confirmations of `Subscribe` and `Unsubscribe` | 100 | Stream ended by the next confirmation |
 
 These limits are fixed.
 
@@ -172,14 +176,26 @@ After the node ends a handler stream, a client that continues to send without re
 whole connection. The node closes the connection after about 8,000 small messages that were sent separately. All other
 calls on the connection fail.
 
+## Limits on a consumer stream
+
+| Limit | Value | When the limit is reached |
+| --- | ---: | --- |
+| Window: delivered events of a segment without a confirmation | Set by the consumer, 1 to 10,000 | No further event of the segment delivered |
+| Time for which the client leaves messages unread | 30 seconds | Stream ended with `LEFT_UNREAD`, segments reassigned |
+| Time for which a [revoked segment](./subscriptions.md#dividing-segments) waits | 30 seconds | Grant ended, unconfirmed events delivered to the next consumer |
+| Bytes of a reported failure | 1024 | Rest of the text not stored |
+
+These limits are fixed. For a large page, the time for unread messages is longer by 1 second per 128,000 bytes, so that
+a slow connection can transfer the page. Each stream has its own time. If many consumers share a slow connection, their
+streams can therefore end although the client reads without a pause.
+
 ## Slow readers
 
-- **Reads and event streams**: the node reads the next page only when the send buffer of the client has space. A client
-  that doesn't read holds no connection to the database.
+- **Reads, event streams and consumers**: the node reads the next page only when the send buffer of the client has
+  space. A client that doesn't read holds no connection to the database.
 - **Query results**: a slow sender slows down only its own query. See [Permit and
   room](./queries.md#permit-and-room).
-- **Consumers that accept no events**: the node still processes their confirmations, because no loop that serves a
-  client blocks on sending.
+- **Consumers that read nothing**: the node still stores their confirmations until the stream ends.
 
 ## Design decisions
 

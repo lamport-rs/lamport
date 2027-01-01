@@ -11,8 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::{
-    Append, AppendListener, Appended, Changes, EventPage, FoundSnapshot, NewSubscription, PageQuery, Reclaimed, Result,
-    Snapshot, Subscription, SubscriptionChange,
+    Append, AppendListener, Appended, Changes, EventPage, FoundSnapshot, Generation, NewSubscription, PageQuery,
+    Progress, Reclaimed, Result, Snapshot, Subscription, SubscriptionChange,
 };
 
 /// A database engine: every concern of the store.
@@ -76,6 +76,23 @@ pub(crate) trait Subscriptions {
     async fn reset_subscription(&self, context: &str, name: &str, position: i64) -> Result<bool>;
     async fn pause_subscription(&self, context: &str, name: &str, paused: bool) -> Result<bool>;
     async fn delete_subscription(&self, context: &str, name: &str) -> Result<bool>;
+    async fn progress(&self, context: &str, name: &str) -> Result<Option<Progress>>;
+    async fn confirm(
+        &self,
+        context: &str,
+        name: &str,
+        generation: Generation,
+        read: i64,
+        positions: &[(i32, i64)],
+    ) -> Result<bool>;
+    async fn report_failure(
+        &self,
+        context: &str,
+        name: &str,
+        generation: Generation,
+        segment: i32,
+        failure: &str,
+    ) -> Result<bool>;
 }
 
 /// The changes made by any node.

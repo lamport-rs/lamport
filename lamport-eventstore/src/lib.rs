@@ -6,7 +6,10 @@
 //!
 //! A follower of a context waits for an [`AppendWatch`], and then reads what is new. A node notifies the followers of
 //! the appends that it stores itself, because only one server uses a database.
+//!
+//! The module [`delivery`] divides the events of a subscription between its consumers.
 
+pub mod delivery;
 pub mod record;
 
 mod cleanup;
@@ -15,13 +18,15 @@ mod watches;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lamport_persistence::{Change, Result, Store};
+use lamport_persistence::{Change, Result, Store, Subscription, SubscriptionChange};
 use tokio::sync::{Notify, watch};
 use tokio::time::MissedTickBehavior;
 
+use crate::delivery::Groups;
 use crate::watches::Watches;
 
-/// How long passes at least between two attempts to subscribe to changes, or to look for deleted contexts.
+/// How long passes at least between two attempts to subscribe to changes, to look for deleted contexts, or to divide
+/// the segments of a subscription.
 const RETRY: Duration = Duration::from_secs(1);
 
 /// The storage of a node, and who waits for changes in it.
@@ -32,6 +37,8 @@ pub struct EventStore {
     watches: Watches,
     /// Who waits for appends to a context.
     followers: Arc<Watches>,
+    /// Who consumes the subscriptions.
+    groups: Arc<Groups>,
     /// Notified when the node is subscribed to changes again, and can have missed some.
     subscribed: Notify,
     /// Notified when a context was deleted, and what it stored can be removed.
@@ -74,12 +81,13 @@ impl EventStore {
             store,
             watches: Watches::default(),
             followers,
+            groups: Arc::default(),
             subscribed: Notify::new(),
             deleted: Notify::new(),
         }
     }
 
-    /// The storage. To delete a context, use [`Self::delete_context`].
+    /// The storage. To delete a context, or to change a subscription, use the methods of this type.
     #[must_use]
     pub fn store(&self) -> &Store {
         &self.store
@@ -113,6 +121,61 @@ impl EventStore {
         self.end(name);
         self.deleted.notify_one();
         Ok(deleted)
+    }
+
+    /// Changes a subscription as [`Store::change_subscription`] does. Its consumers follow the change, also if this is
+    /// dropped halfway.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn change_subscription(
+        &self,
+        context: &str,
+        name: &str,
+        change: SubscriptionChange<'_>,
+    ) -> Result<Option<(bool, Subscription)>> {
+        let _look = self.groups.look_after(context, name);
+        self.store.change_subscription(context, name, change).await
+    }
+
+    /// Resets a subscription as [`Store::reset_subscription`] does. Its consumers follow, as for
+    /// [`Self::change_subscription`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist, the position is beyond its head, or the database fails.
+    pub async fn reset_subscription(&self, context: &str, name: &str, position: i64) -> Result<bool> {
+        let _look = self.groups.look_after(context, name);
+        self.store.reset_subscription(context, name, position).await
+    }
+
+    /// Pauses or resumes a subscription as [`Store::pause_subscription`] does. Its consumers follow, as for
+    /// [`Self::change_subscription`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn pause_subscription(&self, context: &str, name: &str, paused: bool) -> Result<bool> {
+        let _look = self.groups.look_after(context, name);
+        self.store.pause_subscription(context, name, paused).await
+    }
+
+    /// Deletes a subscription as [`Store::delete_subscription`] does. Its consumers follow, as for
+    /// [`Self::change_subscription`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn delete_subscription(&self, context: &str, name: &str) -> Result<bool> {
+        let _look = self.groups.look_after(context, name);
+        self.store.delete_subscription(context, name).await
+    }
+
+    /// Returns the name of the consumer of each segment that has one, in a subscription with `segments`.
+    #[must_use]
+    pub fn holders(&self, context: &str, name: &str, segments: i32) -> Vec<(i32, String)> {
+        self.groups.holders(context, name, segments)
     }
 
     /// Ends the watches on a deleted context. Its followers find out with their next read, whose context is gone.
@@ -150,6 +213,7 @@ impl EventStore {
             self.subscribed.notify_one();
             // The database was away, and can have lost commits, or stored appends after their followers had looked.
             self.followers.all_changed();
+            self.groups.look_at_all();
             while let Change::Deleted(context) = changes.next().await {
                 self.end(&context);
             }

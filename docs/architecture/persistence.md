@@ -23,8 +23,8 @@ file with the suffix `.lock` next to it.
 | Connections | Count | Use |
 | --- | ---: | --- |
 | Main pool | 12 (`LAMPORT_DATABASE_MAX_CONNECTIONS`) | Reads and all other statements |
-| Append pool | 12 | Appends, node registration, handler registry, renewal of subscription claims |
-| Follow pool | 4 | New events, read once for all streams of a context |
+| Append pool | 12 | Appends, node registration, handler registry |
+| Follow pool | 4 | New events, read once for all event streams of a context |
 | Archive pool | 2 (`LAMPORT_ARCHIVE_MAX_CONNECTIONS`) | Archival, eviction and object deletion. Opened only on nodes with the role `archiver` while [tiered storage](./tiered-storage.md) is configured |
 | Notifications | 1 | Changes made by other nodes |
 | Server lock | 1 | Limit of [one server per database](../admin/postgresql.md#one-server-per-database) |

@@ -1863,12 +1863,14 @@ dependencies = [
 name = "lamport-eventstore"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "lamport-persistence",
  "lamport-testing",
  "prost",
  "protoc-bin-vendored",
  "sqlx",
  "tokio",
+ "tokio-util",
  "tonic-prost-build",
  "tracing",
 ]

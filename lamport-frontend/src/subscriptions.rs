@@ -1,5 +1,6 @@
-//! The service that manages subscriptions.
+//! The service that manages subscriptions, and delivers their events ([`crate::consume`]).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures_util::StreamExt as _;
@@ -8,24 +9,27 @@ use lamport_eventstore::EventStore;
 use lamport_eventstore::record::{Selection, selection};
 use lamport_persistence::{self as persistence, NewSubscription, SubscriptionChange};
 use prost::Message as _;
+use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
 use crate::append::EventLimits;
+use crate::consume;
 use crate::events::apart;
 use crate::failure::{invalid, storage, too_large};
 use crate::proto::common::ErrorReason;
 use crate::proto::subscriptions::subscriptions_service_server::SubscriptionsService;
 use crate::proto::subscriptions::{
-    ChangeRequest, ChangeResponse, CreateRequest, CreateResponse, DeleteRequest, DeleteResponse, ListRequest,
-    ListResponse, PauseRequest, PauseResponse, ResetRequest, ResetResponse, ResumeRequest, ResumeResponse, Segment,
-    Subscription, change_response, create_response,
+    ChangeRequest, ChangeResponse, ConsumeRequest, ConsumeResponse, CreateRequest, CreateResponse, DeleteRequest,
+    DeleteResponse, ListRequest, ListResponse, PauseRequest, PauseResponse, ResetRequest, ResetResponse, ResumeRequest,
+    ResumeResponse, Segment, Subscription, change_response, create_response,
 };
 use crate::request;
 use crate::selection::{self as stored, version};
 use crate::send::{Sending, respond, respond_once};
 
-/// Size of the name of a subscription.
+/// Size of the name of a subscription or a consumer.
 const MAX_NAME_BYTES: usize = 255;
 
 /// The service `lamport.subscriptions.v1.SubscriptionsService`.
@@ -33,6 +37,8 @@ pub(crate) struct Service {
     pub(crate) events: Arc<EventStore>,
     pub(crate) sending: Arc<Sending>,
     pub(crate) limits: EventLimits,
+    /// The time at which the node stops waiting, once it stops.
+    pub(crate) stopping: watch::Receiver<Option<Instant>>,
     /// The calls that a stop waits for.
     pub(crate) running: TaskTracker,
 }
@@ -40,6 +46,7 @@ pub(crate) struct Service {
 #[tonic::async_trait]
 impl SubscriptionsService for Service {
     type ListStream = Empty<Result<ListResponse, Status>>;
+    type ConsumeStream = Empty<Result<ConsumeResponse, Status>>;
 
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<CreateResponse>, Status> {
         use create_response::Outcome;
@@ -76,7 +83,7 @@ impl SubscriptionsService for Service {
         };
         let response = CreateResponse {
             outcome: outcome.into(),
-            subscription: Some(shown(request.name, subscription)?),
+            subscription: Some(self.shown(&context, request.name, subscription)?),
         };
         Ok(respond_once(&self.sending, response, running))
     }
@@ -93,7 +100,7 @@ impl SubscriptionsService for Service {
             Some((false, subscription)) => (Outcome::Different, Some(subscription)),
             None => (Outcome::Missing, None),
         };
-        let subscription = subscription.map(|subscription| shown(name, subscription));
+        let subscription = subscription.map(|subscription| self.shown(&context, name, subscription));
         let response = ChangeResponse {
             outcome: outcome.into(),
             subscription: subscription.transpose()?,
@@ -107,7 +114,7 @@ impl SubscriptionsService for Service {
         let ResetRequest { name, next } = request.into_inner();
         check_name(&name)?;
         let position = position(next)?;
-        let reset = self.events.store().reset_subscription(&context, &name, position).await;
+        let reset = self.events.reset_subscription(&context, &name, position).await;
         let reset = reset.map_err(storage)?;
         Ok(respond_once(&self.sending, ResetResponse { reset }, running))
     }
@@ -117,7 +124,7 @@ impl SubscriptionsService for Service {
         let running = self.running.token();
         let PauseRequest { name } = request.into_inner();
         check_name(&name)?;
-        let paused = self.events.store().pause_subscription(&context, &name, true).await;
+        let paused = self.events.pause_subscription(&context, &name, true).await;
         let paused = paused.map_err(storage)?;
         Ok(respond_once(&self.sending, PauseResponse { paused }, running))
     }
@@ -127,7 +134,7 @@ impl SubscriptionsService for Service {
         let running = self.running.token();
         let ResumeRequest { name } = request.into_inner();
         check_name(&name)?;
-        let resumed = self.events.store().pause_subscription(&context, &name, false).await;
+        let resumed = self.events.pause_subscription(&context, &name, false).await;
         let resumed = resumed.map_err(storage)?;
         Ok(respond_once(&self.sending, ResumeResponse { resumed }, running))
     }
@@ -137,7 +144,7 @@ impl SubscriptionsService for Service {
         let running = self.running.token();
         let DeleteRequest { name } = request.into_inner();
         check_name(&name)?;
-        let deleted = self.events.store().delete_subscription(&context, &name).await;
+        let deleted = self.events.delete_subscription(&context, &name).await;
         let deleted = deleted.map_err(storage)?;
         Ok(respond_once(&self.sending, DeleteResponse { deleted }, running))
     }
@@ -154,6 +161,13 @@ impl SubscriptionsService for Service {
         let listed = Box::pin(listed.inspect(move |_response| _ = &running));
         Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), listed))
     }
+
+    async fn consume(
+        &self,
+        request: Request<Streaming<ConsumeRequest>>,
+    ) -> Result<Response<Self::ConsumeStream>, Status> {
+        consume::consume(&self.events, request, &self.sending, &self.stopping, &self.running).await
+    }
 }
 
 /// Reads the next of the subscriptions `names` that still exists.
@@ -168,7 +182,8 @@ async fn next_subscription(
         while let Some(name) = names.next() {
             let found = events.store().subscription(&context, &name).await.map_err(storage)?;
             if let Some(subscription) = found {
-                let subscription = Some(shown(name, subscription)?);
+                let holders = events.holders(&context, &name, segments(&subscription));
+                let subscription = Some(shown(name, subscription, holders)?);
                 return Ok(Some((ListResponse { subscription }, names)));
             }
         }
@@ -223,7 +238,19 @@ impl Service {
             selection: &selection.encode_to_vec(),
             segments,
         };
-        store.change_subscription(context, &name, change).await.map_err(storage)
+        let changed = self.events.change_subscription(context, &name, change).await;
+        changed.map_err(storage)
+    }
+
+    /// Returns the stored subscription `name` as a client receives it, with its consumers.
+    fn shown(
+        &self,
+        context: &str,
+        name: String,
+        subscription: persistence::Subscription,
+    ) -> Result<Subscription, Status> {
+        let holders = self.events.holders(context, &name, segments(&subscription));
+        shown(name, subscription, holders)
     }
 
     fn check_segments(&self, segments: i32) -> Result<(), Status> {
@@ -244,10 +271,10 @@ fn check_order(order: &selection::Order, segments: i32) -> Result<(), Status> {
     Ok(())
 }
 
-fn check_name(name: &str) -> Result<(), Status> {
+pub(crate) fn check_name(name: &str) -> Result<(), Status> {
     if !(1..=MAX_NAME_BYTES).contains(&name.len()) || name.contains('\0') {
         return Err(invalid(format!(
-            "the name of a subscription has 1 to {MAX_NAME_BYTES} bytes and no null character"
+            "the name of a subscription or a consumer has 1 to {MAX_NAME_BYTES} bytes and no null character"
         )));
     }
     Ok(())
@@ -258,14 +285,25 @@ fn position(next: Option<i64>) -> Result<i64, Status> {
         .ok_or_else(|| invalid("`next` is required and must be at least 0"))
 }
 
-/// Returns the stored subscription `name` as a client receives it.
-fn shown(name: String, subscription: persistence::Subscription) -> Result<Subscription, Status> {
+fn segments(subscription: &persistence::Subscription) -> i32 {
+    i32::try_from(subscription.segments.len()).unwrap_or(i32::MAX)
+}
+
+/// Returns the stored subscription `name` as a client receives it. `holders` are the names of the consumers of its
+/// segments.
+fn shown(
+    name: String,
+    subscription: persistence::Subscription,
+    holders: Vec<(i32, String)>,
+) -> Result<Subscription, Status> {
+    let mut holders: HashMap<i32, String> = holders.into_iter().collect();
     let version = version(&subscription.selection);
     let (criteria, order) = stored::shown(stored::decode(&subscription.selection)?);
     let segments = (0..).zip(subscription.segments).map(|(segment, stored)| Segment {
         segment,
         next: stored.position,
         failure: stored.failure,
+        consumer: holders.remove(&segment).unwrap_or_default(),
     });
     Ok(Subscription {
         name,

@@ -4,7 +4,7 @@
 
 | Type | Scope | Requirements |
 | --- | --- | --- |
-| Unit tests, in each crate | Logic without I/O: routing, claims, limits, settings | None |
+| Unit tests, in each crate | Logic without I/O: routing, division of segments, limits, settings | None |
 | Store tests | The contract of the store, on each engine | Docker, for PostgreSQL |
 | End-to-end tests, in `lamport-e2e-tests` | All behavior visible to clients, over gRPC and HTTP | Docker, for PostgreSQL. None on a development server |
 

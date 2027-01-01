@@ -22,8 +22,8 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
      `Frontend::ended` is cancelled.
    - **Context**: read it with `request::context`, which rejects a call without the metadata. Calls that manage contexts
      take it from the message.
-   - **Deleted context**: watch the context of a handler stream with `EventStore::watch`, and end the stream with
-     `CONTEXT_MISSING` when the context is deleted.
+   - **Deleted context**: watch the context of a stream of a handler or a consumer with `EventStore::watch`, and end the
+     stream with `CONTEXT_MISSING` when the context is deleted.
    - **New events**: begin an `EventStore::watch_appends` before the first read, and read again after each change. Pass
      the `context_id` of the first page to each later read, which then fails with `CONTEXT_MISSING` after a deletion.
 5. **Outcomes and failures**: return expected outcomes in the response. Assign each failure a reason from the contract.

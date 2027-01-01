@@ -7,15 +7,14 @@ use lamport_frontend::proto::subscriptions::change_response::Outcome as Change;
 use lamport_frontend::proto::subscriptions::create_response::Outcome as Create;
 use lamport_frontend::proto::subscriptions::{ChangeRequest, CreateRequest, ListResponse, Order, Segment};
 use lamport_server::{Database, EventLimits};
-use lamport_testing::{PASSWORD, Postgres};
+use lamport_testing::Postgres;
 use prost::Message as _;
-use sqlx::postgres::{PgConnectOptions, PgConnection};
-use sqlx::{Connection as _, Executor as _};
+use sqlx::Executor as _;
 use support::contexts::Contexts;
-use support::events::{Storage, criterion, event, events, on_both_databases, postgres_on, store};
+use support::events::{Storage, connection, criterion, event, events, on_both_databases, postgres_on, store};
 use support::subscriptions::{
-    Subscriptions, any, by_tag, change, create, everything, list, nexts, pause, placed, remove, reset, resume,
-    subscriptions,
+    Consumer, Subscriptions, any, by_tag, change, create, everything, list, nexts, pause, placed, remove, reset,
+    resume, subscriptions,
 };
 use support::{Node, channel, in_context, reason};
 use tonic::{Code, Request, Status};
@@ -82,6 +81,7 @@ async fn a_subscription_is_created_once_and_never_changed_by_creating_it_again(s
         segment,
         next: 2,
         failure: String::new(),
+        consumer: String::new(),
     };
     assert_eq!(created.segments, [segment(0), segment(1)]);
     let mut criteria = created.criteria.clone().unwrap().any;
@@ -558,6 +558,7 @@ async fn postgres_the_largest_subscription_is_listed() {
     })
     .await;
     let mut client = with_events(&node, 1).await;
+    let mut consumers_open = Vec::new();
     for name in ["a", "b"] {
         let largest = CreateRequest {
             criteria: Some(any(&criteria_of(MAX_CRITERIA_BYTES))),
@@ -565,15 +566,12 @@ async fn postgres_the_largest_subscription_is_listed() {
             segments: 1_024,
             ..placed(&name.repeat(255))
         };
-        create(&mut client, largest).await.unwrap();
+        let (_, created) = create(&mut client, largest).await.unwrap();
+        let mut consumer = Consumer::open(&client, &created, &"c".repeat(255), 1).await;
+        consumer.granted().await;
+        consumers_open.push(consumer);
     }
-    let options = PgConnectOptions::new_without_pgpass()
-        .host("127.0.0.1")
-        .port(postgres.port())
-        .username("lamport")
-        .password(PASSWORD)
-        .database("lamport");
-    let mut database = PgConnection::connect_with(&options).await.unwrap();
+    let mut database = connection(postgres.port()).await;
     let fail = "UPDATE subscription_segments SET next_position = 9223372036854775807, failure = repeat('x', 1024)";
     database.execute(fail).await.unwrap();
 
@@ -584,7 +582,7 @@ async fn postgres_the_largest_subscription_is_listed() {
             subscription
                 .segments
                 .iter()
-                .all(|segment| segment.failure.len() == 1_024)
+                .all(|segment| segment.failure.len() == 1_024 && segment.consumer.len() == 255)
         );
         let response = ListResponse {
             subscription: Some(subscription),

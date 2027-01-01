@@ -23,7 +23,7 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 | `lamport.queries.v1` | `QueriesService` | Sending and handling [queries](./queries.md) |
 | `lamport.events.v1` | `EventsService` | [Appending](./event-store.md#append), [reading](./reading-events.md) and [following](./reading-events.md#following) events |
 | `lamport.snapshots.v1` | `SnapshotsService` | Storing and deleting [snapshots](./snapshots.md) |
-| `lamport.subscriptions.v1` | `SubscriptionsService` | Managing [subscriptions](./subscriptions.md#management) |
+| `lamport.subscriptions.v1` | `SubscriptionsService` | [Managing](./subscriptions.md#management) and [consuming](./subscriptions.md#consuming) subscriptions |
 | `lamport.admin.v1` | `ContextsService` | Managing [contexts](./contexts.md#management) |
 | `lamport.common.v1` | None | Metadata values, failure reasons |
 
@@ -53,10 +53,10 @@ of the call has passed.
 | `COMPRESSION_UNKNOWN` | `UNIMPLEMENTED` | Compression of the request not supported by the server |
 | `COMMAND_ID_TAKEN` | `ALREADY_EXISTS` | Command with the same identifier still running |
 | `QUERY_ID_TAKEN` | `ALREADY_EXISTS` | Query or live query with the same identifier still open |
-| `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, too many [query results or updates](./flow-control.md#limits-on-unread-query-results), or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client |
+| `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, too many [query results or updates](./flow-control.md#limits-on-unread-query-results), or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client. For a [consumer](./subscriptions.md#dividing-segments), any message left unread for 30 seconds |
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
 | `DATABASE_AWAY` | `UNAVAILABLE` | Database unreachable, or sign-in refused. The node can have executed the call |
-| `CONTEXT_MISSING` | `NOT_FOUND` | Context of an append, a read, a [snapshot](./snapshots.md), a [subscription](./subscriptions.md#management), an [event stream](./reading-events.md#following) or a [handler](./contexts.md#handlers-of-a-context) doesn't exist, or was deleted |
+| `CONTEXT_MISSING` | `NOT_FOUND` | Context of an append, a read, a [snapshot](./snapshots.md), a [subscription](./subscriptions.md#management), an [event stream](./reading-events.md#following), a [handler](./contexts.md#handlers-of-a-context) or a [consumer](./subscriptions.md#consuming) doesn't exist, or was deleted |
 | `POSITION_BEYOND_HEAD` | `OUT_OF_RANGE` | Position of an [event stream](./reading-events.md#following), a [snapshot](./snapshots.md#storing) or a [subscription](./subscriptions.md#management) beyond the head of the context |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) or [waiting appends and snapshots](./flow-control.md#limits-on-queued-data) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
@@ -74,9 +74,9 @@ A node pings a client connection after 5 seconds without traffic and closes the 
 in a debugger or during garbage collection, loses its calls. For the other time limits, see [Limits on
 connections](./flow-control.md#limits-on-connections).
 
-The client of a handler, a live query or an event stream must send its own ping after at most 10 seconds without
-traffic. Otherwise, the client doesn't detect a lost connection, and waits for commands, queries, updates or events that
-can't arrive.
+The client of a handler, a consumer, a live query or an event stream must send its own ping after at most 10 seconds
+without traffic. Otherwise, the client doesn't detect a lost connection, and waits for commands, queries, updates or
+events that can't arrive.
 
 ## Design decisions
 
