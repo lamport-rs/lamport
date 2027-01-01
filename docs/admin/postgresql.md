@@ -16,6 +16,20 @@ For the address, the password and TLS, see [Specify the database](./configuratio
   PostgreSQL](../architecture/persistence.md#connections-to-postgresql).
 - **Encryption**: not required by default. See [TLS](./configuration.md#tls).
 
+## One server per database
+
+Only one Lamport server can use a database at a time. The server has an advisory lock on the database, on a connection
+outside its pools. A second server waits 20 seconds for the lock, and then exits with the error `another Lamport server
+uses the database`.
+
+- **Upgrade**: stop the old server before the new one starts. In a Kubernetes Deployment, set `strategy.type` to
+  `Recreate`. The default, `RollingUpdate`, starts the new server first.
+- **Server gone**: PostgreSQL releases the lock at once if the process ends. If the server stalls or its host becomes
+  unreachable, PostgreSQL releases the lock after 15 seconds, so the next server can start.
+- **Connection lost**: the server takes the lock again after it has reconnected. If another server took the lock in the
+  meantime, the first one exits with an error within 20 seconds. Until then, both store events correctly. Commands and
+  queries reach only the handlers that are connected to the same server as the sender.
+
 ## Connection poolers
 
 | Pooler mode | Supported |

@@ -81,6 +81,13 @@ impl Node {
         self.ended
     }
 
+    /// Waits until the server ends by itself.
+    pub async fn ended(self) -> Result<(), Error> {
+        // Kept until then, because dropping it asks the server to stop.
+        let _stop = self.stop;
+        self.ended.await.unwrap()
+    }
+
     pub async fn client(&self) -> Client {
         Client::new(in_default(channel(self.address).await))
     }

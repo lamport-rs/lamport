@@ -66,7 +66,30 @@ impl Subject {
 
     /// Opens a store that appends with `appends`.
     pub(crate) async fn open_with(&self, appends: AppendSettings) -> Store {
-        Store::open(&self.database, appends).await.expect("the store opens")
+        self.try_open(appends).await.expect("the store opens")
+    }
+
+    pub(crate) async fn try_open(&self, appends: AppendSettings) -> lamport_persistence::Result<Store> {
+        Store::open(&self.database, appends).await
+    }
+
+    /// Opens a store while another one is open, which loses its lock on the database. Both can be used.
+    pub(crate) async fn take_over(&self) -> Store {
+        let opened = async {
+            self.waits_for_a_lock().await;
+            self.end_lock_session().await;
+        };
+        tokio::join!(self.open(), opened).0
+    }
+
+    /// Ends the session that has the lock on the database.
+    pub(crate) async fn end_lock_session(&self) {
+        let end = "SELECT pg_terminate_backend(pid, 5000) FROM pg_locks WHERE locktype = 'advisory' AND granted";
+        let ended: bool = sqlx::query_scalar(end)
+            .fetch_one(&mut self.connection().await)
+            .await
+            .unwrap();
+        assert!(ended, "the session ends");
     }
 
     /// Opens a store, and creates the context `c`.
@@ -128,17 +151,9 @@ pub(crate) fn server_on(port: u16) -> PostgresServer {
 ///
 /// Ends all other sessions in the database, because a session reports what it read when it ends.
 pub(crate) async fn rows_read(database: &mut PgConnection) -> i64 {
-    let others = "FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()";
-    let end = format!("SELECT pg_terminate_backend(pid) {others}");
-    database.execute(end.as_str()).await.unwrap();
-    while sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) {others}"))
-        .fetch_one(&mut *database)
-        .await
-        .unwrap()
-        > 0
-    {
-        sleep(Duration::from_millis(10)).await;
-    }
+    let end = "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity \
+               WHERE datname = current_database() AND pid <> pg_backend_pid()";
+    database.execute(end).await.unwrap();
     let read = "SELECT (sum(seq_tup_read) + sum(idx_tup_fetch))::bigint FROM pg_stat_user_tables \
                 WHERE relname IN ('events', 'event_tags')";
     sqlx::query_scalar(read).fetch_one(database).await.unwrap()

@@ -116,10 +116,12 @@ async fn of_concurrent_appends_under_one_condition_one_is_stored(subject: Subjec
     one_per_tag_is_stored(&[subject.store().await]).await;
 }
 
+/// A server that lost its lock on the database can still append, until it learns of the other server.
 #[tokio::test]
 async fn postgres_of_concurrent_appends_on_two_nodes_under_one_condition_one_is_stored() {
     let subject = Subject::postgres().await;
-    one_per_tag_is_stored(&[subject.store().await, subject.open().await]).await;
+    let replaced = subject.store().await;
+    one_per_tag_is_stored(&[replaced, subject.take_over().await]).await;
 }
 
 async fn an_append_without_events_checks_its_condition(subject: Subject) {

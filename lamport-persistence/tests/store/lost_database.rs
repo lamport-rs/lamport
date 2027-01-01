@@ -158,12 +158,11 @@ async fn postgres_statements_fail_when_the_host_resets_the_subscription() {
     ended.expect("the statement ends").unwrap().unwrap_err();
 }
 
-/// PostgreSQL ends the transaction after 5 seconds, which releases its locks.
+/// PostgreSQL ends the transaction after 5 seconds, and the session with the lock on the database after 15 seconds.
 #[tokio::test]
-async fn postgres_a_node_that_vanished_in_a_transaction_blocks_no_other_node() {
+async fn postgres_a_node_that_vanished_in_a_transaction_does_not_block_the_next_one() {
     let subject = Subject::postgres().await;
     let (relay, store) = relayed(&subject).await;
-    let other = subject.open().await;
     // The connection knows the statement from now on, and sends it in one message. Otherwise the node would vanish
     // while PostgreSQL prepares the statement, before it locks the row.
     store.create_context("orders").await.unwrap();
@@ -175,7 +174,8 @@ async fn postgres_a_node_that_vanished_in_a_transaction_blocks_no_other_node() {
 
     relay.vanish();
     lock.release().await;
-    let deleted = timeout(Duration::from_secs(10), other.delete_context("orders")).await;
+    let next = subject.open().await;
+    let deleted = timeout(Duration::from_secs(1), next.delete_context("orders")).await;
     assert!(
         deleted.expect("the row is released").unwrap(),
         "the other deletion was rolled back"

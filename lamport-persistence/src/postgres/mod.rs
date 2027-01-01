@@ -6,6 +6,7 @@ mod append;
 mod connections;
 mod events;
 mod notifications;
+mod ownership;
 pub(crate) mod sign_in;
 
 use std::time::Duration;
@@ -13,11 +14,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::Executor as _;
 use sqlx::postgres::{PgConnection, PgPoolOptions};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::append::Appends;
 use crate::engine::Contexts;
 use crate::postgres::connections::{Connections, Pools};
+use crate::postgres::ownership::Owner;
 use crate::postgres::sign_in::PasswordCommand;
 use crate::{AppendSettings, DatabaseError, Error, PostgresServer, Reclaimed, Result};
 
@@ -144,13 +147,15 @@ fn pool_options(connections: u32, settings: &'static str) -> PgPoolOptions {
 pub(crate) struct Postgres {
     pool: Connections,
     appends: Appends<append::Writer>,
-    /// Renews the password, and ends with this.
-    _renewal: JoinSet<()>,
+    /// Closed once another server has the lock on the database.
+    owned: watch::Receiver<()>,
+    /// Renew the password and keep the lock on the database, and end with this.
+    _tasks: JoinSet<()>,
 }
 
 impl Postgres {
-    /// Connects to the database of `server` and brings its schema up to date. A password command runs again every
-    /// `renewal`.
+    /// Connects to the database of `server`, takes the lock on it, and brings its schema up to date. A password command
+    /// runs again every `renewal`.
     pub(crate) async fn connect(server: &PostgresServer, appends: AppendSettings, renewal: Duration) -> Result<Self> {
         let options = sign_in::options(server).await?;
         tracing::info!(
@@ -167,6 +172,7 @@ impl Postgres {
             }
             pool => pool?,
         };
+        let owner = Owner::take(&options).await?.ok_or(Error::DatabaseTaken)?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         let pools = Pools {
             main: pool,
@@ -180,10 +186,17 @@ impl Postgres {
         let mut tasks = JoinSet::new();
         let renewing = pool.clone();
         tasks.spawn(async move { renewing.renew_every(renewal).await });
+        let (owning, owned) = watch::channel(());
+        let keeping = pool.clone();
+        tasks.spawn(async move {
+            owner.keep(keeping).await;
+            drop(owning);
+        });
         Ok(Self {
             pool,
             appends: Appends::new(writer, appends.waiting_bytes),
-            _renewal: tasks,
+            owned,
+            _tasks: tasks,
         })
     }
 }

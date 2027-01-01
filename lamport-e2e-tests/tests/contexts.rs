@@ -306,55 +306,26 @@ async fn a_deletion_disconnects_the_handlers_of_the_context() {
 }
 
 #[tokio::test]
-async fn postgres_a_deletion_disconnects_the_handlers_on_every_node() {
+async fn postgres_handlers_stay_connected_while_the_database_is_away() {
     let postgres = Postgres::start().await;
-    let database = postgres_on(postgres.port());
-    let (first, second) = (start_on(&database).await, start_on(&database).await);
-    let mut contexts = Contexts::of(&first).await;
-    contexts.create("default").await.unwrap();
-    let mut here = Handler::connect(&first.client().await, "one", "name", 1).await;
-    let client = second.client().await;
-    // A node looks for deleted contexts once after its start. After this deletion, it only learns from notifications.
-    contexts.create("orders").await.unwrap();
-    let mut earlier = Handler::try_silent_in(&client, "orders").await.unwrap();
-    assert!(contexts.delete("orders").await.unwrap());
-    assert_eq!(earlier.failure().await, missing());
-    let mut there = Handler::connect(&client, "two", "name", 1).await;
-    let mut answerer = Answerer::connect(&queries(&second).await, "two", "find", 1).await;
-
-    assert!(contexts.delete("default").await.unwrap());
-    assert_eq!(here.failure().await, missing());
-    assert_eq!(there.failure().await, missing());
-    assert_eq!(answerer.failure().await, missing());
-    assert_eq!(refused(&client, "default").await, missing());
-}
-
-#[tokio::test]
-async fn postgres_a_node_without_its_database_disconnects_the_handlers_once_it_is_back() {
-    let postgres = Postgres::start().await;
-    let first = start_on(&postgres_on(postgres.port())).await;
     let mut relay = Relay::start(postgres.port()).await;
-    let second = start_on(&postgres_on(relay.port())).await;
-    let mut contexts = Contexts::of(&first).await;
-    for name in ["default", "orders"] {
-        contexts.create(name).await.unwrap();
-    }
-    let client = second.client().await;
+    let node = start_on(&postgres_on(relay.port())).await;
+    let mut contexts = Contexts::of(&node).await;
+    contexts.create("default").await.unwrap();
+    let client = node.client().await;
     let mut handler = Handler::connect(&client, "one", "name", 1).await;
-    let mut kept = Handler::try_silent_in(&client, "orders").await.unwrap();
 
     relay.refuse().await;
     relay.close();
-    assert!(contexts.delete("default").await.unwrap());
-    // Longer than a notification takes, and than the time between two attempts to subscribe.
+    // Longer than the time between two attempts to subscribe.
     tokio::time::sleep(Duration::from_millis(1_500)).await;
+    relay.admit().await;
+    contexts.create("orders").await.unwrap();
     let sent = send(&client, command("c-1", "name"));
     let (delivery, _) = handler.received().await;
     handler.say(answer(delivery, Answered::Done(done("")))).await;
     assert!(matches!(outcome(sent).await, Ok(invoke_response::Outcome::Done(_))));
 
-    relay.admit().await;
+    assert!(contexts.delete("default").await.unwrap());
     assert_eq!(handler.failure().await, missing());
-    kept.open("one").await;
-    kept.subscribe(&[("name", 0)]).await;
 }

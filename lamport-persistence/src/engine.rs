@@ -12,9 +12,15 @@ use async_trait::async_trait;
 use crate::{Append, Appended, Changes, EventPage, PageQuery, Reclaimed, Result};
 
 /// A database engine: every concern of the store.
-pub(crate) trait Engine: Contexts + Events + Notifications + Debug + Send + Sync + 'static {}
+pub(crate) trait Engine: Ownership + Contexts + Events + Notifications + Debug + Send + Sync + 'static {}
 
-impl<T: Contexts + Events + Notifications + Debug + Send + Sync + 'static> Engine for T {}
+impl<T: Ownership + Contexts + Events + Notifications + Debug + Send + Sync + 'static> Engine for T {}
+
+/// The one server of the database.
+#[async_trait]
+pub(crate) trait Ownership {
+    async fn replaced(&self);
+}
 
 /// The contexts.
 #[async_trait]

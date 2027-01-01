@@ -81,31 +81,3 @@ async fn of_two_deletions_at_once_one_finds_the_context(subject: Subject) {
     let (first, second) = tokio::join!(store.delete_context("orders"), store.delete_context("orders"));
     assert_ne!(first.unwrap(), second.unwrap());
 }
-
-/// The contexts are in the database: a second node sees them, and receives the deletions of the first.
-#[tokio::test]
-async fn postgres_nodes_share_their_contexts() {
-    let subject = Subject::postgres().await;
-    let (first, second) = (subject.open().await, subject.open().await);
-    let mut changes = second.changes().await.unwrap();
-    for name in ["invoices", "orders"] {
-        first.create_context(name).await.unwrap();
-    }
-    assert_eq!(second.contexts().await.unwrap(), ["invoices", "orders"]);
-    first.delete_context("invoices").await.unwrap();
-    assert_eq!(
-        next_change(&mut changes, SOON).await,
-        Change::Deleted("invoices".to_owned())
-    );
-    // A store that opens later keeps what is there.
-    assert_eq!(subject.open().await.contexts().await.unwrap(), ["orders"]);
-}
-
-/// Two nodes can be the first on an empty database.
-#[tokio::test]
-async fn postgres_nodes_set_up_an_empty_database_together() {
-    let subject = Subject::postgres().await;
-    let (first, second) = tokio::join!(subject.open(), subject.open());
-    assert!(first.create_context("orders").await.unwrap());
-    assert_eq!(second.contexts().await.unwrap(), ["orders"]);
-}
