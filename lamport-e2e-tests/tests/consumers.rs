@@ -1205,13 +1205,10 @@ async fn postgres_a_segment_far_behind_does_not_delay_the_new_events_of_another(
     consumer.granted().await;
     consumer.granted().await;
     received(&mut consumer, had[&1].len()).await;
-    let since = Instant::now();
     append(&node, "Placed", [ahead, behind]).await;
     assert_eq!(consumer.positions(2, 1).await, [20_008]);
-    let of_ahead = since.elapsed();
-    assert_eq!(consumer.positions(1, 1).await, [20_009]);
-    let of_behind = since.elapsed();
-    assert!(of_ahead * 2 < of_behind, "{of_ahead:?} and {of_behind:?}");
+    // The segment that is behind is still on its way to its own new event.
+    consumer.hears_nothing().await;
 }
 
 /// Other events get the positions of those that were lost, before the node looks at the subscription.

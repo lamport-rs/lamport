@@ -166,6 +166,10 @@ A client library must:
 Each consumer reads all events that match the criteria, also those in segments of other consumers. Ten consumers read
 the events ten times. Each confirmation is a commit in the database. Confirmations that arrive together share one.
 
+A consumer reads one page at a time for all its segments. If few events match the criteria, the database can need a long
+time to find the next ones for a segment. New events of the other segments of the consumer wait until then, also if the
+segment was reset or moved in the meantime.
+
 ### Concurrent delivery
 
 Two consumers can receive the same events at the same time, so handlers must tolerate duplicates:
