@@ -34,9 +34,9 @@ A change of the format requires a new version, and so does a change of the code 
 The state contains every matching event below the position of the snapshot, and no other event. The position is one of
 these:
 
-- The [next position](./reading-events.md#head-and-next-position) of the read that produced the state. The read
-  returned the oldest events first and had no limit.
-- The next position of a later append, if the state contains the appended events. The
+- The [next position](./reading-events.md#head-and-next-position) of the read, oldest events first, that produced the
+  state.
+- The next position of a later append, if the state contains the appended events that match the criteria. The
   [condition](./event-store.md#condition) of the append must have the next position of the read and the same criteria.
 
 > [!WARNING]
@@ -50,6 +50,7 @@ forwarded to the [leader](./leadership.md#forwarding). One transaction reads the
 
 | Position of the snapshot | Result |
 | --- | --- |
+| Below 1 | `REQUEST_INVALID` |
 | Lower than the one of the stored snapshot | Not stored, reported in the response |
 | Equal or higher, up to the head | Replaces the stored snapshot |
 | Beyond the head | `POSITION_BEYOND_HEAD`. The context was created again, or the database [lost commits](../admin/postgresql.md#durability). The client must discard the state |
@@ -61,8 +62,8 @@ forwarded to the [leader](./leadership.md#forwarding). One transaction reads the
 
 ## Reading
 
-`Read` in `lamport.events.v1.EventsService` accepts the key and the version that the client supports. The snapshot can't
-be combined with a start position or with the order newest first.
+`Read` in `lamport.events.v1.EventsService` accepts the key and the version that the client supports. Together
+with a start position or the order newest first, the call fails with `REQUEST_INVALID`.
 
 | Snapshot of the key | Result |
 | --- | --- |
@@ -79,7 +80,7 @@ The limit of a read doesn't count the snapshot. The next position has the same m
 context](./contexts.md#deletion) removes its snapshots.
 
 A snapshot keeps the content of its events. To erase the content of an event, the client must delete the snapshots
-that contain it. An application instance that read the event before can store the content again.
+that contain it. An application instance that read the event or such a snapshot before can store the content again.
 
 ## Lost commits
 

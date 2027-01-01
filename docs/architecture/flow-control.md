@@ -121,7 +121,8 @@ The node keeps a large message in memory until its receiver has read it.
   query of 4 MiB can disconnect handlers if its name has more than about 65 handlers. For a live query of 1 MiB, the
   number is about 250.
 - **Reads and event streams**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message. The
-  [snapshot](./snapshots.md#reading) that a read starts from counts together with the first page, at most about 8 MiB.
+  [snapshot](./snapshots.md#reading) that a read starts from counts together with the first page: at most
+  about 8 MiB, or 4 MiB and one larger event.
 - **Commands, queries, reads and event streams share this limit.** Unread query results or events can cause the loss of
   a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with

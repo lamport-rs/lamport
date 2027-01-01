@@ -17,12 +17,14 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::http::HeaderMap;
+use futures_util::stream::iter;
 use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
 use http_body::Frame;
 use prost::Message;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::PollSemaphore;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tonic::{Response, Status};
 
 use crate::Passed;
@@ -186,6 +188,15 @@ where
     M: Message + 'static,
 {
     respond_in_batches(sending, dropped, placeholder, messages.map_ok(|message| [message]))
+}
+
+/// Returns the only `response` of a call, which is `running` until the client has read it.
+pub(crate) fn respond_once<T>(sending: &Arc<Sending>, response: T, running: TaskTrackerToken) -> Response<T>
+where
+    T: Message + Default + 'static,
+{
+    let responses = iter([Ok(response)].into_iter().inspect(move |_response| _ = &running));
+    respond(sending, ErrorReason::Internal, T::default(), responses)
 }
 
 /// Returns a response as [`respond`] does, with the messages of each batch in turn.

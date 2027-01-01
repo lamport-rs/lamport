@@ -4,10 +4,8 @@ use std::sync::Arc;
 
 use futures_util::stream::{Empty, StreamExt as _, empty, iter, try_unfold};
 use lamport_eventstore::EventStore;
-use prost::Message;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tokio_util::task::task_tracker::TaskTrackerToken;
 use tonic::{Request, Response, Status};
 
 use crate::append::{self, EventLimits};
@@ -22,7 +20,7 @@ use crate::proto::events::{
 use crate::read::Read;
 use crate::receive::Inbound;
 use crate::request;
-use crate::send::{Sending, respond, respond_in_batches};
+use crate::send::{Sending, respond_in_batches, respond_once};
 
 /// The service `lamport.events.v1.EventsService`.
 pub(crate) struct Service {
@@ -33,14 +31,6 @@ pub(crate) struct Service {
     pub(crate) running: TaskTracker,
     /// Cancelled when a stop has waited for them, which ends the followers.
     pub(crate) ended: CancellationToken,
-}
-
-impl Service {
-    /// Returns the only response of a call, which is running until the client has read it.
-    fn respond<T: Message + Default + 'static>(&self, response: T, running: TaskTrackerToken) -> Response<T> {
-        let responses = iter([Ok(response)].into_iter().inspect(move |_response| _ = &running));
-        respond(&self.sending, ErrorReason::Internal, T::default(), responses)
-    }
 }
 
 #[tonic::async_trait]
@@ -57,7 +47,11 @@ impl EventsService for Service {
         // The append can wait for the database, and has a copy of everything.
         drop(encoded);
         let outcome = append::append(&self.events, &context, append).await?;
-        Ok(self.respond(AppendResponse { outcome: Some(outcome) }, running))
+        Ok(respond_once(
+            &self.sending,
+            AppendResponse { outcome: Some(outcome) },
+            running,
+        ))
     }
 
     async fn read(&self, request: Request<ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {
@@ -115,7 +109,7 @@ impl EventsService for Service {
             None => return Err(invalid("`of` is missing")),
         };
         let position = position.map_err(storage)?;
-        Ok(self.respond(FindResponse { position }, running))
+        Ok(respond_once(&self.sending, FindResponse { position }, running))
     }
 }
 

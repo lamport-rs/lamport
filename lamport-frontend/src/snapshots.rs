@@ -2,22 +2,19 @@
 
 use std::sync::Arc;
 
-use futures_util::stream::iter;
 use lamport_eventstore::{EventStore, record};
 use lamport_persistence as persistence;
-use prost::Message;
+use prost::Message as _;
 use tokio_util::task::TaskTracker;
-use tokio_util::task::task_tracker::TaskTrackerToken;
 use tonic::{Request, Response, Status};
 
 use crate::event::{MAX_KEY_BYTES, kept_metadata, shown_metadata, undecodable};
 use crate::failure::{invalid, storage};
-use crate::proto::common::ErrorReason;
 use crate::proto::events::SnapshotFilter;
 use crate::proto::snapshots::snapshots_service_server::SnapshotsService;
 use crate::proto::snapshots::{DeleteRequest, DeleteResponse, Snapshot, StoreRequest, StoreResponse};
 use crate::request;
-use crate::send::{Sending, respond};
+use crate::send::{Sending, respond_once};
 
 /// The service `lamport.snapshots.v1.SnapshotsService`.
 pub(crate) struct Service {
@@ -25,14 +22,6 @@ pub(crate) struct Service {
     pub(crate) sending: Arc<Sending>,
     /// The calls that a stop waits for.
     pub(crate) running: TaskTracker,
-}
-
-impl Service {
-    /// Returns the only response of a call, which is running until the client has read it.
-    fn respond<T: Message + Default + 'static>(&self, response: T, running: TaskTrackerToken) -> Response<T> {
-        let responses = iter([Ok(response)].into_iter().inspect(move |_response| _ = &running));
-        respond(&self.sending, ErrorReason::Internal, T::default(), responses)
-    }
 }
 
 #[tonic::async_trait]
@@ -45,7 +34,7 @@ impl SnapshotsService for Service {
         let snapshot = new(snapshot.ok_or_else(|| invalid("`snapshot` is missing"))?)?;
         let stored = self.events.store().store_snapshot(&context, &key, snapshot).await;
         let stored = stored.map_err(storage)?;
-        Ok(self.respond(StoreResponse { stored }, running))
+        Ok(respond_once(&self.sending, StoreResponse { stored }, running))
     }
 
     async fn delete(&self, request: Request<DeleteRequest>) -> Result<Response<DeleteResponse>, Status> {
@@ -55,7 +44,7 @@ impl SnapshotsService for Service {
         check_key(&key)?;
         let deleted = self.events.store().delete_snapshot(&context, &key).await;
         deleted.map_err(storage)?;
-        Ok(self.respond(DeleteResponse {}, running))
+        Ok(respond_once(&self.sending, DeleteResponse {}, running))
     }
 }
 

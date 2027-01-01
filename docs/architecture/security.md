@@ -33,7 +33,7 @@ A role applies to one context or to the whole system.
 | Role | Permissions |
 | --- | --- |
 | `read` | Read events, list subscriptions, send queries |
-| `write` | Append events, change and consume subscriptions, store snapshots, send and handle commands, handle queries |
+| `write` | Append events, change and consume subscriptions, store and delete snapshots, send and handle commands, handle queries |
 | `admin` | For a context: delete the context. For the whole system: also create contexts and release leadership |
 | `dispatch_commands`, `subscribe_command_handler` | Send commands, or handle commands |
 | `dispatch_query`, `subscribe_query_handler` | Send queries, or handle queries |

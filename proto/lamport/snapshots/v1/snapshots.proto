@@ -43,11 +43,12 @@ message Snapshot {
   // The position, from 1 to the head. The state contains every event below it that matches the criteria of
   // the application, and no other event. It is one of these:
   //
-  //   - `next` of the forward read, without a `limit`, that the state was computed from
+  //   - `next` of the forward read that the state was computed from
   //   - `next` of a later append, if its condition had that `next` and the same criteria, and the state
-  //     contains the events of the append
+  //     contains the events of the append that match them
   //
-  // With a position that is too high, reads miss events. The server can't detect this.
+  // With a position that is too high, reads miss events. The server detects this only for a position beyond
+  // the head.
   int64 next = 1;
 
   // The name of the state. The server doesn't compare it.
