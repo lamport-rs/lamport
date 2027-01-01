@@ -205,8 +205,8 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     tracing::info!(name: "server.listening", address = %server.address(), "the server accepts connections");
     tracing::warn!(
         name: "server.access.open",
-        "access is open: every client that can reach the server can send and handle commands and queries, and create and \
-         delete contexts",
+        "access is open: every client that can reach the server can store and read events, send and handle commands and \
+         queries, and create and delete contexts",
     );
     server.run(stop).await?;
     tracing::info!(name: "server.stopped", "the server has shut down");

@@ -13,9 +13,6 @@ use lamport_persistence::{Reclaimed, Store};
 use tokio::sync::Notify;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
-/// Number of rows that one transaction removes at most.
-const BATCH_ROWS: i64 = 5000;
-
 /// The pause after each transaction.
 const PAUSE: Duration = Duration::from_millis(20);
 
@@ -32,10 +29,11 @@ const RECEIPT_AGE: Duration = Duration::from_mins(10);
 /// How often a node removes old receipts.
 const RECEIPT_INTERVAL: Duration = Duration::from_mins(1);
 
-/// Removes what deleted contexts stored: when `deleted` is notified, and at intervals. Never returns.
-pub(crate) async fn reclaim(store: &Store, deleted: &Notify) {
+/// Removes what deleted contexts stored, up to `batch_rows` rows in one transaction: when `deleted` is notified, and
+/// at intervals. Never returns.
+pub(crate) async fn reclaim(store: &Store, deleted: &Notify, batch_rows: i64) {
     loop {
-        let rest = match store.reclaim(BATCH_ROWS).await {
+        let rest = match store.reclaim(batch_rows).await {
             Ok(Reclaimed::Rows(_)) => PAUSE,
             Ok(Reclaimed::Context) => {
                 tracing::info!(name: "eventstore.reclaim.done", "removed everything that a deleted context stored");

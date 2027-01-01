@@ -3,10 +3,10 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use lamport_config::Settings;
-use lamport_frontend::ReceiveLimits;
+use lamport_config::{AppendDurability, Settings};
+use lamport_frontend::{EventLimits, ReceiveLimits};
 use lamport_gateway::{Limits, QueryLimits};
-use lamport_persistence::{Database, Password, PostgresServer, Tls, TlsMode};
+use lamport_persistence::{AppendSettings, Database, Durability, Password, PostgresServer, Tls, TlsMode};
 
 /// What a server needs to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +21,12 @@ pub struct Config {
     pub limits: Limits,
     /// The limits of the query bus.
     pub queries: QueryLimits,
+    /// How events are appended.
+    pub appends: AppendSettings,
+    /// The limits of an append and of criteria.
+    pub events: EventLimits,
+    /// Rows of a deleted context that one transaction removes at most. 5,000 by default.
+    pub reclaim_rows: i64,
     /// The limits for messages that clients don't complete.
     pub receive: ReceiveLimits,
     /// Bytes of the large messages that clients don't read, of all clients. 256 MiB by default.
@@ -40,6 +46,9 @@ impl Default for Config {
             connections: 1_000,
             limits: Limits::default(),
             queries: QueryLimits::default(),
+            appends: AppendSettings::default(),
+            events: EventLimits::default(),
+            reclaim_rows: 5_000,
             receive: ReceiveLimits::default(),
             sending_bytes: 256 * 1024 * 1024,
             drain: Duration::from_secs(10),
@@ -121,6 +130,19 @@ impl Config {
         config.queries.subscriptions = size(settings.limits.subscriptions);
         config.queries.unread_bytes = size(settings.limits.unread_bytes);
         config.queries.unread_total_bytes = size(settings.limits.unread_total_bytes);
+        config.appends = AppendSettings {
+            durability: match settings.events.append_durability {
+                AppendDurability::Flushed => Durability::Flushed,
+                AppendDurability::Deferred => Durability::Deferred,
+            },
+            waiting_bytes: size(settings.limits.waiting_append_bytes),
+        };
+        config.events = EventLimits {
+            append_events: size(settings.limits.append_events),
+            append_bytes: size(settings.limits.append_bytes),
+            criteria_terms: size(settings.limits.criteria_terms),
+        };
+        config.reclaim_rows = settings.reclaim.batch_rows;
         config.receive.bytes = size(settings.limits.receiving_bytes);
         config.sending_bytes = size(settings.limits.sending_bytes);
         config.drain = Duration::from_millis(settings.shutdown.drain_ms);
@@ -132,9 +154,11 @@ impl Config {
 mod tests {
     use std::time::Duration;
 
-    use lamport_config::{Commands, Limits, Listen, Purpose, Queries, Settings, Shutdown};
-    use lamport_frontend::MAX_MESSAGE_BYTES;
-    use lamport_persistence::{Database, Password, PostgresServer, Tls, TlsMode};
+    use lamport_config::{
+        AppendDurability, Commands, Events, Limits, Listen, Purpose, Queries, Reclaim, Settings, Shutdown,
+    };
+    use lamport_frontend::{EventLimits, MAX_MESSAGE_BYTES};
+    use lamport_persistence::{Database, Durability, Password, PostgresServer, Tls, TlsMode};
 
     use super::{Config, postgres};
 
@@ -175,6 +199,9 @@ mod tests {
             },
             commands: Commands { timeout_ms: 2 },
             queries: Queries { timeout_ms: 9 },
+            events: Events {
+                append_durability: AppendDurability::Deferred,
+            },
             limits: Limits {
                 connections: 3,
                 receiving_bytes: 4,
@@ -182,8 +209,13 @@ mod tests {
                 unread_bytes: 10,
                 unread_total_bytes: 11,
                 waiting_call_bytes: 6,
+                waiting_append_bytes: 12,
                 subscriptions: 7,
+                append_events: 13,
+                append_bytes: 14,
+                criteria_terms: 15,
             },
+            reclaim: Reclaim { batch_rows: 16 },
             shutdown: Shutdown { drain_ms: 8 },
         };
         let database = postgres(&settings.database).unwrap();
@@ -228,26 +260,50 @@ mod tests {
         assert_eq!(config.queries.subscriptions, 7);
         assert_eq!(config.queries.unread_bytes, 10);
         assert_eq!(config.queries.unread_total_bytes, 11);
+        assert_eq!(config.appends.durability, Durability::Deferred);
+        assert_eq!(config.appends.waiting_bytes, 12);
+        assert_eq!(config.events.append_events, 13);
+        assert_eq!(config.events.append_bytes, 14);
+        assert_eq!(config.events.criteria_terms, 15);
+        assert_eq!(config.reclaim_rows, 16);
         assert_eq!(config.drain, Duration::from_millis(8));
     }
 
-    /// `lamport-config` can't refer to the protocol, so it repeats the number.
+    /// `lamport-config` can't refer to the protocol, so it repeats the sizes.
     #[test]
     fn the_limits_for_messages_leave_room_for_the_largest_one() {
-        let load = |bytes: usize| {
-            lamport_config::load(
-                None,
-                |name| match name {
-                    "LAMPORT_LIMIT_RECEIVING_BYTES"
-                    | "LAMPORT_LIMIT_SENDING_BYTES"
-                    | "LAMPORT_LIMIT_UNREAD_BYTES"
-                    | "LAMPORT_LIMIT_UNREAD_TOTAL_BYTES" => Ok(bytes.to_string()),
-                    _ => Err(std::env::VarError::NotPresent),
-                },
-                Purpose::Server,
-            )
+        let load = |variables: &[(&str, usize)]| {
+            let variable = |name: &str| {
+                let value = variables.iter().find(|(variable, _)| *variable == name);
+                value
+                    .map(|(_, bytes)| bytes.to_string())
+                    .ok_or(std::env::VarError::NotPresent)
+            };
+            lamport_config::load(None, variable, Purpose::Server)
         };
-        load(MAX_MESSAGE_BYTES).unwrap();
-        load(MAX_MESSAGE_BYTES - 1).unwrap_err();
+        for name in [
+            "LAMPORT_LIMIT_SENDING_BYTES",
+            "LAMPORT_LIMIT_UNREAD_BYTES",
+            "LAMPORT_LIMIT_UNREAD_TOTAL_BYTES",
+        ] {
+            load(&[(name, MAX_MESSAGE_BYTES)]).unwrap();
+            load(&[(name, MAX_MESSAGE_BYTES - 1)]).unwrap_err();
+        }
+        for (append_events, append_bytes) in [(10_000, 64 * 1024 * 1024), (1, 1), (2_147_483_647, 536_870_912)] {
+            let limits = EventLimits {
+                append_events,
+                append_bytes,
+                ..EventLimits::default()
+            };
+            let load = |receiving| {
+                load(&[
+                    ("LAMPORT_LIMIT_APPEND_EVENTS", append_events),
+                    ("LAMPORT_LIMIT_APPEND_BYTES", append_bytes),
+                    ("LAMPORT_LIMIT_RECEIVING_BYTES", receiving),
+                ])
+            };
+            load(limits.largest_append()).unwrap();
+            load(limits.largest_append() - 1).unwrap_err();
+        }
     }
 }

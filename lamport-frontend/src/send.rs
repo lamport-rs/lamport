@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::http::HeaderMap;
-use futures_util::{Stream, StreamExt as _};
+use futures_util::{Stream, StreamExt as _, TryStreamExt as _};
 use http_body::Frame;
 use prost::Message;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -185,8 +185,24 @@ where
     S: Stream<Item = Result<M, Status>> + Send + Unpin + 'static,
     M: Message + 'static,
 {
+    respond_in_batches(sending, dropped, placeholder, messages.map_ok(|message| [message]))
+}
+
+/// Returns a response as [`respond`] does, with the messages of each batch in turn.
+///
+/// A batch is encoded at once, so all of it counts towards the limit, and not only the message that is being sent.
+pub(crate) fn respond_in_batches<T, S, B>(
+    sending: &Arc<Sending>,
+    dropped: ErrorReason,
+    placeholder: T,
+    batches: S,
+) -> Response<T>
+where
+    S: Stream<Item = Result<B, Status>> + Send + Unpin + 'static,
+    B: IntoIterator<Item: Message> + 'static,
+{
     let mut response = Response::new(placeholder);
-    let body = Body::new(Messages::new(Arc::clone(sending), dropped, messages));
+    let body = Body::new(Messages::new(Arc::clone(sending), dropped, batches));
     response.extensions_mut().insert(Passed::new(body));
     response
 }
@@ -257,12 +273,12 @@ impl<S> Messages<S> {
     }
 }
 
-impl<S, M> State<S>
+impl<S, B> State<S>
 where
-    S: Stream<Item = Result<M, Status>> + Unpin,
-    M: Message,
+    S: Stream<Item = Result<B, Status>> + Unpin,
+    B: IntoIterator<Item: Message>,
 {
-    /// Encodes the next messages, as many as fit into a piece.
+    /// Encodes the next batches, as many as fit into a piece.
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<()> {
         while self.end.is_none() && self.ready.len() < PIECE_BYTES {
             match self.messages.poll_next_unpin(context) {
@@ -270,8 +286,11 @@ where
                 Poll::Pending => break,
                 Poll::Ready(None) => self.end = Some(Status::ok("")),
                 Poll::Ready(Some(Err(status))) => self.end = Some(status),
-                Poll::Ready(Some(Ok(message))) => {
-                    if encode(&message, &mut self.ready).is_none() {
+                Poll::Ready(Some(Ok(batch))) => {
+                    let encoded = batch
+                        .into_iter()
+                        .try_for_each(|message| encode(&message, &mut self.ready));
+                    if encoded.is_none() {
                         self.end = Some(failed(ErrorReason::Internal, "a message is too large to be sent"));
                     }
                 }
@@ -292,10 +311,10 @@ fn encode(message: &impl Message, ready: &mut Vec<u8>) -> Option<()> {
     message.encode(ready).ok()
 }
 
-impl<S, M> HttpBody for Messages<S>
+impl<S, B> HttpBody for Messages<S>
 where
-    S: Stream<Item = Result<M, Status>> + Send + Unpin + 'static,
-    M: Message + 'static,
+    S: Stream<Item = Result<B, Status>> + Send + Unpin + 'static,
+    B: IntoIterator<Item: Message> + 'static,
 {
     type Data = Bytes;
     type Error = Infallible;
@@ -401,14 +420,14 @@ mod tests {
 
     use axum::body::{Bytes, HttpBody as _};
     use futures_util::FutureExt as _;
-    use futures_util::stream::{self, BoxStream, StreamExt as _};
+    use futures_util::stream::{self, BoxStream, StreamExt as _, TryStreamExt as _};
     use tonic::{Code, Status};
 
     use super::{Dropped, Messages, Sending};
     use crate::failure::invalid;
     use crate::proto::common::ErrorReason;
 
-    type Sent = Messages<BoxStream<'static, Result<Vec<u8>, Status>>>;
+    type Sent = Messages<BoxStream<'static, Result<Vec<Vec<u8>>, Status>>>;
 
     const LARGE: usize = 100_000;
 
@@ -418,7 +437,11 @@ mod tests {
     }
 
     fn messages_of(sending: &Arc<Sending>, messages: BoxStream<'static, Result<Vec<u8>, Status>>) -> Sent {
-        Messages::new(Arc::clone(sending), ErrorReason::LeftUnread, messages)
+        batches(sending, messages.map_ok(|message| vec![message]).boxed())
+    }
+
+    fn batches(sending: &Arc<Sending>, batches: BoxStream<'static, Result<Vec<Vec<u8>>, Status>>) -> Sent {
+        Messages::new(Arc::clone(sending), ErrorReason::LeftUnread, batches)
     }
 
     fn large(sending: &Arc<Sending>) -> Sent {
@@ -618,6 +641,19 @@ mod tests {
         let mut call = call(&sending, [Ok(vec![1; 16_375]), Ok(vec![2; 32_764])]);
         assert_eq!(data(&mut call).len(), 16_383 + 5 + 32_768);
         assert_eq!(unread(&sending), (0, 0));
+    }
+
+    #[test]
+    fn a_batch_counts_as_one_message() {
+        let sending = Arc::new(Sending::new(LARGE));
+        let batch = || vec![vec![1; 10], vec![2; LARGE]];
+        let mut call = batches(&sending, stream::iter([Ok(batch())]).boxed());
+        let first = data(&mut call);
+        assert_eq!(unread(&sending), (encoded(&batch()).len(), 1));
+        drop(first);
+        let (_, bytes, end) = read(&mut call);
+        assert!(bytes == encoded(&batch())[16_384..], "the bytes differ");
+        assert_eq!(end, Code::Ok);
     }
 
     #[test]

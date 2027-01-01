@@ -11,9 +11,11 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    exceeds the limit. Add a [setting](../architecture/configuration.md#declaring-a-setting) for a limit that operators
    may have to change. State a fixed limit in the contract. List both kinds in [Flow
    control](../architecture/flow-control.md).
-   - **Response**: return it with `send::respond`. The limit on unread messages doesn't apply to any other response.
-   - **Stream of a client**: take `Passed<Inbound>` from the extensions of the request. The `Streaming` of the gRPC
-     library is empty.
+   - **Response**: return it with `send::respond`, or with `send::respond_in_batches` if several messages are in memory
+     at once. The limit on unread messages doesn't apply to any other response.
+   - **Stream of a client**: take its messages with `Inbound::of`. The `Streaming` of the gRPC library is empty.
+   - **Message above 4 MiB**: only `Append` accepts one. `receive::limit` passes its message on as `Inbound`, and the
+     request of the gRPC library is empty.
    - **Shutdown**: keep a token of `Frontend::running` until the client has read the response. A
      [shutdown](../architecture/health.md#shutdown) waits only for calls with a token. Take no token for an event
      stream, a live query or a call that manages contexts.

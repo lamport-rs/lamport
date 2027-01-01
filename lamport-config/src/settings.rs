@@ -14,8 +14,11 @@ use serde::{Deserialize, Serialize};
 /// Longest time that a setting can have, in milliseconds: one year.
 const LONGEST_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 
-/// Bytes of the largest message, which has to fit into the limits for messages.
+/// Bytes of the largest message other than an append. It has to fit into the limits for messages.
 const LARGEST_MESSAGE: u64 = 4 * 1024 * 1024;
+
+/// Bytes before an event in an append at most.
+const EVENT_PREFIX: u64 = 6;
 
 /// A text that no message shows.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -54,8 +57,12 @@ pub struct Settings {
     pub commands: Commands,
     /// Queries and their handlers.
     pub queries: Queries,
+    /// Events.
+    pub events: Events,
     /// Limits for clients.
     pub limits: Limits,
+    /// Removal of what deleted contexts stored.
+    pub reclaim: Reclaim,
     /// Shutdown of the server.
     pub shutdown: Shutdown,
 }
@@ -207,6 +214,26 @@ impl Default for Queries {
     }
 }
 
+/// Events.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Events {
+    /// When an append is confirmed. With `deferred`, a crash of the database can lose the latest appends.
+    #[schemars(extend("x-env" = "LAMPORT_APPEND_DURABILITY"))]
+    pub append_durability: AppendDurability,
+}
+
+/// When an append is confirmed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppendDurability {
+    /// Once it is on disk.
+    #[default]
+    Flushed,
+    /// Once it is in the log of the database, before that is on disk.
+    Deferred,
+}
+
 /// Limits for clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -214,7 +241,7 @@ pub struct Limits {
     /// Connections that are open at once, of all clients.
     #[schemars(range(min = 1, max = u32::MAX), extend("x-env" = "LAMPORT_LIMIT_CONNECTIONS"))]
     pub connections: u32,
-    /// Bytes of incomplete messages, of all clients.
+    /// Bytes of incomplete messages, of all clients. The largest append has to fit.
     #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_RECEIVING_BYTES"))]
     pub receiving_bytes: u64,
     /// Bytes of unread messages of more than 32 KiB, of all clients.
@@ -229,9 +256,23 @@ pub struct Limits {
     /// Bytes of commands and queries that wait for a handler, and of open live queries, of all clients.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_WAITING_CALL_BYTES"))]
     pub waiting_call_bytes: u64,
+    /// Bytes of appends that wait for the database, of all clients.
+    #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_WAITING_APPEND_BYTES"))]
+    pub waiting_append_bytes: u64,
     /// Command or query names that one handler can subscribe to.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_SUBSCRIPTIONS"))]
     pub subscriptions: u64,
+    /// Events in one append.
+    #[schemars(range(min = 1, max = 2_147_483_647), extend("x-env" = "LAMPORT_LIMIT_APPEND_EVENTS"))]
+    pub append_events: u64,
+    /// Bytes of the events in one append. Each tag and each entry of the metadata counts 128 bytes more.
+    // PostgreSQL accepts no message over 1 GiB.
+    #[schemars(range(min = 1, max = 536_870_912), extend("x-env" = "LAMPORT_LIMIT_APPEND_BYTES"))]
+    pub append_bytes: u64,
+    /// Tags and names in the criteria of one append or read.
+    // Each criterion is a query within a query. The stack of PostgreSQL holds 6,000 of them, and not 8,192.
+    #[schemars(range(min = 1, max = 4_096), extend("x-env" = "LAMPORT_LIMIT_CRITERIA_TERMS"))]
+    pub criteria_terms: u64,
 }
 
 impl Default for Limits {
@@ -243,8 +284,34 @@ impl Default for Limits {
             unread_bytes: 64 * 1024 * 1024,
             unread_total_bytes: 256 * 1024 * 1024,
             waiting_call_bytes: 256 * 1024 * 1024,
+            waiting_append_bytes: 256 * 1024 * 1024,
             subscriptions: 10_000,
+            append_events: 10_000,
+            append_bytes: 64 * 1024 * 1024,
+            criteria_terms: 1_024,
         }
+    }
+}
+
+impl Limits {
+    /// Returns the size of the largest append as a message, in bytes.
+    pub(crate) fn largest_append(&self) -> u64 {
+        self.append_bytes + self.append_events * EVENT_PREFIX + LARGEST_MESSAGE
+    }
+}
+
+/// Removal of what deleted contexts stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Reclaim {
+    /// Rows that one transaction removes at most.
+    #[schemars(range(min = 1, max = i64::MAX), extend("x-env" = "LAMPORT_RECLAIM_BATCH_ROWS"))]
+    pub batch_rows: i64,
+}
+
+impl Default for Reclaim {
+    fn default() -> Self {
+        Self { batch_rows: 5_000 }
     }
 }
 

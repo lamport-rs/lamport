@@ -2,12 +2,16 @@
 
 pub mod proto;
 
+mod append;
 mod codec;
 mod commands;
 mod contexts;
+mod event;
+mod events;
 mod failure;
 mod handle;
 mod queries;
+mod read;
 mod receive;
 mod request;
 mod send;
@@ -25,8 +29,10 @@ use tokio_util::task::TaskTracker;
 use tonic::service::Routes;
 use tonic::{Code, Status};
 
+pub use crate::append::EventLimits;
 use crate::proto::admin::contexts_service_server::ContextsServiceServer;
 use crate::proto::commands::commands_service_server::CommandsServiceServer;
+use crate::proto::events::events_service_server::EventsServiceServer;
 use crate::proto::queries::queries_service_server::QueriesServiceServer;
 pub use crate::receive::ReceiveLimits;
 use crate::receive::Receiving;
@@ -40,6 +46,7 @@ pub struct Frontend {
     queries: Arc<queries::Bus>,
     limits: Limits,
     query_limits: QueryLimits,
+    event_limits: EventLimits,
     receiving: Arc<Receiving>,
     sending: Arc<Sending>,
     stopping: watch::Sender<Option<Instant>>,
@@ -58,7 +65,7 @@ impl fmt::Debug for Frontend {
 
 impl Frontend {
     /// Creates the services with a command bus that has `limits` and a query bus that has `query_limits`. The contexts
-    /// are in `events`.
+    /// and their events are in `events`, and `event_limits` apply to appends and reads.
     ///
     /// What is queued on both counts towards [`Limits::queued_bytes`].
     ///
@@ -68,6 +75,7 @@ impl Frontend {
         events: Arc<EventStore>,
         limits: Limits,
         query_limits: QueryLimits,
+        event_limits: EventLimits,
         receive: ReceiveLimits,
         sending_bytes: usize,
     ) -> Self {
@@ -79,6 +87,7 @@ impl Frontend {
             queries: Arc::new(queries),
             limits,
             query_limits,
+            event_limits,
             receiving: Arc::new(Receiving::new(receive)),
             sending: Arc::new(Sending::new(sending_bytes)),
             stopping: watch::Sender::new(None),
@@ -111,15 +120,24 @@ impl Frontend {
             sending: Arc::clone(&self.sending),
         };
         let contexts = ContextsServiceServer::new(contexts).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
+        let events = events::Service {
+            events: Arc::clone(&self.events),
+            sending: Arc::clone(&self.sending),
+            limits: self.event_limits,
+            running: self.running.clone(),
+        };
+        let events = EventsServiceServer::new(events).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
         let receiving = Arc::clone(&self.receiving);
+        let largest_append = self.event_limits.largest_append();
         Routes::new(commands)
             .add_service(queries)
             .add_service(contexts)
+            .add_service(events)
             .prepare()
             .into_axum_router()
             .layer(axum::middleware::map_response(finish))
             .layer(axum::middleware::map_request(move |request| {
-                std::future::ready(receive::limit(request, Arc::clone(&receiving)))
+                std::future::ready(receive::limit(request, Arc::clone(&receiving), largest_append))
             }))
             .into()
     }

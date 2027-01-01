@@ -27,6 +27,12 @@ mod lamport {
         }
     }
 
+    pub mod events {
+        pub mod v1 {
+            tonic::include_proto!("lamport.events.v1");
+        }
+    }
+
     pub mod queries {
         pub mod v1 {
             tonic::include_proto!("lamport.queries.v1");
@@ -37,4 +43,5 @@ mod lamport {
 pub use lamport::admin::v1 as admin;
 pub use lamport::commands::v1 as commands;
 pub use lamport::common::v1 as common;
+pub use lamport::events::v1 as events;
 pub use lamport::queries::v1 as queries;

@@ -21,7 +21,7 @@ pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Size of an encoded command, query, answer, or message with results, in bytes. It leaves room for the message around it.
 const MAX_CONTENT_BYTES: usize = MAX_MESSAGE_BYTES - 64 * 1024;
 
-const MAX_ID_CHARACTERS: usize = 128;
+pub(crate) const MAX_ID_CHARACTERS: usize = 128;
 /// Size of the name of a command or a query.
 const MAX_NAME_BYTES: usize = 2048;
 const MAX_HANDLER_NAME_BYTES: usize = 255;
@@ -298,7 +298,7 @@ pub(crate) fn rejected(error: Error) -> Status {
     failed(reason, error.to_string())
 }
 
-fn visible(text: &[u8], most: usize) -> bool {
+pub(crate) fn visible(text: &[u8], most: usize) -> bool {
     (1..=most).contains(&text.len()) && text.iter().all(u8::is_ascii_graphic)
 }
 

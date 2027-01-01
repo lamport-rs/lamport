@@ -80,7 +80,7 @@ async fn postgres_a_node_removes_what_deleted_contexts_stored_and_old_receipts()
         becomes(&mut database, "SELECT count(*) FROM event_tags", 2).await;
     };
     tokio::select! {
-        () = events.follow() => panic!("it never returns"),
+        () = events.follow(1) => panic!("it never returns"),
         () = removed => {}
     }
 }

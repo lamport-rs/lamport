@@ -18,9 +18,47 @@ received every matching event below it. The next position is the starting point 
 
 ### Page
 
-A page ends at the requested number of events or at 4 MiB, whichever comes first. A single event larger than 4 MiB is
-returned as its own page. Each page states whether more events follow, because a short page isn't necessarily the last
-one.
+A read takes its events from the database in pages. A page ends at 256 events or at 4 MiB, whichever comes first. A
+single event larger than 4 MiB is a page of its own. The database states for each page whether more events follow,
+because a short page isn't necessarily the last one.
+
+## Reading up to the head
+
+`Read` in `lamport.events.v1.EventsService` returns the events up to the head at its start, and ends. A request can
+select:
+
+- **Events**: by criteria, as in a [condition](./event-store.md#condition). Without criteria, every event matches.
+- **Range**: the lowest position, and the position below which events are returned
+- **Order**: oldest first, or newest first
+- **Number of events**: a limit, without which the read returns all of them
+- **Tags**: left out unless requested
+
+| Read | Next position | Returned in |
+| --- | --- | --- |
+| Oldest first | Head at the start of the read, or the end of the range if it is lower | Last response |
+| Oldest first, ended by the limit | After the last event | Last response |
+| Newest first | Head at the start of the read, or the end of the range if it is lower | First response |
+
+A read with the newest event first and a limit of 1 is sufficient for a decision that depends only on the latest
+matching event. Its next position is valid for the condition of the append.
+
+- **Response size**: at most 1 MiB, or one larger event. gRPC client libraries reject messages of more than 4 MiB by
+  default, so a client that reads larger events must raise this limit.
+- **Deleted context**: a read fails with `CONTEXT_MISSING` if its context is deleted, also if a new context has the same
+  name. The client must discard the events that it has received.
+
+## Finding a position
+
+`Find` returns the head, or the position at a time. For a time, it returns the position of the event with the latest
+timestamp that is not after this time. Among equal timestamps, it returns the highest position.
+
+| Case | Position |
+| --- | --- |
+| No event after the time | Head |
+| All events after the time | 0 |
+
+Clients set the timestamps, so they don't have to increase with the positions. An event before the returned position can
+have the same timestamp or a later one.
 
 ## Memory
 

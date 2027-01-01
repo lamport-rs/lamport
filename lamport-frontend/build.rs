@@ -10,6 +10,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "commands/v1/commands",
         "common/v1/errors",
         "common/v1/values",
+        "events/v1/events",
         "queries/v1/queries",
     ];
     let files = files.map(|name| root.join(format!("lamport/{name}.proto")));

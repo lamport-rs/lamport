@@ -1,5 +1,6 @@
 //! The statuses of failed calls, each with a reason from the contract.
 
+use lamport_persistence::Error;
 use tonic::{Code, Status};
 use tonic_types::{ErrorDetails, StatusExt as _};
 
@@ -33,7 +34,14 @@ pub(crate) fn node_stopping() -> Status {
 
 /// Returns the status of a call whose storage operation failed.
 #[expect(clippy::needless_pass_by_value, reason = "used with map_err")]
-pub(crate) fn storage(error: lamport_persistence::Error) -> Status {
+pub(crate) fn storage(error: Error) -> Status {
+    match error {
+        Error::ContextMissing(_) => {
+            return failed(ErrorReason::ContextMissing, "the context doesn't exist or was deleted");
+        }
+        Error::TooManyAppends => return failed(ErrorReason::NodeBusy, "too many appends wait for the database"),
+        _ => {}
+    }
     tracing::error!(name: "storage.failed", error = %error, "a storage operation failed");
     if error.is_database_away() {
         return failed(ErrorReason::DatabaseAway, "the node can't reach its database");
