@@ -1,7 +1,10 @@
 //! Every setting of a server, once.
 //!
 //! The comment of a field is also the description of the setting in the documentation and in the template,
-//! so it is written for operators. `x-env` is the environment variable.
+//! so it is written for operators. `x-env` is the environment variable. A setting without a default has an example.
+
+use std::fmt;
+use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -12,12 +15,39 @@ const LONGEST_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 /// Bytes of the largest message, which has to fit into the limits for messages.
 const LARGEST_MESSAGE: u64 = 4 * 1024 * 1024;
 
+/// A text that no message shows.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Returns the text itself.
+    #[must_use]
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Secret {
+    fn from(text: String) -> Self {
+        Self(text)
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(...)")
+    }
+}
+
 /// The settings of a Lamport server.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// Ports of the server.
     pub listen: Listen,
+    /// Database of the server.
+    pub database: Database,
     /// Commands and their handlers.
     pub commands: Commands,
     /// Queries and their handlers.
@@ -40,6 +70,35 @@ pub struct Listen {
 impl Default for Listen {
     fn default() -> Self {
         Self { grpc_port: 19780 }
+    }
+}
+
+/// Database of the server. A development server uses none of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Database {
+    /// Connection URL of PostgreSQL. Required, except by `lamport start-dev`.
+    #[schemars(
+        extend("x-env" = "LAMPORT_DATABASE_URL"),
+        example = "postgres://lamport:password@localhost:5432/lamport"
+    )]
+    pub url: Option<Secret>,
+    /// File that contains the connection URL, in place of `database.url`.
+    #[schemars(example = "/run/secrets/lamport-database-url")]
+    pub url_file: Option<PathBuf>,
+    /// Connections to PostgreSQL for statements. Further statements wait in the server.
+    // The maximum is that of `max_connections` in PostgreSQL.
+    #[schemars(range(min = 1, max = 262_143), extend("x-env" = "LAMPORT_DATABASE_MAX_CONNECTIONS"))]
+    pub max_connections: u32,
+}
+
+impl Default for Database {
+    fn default() -> Self {
+        Self {
+            url: None,
+            url_file: None,
+            max_connections: 12,
+        }
     }
 }
 

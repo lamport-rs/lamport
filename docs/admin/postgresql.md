@@ -3,6 +3,11 @@
 This page lists what Lamport requires from PostgreSQL, the supported connection poolers, and the
 data that can be lost in a failover. For the design decisions, see [Persistence](../architecture/persistence.md).
 
+## Connection
+
+`LAMPORT_DATABASE_URL` contains the connection URL. For a URL in a file, see [Specify the
+database](./configuration.md#specify-the-database).
+
 ## Requirements
 
 - **Version**: PostgreSQL 18.

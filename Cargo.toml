@@ -1,5 +1,5 @@
 [workspace]
-members = ["lamport-config", "lamport-e2e-tests", "lamport-frontend", "lamport-gateway", "lamport-persistence", "lamport-server"]
+members = ["lamport-config", "lamport-e2e-tests", "lamport-frontend", "lamport-gateway", "lamport-persistence", "lamport-server", "lamport-testing"]
 resolver = "3"
 
 [workspace.package]
@@ -43,7 +43,9 @@ turso = { version = "0.8", default-features = false }
 lamport-config = { path = "lamport-config" }
 lamport-frontend = { path = "lamport-frontend" }
 lamport-gateway = { path = "lamport-gateway" }
+lamport-persistence = { path = "lamport-persistence" }
 lamport-server = { path = "lamport-server" }
+lamport-testing = { path = "lamport-testing" }
 
 [workspace.lints.rust]
 ambiguous_negative_literals = "warn"

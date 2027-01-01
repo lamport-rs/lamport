@@ -21,7 +21,22 @@ crashed or was restored can lose its latest commits, and new events then reuse t
 revision unless the context is still in the state left by the last append of the same node. Nodes key all [cached
 data](./reading-events.md#memory) of a context by its revision.
 
+## Management
+
+Clients manage contexts with `lamport.admin.v1.ContextsService`:
+
+| Call | Effect | Repeated call |
+| --- | --- | --- |
+| `CreateContext` | Creates a context | Safe |
+| `ListContexts` | Returns all contexts, sorted by name | Safe |
+| `DeleteContext` | Deletes a context, and returns whether it existed | Deletes a new context with the same name |
+
+If the database is unreachable, these calls fail with `DATABASE_AWAY` after up to 30 seconds. The node can have executed
+the call. A [shutdown](./health.md#shutdown) doesn't wait for these calls.
+
 ## Creation
+
+The name of a context has 1 to 255 ASCII letters, digits, `-`, `_`, `.` and `@`.
 
 A context is created in a [replication group](./leadership.md#replication-group). No context or replication group can
 be named `lamport-system`, because a [permission](./security.md#roles) with that name grants a system-wide role.

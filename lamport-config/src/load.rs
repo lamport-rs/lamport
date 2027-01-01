@@ -6,8 +6,21 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::Settings;
-use crate::schema::{Range, Setting, settings};
+use crate::schema::{Kind, Range, Setting, settings};
+use crate::{Secret, Settings};
+
+/// What the settings are read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// To start a server on PostgreSQL.
+    Server,
+    /// To start a development server. It ignores the variables of the database and the file with its URL, so that it can
+    /// share the rest with a server.
+    Development,
+    /// To validate the settings. The file with the URL of the database isn't read, because it can be missing on this
+    /// machine.
+    Check,
+}
 
 /// Settings that a server can't start with. No message contains a value.
 #[derive(Debug, thiserror::Error)]
@@ -36,13 +49,17 @@ pub enum Error {
 /// Reads the settings from `file`, and from the environment variables that `variable` returns.
 ///
 /// A variable overrides the file, and the file overrides the default. A variable that is missing or empty has
-/// no effect.
+/// no effect. The URL of the database can also be in a file of its own, `database.url_file`.
 ///
 /// # Errors
 ///
-/// Returns an error if the file can't be read, has a mistake or an unknown key, or if a value is no number or
+/// Returns an error if a file can't be read, has a mistake or an unknown key, or if a value has the wrong type or is
 /// outside its range. A value in the file has to be right also if a variable overrides it.
-pub fn load(file: Option<&Path>, variable: impl Fn(&str) -> Result<String, VarError>) -> Result<Settings, Error> {
+pub fn load(
+    file: Option<&Path>,
+    variable: impl Fn(&str) -> Result<String, VarError>,
+    purpose: Purpose,
+) -> Result<Settings, Error> {
     let settings = settings();
     // Only what is set. The rest gets its default at the end.
     let mut values = match file {
@@ -50,12 +67,40 @@ pub fn load(file: Option<&Path>, variable: impl Fn(&str) -> Result<String, VarEr
         None => json!({}),
     };
     for setting in settings {
-        if let Some(number) = from_variable(&setting, variable(&setting.variable))? {
-            values[&setting.section][&setting.name] = number.into();
+        let Some(name) = &setting.variable else {
+            continue;
+        };
+        if purpose == Purpose::Development && setting.section == "database" {
+            continue;
+        }
+        if let Some(value) = from_variable(name, &setting.kind, variable(name))? {
+            values[&setting.section][&setting.name] = value;
         }
     }
     // The values have been checked.
-    serde_json::from_value(values).map_err(|error| Error::Setting(error.to_string()))
+    let mut settings: Settings = serde_json::from_value(values).map_err(|error| Error::Setting(error.to_string()))?;
+    let database = &mut settings.database;
+    if let (Purpose::Server, None, Some(file)) = (purpose, &database.url, &database.url_file) {
+        database.url = Some(read_secret(file)?);
+    }
+    Ok(settings)
+}
+
+/// Returns the secret that is the only content of the file at `path`.
+fn read_secret(path: &Path) -> Result<Secret, Error> {
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    // An editor ends a file with a line break.
+    let secret = text.trim_end_matches(['\r', '\n']);
+    if secret.is_empty() {
+        return Err(Error::File {
+            path: path.to_owned(),
+            reason: "the file is empty".to_owned(),
+        });
+    }
+    Ok(secret.to_owned().into())
 }
 
 /// Returns the values in the file, which are right.
@@ -91,12 +136,26 @@ fn parse(text: &str, settings: &[Setting]) -> Result<Value, String> {
             Some(Value::Object(section)) => section,
             Some(_) => return Err(format!("{} must contain settings", setting.section)),
         };
-        match section.get(&setting.name) {
-            None => {}
-            Some(Value::Null) => return Err(format!("{} has no value", setting.key())),
-            Some(value) if value.as_u64().is_some_and(|number| setting.range.contains(number)) => {}
-            Some(_) => return Err(not_in(&setting.key(), setting.range)),
+        let Some(value) = section.get(&setting.name) else {
+            continue;
+        };
+        if value.is_null() || value == "" {
+            return Err(format!("{} has no value", setting.key()));
         }
+        let wrong = match setting.kind {
+            Kind::Text { .. } => (!value.is_string()).then(|| not_text(&setting.key())),
+            Kind::Number { range, .. } => {
+                let right = value.as_u64().is_some_and(|number| range.contains(number));
+                (!right).then(|| not_in(&setting.key(), range))
+            }
+        };
+        if let Some(wrong) = wrong {
+            return Err(wrong);
+        }
+    }
+    let database = &values["database"];
+    if database.get("url").is_some() && database.get("url_file").is_some() {
+        return Err("database.url and database.url_file are alternatives. Set one of them".to_owned());
     }
     // Every known key is right. This finds the unknown ones, with their place.
     let _known: Settings = serde_saphyr::from_str_with_options(text, options).map_err(|error| describe(&error))?;
@@ -138,19 +197,28 @@ fn describe(error: &serde_saphyr::Error) -> String {
     }
 }
 
-fn from_variable(setting: &Setting, value: Result<String, VarError>) -> Result<Option<u64>, Error> {
+/// Returns the value that the variable `name` has for a setting of this `kind`.
+fn from_variable(name: &str, kind: &Kind, value: Result<String, VarError>) -> Result<Option<Value>, Error> {
     let value = match value {
         Err(VarError::NotPresent) => return Ok(None),
         Ok(value) if value.is_empty() => return Ok(None),
         // For a Service named `lamport-grpc`, Kubernetes sets `LAMPORT_GRPC_PORT` to its address.
-        Ok(value) if setting.variable.ends_with("_PORT") && value.starts_with("tcp://") => return Ok(None),
+        Ok(value) if name.ends_with("_PORT") && value.starts_with("tcp://") => return Ok(None),
         value => value.ok(),
     };
-    let number = value.and_then(|value| value.parse().ok());
-    match number.filter(|number| setting.range.contains(*number)) {
-        None => Err(Error::Setting(not_in(&setting.variable, setting.range))),
-        number => Ok(number),
-    }
+    let checked = match kind {
+        Kind::Text { .. } => value.map(Value::from).ok_or_else(|| not_text(name)),
+        Kind::Number { range, .. } => {
+            let number = value.and_then(|value| value.parse().ok());
+            let number = number.filter(|number| range.contains(*number));
+            number.map(Value::from).ok_or_else(|| not_in(name, *range))
+        }
+    };
+    checked.map(Some).map_err(Error::Setting)
+}
+
+fn not_text(name: &str) -> String {
+    format!("{name} must be text")
 }
 
 fn not_in(name: &str, range: Range) -> String {

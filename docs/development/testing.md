@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Unit tests, in each crate | Logic without I/O: routing, claims, limits, settings | None |
 | Store tests | The contract of the store, on each engine | Docker, for PostgreSQL |
-| End-to-end tests, in `lamport-e2e-tests` | All behavior visible to clients, over gRPC and HTTP | Docker, for PostgreSQL. None for commands and queries |
+| End-to-end tests, in `lamport-e2e-tests` | All behavior visible to clients, over gRPC and HTTP | Docker, for PostgreSQL. None on a development server |
 
 Tests of one crate through its public API are in the `tests` folder of that crate. Tests that need a running server are
 in `lamport-e2e-tests`.
@@ -41,8 +41,9 @@ Write each store test once and run it on PostgreSQL and Turso, with the macro `o
 
 ### Publish containers on fixed ports
 
-Take the host port of a container from `free_port` in `lamport-persistence/tests/store/subject.rs`. Docker can assign a
-port that another program uses on 127.0.0.1, and the test then connects to that program.
+Start PostgreSQL with `Postgres` from `lamport-testing`. Take the host port of any other container from `free_port` in
+the same crate. Docker can assign a port that another program uses on 127.0.0.1, and the test then connects to that
+program.
 
 ### Control which node leads
 

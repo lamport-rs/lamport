@@ -29,13 +29,13 @@ async fn postgres_a_store_reconnects_after_its_database_was_restarted() {
     let mut changes = store.changes().await.unwrap();
     store.create_context("orders").await.unwrap();
 
-    subject.stop().await;
+    subject.server().stop().await;
     relay.refuse().await;
     assert_eq!(next_change(&mut changes, DETECTED).await, Change::Interrupted);
     assert!(store.changes().await.unwrap_err().is_database_away());
 
     sleep(CHECKED).await;
-    subject.start().await;
+    subject.server().start_again().await;
     relay.admit().await;
     let mut changes = timeout(DETECTED, async {
         loop {

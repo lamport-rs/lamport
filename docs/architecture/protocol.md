@@ -21,12 +21,14 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 | --- | --- | --- |
 | `lamport.commands.v1` | `CommandsService` | Sending and handling [commands](./commands.md) |
 | `lamport.queries.v1` | `QueriesService` | Sending and handling [queries](./queries.md) |
+| `lamport.admin.v1` | `ContextsService` | Managing [contexts](./contexts.md#management) |
 | `lamport.common.v1` | None | Metadata values, failure reasons |
 
 ## Call metadata
 
 The call metadata `lamport-context` names the [context](./contexts.md), with 1 to 255 visible ASCII characters.
-Without it, the context is `default`.
+Without it, the context is `default`. Calls that [manage contexts](./contexts.md#management)
+name the context in the request and ignore the metadata.
 
 ## Answers and failures
 
@@ -49,6 +51,7 @@ of the call has passed.
 | `QUERY_ID_TAKEN` | `ALREADY_EXISTS` | Query or live query with the same identifier still open |
 | `LEFT_UNREAD` | `RESOURCE_EXHAUSTED` | Too many messages of a stream, too many [query results or updates](./flow-control.md#limits-on-unread-query-results), or a [large message](./flow-control.md#limits-on-unread-messages), left unread by the client |
 | `NODE_STOPPING` | `UNAVAILABLE` | Node shutting down |
+| `DATABASE_AWAY` | `UNAVAILABLE` | Database unreachable. The node can have executed the call |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
 | `INTERNAL` | `INTERNAL` | Failure of the server, or [large answer dropped](./flow-control.md#limits-on-unread-messages) before the client had read it |

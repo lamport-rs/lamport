@@ -7,7 +7,7 @@ For a larger change, open an issue first, so that the idea is agreed before the 
 Install [Rust](https://rustup.rs). `rust-toolchain.toml` names the version, and `rustup` installs it.
 
 ```bash
-cargo run
+cargo run -- start-dev
 cargo test
 cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -16,7 +16,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 `cargo test` needs [Docker](https://docs.docker.com/get-started/get-docker/) for the tests on PostgreSQL. To run only
 the tests without Docker, see [Testing](docs/development/testing.md).
 
-`cargo run` starts a server on port 19780 until Ctrl+C. The server accepts connections from other computers without
+`cargo run -- start-dev` starts a [development server](docs/admin/configuration.md#development-server) on port 19780
+until Ctrl+C. The server accepts connections from other computers without
 [authentication](docs/architecture/security.md).
 
 `cargo test` fails if a setting has changed and the [list of settings](docs/admin/configuration.md#settings) hasn't. To

@@ -9,6 +9,12 @@
     reason = "generated code"
 )]
 mod lamport {
+    pub mod admin {
+        pub mod v1 {
+            tonic::include_proto!("lamport.admin.v1");
+        }
+    }
+
     pub mod commands {
         pub mod v1 {
             tonic::include_proto!("lamport.commands.v1");
@@ -28,6 +34,7 @@ mod lamport {
     }
 }
 
+pub use lamport::admin::v1 as admin;
 pub use lamport::commands::v1 as commands;
 pub use lamport::common::v1 as common;
 pub use lamport::queries::v1 as queries;

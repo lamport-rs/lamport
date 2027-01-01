@@ -3,7 +3,11 @@
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStderr, Command, Output, Stdio};
+use std::time::Duration;
+
+use lamport_testing::{Postgres, free_port, postgres_url};
+use tokio::time::Instant;
 
 fn lamport(arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lamport"));
@@ -53,6 +57,12 @@ fn refuses_to_run_with_an_unknown_argument() {
         &["config", "check"],
         &["config", "check", "a.yaml", "b.yaml"],
         &["config", "template", "a.yaml"],
+        &["--db-file", "dev.db"],
+        &["--config-file", "a.yaml", "start-dev"],
+        &["start-dev", "--db-file"],
+        &["start-dev", "--db-file="],
+        &["start-dev", "--db-file", "a.db", "--db-file", "b.db"],
+        &["start-dev", "more"],
     ] {
         let (output, errors) = output(&mut lamport(arguments));
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
@@ -62,7 +72,7 @@ fn refuses_to_run_with_an_unknown_argument() {
 
 #[test]
 fn does_not_start_with_an_invalid_setting() {
-    let (output, errors) = output(lamport(&[]).env("LAMPORT_SHUTDOWN_DRAIN_MS", "ten"));
+    let (output, errors) = output(lamport(&["start-dev"]).env("LAMPORT_SHUTDOWN_DRAIN_MS", "ten"));
     assert_eq!(output.status.code(), Some(1));
     assert!(
         errors.contains("LAMPORT_SHUTDOWN_DRAIN_MS must be a whole number"),
@@ -74,7 +84,7 @@ fn does_not_start_with_an_invalid_setting() {
 fn does_not_start_on_a_port_that_is_in_use() {
     let taken = TcpListener::bind("0.0.0.0:0").unwrap();
     let port = taken.local_addr().unwrap().port().to_string();
-    let (output, errors) = output(lamport(&[]).env("LAMPORT_GRPC_PORT", &port));
+    let (output, errors) = output(lamport(&["start-dev"]).env("LAMPORT_GRPC_PORT", &port));
     assert_eq!(output.status.code(), Some(1));
     assert!(
         errors.contains(&format!("cannot listen on 0.0.0.0:{port}: ")),
@@ -110,7 +120,8 @@ fn starts_with_the_file_that_it_is_given_and_a_variable_overrides_it() {
         (&option, &as_port, third.clone()),
         (&[], &empty, third.clone()),
     ] {
-        let (output, errors) = output(lamport(arguments).envs(variables.iter().copied()));
+        let arguments = [&["start-dev"], arguments].concat();
+        let (output, errors) = output(lamport(&arguments).envs(variables.iter().copied()));
         assert_eq!(output.status.code(), Some(1));
         let expected = format!("cannot listen on 0.0.0.0:{port}: ");
         assert!(errors.contains(&expected), "{arguments:?} {variables:?}: {errors}");
@@ -140,6 +151,14 @@ fn checks_a_file_without_a_start() {
     assert_eq!(output_of_right.status.code(), Some(0), "{errors}");
     assert_eq!(
         String::from_utf8_lossy(&output_of_right.stdout),
+        "the settings are valid\nonly `lamport start-dev` can use them, because database.url is missing\n"
+    );
+    // The file with the URL can be missing on this machine.
+    let named = file("named", "database:\n  url_file: /missing/url\n");
+    let (output_of_named, errors) = output(&mut lamport(&["config", "check", &named]));
+    assert_eq!(output_of_named.status.code(), Some(0), "{errors}");
+    assert_eq!(
+        String::from_utf8_lossy(&output_of_named.stdout),
         "the settings are valid\n"
     );
 
@@ -166,31 +185,114 @@ fn prints_a_template_that_can_be_used() {
     assert_eq!(output_of_check.status.code(), Some(0), "{errors}");
 }
 
+#[test]
+fn does_not_start_without_a_database() {
+    let (output_without, errors) = output(&mut lamport(&[]));
+    assert_eq!(output_without.status.code(), Some(1));
+    assert!(errors.contains("LAMPORT_DATABASE_URL is required"), "{errors}");
+
+    let (output_with_wrong, errors) = output(lamport(&[]).env("LAMPORT_DATABASE_URL", "hunter2"));
+    assert_eq!(output_with_wrong.status.code(), Some(1));
+    assert!(errors.contains("cannot open the database: "), "{errors}");
+    assert!(!errors.contains("hunter2"), "{errors}");
+}
+
+/// A process with a server, which is killed at the end of the test.
+#[cfg(unix)]
+struct Process {
+    child: Child,
+    log: BufReader<ChildStderr>,
+}
+
+#[cfg(unix)]
+impl Process {
+    fn start(command: &mut Command) -> Self {
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+        let log = BufReader::new(child.stderr.take().unwrap());
+        Self { child, log }
+    }
+
+    /// Returns the log up to the line that contains `text`.
+    fn logs(&mut self, text: &str) -> String {
+        let mut read = String::new();
+        while !read.contains(text) {
+            assert_ne!(self.log.read_line(&mut read).unwrap(), 0, "the server ended: {read}");
+        }
+        read
+    }
+
+    /// Sends `signal`, and returns the rest of the log once the server has ended with success.
+    fn stop(mut self, signal: &str) -> String {
+        let id = self.child.id().to_string();
+        let sent = Command::new("kill").args(["-s", signal, &id]).status().unwrap();
+        assert!(sent.success(), "the signal is sent");
+        assert!(self.child.wait().unwrap().success(), "{signal}");
+        let mut end = String::new();
+        self.log.read_to_string(&mut end).unwrap();
+        end
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Process {
+    fn drop(&mut self) {
+        // Fails if the server has ended, which most tests wait for.
+        let _ended = self.child.kill();
+        let _status = self.child.wait();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn serves_until_it_is_asked_to_stop() {
     for signal in ["TERM", "INT"] {
-        let port = TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
-        let mut server = lamport(&[])
-            .env("LAMPORT_GRPC_PORT", port.to_string())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut log = BufReader::new(server.stderr.take().unwrap());
-        let mut start = String::new();
-        while !start.contains("access is open") {
-            assert_ne!(log.read_line(&mut start).unwrap(), 0, "the server ended: {start}");
-        }
+        let port = free_port();
+        let mut server = Process::start(lamport(&["start-dev"]).env("LAMPORT_GRPC_PORT", port.to_string()));
+        let start = server.logs("access is open");
+        assert!(start.contains("this is a development server"), "{start}");
         assert!(start.contains(&format!("0.0.0.0:{port}")), "{start}");
         assert!(!start.contains('\u{1b}'), "colors outside a terminal: {start:?}");
         std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
 
-        let id = server.id().to_string();
-        let sent = Command::new("kill").args(["-s", signal, &id]).status().unwrap();
-        assert!(sent.success(), "the signal is sent");
-        assert!(server.wait().unwrap().success(), "{signal}");
-        let mut end = String::new();
-        log.read_to_string(&mut end).unwrap();
+        let end = server.stop(signal);
+        assert!(end.contains("the server has shut down"), "{end}");
+    }
+}
+
+/// A server waits up to 30 seconds for its database.
+#[cfg(unix)]
+#[test]
+fn stops_while_it_waits_for_the_database() {
+    // Accepts connections, and never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = postgres_url(silent.local_addr().unwrap().port());
+    let mut server = Process::start(lamport(&[]).env("LAMPORT_DATABASE_URL", url));
+    server.logs("opening the database");
+    let _connection = silent.accept().unwrap();
+
+    let asked = Instant::now();
+    let end = server.stop("TERM");
+    assert!(end.contains("before it had started"), "{end}");
+    assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn postgres_is_found_through_the_variable_or_the_file_with_its_url() {
+    let postgres = Postgres::start().await;
+    let secret = file("url", &format!("{}\n", postgres.url()));
+    let named = file("with_url_file", &format!("database:\n  url_file: {secret}\n"));
+    for (arguments, variables) in [
+        (&[][..], &[("LAMPORT_DATABASE_URL", postgres.url())][..]),
+        (&["--config-file", &named], &[]),
+    ] {
+        let mut server = Process::start(
+            lamport(arguments)
+                .envs(variables.iter().cloned())
+                .env("LAMPORT_GRPC_PORT", free_port().to_string()),
+        );
+        server.logs("the server accepts connections");
+        let end = server.stop("TERM");
         assert!(end.contains("the server has shut down"), "{end}");
     }
 }

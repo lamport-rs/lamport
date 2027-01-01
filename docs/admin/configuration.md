@@ -1,7 +1,42 @@
 # Configure a server
 
-A server reads its settings from an optional YAML file and from environment variables. Each setting has a default, so a
-server also starts without both. For the design decisions, see [Configuration](../architecture/configuration.md).
+A server reads its settings from an optional YAML file and from environment variables. Only the URL of the database is
+required. All other settings have a default. For the design decisions, see
+[Configuration](../architecture/configuration.md).
+
+## Specify the database
+
+`LAMPORT_DATABASE_URL` contains the connection URL of a [PostgreSQL](./postgresql.md) database:
+
+```bash
+LAMPORT_DATABASE_URL=postgres://lamport:password@localhost:5432/lamport lamport
+```
+
+To keep the password out of the environment, store the URL in a file of its own, and specify the file in the
+configuration:
+
+```yaml
+database:
+  url_file: /run/secrets/lamport-database-url
+```
+
+`database.url` and `database.url_file` can't be used together in the configuration file. `LAMPORT_DATABASE_URL`
+overrides both.
+
+The server creates its tables in an empty database. It doesn't start without a URL. If the database accepts no
+connections, the server tries to connect for 30 seconds and then exits.
+
+### Development server
+
+`lamport start-dev` starts a server without PostgreSQL. Its data is in memory and is lost when the server stops. To keep
+the data, specify a file:
+
+```bash
+lamport start-dev --db-file lamport.db
+```
+
+A development server uses all other settings, and ignores those of the section `database`. It is a single node, and is
+not supported in production.
 
 ## Start with a file
 
@@ -64,10 +99,12 @@ file must be valid even if a variable overrides it.
 | `connections: 2_000` or `connections: "2000"` | Not a whole number |
 | `conections: 2000` | Unknown setting |
 | `connections:` | No value |
+| `url:` and `url_file:` in the section `database` | Alternatives, both set |
 | `limits:` without a setting | Section without settings |
 
-`lamport config check` reports the same errors. It ignores `LAMPORT_CONFIG_FILE` and doesn't check whether the port is
-free.
+`lamport config check` reports the same errors. It ignores `LAMPORT_CONFIG_FILE`, and doesn't check whether the port is
+free or the database is reachable. It doesn't read the file of `database.url_file`. Without a URL for the database, the
+settings are valid for a development server only, and the command says so.
 
 | Exit code | Meaning |
 | ---: | --- |
@@ -77,16 +114,19 @@ free.
 
 ## Settings
 
-Each setting has a key in the file, with the section before the dot, and an environment variable. All values are whole
-numbers. Write them with decimal digits only, without leading zeros.
+Each setting has a key in the file, with the section before the dot. All settings except `database.url_file` also have
+an environment variable. Write numbers with decimal digits only, without leading zeros.
 
 The list is complete. The server ignores the variable of any other setting, and doesn't start with its key.
 
 <!-- Generated from lamport-config: start -->
 
-| Setting | Description | Default | Range |
+| Setting | Description | Default | Values |
 | --- | --- | ---: | --- |
 | `listen.grpc_port`<br>`LAMPORT_GRPC_PORT` | Port for gRPC, on every IPv4 network interface | 19780 | 1 to 65535 |
+| `database.url`<br>`LAMPORT_DATABASE_URL` | Connection URL of PostgreSQL. Required, except by `lamport start-dev` | None | Text |
+| `database.url_file` | File that contains the connection URL, in place of `database.url` | None | Text |
+| `database.max_connections`<br>`LAMPORT_DATABASE_MAX_CONNECTIONS` | Connections to PostgreSQL for statements. Further statements wait in the server | 12 | 1 to 262143 |
 | `commands.timeout_ms`<br>`LAMPORT_COMMAND_TIMEOUT_MS` | Longest timeout that a sender can set for a command, in milliseconds | 300000 | 1 to 31536000000 |
 | `queries.timeout_ms`<br>`LAMPORT_QUERY_TIMEOUT_MS` | Longest timeout that a sender can set for each result of a query, in milliseconds | 300000 | 1 to 31536000000 |
 | `limits.connections`<br>`LAMPORT_LIMIT_CONNECTIONS` | Connections that are open at once, of all clients | 1000 | 1 to 4294967295 |

@@ -22,9 +22,10 @@ tracing = { workspace = true }
 turso = { workspace = true }
 
 [dev-dependencies]
-testcontainers-modules = { workspace = true, features = ["postgres"] }
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread"] }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+lamport-testing = { workspace = true }
 
 [lints]
 workspace = true

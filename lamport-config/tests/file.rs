@@ -4,7 +4,7 @@ use std::env::VarError;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use lamport_config::{Limits, Listen, Settings, load};
+use lamport_config::{Limits, Listen, Purpose, Settings, load};
 
 /// A configuration file that is deleted at the end of the test.
 struct File(PathBuf);
@@ -27,15 +27,26 @@ impl Drop for File {
 }
 
 fn read_with(text: &str, variables: &[(&str, &str)]) -> Result<Settings, String> {
+    read_for(Purpose::Server, text, variables)
+}
+
+fn read_for(purpose: Purpose, text: &str, variables: &[(&str, &str)]) -> Result<Settings, String> {
     let file = File::new(text);
-    let settings = load(Some(&file.0), |name| {
-        let found = variables.iter().find(|(known, _)| *known == name);
-        found.map(|(_, value)| (*value).to_owned()).ok_or(VarError::NotPresent)
-    });
+    let settings = load(
+        Some(&file.0),
+        |name| {
+            let found = variables.iter().find(|(known, _)| *known == name);
+            found.map(|(_, value)| (*value).to_owned()).ok_or(VarError::NotPresent)
+        },
+        purpose,
+    );
     settings.map_err(|error| {
         let error = error.to_string();
-        let reason = error.strip_prefix(&format!("{}: ", file.0.display()));
-        reason.unwrap_or_else(|| panic!("no path: {error}")).to_owned()
+        // Errors about another file have its path.
+        error
+            .strip_prefix(&format!("{}: ", file.0.display()))
+            .unwrap_or(&error)
+            .to_owned()
     })
 }
 
@@ -113,7 +124,7 @@ fn a_mistake_in_the_form_is_refused_with_its_place() {
         ),
         (
             "limit:\n  connections: 5\n",
-            "`limit` at line 1, column 1 is unknown. Expected: listen, commands, queries, limits, shutdown",
+            "`limit` at line 1, column 1 is unknown. Expected: listen, database, commands, queries, limits, shutdown",
         ),
         (
             "limits:\n  connections: 5\n  connections: 6\n",
@@ -133,11 +144,75 @@ fn a_mistake_in_the_form_is_refused_with_its_place() {
     }
 }
 
+#[test]
+fn the_url_of_the_database_is_in_the_file_or_in_a_file_of_its_own() {
+    let url = |settings: &Settings| settings.database.url.as_ref().map(|url| url.reveal().to_owned());
+    let other = [("LAMPORT_DATABASE_URL", "postgres://other")];
+    let file = "database:\n  url: postgres://u:hunter2@h/db\n";
+    let settings = read(file).unwrap();
+    assert_eq!(url(&settings).as_deref(), Some("postgres://u:hunter2@h/db"));
+    assert!(!format!("{settings:?}").contains("hunter2"), "{settings:?}");
+    assert_eq!(
+        url(&read_with(file, &other).unwrap()).as_deref(),
+        Some("postgres://other")
+    );
+
+    let secret = File::new("postgres://own\n");
+    let named = format!("database:\n  url_file: {}\n", secret.0.display());
+    assert_eq!(url(&read(&named).unwrap()).as_deref(), Some("postgres://own"));
+    assert_eq!(
+        url(&read_with(&named, &other).unwrap()).as_deref(),
+        Some("postgres://other")
+    );
+    // Both are valid. A server uses the variable, and a development server needs neither.
+    let missing = "database:\n  url_file: /missing/url\n";
+    assert_eq!(
+        url(&read_with(missing, &other).unwrap()).as_deref(),
+        Some("postgres://other")
+    );
+    assert_eq!(url(&read_for(Purpose::Check, missing, &[]).unwrap()), None);
+    assert_eq!(url(&read_for(Purpose::Development, missing, &other).unwrap()), None);
+    assert_eq!(read(missing).unwrap_err(), "cannot read /missing/url");
+
+    let empty = File::new("\n");
+    let named = format!("database:\n  url_file: {}\n", empty.0.display());
+    assert_eq!(
+        read(&named).unwrap_err(),
+        format!("{}: the file is empty", empty.0.display())
+    );
+}
+
+#[test]
+fn a_wrong_setting_of_the_database_is_refused() {
+    for (text, expected) in [
+        ("  url:\n", "database.url has no value"),
+        ("  url: ''\n", "database.url has no value"),
+        ("  url: 81237412\n", "database.url must be text"),
+        ("  url: [hunter2]\n", "database.url must be text"),
+        ("  url_file: true\n", "database.url_file must be text"),
+        (
+            "  url: hunter2\n  url_file: /missing/url\n",
+            "database.url and database.url_file are alternatives. Set one of them",
+        ),
+        (
+            "  max_connections: 262144\n",
+            "database.max_connections must be a whole number from 1 to 262143",
+        ),
+    ] {
+        for purpose in [Purpose::Server, Purpose::Development, Purpose::Check] {
+            let error = read_for(purpose, &format!("database:\n{text}"), &[]).unwrap_err();
+            assert_eq!(error, expected, "{text:?}");
+        }
+    }
+}
+
 /// An older server can read a file with settings that it doesn't have.
 #[test]
 fn no_message_contains_a_secret() {
     for text in [
-        "database:\n  url: postgres://u:hunter2@h/db\n",
+        "database:\n  ur: postgres://u:hunter2@h/db\n",
+        "database:\n  url: postgres://u:hunter2@h/db\n  ur: 5\n",
+        "database: {url:postgres://u:hunter2@h/db}\n",
         "limits:\n  url: postgres://u:hunter2@h/db\n",
         "limits: hunter2\n",
         "limits:\n  connections: hunter2\n",
@@ -165,7 +240,7 @@ fn no_message_contains_a_secret() {
 #[test]
 fn a_file_that_cannot_be_read_is_refused() {
     let missing = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("missing.yaml");
-    let error = load(Some(&missing), |_| Err(VarError::NotPresent)).unwrap_err();
+    let error = load(Some(&missing), |_| Err(VarError::NotPresent), Purpose::Server).unwrap_err();
     assert_eq!(error.to_string(), format!("cannot read {}", missing.display()));
     assert!(std::error::Error::source(&error).is_some(), "the cause is missing");
 }

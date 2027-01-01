@@ -4,6 +4,7 @@ pub mod proto;
 
 mod codec;
 mod commands;
+mod contexts;
 mod failure;
 mod handle;
 mod queries;
@@ -17,12 +18,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use axum::body::Body;
 use axum::response::{IntoResponse as _, Response};
 use lamport_gateway::{Limits, QueryLimits};
+use lamport_persistence::Store;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 use tonic::service::Routes;
 use tonic::{Code, Status};
 
+use crate::proto::admin::contexts_service_server::ContextsServiceServer;
 use crate::proto::commands::commands_service_server::CommandsServiceServer;
 use crate::proto::queries::queries_service_server::QueriesServiceServer;
 pub use crate::receive::ReceiveLimits;
@@ -32,6 +35,7 @@ use crate::send::Sending;
 
 /// The services of a node for its clients.
 pub struct Frontend {
+    store: Store,
     commands: Arc<commands::Bus>,
     queries: Arc<queries::Bus>,
     limits: Limits,
@@ -53,16 +57,24 @@ impl fmt::Debug for Frontend {
 }
 
 impl Frontend {
-    /// Creates the services with a command bus that has `limits` and a query bus that has `query_limits`.
+    /// Creates the services with a command bus that has `limits` and a query bus that has `query_limits`. The contexts
+    /// are in `store`.
     ///
     /// What is queued on both counts towards [`Limits::queued_bytes`].
     ///
     /// Large messages that clients don't read have at most `sending_bytes` in sum.
     #[must_use]
-    pub fn new(limits: Limits, query_limits: QueryLimits, receive: ReceiveLimits, sending_bytes: usize) -> Self {
+    pub fn new(
+        store: Store,
+        limits: Limits,
+        query_limits: QueryLimits,
+        receive: ReceiveLimits,
+        sending_bytes: usize,
+    ) -> Self {
         let commands = commands::Bus::new(limits);
         let queries = queries::Bus::new(query_limits, commands.queued_bytes());
         Self {
+            store,
             commands: Arc::new(commands),
             queries: Arc::new(queries),
             limits,
@@ -92,9 +104,15 @@ impl Frontend {
             running: self.running.clone(),
         };
         let queries = QueriesServiceServer::new(queries).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
+        let contexts = contexts::Service {
+            store: self.store.clone(),
+            sending: Arc::clone(&self.sending),
+        };
+        let contexts = ContextsServiceServer::new(contexts).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
         let receiving = Arc::clone(&self.receiving);
         Routes::new(commands)
             .add_service(queries)
+            .add_service(contexts)
             .prepare()
             .into_axum_router()
             .layer(axum::middleware::map_response(finish))
@@ -107,7 +125,7 @@ impl Frontend {
     /// Stops the delivery of commands and queries, and returns once no call is running, or at `until`.
     ///
     /// Handlers can finish what they received until then, and senders can read it. Live queries after `Current` end
-    /// with `NODE_STOPPING` once the other calls are over. The services still answer new calls: a command or a query
+    /// with `NODE_STOPPING` once the other calls are over. Calls about contexts don't extend the wait. The services still answer new calls: a command or a query
     /// that is not delivered fails with `NODE_STOPPING`.
     pub async fn stop(&self, until: Instant) {
         // The buses first, so that no delivery follows `Closing`.

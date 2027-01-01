@@ -6,10 +6,13 @@ use std::time::Duration;
 use lamport_config::Settings;
 use lamport_frontend::ReceiveLimits;
 use lamport_gateway::{Limits, QueryLimits};
+use lamport_persistence::Database;
 
 /// What a server needs to start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// Where the server keeps its data. In memory by default.
+    pub database: Database,
     /// The address for gRPC. Port 19780 on every IPv4 interface by default.
     pub address: SocketAddr,
     /// Connections that can be open at once. 1,000 by default.
@@ -32,6 +35,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            database: Database::Embedded { path: None },
             address: SocketAddr::from(([0, 0, 0, 0], 19780)),
             connections: 1_000,
             limits: Limits::default(),
@@ -63,11 +67,26 @@ impl Default for Keepalive {
     }
 }
 
-impl From<Settings> for Config {
-    fn from(settings: Settings) -> Self {
+/// Returns the PostgreSQL database that `settings` name, if they name one.
+#[must_use]
+pub fn postgres(settings: &lamport_config::Database) -> Option<Database> {
+    let url = settings.url.as_ref()?;
+    Some(Database::Postgres {
+        url: url.reveal().to_owned(),
+        connections: Some(settings.max_connections),
+    })
+}
+
+impl Config {
+    /// Returns what a server with these `settings` needs, and with its data in `database`.
+    #[must_use]
+    pub fn new(settings: &Settings, database: Database) -> Self {
         // A limit above the memory of the machine is no limit.
         let size = |number: u64| usize::try_from(number).unwrap_or(usize::MAX);
-        let mut config = Self::default();
+        let mut config = Self {
+            database,
+            ..Self::default()
+        };
         config.address.set_port(settings.listen.grpc_port);
         config.connections = settings.limits.connections;
         config.limits.timeout = Duration::from_millis(settings.commands.timeout_ms);
@@ -88,14 +107,18 @@ impl From<Settings> for Config {
 mod tests {
     use std::time::Duration;
 
-    use lamport_config::{Commands, Limits, Listen, Queries, Settings, Shutdown};
+    use lamport_config::{Commands, Limits, Listen, Purpose, Queries, Settings, Shutdown};
     use lamport_frontend::MAX_MESSAGE_BYTES;
+    use lamport_persistence::Database;
 
-    use super::Config;
+    use super::{Config, postgres};
 
     #[test]
     fn the_defaults_are_those_of_the_docs() {
-        let config = Config::from(Settings::default());
+        let settings = Settings::default();
+        assert_eq!(postgres(&settings.database), None);
+        assert_eq!(settings.database.max_connections, Database::DEFAULT_CONNECTIONS);
+        let config = Config::new(&settings, Database::Embedded { path: None });
         assert_eq!(config, Config::default());
         assert_eq!(config.address.to_string(), "0.0.0.0:19780");
         assert_eq!(config.receive.timeout, Duration::from_secs(30));
@@ -105,8 +128,13 @@ mod tests {
 
     #[test]
     fn each_setting_reaches_the_server() {
-        let config = Config::from(Settings {
+        let settings = Settings {
             listen: Listen { grpc_port: 1 },
+            database: lamport_config::Database {
+                url: Some("postgres://db".to_owned().into()),
+                url_file: None,
+                max_connections: 13,
+            },
             commands: Commands { timeout_ms: 2 },
             queries: Queries { timeout_ms: 9 },
             limits: Limits {
@@ -119,7 +147,14 @@ mod tests {
                 subscriptions: 7,
             },
             shutdown: Shutdown { drain_ms: 8 },
-        });
+        };
+        let database = postgres(&settings.database).unwrap();
+        let config = Config::new(&settings, database);
+        let expected = Database::Postgres {
+            url: "postgres://db".to_owned(),
+            connections: Some(13),
+        };
+        assert_eq!(config.database, expected);
         assert_eq!(config.address.port(), 1);
         assert_eq!(config.limits.timeout, Duration::from_millis(2));
         assert_eq!(config.connections, 3);
@@ -138,13 +173,17 @@ mod tests {
     #[test]
     fn the_limits_for_messages_leave_room_for_the_largest_one() {
         let load = |bytes: usize| {
-            lamport_config::load(None, |name| match name {
-                "LAMPORT_LIMIT_RECEIVING_BYTES"
-                | "LAMPORT_LIMIT_SENDING_BYTES"
-                | "LAMPORT_LIMIT_UNREAD_BYTES"
-                | "LAMPORT_LIMIT_UNREAD_TOTAL_BYTES" => Ok(bytes.to_string()),
-                _ => Err(std::env::VarError::NotPresent),
-            })
+            lamport_config::load(
+                None,
+                |name| match name {
+                    "LAMPORT_LIMIT_RECEIVING_BYTES"
+                    | "LAMPORT_LIMIT_SENDING_BYTES"
+                    | "LAMPORT_LIMIT_UNREAD_BYTES"
+                    | "LAMPORT_LIMIT_UNREAD_TOTAL_BYTES" => Ok(bytes.to_string()),
+                    _ => Err(std::env::VarError::NotPresent),
+                },
+                Purpose::Server,
+            )
         };
         load(MAX_MESSAGE_BYTES).unwrap();
         load(MAX_MESSAGE_BYTES - 1).unwrap_err();

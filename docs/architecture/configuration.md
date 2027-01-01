@@ -9,7 +9,7 @@ restart. For the settings and the steps to use a file, see [Configure a server](
 1. Environment variable. An empty or unknown variable is ignored. So is a port variable with an address such as
    `tcp://10.96.0.12:19780`, which Kubernetes sets for a Service.
 2. Configuration file.
-3. Default value.
+3. Default value. The URL of the database has none, and the server doesn't start without it.
 
 Precedence applies to each setting individually. Dependencies between settings are validated after all sources are
 merged.
@@ -27,6 +27,7 @@ UPDATE_GENERATED_FILES=1 cargo test -p lamport-config
 ## Secrets
 
 - Each secret has a second setting with the suffix `_file`, which specifies a file that contains the secret.
+- An environment variable with the secret overrides both settings.
 - Secrets never appear in messages. The YAML library can quote the lines around an error, which may contain a secret.
   Lamport disables these quotes. Error messages still state the problem and its position.
 
@@ -37,11 +38,16 @@ The server doesn't start if the configuration contains:
 - An unknown key
 - A setting without a value, or a section without settings, in the file
 - A value outside its range
+- A secret and the file that contains it
 - An access or TLS setting without the setting it depends on
 
 Only the first error is reported. A value in the file must be in its range even if a variable overrides it.
 
-`lamport config check` runs the same validation on a file and the environment variables without starting a server.
+`lamport config check` runs the same validation on a file and the environment variables without starting a server. It
+doesn't read files that contain secrets, because they can be missing on the computer that runs the check.
+
+The development server (`lamport start-dev`) ignores the environment variables of the database. It can therefore run in
+an environment that is set up for a server on PostgreSQL.
 
 ## Design decisions
 
