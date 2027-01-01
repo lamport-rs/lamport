@@ -22,7 +22,7 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 | `lamport.commands.v1` | `CommandsService` | Sending and handling [commands](./commands.md) |
 | `lamport.queries.v1` | `QueriesService` | Sending and handling [queries](./queries.md) |
 | `lamport.events.v1` | `EventsService` | [Appending](./event-store.md#append), [reading](./reading-events.md) and [following](./reading-events.md#following) events |
-| `lamport.snapshots.v1` | `SnapshotsService` | Storing and deleting [snapshots](./snapshots.md) |
+| `lamport.snapshots.v1` | `SnapshotsService` | Storing, returning and deleting [snapshots](./snapshots.md) |
 | `lamport.subscriptions.v1` | `SubscriptionsService` | [Managing](./subscriptions.md#management) and [consuming](./subscriptions.md#consuming) subscriptions |
 | `lamport.admin.v1` | `ContextsService` | Managing [contexts](./contexts.md#management) |
 | `lamport.common.v1` | None | Metadata values, failure reasons |
@@ -60,7 +60,7 @@ of the call has passed.
 | `POSITION_BEYOND_HEAD` | `OUT_OF_RANGE` | Position of an [event stream](./reading-events.md#following), a [snapshot](./snapshots.md#storing) or a [subscription](./subscriptions.md#management) beyond the head of the context |
 | `NODE_BUSY` | `RESOURCE_EXHAUSTED` | Too much memory used by [incomplete requests](./flow-control.md#limits-on-incomplete-requests) or [waiting appends and snapshots](./flow-control.md#limits-on-queued-data) of all clients |
 | `REQUEST_TOO_SLOW` | `DEADLINE_EXCEEDED` | Message not complete within 30 seconds |
-| `INTERNAL` | `INTERNAL` | Failure of the server, or [large answer dropped](./flow-control.md#limits-on-unread-messages) before the client had read it |
+| `INTERNAL` | `INTERNAL` | Failure of the server, or [large answer or response dropped](./flow-control.md#limits-on-unread-messages) before the client had read it |
 
 After some failures, the client can't determine whether an append was stored. For safe
 retries, see [Append receipts](./event-store.md#append-receipts). For commands, see [Repeating a

@@ -19,6 +19,7 @@ sqlx = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tonic = { workspace = true, features = ["channel"] }
 tonic-types = { workspace = true }
+turso = { workspace = true }
 
 lamport-frontend = { workspace = true }
 lamport-server = { workspace = true }

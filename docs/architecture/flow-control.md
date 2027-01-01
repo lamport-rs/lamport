@@ -129,15 +129,17 @@ The node keeps a large message in memory until its receiver has read it.
 - **Reads, event streams and consumers**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message.
   The [snapshot](./snapshots.md#reading) that a read starts from counts together with the first page: at most about 8
   MiB, or 4 MiB and one larger event.
+- **`Get` of a snapshot**: a response of more than 32 KiB counts as one message of up to 4 MiB.
 - **List of subscriptions**: each subscription of more than 32 KiB counts as one message of up to 4 MiB. The node reads
   the next one only when the send buffer of the client has space.
 - **`Create` and `Change` of a subscription**: a response of more than 32 KiB counts as one message.
-- **Commands, queries, reads, event streams, subscriptions and their consumers share this limit.** Unread query results
-  or events can cause the loss of a command's answer.
+- **Commands, queries, reads, snapshots, event streams, subscriptions and their consumers share this limit.** Unread
+  query results or events can cause the loss of a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
   `INTERNAL`.
 - **Dropped response of `Create` or `Change`**: the subscription can be stored or changed. The call fails with
   `INTERNAL`.
+- **Dropped response of `Get`**: the call fails with `INTERNAL`.
 - **Dropped query result or update**: the call fails with `LEFT_UNREAD`, and the handlers of the query are notified.
 - **Dropped page of a read or an event stream, or dropped subscription of a list**: the call fails with `LEFT_UNREAD`.
 - **Dropped page of a consumer**: the stream ends with `LEFT_UNREAD`. After the consumer opens the subscription again,

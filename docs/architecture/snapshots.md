@@ -74,6 +74,20 @@ with a start position or the order newest first, the call fails with `REQUEST_IN
 
 The limit of a read doesn't count the snapshot. The next position has the same meaning as without a snapshot.
 
+## Getting a snapshot
+
+`Get` in `lamport.snapshots.v1.SnapshotsService` returns the snapshot of a key without events. The request has the key
+and the version that the client supports.
+
+| Snapshot of the key | Result |
+| --- | --- |
+| Same version, position up to the head | The snapshot |
+| None | Empty response |
+| Other version | Empty response |
+| Position beyond the head | Empty response |
+
+- **Repeated call**: safe after any failure.
+
 ## Deleting
 
 `Delete` removes the snapshot of a key, and succeeds if there is none. The [deletion of a

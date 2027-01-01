@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-// Storing and deleting snapshots.
+// Storing, returning and deleting snapshots.
 //
 // A snapshot is a state that an application computed from events. A read of the events can start from it, see
 // `ReadRequest` in `lamport/events/v1/events.proto`. The server creates no snapshots.
@@ -13,7 +13,7 @@
 // it.
 //
 // A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. A call that needs the
-// unreachable database can take 30 seconds to fail with `DATABASE_AWAY`. Both calls can be repeated after any
+// unreachable database can take 30 seconds to fail with `DATABASE_AWAY`. Every call can be repeated after any
 // failure.
 //
 // The contract is unstable and can change without notice.
@@ -33,6 +33,10 @@ service SnapshotsService {
   // The call fails with `POSITION_BEYOND_HEAD` if the position is beyond the head of the context, and with
   // `NODE_BUSY` if too many appends and snapshots wait for the database. Nothing is stored then.
   rpc Store(StoreRequest) returns (StoreResponse);
+
+  // Returns the snapshot of a key, without events. To receive the events after it in the same call, see
+  // `ReadRequest` in `lamport/events/v1/events.proto`.
+  rpc Get(GetRequest) returns (GetResponse);
 
   // Deletes the snapshot of a key. The call succeeds if there is none.
   //
@@ -59,7 +63,7 @@ message Snapshot {
 
   // The version of the state, without a null character. Required.
   //
-  // A read returns the snapshot only if it asks for this version. A change of the format, or of the code
+  // `Get` and a read return the snapshot only if they ask for this version. A change of the format, or of the code
   // that computes the state from events, needs a new version.
   string version = 3;
 
@@ -86,6 +90,22 @@ message StoreRequest {
 message StoreResponse {
   // False if the stored snapshot of the key has a higher position. It stays, and the client has nothing to do.
   bool stored = 1;
+}
+
+// The snapshot to return.
+message GetRequest {
+  // The key, with 1 to 2048 bytes.
+  bytes key = 1;
+
+  // The version that the client can use, without a null character. Required.
+  string version = 2;
+}
+
+// The outcome of `Get`.
+message GetResponse {
+  // Absent if the key has no snapshot, or if the snapshot has another version or a position beyond the head.
+  // It is at most 4 MiB.
+  Snapshot snapshot = 1;
 }
 
 // The snapshot to delete.

@@ -20,7 +20,7 @@ use support::events::{
     Events, Storage, append, appending, at, criterion, event, events, find, identified, identifiers, on_both_databases,
     positions, postgres_on, read, store, stored, tag, unchanged,
 };
-use support::snapshots::{KEY, delete, keep, snapshots, state};
+use support::snapshots::{KEY, delete, get, keep, snapshots, state};
 use support::{Node, channel, in_context, reason};
 use tonic::{Code, Request};
 
@@ -456,7 +456,7 @@ async fn postgres_that_stops_fails_every_call_about_events_and_snapshots() {
     let node = Node::with(|config| config.database = postgres_on(postgres.port())).await;
     let (mut client, mut storing) = (events(&node).await, snapshots(&node).await);
     store(&mut client, vec![identified("e-1")]).await;
-    let mut deleting = storing.clone();
+    let (mut getting, mut deleting) = (storing.clone(), storing.clone());
     postgres.stop().await;
     // From here on, a connection is checked before it is used.
     tokio::time::sleep(Duration::from_millis(1_500)).await;
@@ -472,12 +472,13 @@ async fn postgres_that_stops_fails_every_call_about_events_and_snapshots() {
             async { reading.read(ReadRequest::default()).await.unwrap_err() },
             async { find(&mut searching, Of::Head(Head {})).await.unwrap_err() },
             async { keep(&mut storing, state(1, "one")).await.unwrap_err() },
+            async { get(&mut getting, KEY, "1").await.unwrap_err() },
             async { delete(&mut deleting, KEY).await.unwrap_err() },
         )
     };
     let failed = tokio::time::timeout(Duration::from_secs(40), calls).await;
-    let (appended, read, found, kept, deleted) = failed.expect("the calls fail after 30 seconds");
-    for status in [appended, read, found, kept, deleted] {
+    let (appended, read, found, kept, got, deleted) = failed.expect("the calls fail after 30 seconds");
+    for status in [appended, read, found, kept, got, deleted] {
         assert_eq!(
             reason(&status),
             refused(Code::Unavailable, "DATABASE_AWAY"),
