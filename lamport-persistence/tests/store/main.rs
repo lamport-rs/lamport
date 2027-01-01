@@ -12,3 +12,4 @@ mod reads;
 mod reclaim;
 mod snapshots;
 mod subject;
+mod subscriptions;

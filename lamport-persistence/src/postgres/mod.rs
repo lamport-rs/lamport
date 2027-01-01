@@ -9,6 +9,7 @@ mod notifications;
 mod ownership;
 pub(crate) mod sign_in;
 mod snapshots;
+mod subscriptions;
 
 use std::time::Duration;
 
@@ -268,6 +269,8 @@ impl Contexts for Postgres {
             ("event_tags", "key, value, position"),
             ("events", "position"),
             ("snapshots", "key"),
+            ("subscription_segments", "subscription_id, segment"),
+            ("subscriptions", "name"),
         ] {
             let removed = sqlx::query(&format!(
                 "DELETE FROM {table} WHERE ctid = ANY(ARRAY( \

@@ -28,8 +28,9 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 | --- | ---: | --- |
 | Events per append | 10,000 | `LAMPORT_LIMIT_APPEND_EVENTS` |
 | Bytes of the events per append. Each tag and each metadata entry counts 128 bytes more | 64 MiB | `LAMPORT_LIMIT_APPEND_BYTES` |
-| Tags and names in the criteria of an append, a read or an event stream. A criterion without any counts as one | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
-| Segments per subscription | 1024 | `LAMPORT_LIMIT_STREAM_SEGMENTS` |
+| Tags and names in the criteria of an append, a read, an event stream or a subscription. A criterion without any counts as one | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
+| Segments per subscription | 1024 | `LAMPORT_LIMIT_SEGMENTS`, at most 1024 |
+| Bytes of the criteria of a subscription | 2.5 MiB | Fixed |
 | Names per handler | 10,000 | `LAMPORT_LIMIT_SUBSCRIPTIONS` |
 | Bytes per command, answer, query or update | 4 MiB minus 64 KiB | Fixed |
 | Bytes per message with query results, or with the end of a query or of updates | 4 MiB minus 64 KiB | Fixed |
@@ -38,6 +39,8 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 | Bytes per event name | 2048 | Fixed |
 | Bytes per tag, key and value together | 2048 | Fixed |
 | Bytes per key of a snapshot | 2048 | Fixed |
+| Bytes per key of the tag in the order of a subscription | 2048 | Fixed |
+| Bytes per subscription name | 255 | Fixed |
 | Characters per write identifier | 128 | Fixed |
 | Bytes per command or query name | 2048 | Fixed |
 | Bytes per handler name | 255 | Fixed |
@@ -79,6 +82,8 @@ The node keeps a message in memory until its last byte arrives.
 
 - **Size**: the size in memory, not the encoded size.
 - **Single append or snapshot**: accepted at any size while no other one waits.
+- **`Create` and `Change` of a subscription**: not counted. Each call holds up to 2.5 MiB of criteria while it waits for
+  the database.
 - **Live queries**: a live query counts from its start until it ends, also while no handler is connected. The
   node also uses about 100 bytes for each handler of a live query. These bytes don't count towards the limit. Updates
   count as [unread results](#limits-on-unread-query-results) instead.
@@ -123,12 +128,17 @@ The node keeps a large message in memory until its receiver has read it.
 - **Reads and event streams**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message. The
   [snapshot](./snapshots.md#reading) that a read starts from counts together with the first page: at most
   about 8 MiB, or 4 MiB and one larger event.
-- **Commands, queries, reads and event streams share this limit.** Unread query results or events can cause the loss of
-  a command's answer.
+- **List of subscriptions**: each subscription of more than 32 KiB counts as one message of up to 4 MiB. The node reads
+  the next one only when the send buffer of the client has space.
+- **`Create` and `Change` of a subscription**: a response of more than 32 KiB counts as one message.
+- **Commands, queries, reads, event streams and calls about subscriptions share this limit.** Unread query results or
+  events can cause the loss of a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
   `INTERNAL`.
+- **Dropped response of `Create` or `Change`**: the subscription can be stored or changed. The call fails with
+  `INTERNAL`.
 - **Dropped query result or update**: the call fails with `LEFT_UNREAD`, and the handlers of the query are notified.
-- **Dropped page of a read or an event stream**: the call fails with `LEFT_UNREAD`.
+- **Dropped page of a read or an event stream, or dropped subscription of a list**: the call fails with `LEFT_UNREAD`.
 - **Dropped command, query or live query on a handler stream**: the node [ends the handler
   stream](#end-of-a-handler-stream) with `LEFT_UNREAD`.
 - **Partly received message**: the client library can report `INTERNAL` in place of `LEFT_UNREAD`.
@@ -140,7 +150,8 @@ The node keeps a large message in memory until its receiver has read it.
 > messages that are not counted. The limit on connections doesn't protect the memory from clients that leave messages
 > unread. A call can hold up to 32 KiB of a small answer, 64 KiB of a large message, or about 48 KiB of small messages
 > on a stream. An unread read of events and an open event stream also hold their criteria, up to about 2 MiB each with
-> the default limit, which are not counted either.
+> the default limit, which are not counted either. An unread list of subscriptions holds the names of all subscriptions
+> of the context, whose number has no limit.
 
 ## Limits on a handler stream
 

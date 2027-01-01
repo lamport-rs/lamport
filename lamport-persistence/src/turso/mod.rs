@@ -6,6 +6,7 @@
 mod events;
 mod snapshots;
 mod sql;
+mod subscriptions;
 
 use std::fs::File;
 use std::path::Path;
@@ -29,7 +30,7 @@ impl From<::turso::Error> for Error {
 }
 
 /// Version of the schema in `schema.sql`. Databases with lower versions exist, from before the first release.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// Number of changes that a subscriber can be behind before its subscription ends.
 const CHANGE_BUFFER: usize = 4096;
@@ -169,7 +170,14 @@ impl Contexts for Turso {
             return Ok(false);
         };
         let id = row.int(0)?;
-        for table in ["event_tags", "events", "snapshots", "append_receipts"] {
+        for table in [
+            "event_tags",
+            "events",
+            "snapshots",
+            "subscription_segments",
+            "subscriptions",
+            "append_receipts",
+        ] {
             let mut delete = Sql::new(&format!("DELETE FROM {table} WHERE context_id = "));
             sql::execute(&tx, delete.bind(id)).await?;
         }

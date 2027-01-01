@@ -1,4 +1,4 @@
-//! Generates the stored form of an event from `proto/record.proto`.
+//! Generates the stored forms from `proto/record.proto`.
 
 use std::error::Error;
 use std::path::PathBuf;

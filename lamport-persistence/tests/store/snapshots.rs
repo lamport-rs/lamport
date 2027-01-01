@@ -62,7 +62,7 @@ async fn the_newest_snapshot_of_a_key_is_kept(subject: Subject) {
 
     let refused = store.store_snapshot("c", KEY, at(6, "six")).await.unwrap_err();
     assert!(
-        matches!(refused, Error::SnapshotBeyondHead { position: 6, head: 5 }),
+        matches!(refused, Error::PositionBeyondHead { position: 6, head: 5 }),
         "{refused:?}"
     );
     assert_eq!(kept(&store, KEY).await, Some(at(5, "the head")));

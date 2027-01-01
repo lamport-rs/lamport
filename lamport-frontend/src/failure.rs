@@ -45,10 +45,10 @@ pub(crate) fn storage(error: Error) -> Status {
                 "too many appends and snapshots wait for the database",
             );
         }
-        Error::SnapshotBeyondHead { .. } => {
+        Error::PositionBeyondHead { .. } => {
             return failed(
                 ErrorReason::PositionBeyondHead,
-                "the position of the snapshot is beyond the head of the context",
+                "the position is beyond the head of the context",
             );
         }
         _ => {}

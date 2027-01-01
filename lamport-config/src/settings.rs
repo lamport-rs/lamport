@@ -269,10 +269,14 @@ pub struct Limits {
     // PostgreSQL accepts no message over 1 GiB.
     #[schemars(range(min = 1, max = 536_870_912), extend("x-env" = "LAMPORT_LIMIT_APPEND_BYTES"))]
     pub append_bytes: u64,
-    /// Tags and names in the criteria of one append, read or event stream.
+    /// Tags and names in the criteria of one append, read, event stream or subscription.
     // Each criterion is a query within a query. The stack of PostgreSQL holds 6,000 of them, and not 8,192.
     #[schemars(range(min = 1, max = 4_096), extend("x-env" = "LAMPORT_LIMIT_CRITERIA_TERMS"))]
     pub criteria_terms: u64,
+    /// Segments of one subscription.
+    // A subscription with more could exceed the 4 MiB that clients accept in a message.
+    #[schemars(range(min = 1, max = 1_024), extend("x-env" = "LAMPORT_LIMIT_SEGMENTS"))]
+    pub segments: u64,
 }
 
 impl Default for Limits {
@@ -289,6 +293,7 @@ impl Default for Limits {
             append_events: 10_000,
             append_bytes: 64 * 1024 * 1024,
             criteria_terms: 1_024,
+            segments: 1_024,
         }
     }
 }

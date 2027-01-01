@@ -40,6 +40,24 @@ CREATE TABLE snapshots (
     PRIMARY KEY (context_id, key)
 );
 
+CREATE TABLE subscriptions (
+    context_id INTEGER NOT NULL,
+    name       TEXT    NOT NULL,
+    id         INTEGER NOT NULL,
+    selection  BLOB    NOT NULL,
+    paused     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (context_id, name)
+);
+
+CREATE TABLE subscription_segments (
+    context_id      INTEGER NOT NULL,
+    subscription_id INTEGER NOT NULL,
+    segment         INTEGER NOT NULL,
+    next_position   INTEGER NOT NULL,
+    failure         TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (context_id, subscription_id, segment)
+);
+
 CREATE TABLE append_receipts (
     context_id     INTEGER NOT NULL,
     write_id       TEXT    NOT NULL,
