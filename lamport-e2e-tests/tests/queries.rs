@@ -5,6 +5,7 @@ mod support;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use lamport_frontend::proto::commands::{self, Command, invoke_response::Outcome as CommandOutcome};
 use lamport_frontend::proto::common::{Value, value};
 use lamport_frontend::proto::queries::completed::Outcome as Answered;
 use lamport_frontend::proto::queries::ended::Outcome;
@@ -14,7 +15,7 @@ use support::queries::{
     Answerer, Asker, Queries, ROOM, SETTLE, completed, done, found, large, not_run, open, permits, queries, query,
     question, results, subscribe, unanswered, unsubscribe, within,
 };
-use support::{Node, reason, slow_channel, soon};
+use support::{Handler, Node, command, outcome, reason, send, slow_channel, soon};
 use tokio::time::Instant;
 use tonic::{Code, Request};
 
@@ -201,6 +202,37 @@ async fn a_query_for_which_there_is_no_memory_is_not_run() {
     let (number, _) = handler.received().await;
     handler.done(number).await;
     assert_eq!(fits.outcome().await, DONE);
+}
+
+#[tokio::test]
+async fn commands_and_queries_share_the_memory_for_what_waits() {
+    let node = Node::with(|config| config.limits.queued_bytes = 10_000).await;
+    let (client, commands) = (queries(&node).await, node.client().await);
+    let mut handler = Answerer::connect(&client, "one", "find", 0).await;
+    let _shop = Handler::connect(&commands, "shop-1", "place", 0).await;
+    let payload = vec![7; 6_000];
+    let request = AskRequest {
+        query: Some(Query {
+            payload: payload.clone(),
+            ..query("q-1", "find")
+        }),
+        timeout_ms: None,
+    };
+    let _waits = Asker::ask(&client, request).await;
+    let command = |id: &str| Command {
+        payload: payload.clone(),
+        ..command(id, "place")
+    };
+    match outcome(send(&commands, command("c-1"))).await.unwrap() {
+        CommandOutcome::NotRun(not_run) => assert_eq!(not_run.reason(), commands::not_run::Reason::TooManyWaiting),
+        other => panic!("{other:?}"),
+    }
+    // The memory is free again once the query is delivered.
+    handler.say(permits(1)).await;
+    handler.received().await;
+    let waits = send(&commands, command("c-2"));
+    tokio::time::sleep(SETTLE).await;
+    assert!(!waits.is_finished(), "the command doesn't wait");
 }
 
 #[tokio::test]

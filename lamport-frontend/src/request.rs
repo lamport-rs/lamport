@@ -277,10 +277,12 @@ mod tests {
     use tonic::{Code, Status};
 
     use super::{
-        MAX_CONTENT_BYTES, answer, command, context, handler_name, size, subscriptions, timeout, unsubscribed,
+        MAX_CONTENT_BYTES, answer, command, completed, context, handler_name, query, results, size, subscriptions,
+        timeout, unsubscribed,
     };
     use crate::proto::commands::{Answer, Command, CommandResult, Done, Subscription, answer::Outcome};
     use crate::proto::common::{Value, value};
+    use crate::proto::queries::{self, Completed, DeliveryResults, QueryResult};
 
     const INVALID: Option<Code> = Some(Code::InvalidArgument);
     const TOO_LARGE: Option<Code> = Some(Code::ResourceExhausted);
@@ -447,5 +449,58 @@ mod tests {
         let command = entries(10_000);
         let map = command.metadata.capacity() * size_of::<(String, Value)>();
         assert!(size(&command) > map, "{} for a map of {map}", size(&command));
+    }
+
+    #[test]
+    fn the_sizes_of_queries_results_and_ends_cover_their_payload_and_metadata() {
+        use crate::proto::queries::completed::Outcome;
+
+        const PAYLOAD: usize = 100_000;
+        let metadata: std::collections::HashMap<_, _> = (0..10_000)
+            .map(|number: u32| {
+                let kind = Some(value::Kind::Boolean(true));
+                (number.to_string(), Value { kind })
+            })
+            .collect();
+        let least = PAYLOAD + metadata.capacity() * size_of::<(String, Value)>();
+        let asked = queries::Query {
+            id: "id".to_owned(),
+            name: "name".to_owned(),
+            payload: vec![0; PAYLOAD],
+            metadata: metadata.clone(),
+            ..queries::Query::default()
+        };
+        let result = QueryResult {
+            payload: vec![0; PAYLOAD],
+            metadata,
+            ..QueryResult::default()
+        };
+        assert!(query(Some(asked)).unwrap().size > least);
+
+        let sent = DeliveryResults {
+            delivery_id: 7,
+            results: vec![result.clone(), QueryResult::default()],
+        };
+        let (number, sized) = results(sent).unwrap();
+        assert_eq!(number, 7);
+        assert!(sized[0].0 > least, "{}", sized[0].0);
+        assert!(sized[1].0 < 1_000, "{}", sized[1].0);
+
+        let (message, detail) = ("m".repeat(PAYLOAD), Some(result));
+        for outcome in [
+            Outcome::Refused(queries::Refused {
+                message: message.clone(),
+                detail: detail.clone(),
+            }),
+            Outcome::Failed(queries::Failed { message, detail }),
+        ] {
+            let end = Completed {
+                delivery_id: 7,
+                outcome: Some(outcome),
+            };
+            let (number, size, _) = completed(end).unwrap();
+            assert_eq!(number, 7);
+            assert!(size > PAYLOAD + least, "{size}");
+        }
     }
 }
