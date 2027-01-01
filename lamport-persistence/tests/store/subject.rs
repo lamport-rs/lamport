@@ -1,15 +1,11 @@
 //! The database that a test runs against.
 
-use std::net::{Ipv4Addr, TcpListener};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use lamport_persistence::{Change, Changes, Database, Store};
+use lamport_persistence::{Change, Changes, Database, Password, PostgresServer, Store};
+use lamport_testing::{PASSWORD, Postgres};
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection as _, Executor as _, PgConnection};
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::core::IntoContainerPort as _;
-use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
-use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt as _};
 use tokio::time::timeout;
 
 /// Runs each of the named tests on every engine, as `turso::<test>` and `postgres::<test>`.
@@ -39,8 +35,7 @@ pub(crate) use on_every_engine;
 /// A database on one engine, which no other test uses.
 pub(crate) struct Subject {
     database: Database,
-    /// The container of PostgreSQL, which is removed when the test ends, and its port.
-    postgres: Option<(ContainerAsync<Postgres>, u16)>,
+    postgres: Option<Postgres>,
 }
 
 impl Subject {
@@ -54,19 +49,10 @@ impl Subject {
 
     /// A PostgreSQL database in a container of its own.
     pub(crate) async fn postgres() -> Self {
-        let port = free_port();
-        let container = Postgres::default()
-            .with_tag("18.7")
-            .with_mapped_port(port, 5432.tcp())
-            .start()
-            .await
-            .expect("PostgreSQL starts");
+        let postgres = Postgres::start().await;
         Self {
-            database: Database::Postgres {
-                url: postgres_url(port),
-                connections: None,
-            },
-            postgres: Some((container, port)),
+            database: Database::Postgres(server_on(postgres.port())),
+            postgres: Some(postgres),
         }
     }
 
@@ -75,51 +61,30 @@ impl Subject {
         Store::open(&self.database).await.expect("the store opens")
     }
 
-    fn container(&self) -> &ContainerAsync<Postgres> {
-        &self.postgres.as_ref().expect("a PostgreSQL database").0
-    }
-
-    /// The port of PostgreSQL, also after it was started again.
-    pub(crate) fn port(&self) -> u16 {
-        self.postgres.as_ref().expect("a PostgreSQL database").1
-    }
-
-    /// Stops PostgreSQL, which closes its connections.
-    pub(crate) async fn stop(&self) {
-        self.container().stop().await.expect("PostgreSQL stops");
-    }
-
-    /// Starts PostgreSQL again.
-    pub(crate) async fn start(&self) {
-        self.container().start().await.expect("PostgreSQL starts again");
+    /// The container of PostgreSQL.
+    pub(crate) fn server(&self) -> &Postgres {
+        self.postgres.as_ref().expect("a PostgreSQL database")
     }
 
     /// Opens a connection of its own to PostgreSQL.
     pub(crate) async fn connection(&self) -> PgConnection {
-        PgConnection::connect(&postgres_url(self.port())).await.unwrap()
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(self.server().port())
+            .username("lamport")
+            .password(PASSWORD)
+            .database("lamport");
+        PgConnection::connect_with(&options).await.unwrap()
     }
 }
 
-/// The URL of the PostgreSQL that is reached on `port`.
-pub(crate) fn postgres_url(port: u16) -> String {
-    format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres")
-}
-
-/// Returns a free port that the system doesn't assign by itself.
-///
-/// Docker can publish a container on a port that another program uses on 127.0.0.1, if the system assigned both. The
-/// test would then reach the other program.
-pub(crate) fn free_port() -> u16 {
-    static TAKEN: AtomicU32 = AtomicU32::new(0);
-
-    loop {
-        // Tests that run at the same time in processes of their own get different ports.
-        let port = 20_000 + (std::process::id() * 8 + TAKEN.fetch_add(1, Ordering::Relaxed)) % 10_000;
-        let port = u16::try_from(port).expect("below 30,000");
-        let free = |address| TcpListener::bind((address, port)).is_ok();
-        if free(Ipv4Addr::LOCALHOST) && free(Ipv4Addr::UNSPECIFIED) {
-            return port;
-        }
+/// A container of PostgreSQL that is reached on `port` of 127.0.0.1.
+pub(crate) fn server_on(port: u16) -> PostgresServer {
+    PostgresServer {
+        host: "127.0.0.1".to_owned(),
+        port,
+        password: Password::Fixed(PASSWORD.to_owned()),
+        ..PostgresServer::default()
     }
 }
 

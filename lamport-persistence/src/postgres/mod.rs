@@ -4,16 +4,19 @@
 
 mod connections;
 mod notifications;
+pub(crate) mod sign_in;
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::Executor as _;
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
+use sqlx::postgres::{PgConnection, PgPoolOptions};
+use tokio::task::JoinSet;
 
 use crate::engine::Contexts;
 use crate::postgres::connections::Connections;
-use crate::{DatabaseError, Error, Result};
+use crate::postgres::sign_in::PasswordCommand;
+use crate::{DatabaseError, Error, PostgresServer, Result};
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
@@ -38,12 +41,22 @@ pub(crate) fn is_away(error: &sqlx::Error) -> bool {
     }
 }
 
+/// Whether `error`, from a new connection, is a refused sign-in. `PgBouncer` refuses it as a violation of the protocol.
+fn is_refused(error: &sqlx::Error) -> bool {
+    let sqlx::Error::Database(refused) = error else {
+        return false;
+    };
+    refused
+        .code()
+        .is_some_and(|code| code.starts_with("28") || code == "08P01")
+}
+
 /// Whether PostgreSQL says with `code` that it has no session for the node, or ends the current one.
 ///
-/// Connection failures, a stop, a crash, a start, no connections left, and a standby, which the old primary can
-/// be after a failover.
+/// Connection failures, a refused sign-in, which a renewed password can end, a stop, a crash, a start,
+/// no connections left, and a standby, which the old primary can be after a failover.
 fn is_leaving(code: &str) -> bool {
-    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03" | "53300" | "25006")
+    code.starts_with("08") || code.starts_with("28") || matches!(code, "57P01" | "57P02" | "57P03" | "53300" | "25006")
 }
 
 /// How long a pooled connection can be idle and still be used without a check that it is alive.
@@ -110,17 +123,35 @@ fn pool_options(connections: u32) -> PgPoolOptions {
 #[derive(Debug)]
 pub(crate) struct Postgres {
     pool: Connections,
+    /// Renews the password, and ends with this.
+    _renewal: JoinSet<()>,
 }
 
 impl Postgres {
-    /// Connects to the database at `url` and brings its schema up to date.
-    pub(crate) async fn connect(url: &str, connections: u32) -> Result<Self> {
-        let options: PgConnectOptions = url.parse()?;
-        let pool = pool_options(connections).connect_with(options).await?;
+    /// Connects to the database of `server` and brings its schema up to date. A password command runs again every
+    /// `renewal`.
+    pub(crate) async fn connect(server: &PostgresServer, renewal: Duration) -> Result<Self> {
+        let options = sign_in::options(server).await?;
+        tracing::info!(
+            name: "store.database.opening",
+            host = server.host,
+            port = server.port,
+            "opening the database",
+        );
+        let pool = match pool_options(server.connections).connect_with(options.clone()).await {
+            // The pool retried until its timeout, and doesn't report why it got no connection.
+            Err(sqlx::Error::PoolTimedOut) => {
+                answered_within(ALIVE_TIMEOUT, notifications::admitted(&options)).await?;
+                return Err(sqlx::Error::PoolTimedOut.into());
+            }
+            pool => pool?,
+        };
         sqlx::migrate!("./migrations").run(&pool).await?;
-        Ok(Self {
-            pool: Connections::new(pool),
-        })
+        let pool = Connections::new(pool, PasswordCommand::of(&server.password));
+        let mut tasks = JoinSet::new();
+        let renewing = pool.clone();
+        tasks.spawn(async move { renewing.renew_every(renewal).await });
+        Ok(Self { pool, _renewal: tasks })
     }
 }
 
@@ -166,17 +197,21 @@ impl Contexts for Postgres {
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
+    use std::time::Duration;
 
     use sqlx::postgres::{PgConnectOptions, PgSslMode};
     use sqlx::{ConnectOptions as _, PgConnection};
     use tokio::io::AsyncReadExt as _;
     use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
-    use super::{is_away, is_leaving};
+    use super::{Postgres, is_away, is_leaving, sign_in};
+    use crate::engine::Notifications as _;
+    use crate::{Password, PostgresServer};
 
     #[test]
     fn a_database_that_is_away_is_told_from_one_that_answers() {
-        for code in ["08006", "57P01", "57P02", "57P03", "53300", "25006"] {
+        for code in ["08006", "28P01", "28000", "57P01", "57P02", "57P03", "53300", "25006"] {
             assert!(is_leaving(code), "{code}");
         }
         // Invalid data, a full disk, a canceled statement, a deadlock.
@@ -189,6 +224,73 @@ mod tests {
         // The server answers, and asks for what the driver doesn't have.
         let unknown = "unknown authentication method: 7".to_owned();
         assert!(!is_away(&sqlx::Error::Protocol(unknown)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_open_store_renews_its_password_until_it_is_dropped() {
+        let postgres = lamport_testing::Postgres::start().await;
+        let file = std::env::temp_dir().join(format!("lamport-runs-{}", std::process::id()));
+        let server = PostgresServer {
+            host: "127.0.0.1".to_owned(),
+            port: postgres.port(),
+            password: Password::Command {
+                program: "sh".to_owned(),
+                args: [
+                    "-c",
+                    "echo run >> \"$0\"; echo \"$1\"",
+                    file.to_str().unwrap(),
+                    lamport_testing::PASSWORD,
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+            },
+            ..PostgresServer::default()
+        };
+        let runs = || std::fs::read_to_string(&file).unwrap().lines().count();
+        let store = Postgres::connect(&server, Duration::from_millis(50)).await.unwrap();
+        let renewed = async {
+            while runs() < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), renewed)
+            .await
+            .expect("the command runs again");
+
+        drop(store);
+        // One run can be under way.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let last = runs();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(runs(), last);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_signs_in_again_after_its_password_was_changed() {
+        let postgres = lamport_testing::Postgres::start().await;
+        let file = std::env::temp_dir().join(format!("lamport-changed-{}", std::process::id()));
+        std::fs::write(&file, lamport_testing::PASSWORD).unwrap();
+        let server = PostgresServer {
+            host: "127.0.0.1".to_owned(),
+            port: postgres.port(),
+            password: Password::Command {
+                program: "cat".to_owned(),
+                args: vec![file.to_str().unwrap().to_owned()],
+            },
+            ..PostgresServer::default()
+        };
+        let store = Postgres::connect(&server, sign_in::RENEWAL).await.unwrap();
+        let change = "ALTER USER lamport PASSWORD 'changed'";
+        sqlx::query(change).execute(&store.pool).await.unwrap();
+
+        std::fs::write(&file, "changed").unwrap();
+
+        // The notifications have a connection of their own, which is a new one.
+        store.changes().await.unwrap();
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// The error has no kind of its own, only a text of the driver, which an update can change.

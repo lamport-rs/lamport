@@ -64,4 +64,7 @@ enum ErrorReason {
   // ALREADY_EXISTS: another query or live query with the same identifier is open on the node. The rejected
   // one was not delivered.
   QUERY_ID_TAKEN = 12;
+
+  // UNAVAILABLE: the node can't reach its database or sign in to it. It can have executed the call.
+  DATABASE_AWAY = 13;
 }

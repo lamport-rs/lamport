@@ -6,6 +6,7 @@ use std::path::PathBuf;
 fn main() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?).join("../proto");
     let files = [
+        "admin/v1/contexts",
         "commands/v1/commands",
         "common/v1/errors",
         "common/v1/values",

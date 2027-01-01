@@ -5,17 +5,18 @@
 //! engine. Once a store is open, both engines behave the same.
 
 mod changes;
+mod database;
 mod engine;
 mod postgres;
 mod turso;
 
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::engine::Engine;
 
 pub use crate::changes::{Change, Changes};
+pub use crate::database::{Database, Password, PostgresServer, Tls, TlsMode};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -73,44 +74,6 @@ impl Error {
 /// Result of a storage operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Where a store keeps its data, with what the engine needs to reach it.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Database {
-    /// PostgreSQL, for every deployment.
-    Postgres {
-        /// Connection URL.
-        url: String,
-        /// Maximum number of connections in the pool. `None` for [`Database::DEFAULT_CONNECTIONS`].
-        connections: Option<u32>,
-    },
-    /// Turso, inside this process, for development.
-    Embedded {
-        /// The database file, which no other process can open at the same time. `None` keeps the data in memory.
-        path: Option<PathBuf>,
-    },
-}
-
-impl Database {
-    /// Maximum number of connections in the pool, unless configured otherwise.
-    ///
-    /// Few on purpose: excess statements wait in this process instead of competing for the CPU of the database.
-    pub const DEFAULT_CONNECTIONS: u32 = 12;
-}
-
-impl fmt::Debug for Database {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            // The URL can contain a password.
-            Self::Postgres { connections, .. } => f
-                .debug_struct("Postgres")
-                .field("url", &"<redacted>")
-                .field("connections", connections)
-                .finish(),
-            Self::Embedded { path } => f.debug_struct("Embedded").field("path", path).finish(),
-        }
-    }
-}
-
 /// Handle to the database. Cloning is cheap and shares the connections.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -124,13 +87,12 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database is unreachable, its URL is invalid, its file can't be opened or is open
-    /// in another process, or its schema is not the one of this version.
+    /// Returns an error if the database is unreachable or refuses the user, its password command fails, its file
+    /// can't be opened or is open in another process, or its schema is not the one of this version.
     pub async fn open(database: &Database) -> Result<Self> {
         let engine: Arc<dyn Engine> = match database {
-            Database::Postgres { url, connections } => {
-                let connections = connections.unwrap_or(Database::DEFAULT_CONNECTIONS);
-                Arc::new(postgres::Postgres::connect(url, connections).await?)
+            Database::Postgres(server) => {
+                Arc::new(postgres::Postgres::connect(server, postgres::sign_in::RENEWAL).await?)
             }
             Database::Embedded { path } => Arc::new(turso::Turso::open(path.as_deref()).await?),
         };
@@ -175,25 +137,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns an error if the database doesn't accept the subscription within 10 seconds.
+    /// Returns an error if the database doesn't accept the subscription within 10 seconds, or within 45 seconds if it
+    /// refuses the password and the password command runs.
     pub async fn changes(&self) -> Result<Changes> {
         self.engine.changes().await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Database;
-
-    #[test]
-    fn the_url_of_a_database_is_redacted() {
-        let database = Database::Postgres {
-            url: "postgres://lamport:secret@db/lamport".to_owned(),
-            connections: None,
-        };
-        assert_eq!(
-            format!("{database:?}"),
-            r#"Postgres { url: "<redacted>", connections: None }"#
-        );
     }
 }

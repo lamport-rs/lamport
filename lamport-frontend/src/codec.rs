@@ -254,6 +254,9 @@ mod tests {
         assert_eq!(
             requests,
             [
+                "lamport.admin.v1.CreateContextRequest",
+                "lamport.admin.v1.DeleteContextRequest",
+                "lamport.admin.v1.ListContextsRequest",
                 "lamport.commands.v1.HandleRequest",
                 "lamport.commands.v1.InvokeRequest",
                 "lamport.queries.v1.AskRequest",

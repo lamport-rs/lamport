@@ -7,6 +7,8 @@ mod load;
 mod schema;
 mod settings;
 
-pub use crate::load::{Error, load};
+pub use crate::load::{Error, Purpose, load};
 pub use crate::schema::template;
-pub use crate::settings::{Commands, Limits, Listen, Queries, Settings, Shutdown};
+pub use crate::settings::{
+    Commands, Database, Limits, Listen, PasswordCommand, Queries, Secret, Settings, Shutdown, Tls, TlsMode,
+};

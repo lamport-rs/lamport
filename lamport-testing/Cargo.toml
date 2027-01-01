@@ -1,0 +1,18 @@
+[package]
+name = "lamport-testing"
+description = "What the tests of several crates share: databases in containers, and free ports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
+keywords = ["postgresql", "testing"]
+categories = ["development-tools::testing"]
+
+[dependencies]
+testcontainers-modules = { workspace = true, features = ["postgres"] }
+
+[lints]
+workspace = true

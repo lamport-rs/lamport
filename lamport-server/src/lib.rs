@@ -9,11 +9,14 @@ use std::pin::pin;
 use std::time::Duration;
 
 use lamport_frontend::Frontend;
+use lamport_persistence::Store;
 use tokio::net::TcpListener;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub use crate::settings::{Config, Keepalive};
+pub use lamport_persistence::{Database, Password, PostgresServer, Tls, TlsMode};
+
+pub use crate::settings::{Config, Keepalive, postgres};
 
 /// The version of this server, as `lamport --version` prints it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,6 +37,9 @@ const LAST_RESPONSES: Duration = Duration::from_secs(1);
 /// Why a server did not start, or ended without being asked to.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The database is unreachable, or can't be used.
+    #[error("cannot open the database")]
+    Database(#[from] lamport_persistence::Error),
     /// The address can't be used, for example because another process listens on it.
     #[error("cannot listen on {address}")]
     Listen {
@@ -54,17 +60,21 @@ pub enum Error {
 #[derive(Debug)]
 pub struct Server {
     config: Config,
+    store: Store,
     listener: TcpListener,
     address: SocketAddr,
 }
 
 impl Server {
-    /// Listens on the address of `config`.
+    /// Opens the database of `config`, and then listens on its address.
+    ///
+    /// While the port of the database refuses connections, or PostgreSQL is starting, it is tried for 30 seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Listen`] if the address can't be used.
+    /// Returns [`Error::Database`] if the database can't be opened, and [`Error::Listen`] if the address can't be used.
     pub async fn bind(config: Config) -> Result<Self, Error> {
+        let store = Store::open(&config.database).await?;
         let failed = |source| Error::Listen {
             address: config.address,
             source,
@@ -73,6 +83,7 @@ impl Server {
         let address = listener.local_addr().map_err(failed)?;
         Ok(Self {
             config,
+            store,
             listener,
             address,
         })
@@ -103,7 +114,7 @@ impl Server {
             sending_bytes,
             ..
         } = self.config;
-        let frontend = Frontend::new(limits, queries, receive, sending_bytes);
+        let frontend = Frontend::new(self.store, limits, queries, receive, sending_bytes);
         let accept = listener::Limits {
             connections,
             timeout: keepalive.timeout,
@@ -138,7 +149,7 @@ impl Server {
             Ok(ended) => ended?,
             Err(_elapsed) => tracing::warn!(
                 name: "server.connections.open",
-                "closing the connections of clients that did not read their last responses",
+                "closing the connections with calls that are still open",
             ),
         }
         Ok(())

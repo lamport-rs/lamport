@@ -37,6 +37,9 @@ const ENTRY_BYTES: usize = 2 * size_of::<(String, Value)>();
 /// The metadata that names the context of a call.
 const CONTEXT: &str = "lamport-context";
 
+/// The name that permissions for the whole system have in place of a context.
+const RESERVED_CONTEXT: &str = "lamport-system";
+
 /// Returns the context of a call.
 pub(crate) fn context(metadata: &MetadataMap) -> Result<String, Status> {
     let mut contexts = metadata.get_all(CONTEXT).iter();
@@ -50,6 +53,20 @@ pub(crate) fn context(metadata: &MetadataMap) -> Result<String, Status> {
         )));
     }
     Ok(String::from_utf8_lossy(context).into_owned())
+}
+
+/// Checks the name of a context to create or delete.
+///
+/// A [`context`] of a call can have more characters. No context with them exists.
+pub(crate) fn context_name(name: &str) -> Result<(), Status> {
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.@".contains(&byte);
+    if name == RESERVED_CONTEXT || !(1..=MAX_CONTEXT_CHARACTERS).contains(&name.len()) || !name.bytes().all(allowed) {
+        return Err(invalid(format!(
+            "`name` must have 1 to {MAX_CONTEXT_CHARACTERS} ASCII letters, digits, `-`, `_`, `.` and `@`, and can't be \
+             `{RESERVED_CONTEXT}`"
+        )));
+    }
+    Ok(())
 }
 
 /// Returns the time that a sender waits, at most `longest`.
@@ -296,8 +313,8 @@ mod tests {
     use tonic::{Code, Status};
 
     use super::{
-        MAX_CONTENT_BYTES, answer, command, completed, context, handler_name, query, results, size, subscriptions,
-        timeout, unsubscribed, update,
+        MAX_CONTENT_BYTES, answer, command, completed, context, context_name, handler_name, query, results, size,
+        subscriptions, timeout, unsubscribed, update,
     };
     use crate::proto::commands::{Answer, Command, CommandResult, Done, Subscription, answer::Outcome};
     use crate::proto::common::{Value, value};
@@ -336,6 +353,25 @@ mod tests {
             assert_eq!(named(&[wrong]), Err(Code::InvalidArgument), "{wrong:?}");
         }
         assert_eq!(named(&[b"one", b"two"]), Err(Code::InvalidArgument));
+    }
+
+    #[test]
+    fn the_name_of_a_context_has_letters_digits_and_few_signs() {
+        for name in ["default", "Orders-2", "a_b.c@d", "-", &"c".repeat(255)] {
+            context_name(name).unwrap();
+        }
+        for name in [
+            "",
+            " ",
+            "two words",
+            "a/b",
+            "null\0",
+            "\u{e9}",
+            "lamport-system",
+            &"c".repeat(256),
+        ] {
+            assert_eq!(code(context_name(name)), INVALID, "{name:?}");
+        }
     }
 
     #[test]

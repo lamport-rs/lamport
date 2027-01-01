@@ -9,7 +9,7 @@ use crate::Settings;
 
 /// What the template begins with.
 const TEMPLATE_START: &str = "\
-## Settings of a Lamport server, with their defaults. To change one, remove the # before the setting and
+## Settings of a Lamport server, with their defaults or an example. To change one, remove the # before the setting and
 ## before its section. An environment variable overrides the setting in this file.
 ##
 ## Validate this file: lamport config check lamport.yaml
@@ -19,18 +19,40 @@ const TEMPLATE_START: &str = "\
 /// A setting as it is declared.
 #[derive(Debug)]
 pub(crate) struct Setting {
-    pub(crate) section: String,
-    pub(crate) name: String,
-    pub(crate) variable: String,
+    /// The sections that contain it, outermost first, and its name.
+    pub(crate) path: Vec<String>,
+    /// The environment variable, if one sets it.
+    pub(crate) variable: Option<String>,
     pub(crate) meaning: String,
-    pub(crate) default: u64,
-    pub(crate) range: Range,
+    pub(crate) kind: Kind,
+}
+
+/// What a setting can contain.
+#[derive(Debug)]
+pub(crate) enum Kind {
+    Number {
+        default: u64,
+        range: Range,
+    },
+    /// A text without a default has an example.
+    Text {
+        default: Option<String>,
+        example: String,
+    },
+    Choice {
+        default: String,
+        values: Vec<String>,
+    },
+    /// Texts, none by default.
+    List {
+        example: String,
+    },
 }
 
 impl Setting {
     /// Returns the key in the file.
     pub(crate) fn key(&self) -> String {
-        format!("{}.{}", self.section, self.name)
+        self.path.join(".")
     }
 }
 
@@ -64,47 +86,89 @@ fn schema() -> Value {
 
 /// Returns every setting, in the order of the declarations.
 pub(crate) fn settings() -> Vec<Setting> {
-    let schema = schema();
     let mut settings = Vec::new();
-    for (section, declared) in schema["properties"].as_object().into_iter().flatten() {
-        for (name, declared) in declared["properties"].as_object().into_iter().flatten() {
-            settings.push(Setting {
-                section: section.clone(),
-                name: name.clone(),
-                variable: declared["x-env"].as_str().unwrap_or_default().to_owned(),
-                meaning: declared["description"].as_str().unwrap_or_default().to_owned(),
-                default: declared["default"].as_u64().unwrap_or_default(),
-                range: Range {
-                    least: declared["minimum"].as_u64().unwrap_or_default(),
-                    most: declared["maximum"].as_u64(),
-                },
-            });
-        }
-    }
+    collect(&schema(), &[], &mut settings);
     settings
 }
 
-/// Returns a configuration file with every setting and its default, all of them commented out.
+/// Adds the settings of the section at `path`, and of the sections in it.
+fn collect(section: &Value, path: &[String], settings: &mut Vec<Setting>) {
+    for (name, declared) in section["properties"].as_object().into_iter().flatten() {
+        let path = [path, std::slice::from_ref(name)].concat();
+        if declared["properties"].is_object() {
+            collect(declared, &path, settings);
+            continue;
+        }
+        settings.push(Setting {
+            path,
+            variable: declared["x-env"].as_str().map(str::to_owned),
+            meaning: declared["description"].as_str().unwrap_or_default().to_owned(),
+            kind: kind(declared),
+        });
+    }
+}
+
+fn kind(declared: &Value) -> Kind {
+    let default = &declared["default"];
+    let example = &declared["examples"][0];
+    if let Some(default) = default.as_u64() {
+        return Kind::Number {
+            default,
+            range: Range {
+                least: declared["minimum"].as_u64().unwrap_or_default(),
+                most: declared["maximum"].as_u64(),
+            },
+        };
+    }
+    if let Some(values) = declared["oneOf"].as_array() {
+        let values = values.iter().filter_map(|value| value["const"].as_str());
+        return Kind::Choice {
+            default: default.as_str().unwrap_or_default().to_owned(),
+            values: values.map(str::to_owned).collect(),
+        };
+    }
+    if declared["type"] == "array" {
+        return Kind::List {
+            example: example.to_string(),
+        };
+    }
+    Kind::Text {
+        default: default.as_str().map(str::to_owned),
+        example: example.as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+/// Returns a configuration file with every setting and its default or an example, all of them commented out.
 #[must_use]
 pub fn template() -> String {
     let mut template = TEMPLATE_START.to_owned();
-    let mut section = String::new();
+    let mut open: Vec<String> = Vec::new();
     for setting in settings() {
-        if setting.section != section {
-            template.extend(["\n#", &setting.section, ":\n"]);
-            section.clone_from(&setting.section);
+        let Some((name, sections)) = setting.path.split_last() else {
+            continue;
+        };
+        // The sections that the setting before it isn't in.
+        let shared = open.iter().zip(sections).take_while(|(open, section)| open == section);
+        for (depth, section) in sections.iter().enumerate().skip(shared.count()) {
+            let _infallible = write!(template, "\n#{}{section}:\n", "  ".repeat(depth));
         }
-        let Setting {
-            name,
-            variable,
-            meaning,
-            default,
-            range,
-            ..
-        } = setting;
+        open = sections.to_vec();
+        let (values, value) = match setting.kind {
+            Kind::Number { default, range } => (format!("A whole number {range}."), default.to_string()),
+            Kind::Choice { default, values } => (format!("One of: {}.", values.join(", ")), default),
+            Kind::Text {
+                default: Some(default), ..
+            } => ("A text.".to_owned(), default),
+            Kind::Text { example, .. } => ("No default. This is an example.".to_owned(), example),
+            Kind::List { example } => ("A list of texts. This is an example.".to_owned(), example),
+        };
+        let variable = setting
+            .variable
+            .map_or_else(String::new, |variable| format!(" Variable: {variable}"));
+        let (meaning, indent) = (setting.meaning, "  ".repeat(sections.len()));
         let _infallible = write!(
             template,
-            "\n## {meaning}\n## A whole number {range}. Variable: {variable}\n#  {name}: {default}\n"
+            "\n## {meaning}\n## {values}{variable}\n#{indent}{name}: {value}\n"
         );
     }
     template
@@ -116,20 +180,26 @@ mod tests {
     use std::fmt::Write as _;
     use std::path::Path;
 
-    use super::{settings, template};
-    use crate::{Settings, load};
+    use super::{Kind, settings, template};
+    use crate::{PasswordCommand, Purpose, Settings, load};
 
     #[test]
     fn every_setting_is_declared_completely() {
         let settings = settings();
-        assert_eq!(settings.len(), 11);
+        assert_eq!(settings.len(), 22);
         for setting in settings {
             let key = setting.key();
-            assert!(setting.variable.starts_with("LAMPORT_"), "{key}");
-            assert!(
-                setting.range.least > 0 && setting.range.contains(setting.default),
-                "{key}"
-            );
+            match setting.variable {
+                Some(variable) => assert!(variable.starts_with("LAMPORT_"), "{key}"),
+                // A variable can't contain a list.
+                None => assert!(key.starts_with("database.password_command."), "{key}"),
+            }
+            match setting.kind {
+                Kind::Number { default, range } => assert!(range.least > 0 && range.contains(default), "{key}"),
+                Kind::Text { default, example } => assert!(default.is_some() == example.is_empty(), "{key}"),
+                Kind::Choice { default, values } => assert!(values.contains(&default), "{key}"),
+                Kind::List { example } => assert!(example.starts_with('['), "{key}"),
+            }
             assert!(setting.meaning.ends_with('.'), "{key}");
             assert!(
                 !setting.meaning.contains(['\n', '|']),
@@ -145,15 +215,40 @@ mod tests {
         let lines = template.lines().filter(|line| !line.starts_with("##"));
         let lines = lines.map(|line| line.strip_prefix('#').unwrap_or(line));
         let text = lines.collect::<Vec<_>>().join("\n") + "\n";
-        for setting in settings() {
-            let line = format!("\n  {}: {}\n", setting.name, setting.default);
-            assert!(text.contains(&line), "{} is missing: {text}", setting.key());
-        }
         let path = std::env::temp_dir().join(format!("lamport-template-{}.yaml", std::process::id()));
-        std::fs::write(&path, &text).unwrap();
-        let read = load(Some(&path), |_| Err(VarError::NotPresent));
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(read.unwrap(), Settings::default(), "{text}");
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let read = load(Some(&path), |_| Err(VarError::NotPresent), Purpose::Server);
+            std::fs::remove_file(&path).unwrap();
+            read.unwrap_or_else(|error| panic!("{error}: {text}"))
+        };
+        let mut defaults = text.clone();
+        for setting in settings() {
+            let (key, name) = (setting.key(), setting.path.last().unwrap());
+            let (value, is_example) = match setting.kind {
+                Kind::Number { default, .. } => (default.to_string(), false),
+                Kind::Choice { default, .. }
+                | Kind::Text {
+                    default: Some(default), ..
+                } => (default, false),
+                Kind::Text { example, .. } | Kind::List { example } => (example, true),
+            };
+            let line = format!("\n{}{name}: {value}\n", "  ".repeat(setting.path.len() - 1));
+            assert!(text.contains(&line), "{key} is missing: {text}");
+            if is_example {
+                defaults = defaults.replace(&line, "\n");
+            }
+        }
+        // A section without settings is a mistake.
+        let defaults = defaults.replace("\n  password_command:\n", "\n");
+        assert_eq!(read(&defaults), Settings::default(), "{defaults}");
+
+        // A certificate authority needs a check of the certificate, and only one setting has the password.
+        let examples = text.replace("mode: prefer", "mode: verify-full");
+        let examples = read(&examples.replace("\n  password: secret\n", "\n")).database;
+        assert_eq!(examples.endpoint(), Some(("localhost", 5432)));
+        assert_ne!(examples.password_command, PasswordCommand::default());
+        assert!(examples.tls.ca_file.is_some() && examples.tls.key_file.is_some());
         assert!(
             template.lines().all(|line| line.starts_with('#') || line.is_empty()),
             "{template}"
@@ -166,15 +261,29 @@ mod tests {
         const START: &str = "<!-- Generated from lamport-config: start -->\n";
         const END: &str = "<!-- Generated from lamport-config: end -->\n";
 
-        let mut list = "\n| Setting | Description | Default | Range |\n| --- | --- | ---: | --- |\n".to_owned();
+        let mut list = "\n| Setting | Description | Default | Values |\n| --- | --- | ---: | --- |\n".to_owned();
         for setting in settings() {
-            let range = match setting.range.most {
-                Some(most) => format!("{} to {most}", setting.range.least),
-                None => format!("At least {}", setting.range.least),
+            let key = setting.key();
+            let (default, values) = match setting.kind {
+                Kind::Text { default, .. } => {
+                    let default = default.map_or_else(|| "None".to_owned(), |default| format!("`{default}`"));
+                    (default, "Text".to_owned())
+                }
+                Kind::Choice { default, values } => (format!("`{default}`"), format!("`{}`", values.join("`, `"))),
+                Kind::List { .. } => ("None".to_owned(), "List of texts".to_owned()),
+                Kind::Number { default, range } => {
+                    let values = match range.most {
+                        Some(most) => format!("{} to {most}", range.least),
+                        None => format!("At least {}", range.least),
+                    };
+                    (default.to_string(), values)
+                }
             };
-            let (key, variable) = (setting.key(), setting.variable);
-            let (meaning, default) = (setting.meaning.trim_end_matches('.'), setting.default);
-            writeln!(list, "| `{key}`<br>`{variable}` | {meaning} | {default} | {range} |").unwrap();
+            let meaning = setting.meaning.trim_end_matches('.');
+            let variable = setting
+                .variable
+                .map_or_else(String::new, |variable| format!("<br>`{variable}`"));
+            writeln!(list, "| `{key}`{variable} | {meaning} | {default} | {values} |").unwrap();
         }
         list.push('\n');
 

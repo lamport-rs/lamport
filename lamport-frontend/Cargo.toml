@@ -25,6 +25,7 @@ tonic-types = { workspace = true }
 tracing = { workspace = true }
 
 lamport-gateway = { workspace = true }
+lamport-persistence = { workspace = true }
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }

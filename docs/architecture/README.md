@@ -87,6 +87,7 @@ Crates are located at the root of the repository.
 | `lamport-telemetry` | Metrics, traces and logs |
 | `lamport-ui` | Web UI |
 | `lamport-e2e-tests` | Tests of the whole server through its clients. Not part of the product |
+| `lamport-testing` | PostgreSQL containers and free ports for the tests. Not part of the product |
 
 ### Append sequence
 

@@ -1851,6 +1851,7 @@ dependencies = [
  "futures-util",
  "lamport-frontend",
  "lamport-server",
+ "lamport-testing",
  "prost",
  "tokio",
  "tonic",
@@ -1865,6 +1866,7 @@ dependencies = [
  "futures-util",
  "http-body",
  "lamport-gateway",
+ "lamport-persistence",
  "prost",
  "prost-types",
  "protoc-bin-vendored",
@@ -1893,8 +1895,8 @@ dependencies = [
  "async-stream",
  "async-trait",
  "futures-util",
+ "lamport-testing",
  "sqlx",
- "testcontainers-modules",
  "thiserror",
  "tokio",
  "tracing",
@@ -1910,6 +1912,8 @@ dependencies = [
  "lamport-config",
  "lamport-frontend",
  "lamport-gateway",
+ "lamport-persistence",
+ "lamport-testing",
  "mimalloc",
  "socket2",
  "thiserror",
@@ -1918,6 +1922,13 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lamport-testing"
+version = "0.1.0"
+dependencies = [
+ "testcontainers-modules",
 ]
 
 [[package]]

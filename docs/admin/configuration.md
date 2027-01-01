@@ -1,11 +1,113 @@
 # Configure a server
 
-A server reads its settings from an optional YAML file and from environment variables. Each setting has a default, so a
-server also starts without both. For the design decisions, see [Configuration](../architecture/configuration.md).
+A server reads its settings from an optional YAML file and from environment variables. Only the address of the database
+is required. For the design decisions, see [Configuration](../architecture/configuration.md).
+
+## Specify the database
+
+The section `database` specifies the address of [PostgreSQL](./postgresql.md), the database, and the user:
+
+```yaml
+database:
+  address: db.example.com:5432
+  name: lamport
+  user: lamport
+```
+
+Without a port, the server uses port 5432. An IPv6 address needs brackets and quotes, such as `"[::1]:5432"`. For a Unix
+socket, `address` is the absolute path of its folder, such as `/run/postgresql`.
+
+Set the password with an environment variable, or with `database.password` in the file:
+
+```bash
+LAMPORT_DATABASE_PASSWORD=secret lamport --config-file lamport.yaml
+```
+
+The server creates its tables in an empty database. It doesn't start without an address. While the port refuses
+connections or PostgreSQL is starting, the server retries for 30 seconds and then exits. It exits at once after any
+other error, such as an unknown host name. A container of PostgreSQL that is starting can also cause such an error.
+Configure the container runtime to restart the server.
+
+### Password command
+
+A program can print the password, in place of `database.password` or `LAMPORT_DATABASE_PASSWORD`. Use a password command
+for passwords and tokens that expire:
+
+```yaml
+database:
+  password_command:
+    command: /usr/local/bin/database-password
+    args: [--user, lamport, --port, "5432"]
+```
+
+- **Output**: the server uses the standard output as the password, without the line breaks at its end.
+- **Shell**: none. Variables and pipes in `args` have no effect.
+- **Numbers in `args`**: in quotes.
+- **Time limit**: 30 seconds. The server then ends the program, but not the processes that the program started.
+- **Renewal**: the server runs the program at the start and every 5 minutes. New connections use the latest password.
+  Open connections continue.
+- **Refused password**: the server runs the program at once, and repeats the sign-in with the new password. After a run,
+  a refused password starts the next one only after 5 seconds.
+- **Failure at the start**: the server exits.
+- **Failure of a renewal**: the server logs a warning, continues with the last password, and runs the program again
+  after 30 seconds.
+- **Log**: after a failure, the server logs the error output of the program. The program must not write secrets to it.
+
+After a password is changed, calls that need a new connection wait for the program. They fail with `DATABASE_AWAY` while
+the program still prints the old password. A token should be valid for at least 10 minutes when the program prints it,
+so that it is renewed before it expires. In a container, the image must contain the program.
+
+### TLS
+
+By default, the server uses TLS if PostgreSQL supports it, and doesn't check the certificate. To require TLS and check
+the certificate and the host name in it:
+
+```yaml
+database:
+  tls:
+    mode: verify-full
+    ca_file: /certs/ca.pem
+```
+
+| `tls.mode` | Encrypted | Certificate checked |
+| --- | --- | --- |
+| `disable` | Never | No |
+| `prefer` | If PostgreSQL supports TLS | No |
+| `require` | Always | No |
+| `verify-full` | Always | Authority and host name |
+
+The server trusts the certificate authorities of the operating system, and those in `ca_file`. With `verify-full`, the
+certificate must contain the host of `database.address`. `cert_file` and `key_file` specify a client certificate.
+
+The server reads the files for each new connection, so a renewed certificate doesn't require a restart.
+
+### Variables of PostgreSQL clients
+
+The PostgreSQL driver also reads environment variables of PostgreSQL's own clients:
+
+- `PGPASSWORD`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY`, if the setting of Lamport is missing
+- `PGOPTIONS` and `PGAPPNAME`
+
+Remove these variables from the environment of the server if they are meant for other programs.
+
+### Development server
+
+`lamport start-dev` starts a server without PostgreSQL. Its data is in memory and is lost when the server stops. To keep
+the data, specify a file:
+
+```bash
+lamport start-dev --db-file lamport.db
+```
+
+The server also creates `lamport.db-wal` and `lamport.db.lock`. To copy the data, stop the server and copy `lamport.db`
+and `lamport.db-wal`.
+
+A development server doesn't use the settings of the section `database`, and ignores their environment variables. It is
+a single node, and is not supported in production.
 
 ## Start with a file
 
-1. Create a file with every setting and its default, all commented out:
+1. Create a file with every setting and its default or an example, all commented out:
 
    ```bash
    lamport config template > lamport.yaml
@@ -17,6 +119,9 @@ server also starts without both. For the design decisions, see [Configuration](.
    listen:
      grpc_port: 19790
 
+   database:
+     address: db.example.com:5432
+
    limits:
      connections: 2000
    ```
@@ -27,10 +132,10 @@ server also starts without both. For the design decisions, see [Configuration](.
    lamport config check lamport.yaml
    ```
 
-4. Start the server:
+4. Start the server with the password of the database:
 
    ```bash
-   lamport --config-file lamport.yaml
+   LAMPORT_DATABASE_PASSWORD=secret lamport --config-file lamport.yaml
    ```
 
 `LAMPORT_CONFIG_FILE` can contain the path in place of `--config-file`. If both are present, the server reads the file
@@ -64,10 +169,14 @@ file must be valid even if a variable overrides it.
 | `connections: 2_000` or `connections: "2000"` | Not a whole number |
 | `conections: 2000` | Unknown setting |
 | `connections:` | No value |
+| `password: 123456` | Not text. `password: "123456"` is valid |
+| `password:` and `password_command:` | Alternatives, both set |
+| `ca_file:` without `mode: verify-full` | Setting without the one that it requires |
 | `limits:` without a setting | Section without settings |
 
-`lamport config check` reports the same errors. It ignores `LAMPORT_CONFIG_FILE` and doesn't check whether the port is
-free.
+`lamport config check` reports the same errors. It ignores `LAMPORT_CONFIG_FILE`, and doesn't check whether the port is
+free or the database is reachable. It doesn't run the password command, and doesn't read certificates. Without an
+address of the database, the settings are valid for a development server only, and the command says so.
 
 | Exit code | Meaning |
 | ---: | --- |
@@ -77,16 +186,29 @@ free.
 
 ## Settings
 
-Each setting has a key in the file, with the section before the dot, and an environment variable. All values are whole
-numbers. Write them with decimal digits only, without leading zeros.
+Each setting has a key in the file, with its sections before the dots. All settings except those of
+`database.password_command` also have an environment variable. Write numbers with decimal digits only, without leading
+zeros.
 
-The list is complete. The server ignores the variable of any other setting, and doesn't start with its key.
+The list is complete, except for the [variables of PostgreSQL clients](#variables-of-postgresql-clients). The server
+ignores the variable of any other setting, and doesn't start with its key.
 
 <!-- Generated from lamport-config: start -->
 
-| Setting | Description | Default | Range |
+| Setting | Description | Default | Values |
 | --- | --- | ---: | --- |
 | `listen.grpc_port`<br>`LAMPORT_GRPC_PORT` | Port for gRPC, on every IPv4 network interface | 19780 | 1 to 65535 |
+| `database.address`<br>`LAMPORT_DATABASE_ADDRESS` | Host and port of PostgreSQL, or the folder of its Unix socket. Required, except by `lamport start-dev` | None | Text |
+| `database.name`<br>`LAMPORT_DATABASE_NAME` | Name of the database | `lamport` | Text |
+| `database.user`<br>`LAMPORT_DATABASE_USER` | User that owns the tables | `lamport` | Text |
+| `database.password`<br>`LAMPORT_DATABASE_PASSWORD` | Password of the user | None | Text |
+| `database.password_command.command` | Program that prints the password, in place of `database.password`. It runs again when the password is refused | None | Text |
+| `database.password_command.args` | Arguments of the program | None | List of texts |
+| `database.tls.mode`<br>`LAMPORT_DATABASE_TLS_MODE` | Use of TLS. Only `verify-full` checks the certificate. `prefer` connects without TLS if the database has none | `prefer` | `disable`, `prefer`, `require`, `verify-full` |
+| `database.tls.ca_file`<br>`LAMPORT_DATABASE_TLS_CA_FILE` | Certificates of further authorities to trust, as PEM, for `verify-full`. Those of the system are always trusted | None | Text |
+| `database.tls.cert_file`<br>`LAMPORT_DATABASE_TLS_CERT_FILE` | Certificate that the server presents to the database, as PEM | None | Text |
+| `database.tls.key_file`<br>`LAMPORT_DATABASE_TLS_KEY_FILE` | Private key of `database.tls.cert_file`, as PEM | None | Text |
+| `database.max_connections`<br>`LAMPORT_DATABASE_MAX_CONNECTIONS` | Connections to PostgreSQL for statements. Further statements wait in the server | 12 | 1 to 262143 |
 | `commands.timeout_ms`<br>`LAMPORT_COMMAND_TIMEOUT_MS` | Longest timeout that a sender can set for a command, in milliseconds | 300000 | 1 to 31536000000 |
 | `queries.timeout_ms`<br>`LAMPORT_QUERY_TIMEOUT_MS` | Longest timeout that a sender can set for each result of a query, in milliseconds | 300000 | 1 to 31536000000 |
 | `limits.connections`<br>`LAMPORT_LIMIT_CONNECTIONS` | Connections that are open at once, of all clients | 1000 | 1 to 4294967295 |

@@ -1,0 +1,78 @@
+// Managing contexts.
+//
+// A context isolates the commands and queries of its applications from those of other contexts.
+//
+// Each request names its context in the message. The call metadata `lamport-context` has no effect on
+// these calls, so a call without it never changes the context `default`.
+//
+// A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. A call that needs
+// the unreachable database can take 30 seconds to fail with `DATABASE_AWAY`.
+//
+// The contract is unstable and can change without notice.
+syntax = "proto3";
+
+package lamport.admin.v1;
+
+option java_multiple_files = true;
+
+// Creates, lists and deletes contexts.
+service ContextsService {
+  // Creates a context. An existing context stays as it is, so the call is safe to repeat.
+  rpc CreateContext(CreateContextRequest) returns (CreateContextResponse);
+
+  // Lists all contexts.
+  rpc ListContexts(ListContextsRequest) returns (ListContextsResponse);
+
+  // Deletes a context. Its name can be used for a new context at once.
+  //
+  // A client must not repeat the call automatically if another client can create the context again:
+  // the repetition would delete the new context.
+  rpc DeleteContext(DeleteContextRequest) returns (DeleteContextResponse);
+}
+
+// The context to create.
+message CreateContextRequest {
+  // 1 to 255 ASCII letters, digits, `-`, `_`, `.` and `@`. The name `lamport-system` is reserved.
+  string name = 1;
+}
+
+// Whether the context was created.
+message CreateContextResponse {
+  // The result of the request.
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+
+    // The context is new.
+    OUTCOME_CREATED = 1;
+
+    // The context existed already.
+    OUTCOME_EXISTS = 2;
+  }
+  Outcome outcome = 1;
+}
+
+// Asks for all contexts.
+message ListContextsRequest {}
+
+// All contexts.
+message ListContextsResponse {
+  // In the order of the bytes of their names.
+  repeated Context contexts = 1;
+}
+
+// A context.
+message Context {
+  string name = 1;
+}
+
+// The context to delete.
+message DeleteContextRequest {
+  // Required, by the rule for the name in `CreateContextRequest`.
+  string name = 1;
+}
+
+// Whether the context was deleted.
+message DeleteContextResponse {
+  // False if the context didn't exist.
+  bool deleted = 1;
+}
