@@ -15,7 +15,7 @@ node and switches to the next node if the current node is unreachable.
 ## Sign-in
 
 The UI server signs users in at the identity provider with the authorization code flow and PKCE, and passes the token to
-the page. The page sends the token to the node, which authorizes each call. The UI performs no authorization.
+the page. The page sends the token to the node, which authorizes each call.
 
 A node that serves the UI with sign-in must be configured to verify identity provider tokens. Otherwise, the node
 doesn't start.

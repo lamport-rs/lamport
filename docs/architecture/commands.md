@@ -114,10 +114,8 @@ must tolerate duplicates.
 - **The same identifier doesn't prevent a second run.** The events are stored once only if the handler gives each
   append its own write identifier, derived from the command identifier, and the repetition appends within 10 minutes of
   the first append. See [Append receipts](./event-store.md#append-receipts).
-- **`COMMAND_ID_TAKEN`**: the node that received the first call rejects the repetition for as long as the first command
-  [counts as running](#identifier). The sender waits and tries again.
-- **An accepted repetition doesn't show that the first run has ended.** A handler can still be working after it
-  disconnected or after `LAMPORT_COMMAND_TIMEOUT_MS`, and nodes don't share identifiers.
+- **`COMMAND_ID_TAKEN`**: the first command still [counts as running](#identifier). The sender waits and tries again.
+- **An accepted repetition doesn't show that the first run has ended.** The first handler can still be working.
 - **Each result describes one call.** A repetition that isn't run says nothing about an earlier call with an unknown
   outcome.
 
@@ -126,10 +124,7 @@ must tolerate duplicates.
 ### Commands are not stored
 
 - **Benefit**: commands don't use the database, so the database doesn't limit their throughput.
-- **Cost**: a command that is sent again is handled again. If the first handler stored its events and disconnected
-  before it returned a result, the events can be stored twice. An append with a write identifier derived from the
-  command identifier prevents this for 10 minutes after the append. See [Append
-  receipts](./event-store.md#append-receipts).
+- **Cost**: a command that is sent again is handled again. See [Repeating a command](#repeating-a-command).
 - **Alternative**: durable commands that complete after the sender disconnects. Rejected: events are the durable queue
   of Lamport, and a process with several commands (a saga) belongs in a workflow engine such as Temporal. Lamport also
   has no calls to look up, cancel or list commands.
@@ -138,8 +133,7 @@ must tolerate duplicates.
 
 - **Benefit**: a handler can change its capacity and its command names without a new stream. Handlers of commands and
   [queries](./queries.md#permit-and-room) use the same model.
-- **Cost**: client libraries must grant permits continuously. Once its permits are used, a handler receives no further
-  commands, and the node sends it no error.
+- **Cost**: client libraries must grant permits continuously. The node sends no error when the permits are used up.
 
 ### The sender's node selects the handler
 
@@ -150,8 +144,6 @@ must tolerate duplicates.
 ### Separate outcome for unknown results
 
 - **Reason**: when a handler is lost, the sender can't assume that the command failed.
-- **Cost**: after an unknown outcome, the sender can't determine whether the command ran or is still running. See
-  [Repeating a command](#repeating-a-command).
 
 ## Related reading
 

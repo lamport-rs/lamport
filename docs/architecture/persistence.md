@@ -14,8 +14,9 @@ Both engines implement the same traits and pass the same tests. Each engine has 
 SQL, such as whether an append is accepted, is shared.
 
 Turso supports a single node. In-process equivalents replace the PostgreSQL features used between nodes: a channel for
-notifications and a set for leader locks. The engine has one connection, which runs one transaction at a time. A
-database file is locked to the process that opened it, through a file with the suffix `.lock` next to it.
+notifications and a set for leader locks. The engine has one connection, which runs one transaction at a time. It
+deletes a context and its rows in one transaction. A database file is locked to the process that opened it, through a
+file with the suffix `.lock` next to it.
 
 ## Connections to PostgreSQL
 

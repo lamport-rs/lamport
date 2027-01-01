@@ -23,10 +23,9 @@ Set the password with an environment variable, or with `database.password` in th
 LAMPORT_DATABASE_PASSWORD=secret lamport --config-file lamport.yaml
 ```
 
-The server creates its tables in an empty database. It doesn't start without an address. While the port refuses
-connections or PostgreSQL is starting, the server retries for 30 seconds and then exits. It exits at once after any
-other error, such as an unknown host name. A container of PostgreSQL that is starting can also cause such an error.
-Configure the container runtime to restart the server.
+The server creates its tables in an empty database. While the port refuses connections or the database is starting, the
+server retries for 30 seconds and then exits. It exits at once after any other error, such as an unknown host name. A
+database container that is starting can also cause such an error. Configure the container runtime to restart the server.
 
 ### Password command
 
@@ -59,8 +58,8 @@ so that it is renewed before it expires. In a container, the image must contain 
 
 ### TLS
 
-By default, the server uses TLS if PostgreSQL supports it, and doesn't check the certificate. To require TLS and check
-the certificate and the host name in it:
+By default, the server connects without TLS, and without a warning, if the database doesn't support TLS. To require TLS
+and check the certificate:
 
 ```yaml
 database:
@@ -72,12 +71,12 @@ database:
 | `tls.mode` | Encrypted | Certificate checked |
 | --- | --- | --- |
 | `disable` | Never | No |
-| `prefer` | If PostgreSQL supports TLS | No |
+| `prefer` (default) | If the database supports TLS | No |
 | `require` | Always | No |
 | `verify-full` | Always | Authority and host name |
 
-The server trusts the certificate authorities of the operating system, and those in `ca_file`. With `verify-full`, the
-certificate must contain the host of `database.address`. `cert_file` and `key_file` specify a client certificate.
+The server trusts the certificate authorities of the operating system, and those in `ca_file`. `cert_file` and
+`key_file` specify a client certificate.
 
 The server reads the files for each new connection, so a renewed certificate doesn't require a restart.
 
@@ -192,8 +191,7 @@ Each setting has a key in the file, with its sections before the dots. All setti
 `database.password_command` also have an environment variable. Write numbers with decimal digits only, without leading
 zeros.
 
-The list is complete, except for the [variables of PostgreSQL clients](#variables-of-postgresql-clients). The server
-ignores the variable of any other setting, and doesn't start with its key.
+The list is complete, except for the [variables of PostgreSQL clients](#variables-of-postgresql-clients).
 
 <!-- Generated from lamport-config: start -->
 

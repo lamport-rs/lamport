@@ -54,20 +54,20 @@ before the call runs. It records whether the call was allowed, but not its resul
 
 ## TLS
 
-TLS is disabled by default, except for connections to PostgreSQL. Without TLS, tokens and events are sent in plain text.
+TLS is disabled by default, except for connections to the database. Without TLS, tokens and events are sent in plain
+text.
 
 | Connection | Certificates |
 | --- | --- |
 | Client to node | Server certificate. Client certificates (mTLS) optional, configured separately for gRPC and HTTP |
 | Node to node | Certificate of each node, verified against the certificate authority of the nodes |
-| Node to PostgreSQL | See [TLS](../admin/configuration.md#tls) in the configuration |
+| Node to database | See [TLS](../admin/configuration.md#tls) in the configuration |
 | Metrics port | None. TLS not supported |
 
-Certificates are read at startup, so a new certificate requires a restart, except for connections to PostgreSQL. The
+Certificates are read at startup, so a new certificate requires a restart, except for connections to the database. The
 expiration date is logged and exported as a metric.
 
-A node with TLS doesn't call nodes that are registered without TLS, because tokens and events would be sent in plain
-text.
+A node with TLS doesn't call nodes that are registered without TLS.
 
 ## Browsers
 
@@ -112,11 +112,6 @@ over TLS, and the certificate of the node isn't valid for the domain of the webs
 - **Reason**: a partial configuration indicates that authentication was intended. Starting an open server would hide
   the mistake.
 - **Cost**: after a mistake in these settings, a restarted node stays unavailable until the mistake is corrected.
-
-### Shared tokens without roles
-
-- **Reason**: shared tokens are intended only for development and tests.
-- **Cost**: production deployments require an identity provider.
 
 > #### TODO
 > No role allows only appending. Appending requires `write`, which also allows handling commands.

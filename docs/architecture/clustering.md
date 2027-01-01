@@ -1,10 +1,10 @@
 # Clustering
 
-A cluster consists of nodes that share one PostgreSQL database. Each context has one
-[leader](./leadership.md), the only node that writes its events. Any node accepts calls for any context.
+A cluster consists of nodes that share one database. Each context has one [leader](./leadership.md), the only node that
+writes its events. Any node accepts calls for any context.
 
-Nodes share state through the database. They call each other only to forward calls, and to check
-whether leaders can write.
+Nodes share state through the database. They call each other only to forward calls, and to check whether leaders can
+write.
 
 ## Concepts
 
@@ -42,8 +42,8 @@ Every node with the role `messaging` keeps a list of all command and query handl
 to. Each of these nodes publishes its complete list of handlers on every change and every 5 seconds. Only differences
 are written to the table.
 
-The registry is an `UNLOGGED` table, which PostgreSQL empties after a crash. The nodes repopulate it within seconds.
-Until then, they use the last known handlers for up to 10 seconds.
+The registry is an `UNLOGGED` table, which is empty after a crash of the database. The nodes repopulate it within
+seconds. Until then, they use the last known handlers for up to 10 seconds.
 
 ## Calls between nodes
 
@@ -89,10 +89,9 @@ connections work.
 
 ### Loss of the database detected by the node
 
-- **Reason**: the statement timeout of PostgreSQL is enforced by the database server, so it has no effect if the
-  server is unreachable.
-- **Cost**: one additional connection per node, because the notification connection can't come from a pool. If a single
-  pooled connection fails while the others work, the node detects this only when it uses the connection again.
+- **Reason**: the statement timeout of the database is enforced by its server, so it has no effect if the server is
+  unreachable.
+- **Cost**: one additional connection per node, because the notification connection can't come from a pool.
 - **Alternative**: a patched database driver with timeouts. Rejected, because the patch would have to be maintained.
 
 ## Related reading

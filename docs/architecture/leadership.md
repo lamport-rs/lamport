@@ -1,10 +1,8 @@
 # Leadership
 
 Each [context](./contexts.md) has one leader, the only node that writes its events. Other nodes forward writes to the
-leader. If the leader fails, another node becomes the leader. A write without a reply may have been stored. For safe
-retries, see [Append receipts](./event-store.md#append-receipts).
-
-Leaders are elected through PostgreSQL. Nodes don't vote.
+leader. If the leader fails, another node becomes the leader. Leaders are elected through the database. Nodes don't
+vote.
 
 ## Concepts
 
@@ -16,7 +14,7 @@ request specifies no group, the context gets a group with its own name.
 ### Leader session
 
 Each node keeps one database connection outside its pools, the leader session. The node holds a session-level advisory
-lock on this connection for each group it leads. PostgreSQL releases the locks when the session ends, so a failed node
+lock on this connection for each group it leads. The database releases the locks when the session ends, so a failed node
 loses its groups automatically.
 
 The session has an `idle_session_timeout` of 5 seconds (`LAMPORT_LEADER_SESSION_TIMEOUT_MS`). The node sends a
@@ -43,8 +41,7 @@ Led --> Free: node releases the group,<br>or its session ends
 
 Each write includes the epoch of the term in which it was accepted. The statement that locks the context row compares
 this epoch with the epoch on the row. If the epochs differ, the write is rejected and stores nothing. A leader that
-has lost its session without detecting it therefore can't cause conflicting writes: once another node starts a term,
-writes with the old epoch are rejected.
+has lost its session without detecting it therefore can't cause conflicting writes.
 
 Three row lock modes on the context row enforce fencing:
 
@@ -80,10 +77,15 @@ Retries between nodes are safe:
 | Process stalled, or host unreachable | Up to 6 seconds |
 
 The 6 seconds are the session timeout plus one election interval (1 second, `LAMPORT_ELECTION_INTERVAL_MS`). Failover
-takes longer if the leader fails during an append of many MiB, because the context stays locked. PostgreSQL terminates
+takes longer if the leader fails during an append of many MiB, because the context stays locked. The database terminates
 that transaction after 5 seconds plus 1 second for each MiB.
 
+`LAMPORT_LEADER_WAIT_MS` must be longer than the failover time for an unreachable host. A failover during a large append
+can exceed it.
+
 ## Balancing
+
+Leader balancing is enabled by default (`LAMPORT_LEADER_BALANCING`).
 
 A node that leads more than its share of the groups releases one group at a time. Nodes below their share acquire a
 released group immediately. The other nodes wait 200 ms before they try to acquire it.
@@ -93,22 +95,22 @@ leader session is open.
 
 ## Design decisions
 
-### Leaders elected with PostgreSQL's advisory locks
+### Leaders elected with advisory locks
 
-- **Benefit**: leader election requires no additional system. A cluster can't write without PostgreSQL in any case.
+- **Benefit**: leader election requires no additional system. A cluster can't write without the database in any case.
 - **Cost**: the leader session requires a dedicated database session. This limits the
   [supported connection poolers](../admin/postgresql.md#connection-poolers).
 
 ### Epoch on the context row
 
-- **Reason**: every write already locks the context row, so checking the epoch requires no additional read.
+- **Reason**: every write already locks the context row. An epoch on the group row only would require an additional
+  read.
 - **Cost**: a change of leader updates the row of every context in the group.
-- **Alternative**: an epoch on the group row only. Rejected, because it requires this additional read.
 
 ### Leadership per group, not per context
 
 - **Reason**: a leader needs one advisory lock, one registry row and one notification for the whole group, instead of
-  one for each context. Only the epoch is written to every context row.
+  one for each context.
 - **Cost**: the contexts of a group can't have different leaders.
 
 ### One writer per context
@@ -122,18 +124,6 @@ leader session is open.
 
 - **Benefit**: any node with the role `events` can read committed events, so reads don't add load to the leader.
 - **Cost**: nodes must be notified of appends made by other nodes. See [Reading events](./reading-events.md).
-
-## Configuration and observability
-
-| Setting | Default |
-| --- | --- |
-| `LAMPORT_ELECTION_INTERVAL_MS` | 1000 |
-| `LAMPORT_LEADER_SESSION_TIMEOUT_MS` | 5000 |
-| `LAMPORT_LEADER_WAIT_MS` | 8000 |
-| `LAMPORT_LEADER_BALANCING` | `true` |
-
-`LAMPORT_LEADER_WAIT_MS` must be longer than the failover time for an unreachable leader host, which is up to 6 seconds
-by default. A failover during a large append can exceed `LAMPORT_LEADER_WAIT_MS`.
 
 ## Related reading
 

@@ -61,8 +61,7 @@ The node keeps a message in memory until its last byte arrives.
 - **First 16 KiB of each message**: not counted. Messages of up to 16 KiB are therefore accepted while the limit is
   reached.
 - **Call with a single message**: the 30 seconds start with the call.
-- **Handler stream**: a rejected message ends the stream. The stream's unanswered commands have an unknown outcome. Its
-  delivered queries that aren't completed are unanswered, and its queued queries are not run.
+- **Handler stream**: a rejected message [ends the stream](#end-of-a-handler-stream).
 
 ## Limits on queued data
 
@@ -118,9 +117,8 @@ The node keeps a large message in memory until its receiver has read it.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
   `INTERNAL`.
 - **Dropped query result or update**: the call fails with `LEFT_UNREAD`, and the handlers of the query are notified.
-- **Dropped command, query or live query on a handler stream**: the node ends the handler stream with `LEFT_UNREAD`.
-  The stream's unanswered commands have an unknown outcome. Its delivered queries that aren't completed are
-  unanswered, and its queued queries are not run.
+- **Dropped command, query or live query on a handler stream**: the node [ends the handler
+  stream](#end-of-a-handler-stream) with `LEFT_UNREAD`.
 - **Partly received message**: the client library can report `INTERNAL` in place of `LEFT_UNREAD`.
 - **Log**: the node writes the warning `frontend.unread.dropped` at most once per minute. The warning contains the
   number of messages dropped since the previous warning, and their bytes.
@@ -140,6 +138,11 @@ The node keeps a large message in memory until its receiver has read it.
 
 These limits are fixed.
 
+### End of a handler stream
+
+When a limit ends a handler stream, its unanswered commands have an unknown outcome. Its delivered queries that aren't
+completed are unanswered, and its queued queries are not run.
+
 After the node ends a handler stream, a client that continues to send without reading the stream to its end can lose the
 whole connection. The node closes the connection after about 8,000 small messages that were sent separately. All other
 calls on the connection fail.
@@ -153,12 +156,6 @@ calls on the connection fail.
   client blocks on sending.
 
 ## Design decisions
-
-### A limit for everything a client can repeat
-
-- **Reason**: a limit on the size of a request isn't sufficient, because a small request can decode to a much larger
-  structure in memory.
-- **Cost**: every new repeated field requires a check and a test.
 
 ### Connections above the limit closed
 
@@ -194,16 +191,15 @@ calls on the connection fail.
 - **Reason**: if the node stopped reading at the limit, incomplete messages could block each other until their time is
   up.
 - **Cost**: a client that sends many large commands or queries at once can get `NODE_BUSY` and must repeat them. A
-  handler with a large answer or result can lose its stream, and with it the outcomes of its unanswered commands. All
-  messages that a client sends at once share the 30 seconds: one message of 4 MiB needs about 1.1 Mbit/s, and ten need
-  about 11 Mbit/s.
+  handler with a large answer or result can lose its stream. All messages that a client sends at once share the 30
+  seconds: one message of 4 MiB needs about 1.1 Mbit/s, and ten need about 11 Mbit/s.
 
 ### The slowest receiver loses its message
 
 - **Reason**: a new message usually belongs to a client that reads. If the node dropped the newest message, clients that
   don't read could block all large answers.
-- **Cost**: a sender can lose the answer of an executed command, the results of a query, or a live query while too many
-  large messages are in transit, also if it reads without a pause. A slow connection makes this more likely.
+- **Cost**: a client that reads without a pause can also lose a message while too many large messages are in transit. A
+  slow connection makes this more likely.
 
 ## Related reading
 
