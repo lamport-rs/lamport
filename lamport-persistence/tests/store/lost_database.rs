@@ -8,7 +8,7 @@ use sqlx::Executor as _;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
-use crate::subject::{Lock, Subject, next_change, server_on};
+use crate::subject::{Lock, Subject, event, next_change, plain, server_on};
 
 /// Longer than a node takes to detect that its database is silent, which is 10 seconds.
 const DETECTED: Duration = Duration::from_secs(15);
@@ -196,6 +196,41 @@ async fn postgres_statements_fail_when_a_vanished_host_accepts_no_subscription()
     store.changes().await.unwrap_err();
     let ended = timeout(Duration::from_secs(1), waiting).await;
     ended.expect("the statement ends").unwrap().unwrap_err();
+}
+
+/// PostgreSQL continues with the statement, so a second attempt would store the event twice.
+#[tokio::test]
+async fn postgres_an_append_whose_connection_breaks_is_not_repeated() {
+    let subject = Subject::postgres().await;
+    let (mut relay, store) = relayed(&subject).await;
+    store.create_context("c").await.unwrap();
+    let mut other = subject.connection().await;
+    let lock = "BEGIN; SELECT FROM contexts WHERE name = 'c' FOR UPDATE";
+    other.execute(lock).await.unwrap();
+    let appending = store.clone();
+    let appending = tokio::spawn(async move { appending.append("c", plain(vec![event("a", &[])])).await });
+    subject.waits_for_a_lock().await;
+
+    relay.refuse().await;
+    relay.close();
+    relay.admit().await;
+    // Time for a second attempt to wait for the lock as well.
+    sleep(Duration::from_millis(500)).await;
+    other.execute("ROLLBACK").await.unwrap();
+
+    let lost = appending.await.unwrap().unwrap_err();
+    assert!(lost.is_database_away(), "{lost}");
+    let head = async {
+        loop {
+            let head = sqlx::query_scalar::<_, i64>("SELECT next_position FROM contexts");
+            match head.fetch_one(&mut other).await.unwrap() {
+                0 => sleep(Duration::from_millis(20)).await,
+                head => return head,
+            }
+        }
+    };
+    let head = timeout(DETECTED, head).await;
+    assert_eq!(head.expect("PostgreSQL stores the event"), 1);
 }
 
 /// Only a database that runs closes a single connection.

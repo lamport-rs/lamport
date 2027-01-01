@@ -31,10 +31,10 @@ file with the suffix `.lock` next to it.
 | Leader session | 1 | Locks of the replication groups led by the node |
 
 Lamport configures each session with a statement, because connection poolers drop connection options. PostgreSQL
-terminates a transaction that is idle for 5 seconds, or [longer for large appends](./leadership.md#failover), which
-releases the row locks of a stalled node. PostgreSQL also terminates the sessions of a node that is unreachable for 30
-seconds. In the sessions of the append pool, PostgreSQL plans each statement once and prefers indexes to reading a whole
-table.
+terminates a transaction that is idle for 5 seconds, which releases the row locks of a stalled node. A [transaction that
+sends many MiB](./leadership.md#failover) has a longer limit. PostgreSQL also terminates the sessions of a node that is
+unreachable for 30 seconds. In the sessions of the append pool, PostgreSQL plans each statement once and prefers indexes
+to reading a whole table.
 
 Before a statement uses a pooled connection that was idle for more than 1 second, the node checks the connection, and
 replaces it if it is broken. A statement on a connection that broke within that second fails. While PostgreSQL accepts

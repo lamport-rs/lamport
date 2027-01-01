@@ -77,11 +77,12 @@ Retries between nodes are safe:
 | Process stalled, or host unreachable | Up to 6 seconds |
 
 The 6 seconds are the session timeout plus one election interval (1 second, `LAMPORT_ELECTION_INTERVAL_MS`). Failover
-takes longer if the leader fails during an append of many MiB, because the context stays locked. The database terminates
-that transaction after 5 seconds plus 1 second for each MiB.
+takes longer if the leader fails while it sends many MiB in a [transaction of several
+statements](./event-store.md#append), because the context stays locked. The database terminates that transaction after 5
+seconds plus 1 second for each MiB.
 
-`LAMPORT_LEADER_WAIT_MS` must be longer than the failover time for an unreachable host. A failover during a large append
-can exceed `LAMPORT_LEADER_WAIT_MS`.
+`LAMPORT_LEADER_WAIT_MS` must be longer than the failover time for an unreachable host. A failover during such a
+transaction can exceed `LAMPORT_LEADER_WAIT_MS`.
 
 ## Balancing
 
@@ -115,8 +116,7 @@ leader session is open.
 
 ### One writer per context
 
-- **Benefit**: the leader keeps the position of its last append in memory, which enables an [append in one
-  statement](./event-store.md#append).
+- **Benefit**: the leader [groups the concurrent appends](./event-store.md#append) of all clients into one transaction.
 - **Cost**: a write through another node requires an additional network hop. A context without a leader accepts no
   writes.
 
