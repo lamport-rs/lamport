@@ -82,13 +82,13 @@ pub enum Unknown {
     },
 }
 
-/// A request that the bus rejects.
+/// A request that a bus rejects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    /// A command of the context with the same identifier is still running.
-    #[error("a command with this identifier is still running")]
+    /// A command of the context with the same identifier is still running, or a query is open.
+    #[error("the identifier is still in use")]
     IdTaken,
-    /// An answer to a delivery that the handler did not receive.
+    /// An answer or a result for a delivery that the handler did not receive.
     #[error("no delivery has the number {0}")]
     NeverDelivered(u64),
     /// A grant that brings the handler above 10,000 unused permits.
@@ -100,13 +100,13 @@ pub enum Error {
 }
 
 /// Number of unused permits that a handler can have.
-const MAX_PERMITS: u32 = 10_000;
+pub(crate) const MAX_PERMITS: u32 = 10_000;
 
 /// Number of commands that can be queued for one handler.
-const MAX_QUEUED: usize = 10_000;
+pub(crate) const MAX_QUEUED: usize = 10_000;
 
 /// Number of deliveries without an answer that a handler can have. It receives no command at the limit.
-const MAX_UNANSWERED: usize = 10_000;
+pub(crate) const MAX_UNANSWERED: usize = 10_000;
 
 /// Number of commands past the longest timeout that the bus removes with each new command.
 ///
@@ -117,7 +117,7 @@ const REMOVED_AT_ONCE: usize = 100;
 const DEFAULT_LOAD: u32 = 100;
 
 /// Longest value of [`Limits::timeout`], so that the end of a timeout is a time that the clock can count to.
-const LONGEST_TIMEOUT: Duration = Duration::from_hours(365 * 24);
+pub(crate) const LONGEST_TIMEOUT: Duration = Duration::from_hours(365 * 24);
 
 /// What the bus accepts at most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
