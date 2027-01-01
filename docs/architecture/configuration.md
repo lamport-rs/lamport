@@ -74,11 +74,13 @@ an environment that is set up for a server on PostgreSQL.
   `lamport`.
 - **Cost**: a typo in the name of a variable has no effect, and nothing reports it.
 
-### Password command on a schedule
+### Password command on a schedule and after a refusal
 
 - **Reason**: the PostgreSQL driver doesn't run code before it signs in. The node therefore renews the password every 5
-  minutes, and not for each connection.
-- **Cost**: after a password is changed, new connections can fail until the next renewal.
+  minutes, and not for each connection. If PostgreSQL refuses a password in between, the node renews it at once and
+  repeats the sign-in.
+- **Benefit**: a new connection doesn't wait for the command, as long as the password is accepted.
+- **Cost**: the first connections after a changed password are refused once.
 
 ## Related reading
 

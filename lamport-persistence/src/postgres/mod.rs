@@ -15,7 +15,8 @@ use tokio::task::JoinSet;
 
 use crate::engine::Contexts;
 use crate::postgres::connections::Connections;
-use crate::{DatabaseError, Error, Password, PostgresServer, Result};
+use crate::postgres::sign_in::PasswordCommand;
+use crate::{DatabaseError, Error, PostgresServer, Result};
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
@@ -40,9 +41,14 @@ pub(crate) fn is_away(error: &sqlx::Error) -> bool {
     }
 }
 
+/// Whether PostgreSQL refused the sign-in.
+fn is_refused(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(refused) if refused.code().is_some_and(|code| code.starts_with("28")))
+}
+
 /// Whether PostgreSQL says with `code` that it has no session for the node, or ends the current one.
 ///
-/// Connection failures, a refused sign-in, which ends with the next renewal of the password, a stop, a crash, a start,
+/// Connection failures, a refused sign-in, which a renewed password can end, a stop, a crash, a start,
 /// no connections left, and a standby, which the old primary can be after a failover.
 fn is_leaving(code: &str) -> bool {
     code.starts_with("08") || code.starts_with("28") || matches!(code, "57P01" | "57P02" | "57P03" | "53300" | "25006")
@@ -136,11 +142,10 @@ impl Postgres {
             pool => pool?,
         };
         sqlx::migrate!("./migrations").run(&pool).await?;
-        let pool = Connections::new(pool);
+        let pool = Connections::new(pool, PasswordCommand::of(&server.password));
         let mut tasks = JoinSet::new();
-        if let Password::Command { program, args } = &server.password {
-            tasks.spawn(sign_in::renew(pool.clone(), program.clone(), args.clone(), renewal));
-        }
+        let renewing = pool.clone();
+        tasks.spawn(async move { renewing.renew_every(renewal).await });
         Ok(Self { pool, _renewal: tasks })
     }
 }
@@ -195,7 +200,8 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
-    use super::{Postgres, is_away, is_leaving};
+    use super::{Postgres, is_away, is_leaving, sign_in};
+    use crate::engine::Notifications as _;
     use crate::{Password, PostgresServer};
 
     #[test]
@@ -253,6 +259,39 @@ mod tests {
         let last = runs();
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(runs(), last);
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_signs_in_again_after_its_password_was_changed() {
+        let postgres = lamport_testing::Postgres::start().await;
+        let file = std::env::temp_dir().join(format!("lamport-changed-{}", std::process::id()));
+        std::fs::write(&file, lamport_testing::PASSWORD).unwrap();
+        let server = PostgresServer {
+            host: "127.0.0.1".to_owned(),
+            port: postgres.port(),
+            password: Password::Command {
+                program: "cat".to_owned(),
+                args: vec![file.to_str().unwrap().to_owned()],
+            },
+            ..PostgresServer::default()
+        };
+        let store = Postgres::connect(&server, sign_in::RENEWAL).await.unwrap();
+        let change = "ALTER USER lamport PASSWORD 'changed'";
+        sqlx::query(change).execute(&store.pool).await.unwrap();
+
+        // The notifications have a connection of their own, which is a new one.
+        let refused = store.changes().await.expect_err("the command prints the old password");
+        assert!(refused.is_database_away(), "{refused:?}");
+        std::fs::write(&file, "changed").unwrap();
+        let subscribed = async {
+            while store.changes().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let subscribed = timeout(Duration::from_secs(20), subscribed).await;
+        subscribed.expect("the command runs again");
         std::fs::remove_file(&file).unwrap();
     }
 

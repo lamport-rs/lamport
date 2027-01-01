@@ -46,14 +46,16 @@ database:
 - **Time limit**: 30 seconds. The server then ends the program, but not the processes that the program started.
 - **Renewal**: the server runs the program at the start and every 5 minutes. New connections use the latest password.
   Open connections continue.
+- **Refused password**: the server runs the program at once, and repeats the sign-in with the new password. After a run,
+  a refused password starts the next one only after 5 seconds.
 - **Failure at the start**: the server exits.
 - **Failure of a renewal**: the server logs a warning, continues with the last password, and runs the program again
   after 30 seconds.
 - **Log**: after a failure, the server logs the error output of the program. The program must not write secrets to it.
 
-After a password is changed, new connections can fail until the next renewal, and calls that need one fail with
-`DATABASE_AWAY`. A password or token must be valid for at least 10 minutes when the program prints it. In a container,
-the image must contain the program.
+After a password is changed, calls that need a new connection wait for the program. They fail with `DATABASE_AWAY` while
+the program still prints the old password. A token should be valid for at least 10 minutes when the program prints it,
+so that it is renewed before it expires. In a container, the image must contain the program.
 
 ### TLS
 
@@ -200,7 +202,7 @@ ignores the variable of any other setting, and doesn't start with its key.
 | `database.name`<br>`LAMPORT_DATABASE_NAME` | Name of the database | `lamport` | Text |
 | `database.user`<br>`LAMPORT_DATABASE_USER` | User that owns the tables | `lamport` | Text |
 | `database.password`<br>`LAMPORT_DATABASE_PASSWORD` | Password of the user | None | Text |
-| `database.password_command.command` | Program that prints the password, in place of `database.password`. It runs every 5 minutes | None | Text |
+| `database.password_command.command` | Program that prints the password, in place of `database.password`. It runs again when the password is refused | None | Text |
 | `database.password_command.args` | Arguments of the program | None | List of texts |
 | `database.tls.mode`<br>`LAMPORT_DATABASE_TLS_MODE` | Use of TLS. Only `verify-full` checks the certificate. `prefer` connects without TLS if the database has none | `prefer` | `disable`, `prefer`, `require`, `verify-full` |
 | `database.tls.ca_file`<br>`LAMPORT_DATABASE_TLS_CA_FILE` | Certificates of further authorities to trust, as PEM, for `verify-full`. Those of the system are always trusted | None | Text |

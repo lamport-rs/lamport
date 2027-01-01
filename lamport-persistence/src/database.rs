@@ -59,8 +59,8 @@ pub enum Password {
     None,
     /// This one.
     Fixed(String),
-    /// A program prints it. The store runs the program when it opens, and then every 5 minutes, because the password
-    /// can be a token that expires. Each new connection uses the latest password.
+    /// A program prints it. The store runs the program when it opens, every 5 minutes, and when the database refuses
+    /// the password, which can be a token that expires. Each new connection uses the latest password.
     Command {
         /// The name or the path of the program.
         program: String,

@@ -18,12 +18,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_util::{Stream, StreamExt as _};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo};
 use sqlx::{Describe, Either, Execute, Executor, Postgres, Transaction};
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
+
+use crate::postgres::is_refused;
+use crate::postgres::sign_in::PasswordCommand;
 
 type Waiting<'e, T> = Pin<Box<dyn Future<Output = sqlx::Result<T>> + Send + 'e>>;
 type Rows<'e> = Pin<Box<dyn Stream<Item = sqlx::Result<Either<PgQueryResult, PgRow>>> + Send + 'e>>;
@@ -39,6 +44,8 @@ struct Shared {
     back: Notify,
     /// Whether anybody got a connection since they were last given up.
     used: AtomicBool,
+    /// Renews the password, if a program prints it.
+    password: Option<Arc<PasswordCommand>>,
 }
 
 impl fmt::Debug for Connections {
@@ -48,11 +55,12 @@ impl fmt::Debug for Connections {
 }
 
 impl Connections {
-    pub(super) fn new(pool: PgPool) -> Self {
+    pub(super) fn new(pool: PgPool, password: Option<PasswordCommand>) -> Self {
         Self(Arc::new(Shared {
             pool: watch::Sender::new(pool),
             back: Notify::new(),
             used: AtomicBool::new(false),
+            password: password.map(Arc::new),
         }))
     }
 
@@ -91,6 +99,26 @@ impl Connections {
         pool.set_connect_options((*pool.connect_options()).clone().password(password));
     }
 
+    /// Runs the password command every `interval`. Returns only if there is none.
+    pub(super) async fn renew_every(&self, interval: Duration) {
+        if let Some(password) = &self.0.password {
+            password.repeat(self, interval).await;
+        }
+    }
+
+    /// Whether a sign-in that began at `began` and ended with `error` can succeed now, because the database refused a
+    /// password that has been renewed since. Runs the password command if nobody else did.
+    pub(super) async fn renewed_after(&self, error: &sqlx::Error, began: Instant) -> bool {
+        let Some(password) = self.0.password.clone().filter(|_| is_refused(error)) else {
+            return false;
+        };
+        let connections = self.clone();
+        // In a task of its own, which continues if the caller leaves. Otherwise clients that wait less long than the
+        // command takes would end each run.
+        let renewed = tokio::spawn(async move { password.renewed_since(began, &connections).await });
+        renewed.await.unwrap_or(false)
+    }
+
     /// Starts every wait for a connection again, because the database is known to accept connections. Those that
     /// wait lose their places in the queue.
     pub(super) fn start_over(&self) {
@@ -114,7 +142,7 @@ impl Connections {
     }
 
     /// Takes a connection, for statements that each commit by themselves.
-    async fn acquire(&self) -> sqlx::Result<Session> {
+    pub(super) async fn acquire(&self) -> sqlx::Result<Session> {
         let (connection, host) = self.connection().await?;
         Ok(Session {
             on: On::Connection(connection),
@@ -129,10 +157,14 @@ impl Connections {
             loop {
                 // Before the pool is asked, so that no notification is missed in between.
                 let back = self.0.back.notified();
+                let began = Instant::now();
                 let (mut host, pool) = self.current();
                 tokio::select! {
                     biased;
-                    connection = unless_lost(&mut host, pool.acquire()) => return Ok((connection?, host)),
+                    connection = unless_lost(&mut host, pool.acquire()) => match connection {
+                        Err(error) if self.renewed_after(&error, began).await => {}
+                        connection => return Ok((connection?, host)),
+                    },
                     () = back => {}
                 }
             }
@@ -351,7 +383,7 @@ mod tests {
             .username("lamport")
             .ssl_mode(PgSslMode::Disable);
         let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(patience);
-        Connections::new(pool.connect_lazy_with(options))
+        Connections::new(pool.connect_lazy_with(options), None)
     }
 
     /// Plays PostgreSQL to one client. Every statement succeeds, and `BEGIN` waits for a permit of `begins`.

@@ -136,7 +136,7 @@ impl Database {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PasswordCommand {
-    /// Program that prints the password, in place of `database.password`. It runs every 5 minutes.
+    /// Program that prints the password, in place of `database.password`. It runs again when the password is refused.
     #[schemars(example = "/usr/local/bin/database-password")]
     pub command: Option<String>,
     /// Arguments of the program.

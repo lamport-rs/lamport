@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPool};
 use sqlx::{Acquire as _, Connection as _};
+use tokio::time::Instant;
 
 use crate::changes::ChangeFeed;
 use crate::engine::Notifications;
@@ -103,14 +104,21 @@ pub(super) async fn admitted(options: &PgConnectOptions) -> sqlx::Result<()> {
 #[async_trait]
 impl Notifications for Postgres {
     async fn changes(&self) -> Result<Changes> {
-        let options = self.pool.options();
-        if let Err(error) = answered_within(ANSWER, admitted(&options)).await {
-            // Without a subscription, nothing else detects a host that vanished.
-            if is_host_gone(&error) {
-                self.pool.give_up();
+        let options = loop {
+            let began = Instant::now();
+            let options = self.pool.options();
+            match answered_within(ANSWER, admitted(&options)).await {
+                Ok(()) => break options,
+                Err(error) if self.pool.renewed_after(&error, began).await => {}
+                Err(error) => {
+                    // Without a subscription, nothing else detects a host that vanished.
+                    if is_host_gone(&error) {
+                        self.pool.give_up();
+                    }
+                    return Err(error.into());
+                }
             }
-            return Err(error.into());
-        }
+        };
         // A pool of its own: after the host vanished, a listener returns its connection only when TCP gives up.
         let pool = pool_options(1)
             .idle_timeout(None)

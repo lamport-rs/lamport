@@ -1,13 +1,15 @@
 //! How a node signs in to PostgreSQL.
 //!
 //! The driver can't run code before it signs in. So the output of a password command is part of the options of the
-//! pool, and a task replaces it there.
+//! pool. It is replaced there on a schedule, and as soon as the database refuses it.
 
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use tokio::process::Command;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use crate::postgres::connections::Connections;
 use crate::{DatabaseError, Error, Password, PostgresServer, Result, TlsMode};
@@ -18,6 +20,10 @@ pub(crate) const RENEWAL: Duration = Duration::from_mins(5);
 
 /// How long a node waits after a password command failed.
 const RETRY: Duration = Duration::from_secs(30);
+
+/// How long a node waits after a run until a refused sign-in starts the next one. A password that stays wrong would
+/// otherwise start one with every call.
+const PAUSE: Duration = Duration::from_secs(5);
 
 /// How long a password command can take.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -65,21 +71,72 @@ pub(super) async fn options(server: &PostgresServer) -> Result<PgConnectOptions>
     })
 }
 
-/// Runs the password command every `interval`, and uses each password for new connections. Never returns.
-pub(super) async fn renew(connections: Connections, program: String, args: Vec<String>, interval: Duration) {
-    let mut wait = interval;
-    loop {
-        tokio::time::sleep(wait).await;
-        wait = match printed(&program, &args, COMMAND_TIMEOUT).await {
-            Ok(password) => {
-                connections.sign_in_with(&password);
-                interval
-            }
+/// The program that prints the password, and when it ran.
+pub(super) struct PasswordCommand {
+    program: String,
+    args: Vec<String>,
+    /// Locked during a run, so that those who need a new password at the same time share it.
+    runs: Mutex<Runs>,
+}
+
+#[derive(Default)]
+struct Runs {
+    /// The end of the last run.
+    ended: Option<Instant>,
+    /// The end of the last run that printed a password.
+    succeeded: Option<Instant>,
+}
+
+impl PasswordCommand {
+    /// Returns the command of `password`, if it has one.
+    pub(super) fn of(password: &Password) -> Option<Self> {
+        let Password::Command { program, args } = password else {
+            return None;
+        };
+        Some(Self {
+            program: program.clone(),
+            args: args.clone(),
+            runs: Mutex::default(),
+        })
+    }
+
+    /// Runs the command every `interval`, and uses each password for new connections of `connections`. Never returns.
+    pub(super) async fn repeat(&self, connections: &Connections, interval: Duration) {
+        let mut wait = interval;
+        loop {
+            tokio::time::sleep(wait).await;
+            let renewed = self.run(connections, &mut *self.runs.lock().await).await;
+            wait = if renewed { interval } else { RETRY.min(interval) };
+        }
+    }
+
+    /// Returns whether `connections` have a password from after `began`, when one was used that the database refused.
+    /// Runs the command for it, unless it ran just now.
+    pub(super) async fn renewed_since(&self, began: Instant, connections: &Connections) -> bool {
+        let mut runs = self.runs.lock().await;
+        if runs.succeeded.is_some_and(|succeeded| succeeded > began) {
+            return true;
+        }
+        if runs.ended.is_some_and(|ended| ended.elapsed() < PAUSE) {
+            return false;
+        }
+        self.run(connections, &mut runs).await
+    }
+
+    /// Runs the command once. Returns whether it printed a password.
+    async fn run(&self, connections: &Connections, runs: &mut Runs) -> bool {
+        let printed = printed(&self.program, &self.args, COMMAND_TIMEOUT).await;
+        match &printed {
+            Ok(password) => connections.sign_in_with(password),
             Err(error) => {
                 tracing::warn!(name: "store.password.failed", "{error}. New connections use the last password");
-                RETRY.min(interval)
             }
-        };
+        }
+        runs.ended = Some(Instant::now());
+        if printed.is_ok() {
+            runs.succeeded = runs.ended;
+        }
+        printed.is_ok()
     }
 }
 
@@ -120,10 +177,12 @@ mod tests {
     use sqlx::{Connection as _, PgConnection};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use tokio::time::timeout;
 
-    use super::{options, printed, renew};
+    use super::{PasswordCommand, options, printed};
     use crate::postgres::connections::Connections;
+    use crate::postgres::is_away;
     use crate::{Password, PostgresServer, Tls, TlsMode};
 
     /// The path of a file of this test.
@@ -250,12 +309,13 @@ mod tests {
         }
     }
 
-    /// Accepts connections, asks each for its password, and refuses it. Returns the passwords.
-    async fn asking() -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    /// Plays PostgreSQL, which accepts only the password `right`. Returns its port, and the passwords it receives.
+    async fn asking(right: &'static str) -> (u16, UnboundedReceiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (hearing, heard) = tokio::sync::mpsc::unbounded_channel();
+        let (hearing, heard) = unbounded_channel();
         tokio::spawn(async move {
+            let mut open = Vec::new();
             while let Ok((mut client, _)) = listener.accept().await {
                 let rest = client.read_u32().await.unwrap() - 4;
                 client.read_exact(&mut vec![0; rest as usize]).await.unwrap();
@@ -266,25 +326,28 @@ mod tests {
                 let mut password = vec![0; rest as usize];
                 client.read_exact(&mut password).await.unwrap();
                 password.pop();
-                hearing.send(String::from_utf8(password).unwrap()).unwrap();
+                let password = String::from_utf8(password).unwrap();
+                let accepted = password == right;
+                hearing.send(password).unwrap();
+                if accepted {
+                    client.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await.unwrap();
+                    open.push(client);
+                } else {
+                    let refusal = b"E\0\0\0\x25SFATAL\0VFATAL\0C28P01\0Mwrong one\0\0";
+                    client.write_all(refusal).await.unwrap();
+                }
             }
         });
         (port, heard)
     }
 
-    #[tokio::test]
-    async fn new_connections_use_the_latest_password_also_after_the_host_was_given_up() {
-        let (port, mut heard) = asking().await;
-        let file = temporary("password");
-        std::fs::write(&file, "first\n").unwrap();
-        let (program, args) = ("cat".to_owned(), vec![file.clone()]);
+    /// Returns connections to the played server on `port`, which begin with the password `first`. Their command needs
+    /// `seconds` to print the password in `file`, and adds a line to a file next to it.
+    async fn connections_to(port: u16, file: &str, seconds: &str) -> Connections {
         let server = PostgresServer {
             host: "127.0.0.1".to_owned(),
             port,
-            password: Password::Command {
-                program: program.clone(),
-                args: args.clone(),
-            },
+            password: Password::Fixed("first".to_owned()),
             tls: Tls {
                 mode: TlsMode::Disable,
                 ..Tls::default()
@@ -292,26 +355,98 @@ mod tests {
             ..PostgresServer::default()
         };
         let pool = PgPoolOptions::new().connect_lazy_with(options(&server).await.unwrap());
-        let connections = Connections::new(pool);
+        let script = "echo run >> \"$0.runs\"; sleep \"$1\"; cat \"$0\"";
+        let command = Password::Command {
+            program: "sh".to_owned(),
+            args: ["-c", script, file, seconds].map(str::to_owned).to_vec(),
+        };
+        Connections::new(pool, PasswordCommand::of(&command))
+    }
+
+    /// Removes the files of a test, and returns how often the command ran.
+    fn runs_at_the_end(file: &str) -> usize {
+        let runs = format!("{file}.runs");
+        let ran = std::fs::read_to_string(&runs).unwrap().lines().count();
+        std::fs::remove_file(&runs).unwrap();
+        std::fs::remove_file(file).unwrap();
+        ran
+    }
+
+    #[tokio::test]
+    async fn refused_sign_ins_share_one_run_of_the_command_and_are_repeated() {
+        let (port, _heard) = asking("second").await;
+        let file = temporary("refused");
+        std::fs::write(&file, "second\n").unwrap();
+        let connections = connections_to(port, &file, "0.2").await;
+
+        let (one, two, three) = tokio::join!(connections.acquire(), connections.acquire(), connections.acquire());
+        for signed_in in [one, two, three] {
+            signed_in.unwrap();
+        }
+        assert_eq!(runs_at_the_end(&file), 1);
+    }
+
+    #[tokio::test]
+    async fn a_password_that_stays_wrong_runs_the_command_again_only_after_a_pause() {
+        let (port, _heard) = asking("second").await;
+        let file = temporary("wrong");
+        std::fs::write(&file, "first\n").unwrap();
+        let connections = connections_to(port, &file, "0").await;
+        for _ in 0..5 {
+            let refused = connections.acquire().await.unwrap_err();
+            assert!(is_away(&refused), "{refused:?}");
+        }
+
+        std::fs::write(&file, "second\n").unwrap();
+        let signed_in = async {
+            while connections.acquire().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let signed_in = timeout(Duration::from_secs(20), signed_in).await;
+        signed_in.expect("the command runs again");
+        assert_eq!(runs_at_the_end(&file), 2);
+    }
+
+    /// Otherwise clients that wait less long than the command takes would end each run.
+    #[tokio::test]
+    async fn a_run_of_the_command_continues_when_the_caller_leaves() {
+        let (port, mut heard) = asking("second").await;
+        let file = temporary("left");
+        std::fs::write(&file, "second\n").unwrap();
+        let connections = connections_to(port, &file, "1").await;
+
+        let left = timeout(Duration::from_millis(500), connections.acquire()).await;
+        assert!(left.is_err(), "the command is still running");
+        assert_eq!(heard.recv().await.unwrap(), "first");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        connections.acquire().await.unwrap();
+        assert_eq!(heard.recv().await.unwrap(), "second");
+        assert_eq!(runs_at_the_end(&file), 1);
+    }
+
+    #[tokio::test]
+    async fn new_connections_use_the_latest_password_also_after_the_host_was_given_up() {
+        let (port, mut heard) = asking("").await;
+        let file = temporary("password");
+        let connections = connections_to(port, &file, "0").await;
         let mut password = async || {
             PgConnection::connect_with(&connections.options()).await.unwrap_err();
             heard.recv().await.unwrap()
         };
-        assert_eq!(password().await, "first");
 
-        let _renewal = tokio::spawn(renew(connections.clone(), program, args, Duration::from_millis(20)));
+        let repeating = connections.clone();
+        let _renewal = tokio::spawn(async move { repeating.renew_every(Duration::from_millis(20)).await });
         // A command that fails leaves the last password.
-        std::fs::remove_file(&file).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(password().await, "first");
 
         std::fs::write(&file, "second\n").unwrap();
         let renewed = async { while password().await != "second" {} };
-        timeout(Duration::from_secs(10), renewed)
-            .await
-            .expect("the password is renewed");
+        let renewed = timeout(Duration::from_secs(10), renewed).await;
+        renewed.expect("the password is renewed");
         connections.give_up();
         assert_eq!(password().await, "second");
-        std::fs::remove_file(&file).unwrap();
+        runs_at_the_end(&file);
     }
 }
