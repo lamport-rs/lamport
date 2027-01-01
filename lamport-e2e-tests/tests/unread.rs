@@ -10,8 +10,9 @@ use lamport_frontend::proto::commands::InvokeRequest;
 use lamport_frontend::proto::commands::answer::Outcome as Answered;
 use lamport_frontend::proto::commands::invoke_response::Outcome;
 use lamport_frontend::proto::commands::{not_run, unknown};
+use lamport_frontend::proto::queries::WatchRequest;
 use lamport_frontend::proto::queries::handle_response::Kind as QueryTold;
-use support::queries::{Answerer, Asker, completed, done as all, large, queries, question};
+use support::queries::{Answerer, Asker, completed, done as all, large, queries, question, updated};
 use support::{Client, Handler, Node, answer, command, done, outcome, reason, send, slow_channel, soon};
 use tokio::task::JoinHandle;
 use tonic::codegen::{Body as _, Service as _, http};
@@ -158,6 +159,48 @@ async fn a_large_result_that_is_not_read_ends_its_query_for_others() {
     let (bytes, status) = self::read(stalled).await;
     assert!(bytes < 200_000, "{bytes}");
     assert_eq!(reason(&status), (Code::ResourceExhausted, "LEFT_UNREAD".to_owned()));
+}
+
+#[tokio::test]
+async fn a_live_query_ends_when_a_large_update_is_dropped() {
+    let node = Node::with(|config| config.sending_bytes = 4 * MIB).await;
+    let client = queries(&node).await;
+    let mut handler = Answerer::connect(&client, "one", "find", 1).await;
+    let watch = "/lamport.queries.v1.QueriesService/Watch";
+    let query = question("stalled", "find").query;
+    let request = WatchRequest {
+        query,
+        timeout_ms: None,
+    };
+    let stalled = post(&node, watch, &request).await;
+    handler.watched().await;
+    let (number, _) = handler.received().await;
+    handler.say(completed(number, all())).await;
+    let mut stalled = soon(stalled).await.unwrap();
+    handler.say(updated(1, large(3 * MIB))).await;
+    // Once a whole piece arrives after the small messages, the update is on its way.
+    let started = async {
+        loop {
+            let frame = std::future::poll_fn(|context| Pin::new(&mut stalled).poll_frame(context)).await;
+            if frame.unwrap().unwrap().into_data().unwrap().len() > 1_000 {
+                break;
+            }
+        }
+    };
+    soon(started).await;
+
+    answered_for_others(&node).await;
+    assert_eq!(handler.unwatched().await, 1);
+    let (bytes, status) = read(stalled).await;
+    assert!(bytes < 200_000, "{bytes}");
+    assert_eq!(reason(&status), (Code::ResourceExhausted, "LEFT_UNREAD".to_owned()));
+}
+
+/// Sends a command with a large answer, which is read.
+async fn answered_for_others(node: &Node) {
+    let client = node.client().await;
+    let mut handler = Handler::connect(&client, "one", "name", 1).await;
+    answered(&client, &mut handler, "reads", 3 * MIB).await;
 }
 
 #[tokio::test]

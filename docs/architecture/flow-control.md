@@ -31,8 +31,8 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 | Tags and names in criteria | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
 | Segments per subscription | 1024 | `LAMPORT_LIMIT_STREAM_SEGMENTS` |
 | Names per handler | 10,000 | `LAMPORT_LIMIT_SUBSCRIPTIONS` |
-| Bytes per command, answer or query | 4 MiB minus 64 KiB | Fixed |
-| Bytes per message with query results, or with the end of a query | 4 MiB minus 64 KiB | Fixed |
+| Bytes per command, answer, query or update | 4 MiB minus 64 KiB | Fixed |
+| Bytes per message with query results, or with the end of a query or of updates | 4 MiB minus 64 KiB | Fixed |
 | Bytes per message, for commands and queries | 4 MiB | Fixed |
 | Fields per message, for commands and queries | 65,536, nested messages included | Fixed |
 | Bytes per command or query name | 2048 | Fixed |
@@ -69,27 +69,35 @@ The node keeps a message in memory until its last byte arrives.
 | Queued data | Default | When the limit is exceeded |
 | --- | ---: | --- |
 | Appends of all clients that wait for the database | 256 MiB (`LAMPORT_LIMIT_WAITING_APPEND_BYTES`) | New appends rejected immediately |
-| Commands or queries that wait for one handler | 10,000 | New commands and queries not run |
-| Commands and queries of all clients that wait for a handler | 256 MiB (`LAMPORT_LIMIT_WAITING_CALL_BYTES`) | New commands and queries not run |
+| Commands or queries that wait for one handler | 10,000 | New commands, queries and live queries not run |
+| Commands and queries of all clients that wait for a handler, and open live queries | 256 MiB (`LAMPORT_LIMIT_WAITING_CALL_BYTES`) | New commands, queries and live queries not run |
 
-The size of queued data is its size in memory, not its encoded size.
+- **Size**: the size in memory, not the encoded size.
+- **Live queries**: a live query counts from its start until it ends, also while no handler is connected. The
+  node also uses about 100 bytes for each handler of a live query. These bytes don't count towards the limit. Updates
+  count as [unread results](#limits-on-unread-query-results) instead.
 
 ## Limits on unread query results
 
-The node keeps the results and updates of a query in memory until the sender has room for them on its connection.
+The node keeps the results of a query, and the updates of a live query, in memory until the sender has room for them on
+its connection.
 
 | Limit | Default | When the limit is exceeded |
 | --- | ---: | --- |
 | Bytes of one query | 64 MiB (`LAMPORT_LIMIT_UNREAD_BYTES`, at least 4 MiB) | Query ended |
-| Bytes of all queries together | 256 MiB (`LAMPORT_LIMIT_UNREAD_TOTAL_BYTES`, at least 4 MiB) | Query whose sender has taken no result for the longest time ended |
+| Bytes of all queries together | 256 MiB (`LAMPORT_LIMIT_UNREAD_TOTAL_BYTES`, at least 4 MiB) | Query whose sender has taken no result or update for the longest time ended |
 
-- **Ended query**: the call fails with `LEFT_UNREAD`, and its handler is notified.
+- **Ended query**: the call fails with `LEFT_UNREAD`, and its handler is notified. For a live query, all its handlers
+  are notified.
+- **Updates**: a handler can send updates at any rate, because updates need no room. A sender that reads more slowly
+  than the handlers send therefore loses the live query at this limit.
 - **What counts**: results, updates and the end of a query, with their size in memory. Metadata with many small
   entries uses more memory than its encoded size.
-- **Slow sender**: a query can be ended because of the unread results of other queries. The sender can repeat it.
-- **After this limit**: a result of more than 32 KiB that the node has started to send counts towards the limit on
-  unread messages instead. At the default settings, the two limits therefore allow 512 MiB of query results. Data that
-  isn't counted adds to this amount, as described in the next section.
+- **Slow sender**: a query can be ended because of the unread results or updates of other queries. The sender can
+  repeat it.
+- **After this limit**: a result or update of more than 32 KiB that the node has started to send counts towards the
+  limit on unread messages instead. At the default settings, the two limits therefore allow 512 MiB of query results
+  and updates. Data that isn't counted adds to this amount, as described in the next section.
 
 ## Limits on unread messages
 
@@ -101,15 +109,18 @@ The node keeps a large message in memory until its receiver has read it.
 
 - **Up to 32 KiB**: not counted and never dropped.
 - **Many large messages at once**: count together, also if every client reads. More than about 65 messages of 4 MiB in
-  transit exceed the default limit. A sender must limit how many commands with large answers and how many queries with
-  large results it runs at once.
+  transit exceed the default limit. A sender must limit how many commands with large answers, and how many queries and
+  live queries with large results or updates, it runs at once.
+- **Large live query**: sent to every handler of its name, and counts once for each. At the default limit, a live
+  query of 4 MiB can disconnect handlers if its name has more than about 65 handlers. For a live query of 1 MiB, the
+  number is about 250.
 - **Commands and queries share this limit.** Unread query results can cause the loss of a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
   `INTERNAL`.
-- **Dropped query result**: the call fails with `LEFT_UNREAD`, and the handler of the query is notified.
-- **Dropped command or query**: the node ends the handler stream with `LEFT_UNREAD`. The stream's unanswered commands
-  have an unknown outcome. Its delivered queries that aren't completed are unanswered, and its queued queries are not
-  run.
+- **Dropped query result or update**: the call fails with `LEFT_UNREAD`, and the handlers of the query are notified.
+- **Dropped command, query or live query on a handler stream**: the node ends the handler stream with `LEFT_UNREAD`.
+  The stream's unanswered commands have an unknown outcome. Its delivered queries that aren't completed are
+  unanswered, and its queued queries are not run.
 - **Partly received message**: the client library can report `INTERNAL` in place of `LEFT_UNREAD`.
 - **Log**: the node writes the warning `frontend.unread.dropped` at most once per minute. The warning contains the
   number of messages dropped since the previous warning, and their bytes.
@@ -170,8 +181,8 @@ calls on the connection fail.
 
 - **Reason**: with a limit on the number only, 10,000 waiting commands of 1 MiB would use about 10 GiB for a single
   handler.
-- **Cost**: one stalled handler with large commands or queries can use the whole limit. The node then also rejects
-  commands and queries for other handlers that would have to wait.
+- **Cost**: many open live queries, or one stalled handler with large commands or queries, can use the whole limit. The
+  node then also rejects live queries, and commands and queries for other handlers that would have to wait.
 
 ### Room for results is announced but not enforced
 
@@ -191,8 +202,8 @@ calls on the connection fail.
 
 - **Reason**: a new message usually belongs to a client that reads. If the node dropped the newest message, clients that
   don't read could block all large answers.
-- **Cost**: a sender can lose the answer of an executed command or the results of a query while too many large
-  messages are in transit, also if it reads without a pause. A slow connection makes this more likely.
+- **Cost**: a sender can lose the answer of an executed command, the results of a query, or a live query while too many
+  large messages are in transit, also if it reads without a pause. A slow connection makes this more likely.
 
 ## Related reading
 

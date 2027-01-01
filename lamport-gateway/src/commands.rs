@@ -91,6 +91,9 @@ pub enum Error {
     /// An answer or a result for a delivery that the handler did not receive.
     #[error("no delivery has the number {0}")]
     NeverDelivered(u64),
+    /// An update for a live query that the handler did not receive.
+    #[error("no live query has the number {0}")]
+    NeverStarted(u64),
     /// A grant that brings the handler above 10,000 unused permits.
     #[error("a handler can have at most {MAX_PERMITS} unused permits")]
     TooManyPermits,

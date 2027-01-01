@@ -106,8 +106,9 @@ impl Frontend {
 
     /// Stops the delivery of commands and queries, and returns once no call is running, or at `until`.
     ///
-    /// Handlers can finish what they received until then, and senders can read it. The services still answer new calls: a command
-    /// or a query that is not delivered fails with `NODE_STOPPING`.
+    /// Handlers can finish what they received until then, and senders can read it. Live queries after `Current` end
+    /// with `NODE_STOPPING` once the other calls are over. The services still answer new calls: a command or a query
+    /// that is not delivered fails with `NODE_STOPPING`.
     pub async fn stop(&self, until: Instant) {
         // The buses first, so that no delivery follows `Closing`.
         self.commands.stop();
@@ -116,6 +117,8 @@ impl Frontend {
         self.running.close();
         // What is left after that time ends with the connections.
         let _in_time = tokio::time::timeout_at(until, self.running.wait()).await;
+        // Last, because live queries receive updates for as long as their handlers are connected.
+        self.queries.close();
     }
 }
 

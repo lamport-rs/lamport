@@ -86,13 +86,13 @@ pub struct Limits {
     /// Bytes of unread messages of more than 32 KiB, of all clients.
     #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_SENDING_BYTES"))]
     pub sending_bytes: u64,
-    /// Bytes of unread results of one query.
+    /// Bytes of unread results and updates of one query.
     #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_UNREAD_BYTES"))]
     pub unread_bytes: u64,
-    /// Bytes of unread results of all queries.
+    /// Bytes of unread results and updates of all queries.
     #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_UNREAD_TOTAL_BYTES"))]
     pub unread_total_bytes: u64,
-    /// Bytes of commands and queries that wait for a handler, of all clients.
+    /// Bytes of commands and queries that wait for a handler, and of open live queries, of all clients.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_WAITING_CALL_BYTES"))]
     pub waiting_call_bytes: u64,
     /// Command or query names that one handler can subscribe to.

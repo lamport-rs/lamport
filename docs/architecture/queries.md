@@ -23,6 +23,9 @@ one permit. Without a permit, queries are queued for the handler.
 Each delivered query includes room for 16 results. The handler receives room for one more result whenever the sender
 takes one from the node. The end of a query needs no room.
 
+Receiving a live query for updates uses no permit. The query for its current results uses one, like any query. Updates
+need no room.
+
 Two streams with the same handler name are two handlers, and both receive queries.
 
 ### Outcome
@@ -35,12 +38,14 @@ Two streams with the same handler name are two handlers, and both receive querie
 | Not run | Not delivered to a handler |
 | Unanswered | Delivered, but not completed by the handler. Results can have arrived before |
 
+A live query ends with the same outcomes. "Done" then means that a handler completed the updates.
+
 The outcomes "not run" and "unanswered" have a reason:
 
 | Outcome | Reason | Cause |
 | --- | --- | --- |
 | Not run | `NO_HANDLER` | No handler of the context subscribed to the name |
-| Not run | `TOO_MANY_WAITING` | [Limit](./flow-control.md#limits-on-queued-data) on queued queries reached, for the handler or the node |
+| Not run | `TOO_MANY_WAITING` | [Limit](./flow-control.md#limits-on-queued-data) reached: queued queries of the handler, or queued data of the node, which includes open live queries |
 | Not run | `NO_PERMIT_IN_TIME` | Query still queued at its timeout |
 | Not run | `HANDLER_LOST` | Handler disconnected while the query was queued |
 | Unanswered | `HANDLER_LOST` | Handler disconnected, or its node shut down, before it completed the query |
@@ -80,34 +85,76 @@ results](./flow-control.md#limits-on-unread-query-results) ends the query.
 
 A node rejects a query with `QUERY_ID_TAKEN` if another query of the context with the same identifier is open on that
 node. A query is open until its sender has received the end or its call has ended. A handler can still be working on the
-query at that time.
+query at that time. Queries and live queries share the identifiers.
 
 ## Watching
 
 ```mermaid
 sequenceDiagram
 
-participant client as Client
+participant sender as Sender
 participant bus as Query bus
 participant all as All handlers of the name
 participant one as One handler
 
-client->>bus: open live query
+sender->>bus: open live query
 bus->>all: live query started
 bus->>one: query for current results
 one-->>bus: results
-bus-->>client: results, then end of current results
+bus-->>sender: results, then end of current results
 all-->>bus: updates
-bus-->>client: updates
+bus-->>sender: updates
 ```
 
 The bus announces the live query to the handlers before it requests the current results, so updates sent between the
-two steps are normally not lost. The exception is a handler on an unreachable node: the server waits about one second
-for that node and then requests the results. An update can repeat data that the results already contain. Updates must
-therefore contain the new state, not the change.
+two steps are normally not lost. There are two exceptions:
 
-Updates are not stored. Updates can be missing after a handler disconnects, or while the node of a handler is
-unreachable. The client receives no notification in either case.
+- **Handler on an unreachable node**: the server waits about one second for that node and then requests the results.
+- **Handler that reads its stream slowly**: the server doesn't wait until each handler has received the announcement.
+
+The bus keeps updates that arrive before the end of the current results, and sends them to the sender after it.
+
+An update can repeat data that the results already contain. Updates must therefore contain the new state, not the
+change. A handler must send an update only after queries can return the new state. Otherwise, a live query that opens
+after the update can return the old state, and doesn't receive the update.
+
+Updates are not stored. Updates can be missing after a handler disconnects, until a slow handler has received the
+announcement, or while the node of a handler is unreachable. The sender receives no notification in these cases.
+
+A live query can be silent for a long time. The client must therefore send [keepalive
+pings](./protocol.md#client-keepalive) to detect a lost connection.
+
+### Handlers of a live query
+
+| Handler | Effect on open live queries of the name |
+| --- | --- |
+| Subscribes to the name | Receives each live query that it doesn't have yet, and can send updates |
+| Unsubscribes from the name | Keeps its live queries, and can still send updates |
+| Disconnects while it has the query for the current results, queued or delivered | That live query ended with `HANDLER_LOST` |
+| Disconnects in any other case | Live queries stay open, also without any handler |
+| Completes the updates of a live query | Live query ended for the sender and for all handlers |
+
+A handler that doesn't read its stream doesn't delay the updates of other handlers, and doesn't receive live queries
+that ended in the meantime. A query for current results can still be queued for it until the timeout. A handler that
+opens a new stream receives the open live queries again when it subscribes to their names.
+
+### End of a live query
+
+| Cause | Sender receives |
+| --- | --- |
+| Handler completed the updates | Remaining results and updates, then the outcome of the handler |
+| Query for the current results ended with another outcome than "done" | That outcome, without updates |
+| Sender cancelled the call | Nothing |
+| [Limit on unread results](./flow-control.md#limits-on-unread-query-results) or [on unread messages](./flow-control.md#limits-on-unread-messages) exceeded | `LEFT_UNREAD` |
+| Node shut down before the end of the current results | `NODE_STOPPING` immediately |
+| Node shut down after the end of the current results | `NODE_STOPPING`, after the node has finished its other calls or after `LAMPORT_SHUTDOWN_DRAIN_MS` |
+
+The handlers that received the live query are notified of its end, except the handler that completed the updates. They
+can have sent updates before the notification arrives, and the node ignores these.
+
+A live query has no timeout after the current results. The node keeps the query in memory for handlers that connect
+later. The [limits on queued data](./flow-control.md#limits-on-queued-data) and the [limit on
+calls](./flow-control.md#limits-on-connections) apply until the live query ends.
 
 ## Design decisions
 
@@ -138,11 +185,11 @@ unreachable. The client receives no notification in either case.
 
 ### No recovery of lost updates
 
-- **Benefit**: a slow or disconnected client doesn't cause updates to accumulate on the server.
-- **Cost**: updates can be lost without a notification. A client that needs complete state must therefore repeat the
+- **Benefit**: a slow or disconnected sender doesn't cause updates to accumulate on the server without a limit.
+- **Cost**: updates can be lost without a notification. A sender that needs complete state must therefore repeat the
   query periodically.
 
 ## Related reading
 
 - [Commands](./commands.md)
-- [Flow control](./flow-control.md): limits for unread results
+- [Flow control](./flow-control.md): limits for unread results and updates

@@ -8,9 +8,12 @@ use lamport_frontend::proto::queries::ended::Outcome;
 use lamport_frontend::proto::queries::handle_request::Kind as Said;
 use lamport_frontend::proto::queries::handle_response::Kind as Told;
 use lamport_frontend::proto::queries::queries_service_client::QueriesServiceClient;
+use lamport_frontend::proto::queries::updates_completed::Outcome as NoMore;
+use lamport_frontend::proto::queries::watch_response::Kind as Seen;
 use lamport_frontend::proto::queries::{
-    AskRequest, AskResponse, Completed, Delivery, DeliveryResults, Done, HandleRequest, HandleResponse, Open, Permits,
-    Query, QueryResult, Subscribe, Unsubscribe, not_run, unanswered,
+    AskRequest, AskResponse, Completed, Delivery, DeliveryResults, Done, HandleRequest, HandleResponse,
+    LiveQueryStarted, Open, Permits, Query, QueryResult, Subscribe, Unsubscribe, Update, UpdatesCompleted,
+    WatchRequest, WatchResponse, not_run, unanswered,
 };
 use tokio::sync::mpsc;
 use tonic::transport::Channel;
@@ -94,6 +97,16 @@ pub fn completed(delivery_id: u64, outcome: impl Into<Option<Answered>>) -> Said
     Said::Completed(Completed { delivery_id, outcome })
 }
 
+pub fn updated(live_query_id: u64, update: impl Into<Option<QueryResult>>) -> Said {
+    let update = update.into();
+    Said::Update(Update { live_query_id, update })
+}
+
+pub fn updates_completed(live_query_id: u64, outcome: impl Into<Option<NoMore>>) -> Said {
+    let outcome = outcome.into();
+    Said::UpdatesCompleted(UpdatesCompleted { live_query_id, outcome })
+}
+
 pub fn open(name: &str) -> Said {
     Said::Open(Open {
         handler: name.to_owned(),
@@ -170,6 +183,68 @@ impl Asker {
     /// The code and the reason of a query that ends with a status, after any number of results.
     pub async fn failure(self) -> (tonic::Code, String) {
         super::reason(&self.rest().await.1.unwrap_err())
+    }
+}
+
+/// The sender of one live query, which reads only when a test has it read.
+pub struct Watcher(Streaming<WatchResponse>);
+
+impl Watcher {
+    pub async fn watch(client: &Queries, request: impl IntoRequest<AskRequest>) -> Self {
+        Self::try_watch(client, request).await.unwrap()
+    }
+
+    pub async fn try_watch(client: &Queries, request: impl IntoRequest<AskRequest>) -> Result<Self, Status> {
+        let request = request.into_request();
+        let request = request.map(|AskRequest { query, timeout_ms }| WatchRequest { query, timeout_ms });
+        Ok(Self(soon(client.clone().watch(request)).await?.into_inner()))
+    }
+
+    /// The next message, or the status that the call ends with.
+    pub async fn seen(&mut self) -> Result<Seen, Status> {
+        let message = soon(self.0.message()).await?;
+        Ok(message.expect("the last message is the end").kind.unwrap())
+    }
+
+    /// The next message, which is an update.
+    pub async fn update(&mut self) -> QueryResult {
+        match self.seen().await.unwrap() {
+            Seen::Update(update) => update,
+            other => panic!("not an update: {other:?}"),
+        }
+    }
+
+    /// Reads up to where the current results are complete, and returns them.
+    pub async fn current(&mut self) -> Vec<QueryResult> {
+        let mut found = Vec::new();
+        loop {
+            match self.seen().await.unwrap() {
+                Seen::Results(results) => found.extend(results.results),
+                Seen::Current(_) => return found,
+                other => panic!("neither results nor their end: {other:?}"),
+            }
+        }
+    }
+
+    /// Reads to the end. Returns what came before it, and how the live query ended.
+    pub async fn rest(mut self) -> (Vec<Seen>, Result<Outcome, Status>) {
+        let mut seen = Vec::new();
+        loop {
+            match self.seen().await {
+                Ok(Seen::Ended(ended)) => {
+                    assert_eq!(soon(self.0.message()).await.unwrap(), None, "a message after the end");
+                    return (seen, Ok(ended.outcome.unwrap()));
+                }
+                Ok(other) => seen.push(other),
+                Err(status) => return (seen, Err(status)),
+            }
+        }
+    }
+
+    /// Checks that no message arrives for a while.
+    pub async fn hears_nothing(&mut self) {
+        let message = tokio::time::timeout(SETTLE, self.0.message()).await;
+        assert!(message.is_err(), "{message:?}");
     }
 }
 
@@ -251,6 +326,32 @@ impl Answerer {
                 other => panic!("not a delivery: {other:?}"),
             }
         }
+    }
+
+    /// The next live query, with its number. New room before it is skipped.
+    pub async fn watched(&mut self) -> (u64, Query) {
+        loop {
+            match self.told().await {
+                Told::LiveQueryStarted(LiveQueryStarted { id, query }) => return (id, query.unwrap()),
+                Told::Room(_) => {}
+                other => panic!("not a live query: {other:?}"),
+            }
+        }
+    }
+
+    /// The number of the next live query that is over. New room before it is skipped.
+    pub async fn unwatched(&mut self) -> u64 {
+        loop {
+            match self.told().await {
+                Told::LiveQueryEnded(ended) => return ended.live_query_id,
+                Told::Room(_) => {}
+                other => panic!("not the end of a live query: {other:?}"),
+            }
+        }
+    }
+
+    pub async fn update(&mut self, live_query: u64, text: &str) {
+        self.say(updated(live_query, found(text))).await;
     }
 
     /// The identifier of the next query.
