@@ -73,9 +73,9 @@ The node keeps a message in memory until its last byte arrives.
 | Commands and queries of all clients that wait for a handler, and open live queries | 256 MiB (`LAMPORT_LIMIT_WAITING_CALL_BYTES`) | New commands, queries and live queries not run |
 
 - **Size**: the size in memory, not the encoded size.
-- **Live queries**: a live query counts from its start until it ends, also while no handler is connected. It counts 100
-  bytes more for each handler that has it. Handlers that connect later are never rejected and can exceed the limit. New
-  live queries are then not run. Updates count as [unread results](#limits-on-unread-query-results) instead.
+- **Live queries**: a live query counts from its start until it ends, also while no handler is connected. The
+  node also uses about 100 bytes for each handler of a live query. These bytes don't count towards the limit. Updates
+  count as [unread results](#limits-on-unread-query-results) instead.
 
 ## Limits on unread query results
 
@@ -112,7 +112,8 @@ The node keeps a large message in memory until its receiver has read it.
   transit exceed the default limit. A sender must limit how many commands with large answers, and how many queries and
   live queries with large results or updates, it runs at once.
 - **Large live query**: sent to every handler of its name, and counts once for each. At the default limit, a live
-  query of 4 MiB can disconnect handlers if the name has more than about 65, and one of 1 MiB with more than about 250.
+  query of 4 MiB can disconnect handlers if its name has more than about 65 handlers. For a live query of 1 MiB, the
+  number is about 250.
 - **Commands and queries share this limit.** Unread query results can cause the loss of a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
   `INTERNAL`.
@@ -180,7 +181,7 @@ calls on the connection fail.
 
 - **Reason**: with a limit on the number only, 10,000 waiting commands of 1 MiB would use about 10 GiB for a single
   handler.
-- **Cost**: one stalled handler with large commands or queries, or many open live queries, can use the whole limit. The
+- **Cost**: many open live queries, or one stalled handler with large commands or queries, can use the whole limit. The
   node then also rejects live queries, and commands and queries for other handlers that would have to wait.
 
 ### Room for results is announced but not enforced
@@ -201,8 +202,8 @@ calls on the connection fail.
 
 - **Reason**: a new message usually belongs to a client that reads. If the node dropped the newest message, clients that
   don't read could block all large answers.
-- **Cost**: a sender can lose the answer of an executed command, a query or a live query while too many large
-  messages are in transit, also if it reads without a pause. A slow connection makes this more likely.
+- **Cost**: a sender can lose the answer of an executed command, the results of a query, or a live query while too many
+  large messages are in transit, also if it reads without a pause. A slow connection makes this more likely.
 
 ## Related reading
 

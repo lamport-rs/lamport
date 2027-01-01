@@ -57,9 +57,9 @@ service QueriesService {
   // An update can repeat what the results contain already, because a handler can send it before the query
   // for the results is answered. An update therefore contains the new state, not the change.
   //
-  // The live query also receives updates from handlers that subscribe later. It stays open when handlers
-  // disconnect, also after the last one. Updates can then be missing, and the sender is not notified. Data
-  // that must arrive belongs in an event.
+  // The live query also receives updates from handlers that subscribe later. After `Current`, it stays open
+  // when handlers disconnect, also after the last one. Updates can then be missing, and the sender is not
+  // notified. Data that must arrive belongs in an event.
   //
   // The live query ends when one handler completes its updates, or when the sender cancels the call. It has
   // no timeout after `Current`.
@@ -141,7 +141,7 @@ message Query {
   map<string, lamport.common.v1.Value> metadata = 6;
 }
 
-// One result of a query, or one update of a live query. Both can have any number of them.
+// One result of a query, or one update of a live query. Any number of each can be sent, also none.
 message QueryResult {
   // The type of the payload, as the application names it.
   string type = 1;
@@ -371,8 +371,8 @@ message Completed {
 
 // The new state that a live query is about. At most 4 MiB minus 64 KiB when encoded.
 //
-// The handler sends an update once queries can return the new state, and not before. Otherwise a sender could
-// receive older results after the update.
+// The handler sends an update once queries can return the new state, and not before. Otherwise a live query
+// that opens after the update can return the old state, and doesn't receive the update.
 //
 // The server ignores updates for a live query that is over, because they can have been sent before the
 // handler received `LiveQueryEnded`.
