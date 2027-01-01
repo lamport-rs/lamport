@@ -645,23 +645,27 @@ async fn a_server_that_stops_waits_for_a_sender_that_still_reads() {
 }
 
 #[tokio::test]
-async fn a_server_that_stops_waits_until_the_last_result_has_left() {
+async fn a_server_that_stops_waits_until_the_outcome_has_left() {
     let node = Node::with(|config| config.drain = Duration::from_secs(4)).await;
     let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
     let mut handler = Answerer::connect(&client, "one", "find", 1).await;
     let asker = Asker::ask(&slow, question("q-1", "find")).await;
     let (number, _) = handler.received().await;
-    // Only a part of the last one fits.
-    for _ in 0..5 {
+    for _ in 0..4 {
         handler.answer(number, &[large(16_000)]).await;
     }
-    handler.done(number).await;
+    // Only a part of it fits after the results, and the end of the call is known with it.
+    let failed = Failed {
+        message: "x".repeat(16_000),
+        detail: None,
+    };
+    handler.say(completed(number, Answered::Failed(failed.clone()))).await;
     tokio::time::sleep(SETTLE).await;
     let ended = node.stop();
     tokio::time::sleep(Duration::from_millis(1_300)).await;
     assert!(!ended.is_finished(), "the server doesn't wait for the sender");
     let (read, outcome) = asker.rest().await;
-    assert_eq!((read.len(), outcome.unwrap()), (5, DONE));
+    assert_eq!((read.len(), outcome.unwrap()), (4, Outcome::Failed(failed)));
     soon(ended).await.unwrap().unwrap();
 }
 

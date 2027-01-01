@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use futures_util::stream::{Empty, empty, unfold};
 use lamport_gateway::{Error, Queries, QueryDelivery, QueryHandler, Reply};
 use tokio::sync::watch;
@@ -52,19 +53,16 @@ impl QueriesService for Service {
         let timeout = request::timeout(timeout_ms, self.timeout)?;
         let query = request::query(query)?;
         let label = format!("query {} ({})", query.id, query.name);
+        let running = self.running.token();
         let asked = self.bus.ask(&context, query, timeout).map_err(rejected)?;
         // A reply is taken only when HTTP asks for the next bytes, which gives the handler room for another.
-        let running = self.running.token();
-        let replies = unfold((asked, label, running), async |(mut asked, label, running)| {
+        let replies = unfold((asked, label), async |(mut asked, label)| {
             let reply = asked.next().await?;
-            Some((response(&label, reply), (asked, label, running)))
+            Some((response(&label, reply), (asked, label)))
         });
-        Ok(respond(
-            &self.sending,
-            ErrorReason::LeftUnread,
-            empty(),
-            Box::pin(replies),
-        ))
+        // The call is running until the client has read the outcome, which is after the last reply is taken.
+        let replies = Box::pin(replies).inspect(move |_reply| _ = &running);
+        Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), replies))
     }
 
     async fn handle(&self, request: Request<Streaming<HandleRequest>>) -> Result<Response<Self::HandleStream>, Status> {
