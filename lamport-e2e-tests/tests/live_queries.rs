@@ -20,7 +20,7 @@ use support::queries::{
 };
 use support::{Node, reason, slow_channel, soon};
 use tokio::time::Instant;
-use tonic::Code;
+use tonic::{Code, Request};
 
 const DONE: Outcome = Outcome::Done(Done {});
 const MIB: usize = 1024 * 1024;
@@ -242,7 +242,7 @@ async fn a_live_query_ends_as_the_query_for_its_results_does() {
 }
 
 #[tokio::test]
-async fn queries_and_live_queries_share_their_identifiers() {
+async fn queries_and_live_queries_of_a_context_share_their_identifiers() {
     let node = Node::start().await;
     let client = queries(&node).await;
     let mut handler = Answerer::connect(&client, "one", "find", 5).await;
@@ -253,6 +253,14 @@ async fn queries_and_live_queries_share_their_identifiers() {
     assert_eq!(reason(&again.err().unwrap()), taken);
     let again = Asker::try_ask(&client, question("q-1", "find")).await;
     assert_eq!(reason(&again.err().unwrap()), taken);
+    // Another context has its own identifiers, and its own handlers.
+    let mut elsewhere = Request::new(question("q-1", "find"));
+    elsewhere
+        .metadata_mut()
+        .insert("lamport-context", "elsewhere".parse().unwrap());
+    let (_, ended) = Watcher::watch(&client, elsewhere).await.rest().await;
+    assert_eq!(not_run(ended.unwrap()).0, not_run::Reason::NoHandler);
+
     drop(watcher);
     handler.unwatched().await;
     let mut watcher = Watcher::watch(&client, question("q-1", "find")).await;

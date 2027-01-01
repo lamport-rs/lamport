@@ -190,13 +190,13 @@ impl Asker {
 pub struct Watcher(Streaming<WatchResponse>);
 
 impl Watcher {
-    pub async fn watch(client: &Queries, request: AskRequest) -> Self {
+    pub async fn watch(client: &Queries, request: impl IntoRequest<AskRequest>) -> Self {
         Self::try_watch(client, request).await.unwrap()
     }
 
-    pub async fn try_watch(client: &Queries, request: AskRequest) -> Result<Self, Status> {
-        let AskRequest { query, timeout_ms } = request;
-        let request = WatchRequest { query, timeout_ms };
+    pub async fn try_watch(client: &Queries, request: impl IntoRequest<AskRequest>) -> Result<Self, Status> {
+        let request = request.into_request();
+        let request = request.map(|AskRequest { query, timeout_ms }| WatchRequest { query, timeout_ms });
         Ok(Self(soon(client.clone().watch(request)).await?.into_inner()))
     }
 
