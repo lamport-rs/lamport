@@ -16,7 +16,6 @@ use tokio::time::Instant;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::Passed;
 use crate::failure::{failed, invalid, node_stopping, storage, with_reason};
 use crate::proto::common::ErrorReason;
 use crate::receive::Inbound;
@@ -89,10 +88,7 @@ pub(crate) async fn handle<H: Connected>(
     let Some(watched) = watched else {
         return Err(failed(ErrorReason::ContextMissing, "the context doesn't exist"));
     };
-    let inbound = request.extensions().get::<Passed<Inbound>>().and_then(Passed::take);
-    let Some(inbound) = inbound else {
-        return Err(failed(ErrorReason::Internal, "the server failed"));
-    };
+    let inbound = Inbound::of(&request)?;
     let bus = Arc::clone(bus);
     let session = Arc::new(Session::<H>::default());
     let ending = Ending(Arc::clone(&session));

@@ -4,6 +4,8 @@
 //! follows the changes in the database ([`EventStore::follow`]), and ends the [`Watch`]es on a deleted context.
 //! Meanwhile, it removes what deleted contexts stored, and old append receipts.
 
+pub mod record;
+
 mod cleanup;
 mod watches;
 
@@ -84,12 +86,12 @@ impl EventStore {
     /// Ends the watches on contexts that other nodes delete, and removes what deleted contexts stored and old append
     /// receipts. Never returns.
     ///
-    /// Run it once per store.
-    pub async fn follow(&self) {
+    /// One transaction removes at most `batch_rows` rows of a deleted context. Run it once per store.
+    pub async fn follow(&self, batch_rows: i64) {
         tokio::join!(
             self.listen(),
             self.end_deleted(),
-            cleanup::reclaim(&self.store, &self.deleted),
+            cleanup::reclaim(&self.store, &self.deleted, batch_rows),
             cleanup::remove_receipts(&self.store),
         );
     }
@@ -215,7 +217,7 @@ mod tests {
             timeout(SOON, invoices.deleted()).await.unwrap();
         };
         tokio::select! {
-            () = events.follow() => panic!("it never returns"),
+            () = events.follow(5000) => panic!("it never returns"),
             () = followed => {}
         }
     }

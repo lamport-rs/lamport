@@ -37,7 +37,9 @@ standard library, because tests can't control them. End-to-end tests use a real 
 ### Test both engines
 
 Write each store test once and run it on PostgreSQL and Turso, with the macro `on_every_engine!` in
-`lamport-persistence/tests/store`. Start the name of a test of engine-specific behavior with `postgres_` or `turso_`.
+`lamport-persistence/tests/store`. Do the same for an end-to-end test that stores or reads events, with the macro
+`on_both_databases!` in `lamport-e2e-tests/tests/support`. Start the name of a test of engine-specific behavior with
+`postgres_` or `turso_`.
 
 ### Publish containers on fixed ports
 

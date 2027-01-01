@@ -4,11 +4,12 @@ use std::env::VarError;
 use std::ffi::OsString;
 
 use lamport_config::{
-    Commands, Database, Limits, Listen, PasswordCommand, Purpose, Queries, Settings, Shutdown, Tls, TlsMode, load,
+    AppendDurability, Commands, Database, Events, Limits, Listen, PasswordCommand, Purpose, Queries, Reclaim, Settings,
+    Shutdown, Tls, TlsMode, load,
 };
 
 /// The variables that contain a number.
-const VARIABLES: [&str; 12] = [
+const VARIABLES: [&str; 17] = [
     "LAMPORT_GRPC_PORT",
     "LAMPORT_DATABASE_MAX_CONNECTIONS",
     "LAMPORT_COMMAND_TIMEOUT_MS",
@@ -19,7 +20,12 @@ const VARIABLES: [&str; 12] = [
     "LAMPORT_LIMIT_UNREAD_BYTES",
     "LAMPORT_LIMIT_UNREAD_TOTAL_BYTES",
     "LAMPORT_LIMIT_WAITING_CALL_BYTES",
+    "LAMPORT_LIMIT_WAITING_APPEND_BYTES",
     "LAMPORT_LIMIT_SUBSCRIPTIONS",
+    "LAMPORT_LIMIT_APPEND_EVENTS",
+    "LAMPORT_LIMIT_APPEND_BYTES",
+    "LAMPORT_LIMIT_CRITERIA_TERMS",
+    "LAMPORT_RECLAIM_BATCH_ROWS",
     "LAMPORT_SHUTDOWN_DRAIN_MS",
 ];
 
@@ -58,6 +64,9 @@ fn defaults() -> Settings {
         },
         commands: Commands { timeout_ms: 300_000 },
         queries: Queries { timeout_ms: 300_000 },
+        events: Events {
+            append_durability: AppendDurability::Flushed,
+        },
         limits: Limits {
             connections: 1_000,
             receiving_bytes: 268_435_456,
@@ -65,8 +74,13 @@ fn defaults() -> Settings {
             unread_bytes: 67_108_864,
             unread_total_bytes: 268_435_456,
             waiting_call_bytes: 268_435_456,
+            waiting_append_bytes: 268_435_456,
             subscriptions: 10_000,
+            append_events: 10_000,
+            append_bytes: 67_108_864,
+            criteria_terms: 1_024,
         },
+        reclaim: Reclaim { batch_rows: 5_000 },
         shutdown: Shutdown { drain_ms: 10_000 },
     }
 }
@@ -97,12 +111,19 @@ fn each_variable_sets_one_value() {
         ("LAMPORT_COMMAND_TIMEOUT_MS", "31536000000"),
         ("LAMPORT_QUERY_TIMEOUT_MS", "3"),
         ("LAMPORT_LIMIT_CONNECTIONS", "4294967295"),
-        ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194304"),
+        ("LAMPORT_APPEND_DURABILITY", "deferred"),
+        // The least for the largest append below.
+        ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194323"),
         ("LAMPORT_LIMIT_SENDING_BYTES", "4194305"),
         ("LAMPORT_LIMIT_UNREAD_BYTES", "4194306"),
         ("LAMPORT_LIMIT_UNREAD_TOTAL_BYTES", "4194307"),
         ("LAMPORT_LIMIT_WAITING_CALL_BYTES", "2"),
+        ("LAMPORT_LIMIT_WAITING_APPEND_BYTES", "4"),
         ("LAMPORT_LIMIT_SUBSCRIPTIONS", "18446744073709551615"),
+        ("LAMPORT_LIMIT_APPEND_EVENTS", "2"),
+        ("LAMPORT_LIMIT_APPEND_BYTES", "7"),
+        ("LAMPORT_LIMIT_CRITERIA_TERMS", "4096"),
+        ("LAMPORT_RECLAIM_BATCH_ROWS", "9223372036854775807"),
         ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
     ]);
     let expected = Settings {
@@ -125,15 +146,23 @@ fn each_variable_sets_one_value() {
             timeout_ms: 31_536_000_000,
         },
         queries: Queries { timeout_ms: 3 },
+        events: Events {
+            append_durability: AppendDurability::Deferred,
+        },
         limits: Limits {
             connections: u32::MAX,
-            receiving_bytes: 4_194_304,
+            receiving_bytes: 4_194_323,
             sending_bytes: 4_194_305,
             unread_bytes: 4_194_306,
             unread_total_bytes: 4_194_307,
             waiting_call_bytes: 2,
+            waiting_append_bytes: 4,
             subscriptions: u64::MAX,
+            append_events: 2,
+            append_bytes: 7,
+            criteria_terms: 4_096,
         },
+        reclaim: Reclaim { batch_rows: i64::MAX },
         shutdown: Shutdown { drain_ms: 1 },
     };
     assert_eq!(settings.unwrap(), expected);
@@ -158,6 +187,14 @@ fn a_variable_with_a_value_that_is_no_number_or_out_of_range_is_refused() {
         ("LAMPORT_SHUTDOWN_DRAIN_MS", "31536000001", "from 1 to 31536000000"),
         ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194303", "of at least 4194304"),
         ("LAMPORT_LIMIT_SENDING_BYTES", "4194303", "of at least 4194304"),
+        ("LAMPORT_LIMIT_APPEND_EVENTS", "2147483648", "from 1 to 2147483647"),
+        ("LAMPORT_LIMIT_APPEND_BYTES", "536870913", "from 1 to 536870912"),
+        ("LAMPORT_LIMIT_CRITERIA_TERMS", "4097", "from 1 to 4096"),
+        (
+            "LAMPORT_RECLAIM_BATCH_ROWS",
+            "9223372036854775808",
+            "from 1 to 9223372036854775807",
+        ),
         ("LAMPORT_LIMIT_UNREAD_BYTES", "4194303", "of at least 4194304"),
         ("LAMPORT_LIMIT_UNREAD_TOTAL_BYTES", "4194303", "of at least 4194304"),
     ] {
@@ -182,6 +219,27 @@ fn a_variable_with_a_wrong_text_is_refused_without_it() {
     assert_eq!(
         read(&[("LAMPORT_DATABASE_TLS_MODE", "hunter2")]).unwrap_err(),
         "LAMPORT_DATABASE_TLS_MODE must be one of: disable, prefer, require, verify-full"
+    );
+}
+
+/// The largest append could never arrive otherwise.
+#[test]
+fn the_largest_append_has_to_fit_into_the_limit_for_incomplete_messages() {
+    let least = "71363168";
+    read(&[("LAMPORT_LIMIT_RECEIVING_BYTES", least)]).unwrap();
+    let too_small = [("LAMPORT_LIMIT_RECEIVING_BYTES", "71363167")];
+    let expected = "limits.receiving_bytes must be at least 71363168, the size of the largest append that \
+                    limits.append_bytes and limits.append_events allow";
+    assert_eq!(read(&too_small).unwrap_err(), expected);
+    let smaller_appends = [too_small[0], ("LAMPORT_LIMIT_APPEND_BYTES", "67108863")];
+    read(&smaller_appends).unwrap();
+    let variable = |name: &str| match name {
+        "LAMPORT_LIMIT_RECEIVING_BYTES" => Ok("71363167".to_owned()),
+        _ => Err(VarError::NotPresent),
+    };
+    assert_eq!(
+        load(None, variable, Purpose::Development).unwrap_err().to_string(),
+        expected
     );
 }
 

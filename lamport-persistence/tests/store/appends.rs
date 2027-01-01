@@ -286,6 +286,25 @@ async fn postgres_an_append_does_not_wait_for_other_statements() {
     assert!(waiting.await.unwrap().unwrap());
 }
 
+/// The node removes repeated tags while it holds the lock on the context, and PostgreSQL ends a transaction in which
+/// the node computes for too long.
+#[tokio::test]
+async fn postgres_an_event_with_many_tags_is_stored_in_time() {
+    let subject = Subject::postgres().await;
+    let store = subject.store().await;
+    let mut many = event("a", &[]);
+    many.tags = (0..50_000).map(|number| tag("k", &number.to_string())).collect();
+    let once = many.tags.clone();
+    many.tags.extend_from_slice(&once[..10]);
+    let appended = timeout(Duration::from_secs(20), store.append("c", plain(vec![many]))).await;
+    assert_eq!(
+        appended.expect("it takes too long").unwrap(),
+        Appended { first: 0, next: 1 }
+    );
+    let stored = store.read("c", page(&[])).await.unwrap();
+    assert!(stored.events[0].tags == once, "the tags differ");
+}
+
 async fn a_store_with_deferred_durability_stores_and_reads(subject: Subject) {
     let settings = AppendSettings {
         durability: Durability::Deferred,

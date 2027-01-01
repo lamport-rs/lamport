@@ -29,7 +29,8 @@ An append has at most one condition. An append without events only checks its co
 
 ## Append
 
-The leader of the context processes its appends:
+`Append` in `lamport.events.v1.EventsService` stores all events of a request, or none of them. It returns the position
+of the first event and the next position. The leader of the context processes its appends:
 
 1. The leader groups concurrent appends to a context into one transaction. Each append is accepted or rejected
    individually.
@@ -48,9 +49,10 @@ client must read from the start.
 
 ### Append receipts
 
-An append can include a write identifier. The leader stores the write identifier and the resulting positions in the
-same transaction as the events. An append with the same write identifier within 10 minutes returns the recorded
-result, and its events are not stored again.
+An append can include a write identifier with 1 to 128 visible ASCII characters. The leader stores the write identifier
+and the resulting positions in the same transaction as the events. An append with the same write identifier within 10
+minutes returns the recorded result, and its events are not stored again. The result of an append without events is not
+recorded, so its condition is checked each time.
 
 A node that forwards an append without a write identifier generates one. A lost connection between two nodes therefore
 can't cause the events to be stored twice.

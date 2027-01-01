@@ -80,13 +80,20 @@ pub fn load(
     }
     // The values have been checked.
     let settings: Settings = serde_json::from_value(values).map_err(|error| Error::Setting(error.to_string()))?;
+    let largest = settings.limits.largest_append();
+    if settings.limits.receiving_bytes < largest {
+        return Err(Error::Setting(format!(
+            "limits.receiving_bytes must be at least {largest}, the size of the largest append that \
+             limits.append_bytes and limits.append_events allow"
+        )));
+    }
     if purpose == Purpose::Server {
         check(&settings.database).map_err(|reason| Error::Setting(reason.to_owned()))?;
     }
     Ok(settings)
 }
 
-/// Checks the settings that depend on each other.
+/// Checks the settings of the database that depend on each other.
 fn check(database: &Database) -> Result<(), &'static str> {
     let (command, tls) = (&database.password_command, &database.tls);
     if database.address.is_some() && database.endpoint().is_none() {

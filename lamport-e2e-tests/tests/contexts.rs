@@ -15,9 +15,10 @@ use lamport_frontend::proto::queries::ended::Outcome as QueryEnd;
 use lamport_frontend::proto::queries::queries_service_client::QueriesServiceClient;
 use lamport_frontend::proto::queries::watch_response::Kind as Seen;
 use lamport_frontend::proto::queries::{WatchRequest, not_run as query_not_run, unanswered};
-use lamport_server::{Database, Password, PostgresServer};
-use lamport_testing::{PASSWORD, Postgres, Relay};
+use lamport_server::Database;
+use lamport_testing::{Postgres, Relay};
 use support::contexts::Contexts;
+use support::events::postgres_on;
 use support::queries::{Answerer, Asker, Watcher, found, queries, question};
 use support::{Client, Handler, Node, answer, channel, command, done, in_context, outcome, reason, send, soon};
 use tokio::time::timeout;
@@ -25,16 +26,6 @@ use tonic::{Code, Request, Status};
 
 async fn start_on(database: &Database) -> Node {
     Node::without_contexts(|config| config.database = database.clone()).await
-}
-
-/// PostgreSQL on `port`, which is the one of a container or of a relay to it.
-fn postgres_on(port: u16) -> Database {
-    Database::Postgres(PostgresServer {
-        host: "127.0.0.1".to_owned(),
-        port,
-        password: Password::Fixed(PASSWORD.to_owned()),
-        ..PostgresServer::default()
-    })
 }
 
 /// Opens the stream of a handler of commands, which fails.

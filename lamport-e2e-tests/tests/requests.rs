@@ -10,6 +10,8 @@ use lamport_frontend::proto::commands::invoke_response::Outcome;
 use lamport_frontend::proto::commands::{
     Command, Done, HandleRequest, InvokeRequest, Subscribe, Subscription, answer::Outcome as Answered, not_run::Reason,
 };
+use lamport_frontend::proto::events::AppendRequest;
+use lamport_server::EventLimits;
 use prost::Message as _;
 use prost::bytes::{Buf as _, BufMut as _};
 use support::{Handler, Node, answer, channel, command, done, open, outcome, permits, reason, send, soon};
@@ -77,6 +79,8 @@ async fn failure(channel: &Channel, method: &'static str, messages: Request<Vec<
 
 const INVOKE: &str = "/lamport.commands.v1.CommandsService/Invoke";
 const HANDLE: &str = "/lamport.commands.v1.CommandsService/Handle";
+const APPEND: &str = "/lamport.events.v1.EventsService/Append";
+const READ: &str = "/lamport.events.v1.EventsService/Read";
 
 fn expected(code: Code, reason: &str) -> (Code, String) {
     (code, reason.to_owned())
@@ -102,7 +106,12 @@ fn with_unknown_field(mut message: Vec<u8>) -> Vec<u8> {
 
 #[tokio::test]
 async fn failures_of_the_grpc_library_have_a_reason() {
-    let node = Node::start().await;
+    const MIB: usize = 1024 * 1024;
+    let limits = EventLimits {
+        append_bytes: MIB,
+        ..EventLimits::default()
+    };
+    let node = Node::with(|config| config.events = limits).await;
     let channel = channel(node.address).await;
     let invoke = InvokeRequest {
         command: Some(command("c-1", "name")),
@@ -127,7 +136,17 @@ async fn failures_of_the_grpc_library_have_a_reason() {
             "{method}"
         );
     }
-    for (method, message) in [(INVOKE, &invoke), (HANDLE, &opened)] {
+    let append = AppendRequest {
+        write_id: "w-1".to_owned(),
+        ..AppendRequest::default()
+    }
+    .encode_to_vec();
+    for (method, message, largest) in [
+        (INVOKE, &invoke, 4 * MIB),
+        (HANDLE, &opened, 4 * MIB),
+        (APPEND, &append, limits.largest_append()),
+        (READ, &Vec::new(), 4 * MIB),
+    ] {
         let mut compressed = one(message);
         compressed
             .metadata_mut()
@@ -139,7 +158,7 @@ async fn failures_of_the_grpc_library_have_a_reason() {
         );
         assert_eq!(failure(&channel, method, one(&[0xff])).await, invalid(), "{method}");
         assert_eq!(
-            failure(&channel, method, one(&vec![0; 4 * 1024 * 1024 + 1])).await,
+            failure(&channel, method, one(&vec![0; largest + 1])).await,
             too_large(),
             "{method}"
         );
@@ -152,7 +171,13 @@ async fn failures_of_the_grpc_library_have_a_reason() {
     // A field of a later message, and a call without its message.
     let later = Request::new(vec![opened.clone(), with_unknown_field(Vec::new())]);
     assert_eq!(failure(&channel, HANDLE, later).await, unknown_field());
-    assert_eq!(failure(&channel, INVOKE, Request::new(Vec::new())).await, invalid());
+    for method in [INVOKE, APPEND, READ] {
+        assert_eq!(
+            failure(&channel, method, Request::new(Vec::new())).await,
+            invalid(),
+            "{method}"
+        );
+    }
 }
 
 /// The only status of the server without a reason, as the contract says.

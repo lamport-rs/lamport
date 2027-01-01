@@ -12,10 +12,15 @@ keywords = ["event-sourcing"]
 categories = ["database"]
 
 [dependencies]
+prost = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tracing = { workspace = true }
 
 lamport-persistence = { workspace = true }
+
+[build-dependencies]
+protoc-bin-vendored = { workspace = true }
+tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
 sqlx = { workspace = true }

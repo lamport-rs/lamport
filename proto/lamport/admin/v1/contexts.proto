@@ -1,6 +1,6 @@
 // Managing contexts.
 //
-// A context isolates the commands and queries of its applications from those of other contexts.
+// A context isolates the events, commands and queries of its applications from those of other contexts.
 //
 // A request to create or delete a context names it in the message. The call metadata `lamport-context`
 // has no effect on the calls of this service.
@@ -23,7 +23,10 @@ service ContextsService {
   // Lists all contexts.
   rpc ListContexts(ListContextsRequest) returns (ListContextsResponse);
 
-  // Deletes a context. Its name can be used for a new context at once.
+  // Deletes a context with all its events, which can't be restored. Its name can be used for a new context at
+  // once.
+  //
+  // A running read of its events fails with `CONTEXT_MISSING`, unless the node has read the last ones already.
   //
   // On every node, the handlers of commands and queries in the context are disconnected with
   // `CONTEXT_MISSING`. A node that is cut off from the database does this once it has connected again, unless

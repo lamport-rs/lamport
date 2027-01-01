@@ -1,0 +1,227 @@
+// Storing and reading events.
+//
+// The call metadata `lamport-context` names the context of a call, with 1 to 255 visible ASCII
+// characters. It is required. A call without it fails with `REQUEST_INVALID`. A context that doesn't exist
+// fails the call with `CONTEXT_MISSING`.
+//
+// A request other than `AppendRequest` is at most 4 MiB when encoded and has at most 65,536 fields,
+// including those of the messages in it.
+//
+// A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. What a client has to
+// expect, such as a condition that doesn't hold, is an outcome in the response. A call that needs the
+// unreachable database can take 30 seconds to fail with `DATABASE_AWAY`.
+//
+// The contract is unstable and can change without notice.
+syntax = "proto3";
+
+package lamport.events.v1;
+
+import "lamport/common/v1/values.proto";
+
+option java_multiple_files = true;
+
+// Stores the events of a context, and reads them.
+service EventsService {
+  // Stores events together, or none of them if the condition doesn't hold.
+  //
+  // After `DATABASE_AWAY`, `INTERNAL`, a lost connection or a passed deadline, the events can be stored. A
+  // repetition with the same `write_id` within 10 minutes doesn't store them again.
+  //
+  // The call fails with `REQUEST_TOO_LARGE` above these limits, which the server can change:
+  //
+  //   - 10,000 events
+  //   - 64 MiB of events, where each tag and each entry of the metadata counts 128 bytes more
+  //   - 1024 tags and names in the criteria of the condition
+  //
+  // It fails with `NODE_BUSY` if too many appends wait for the database. Nothing is stored then.
+  rpc Append(AppendRequest) returns (AppendResponse);
+
+  // Reads the events up to the head of the context, and ends. Events that are stored in the meantime are
+  // not returned.
+  //
+  // If the context is deleted before the node has read the last events, the call fails with
+  // `CONTEXT_MISSING`, also if a new context has the same name. The client discards what it has read.
+  //
+  // The node reads further events from the database only when the send buffer of the client has space. The
+  // call fails with `LEFT_UNREAD` if the client doesn't read a large response and the node needs its memory.
+  rpc Read(ReadRequest) returns (stream ReadResponse);
+
+  // Finds a position: the head of the context, or the position at a time.
+  rpc Find(FindRequest) returns (FindResponse);
+}
+
+// A label of an event, by which criteria select it.
+//
+// The key and the value have at most 2048 bytes together.
+message Tag {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+// An event.
+message Event {
+  // The identifier. The server doesn't check that it is unique.
+  string identifier = 1;
+
+  // The time of the event, in milliseconds since the Unix epoch. The server doesn't set a missing time.
+  int64 time_ms = 2;
+
+  // The name, 1 to 2048 bytes without a null character. Required.
+  string name = 3;
+
+  // The version of the payload, such as `1`. Required.
+  string version = 4;
+
+  // The content, which the server doesn't interpret.
+  bytes payload = 5;
+
+  map<string, lamport.common.v1.Value> metadata = 6;
+
+  // The server stores a repeated tag once. A read returns tags only if the request asks for them.
+  repeated Tag tags = 7;
+}
+
+// An event with its position.
+message StoredEvent {
+  // The position in the context. Positions start at 0 and have no gaps.
+  int64 position = 1;
+
+  Event event = 2;
+}
+
+// Selects the events that have all of the tags and, if there are names, one of the names. Without tags and
+// names, it selects every event, and counts as one towards the limit for tags and names.
+message Criterion {
+  repeated Tag tags = 1;
+  repeated string names = 2;
+}
+
+// Holds if no event at or after a position matches one of the criteria.
+message Condition {
+  // The position, at least 0: `next` of the read that the append is based on.
+  int64 next = 1;
+
+  // Without criteria, every event matches.
+  repeated Criterion criteria = 2;
+}
+
+// The events to store, and the condition under which they are stored.
+message AppendRequest {
+  // Without events, the server only checks the condition.
+  repeated Event events = 1;
+
+  // Without a condition, the events are stored in any case.
+  Condition condition = 2;
+
+  // Identifies the append in its context, with 1 to 128 visible ASCII characters. An append with the same
+  // identifier within 10 minutes, on any node, returns the positions of the first one and stores nothing.
+  //
+  // Each append needs an identifier of its own, such as a random UUID. The server doesn't compare the
+  // events. An append without events is checked each time.
+  string write_id = 3;
+}
+
+// The outcome of an append.
+message AppendResponse {
+  // Always set.
+  oneof outcome {
+    Appended appended = 1;
+    Conflict conflict = 2;
+  }
+}
+
+// The events are stored. Without events, both positions are the head.
+message Appended {
+  // The position of the first event.
+  int64 first = 1;
+
+  // The position after the last event.
+  int64 next = 2;
+}
+
+// The condition doesn't hold. Nothing is stored.
+message Conflict {
+  // The first event that violates the condition. The client reads on from `next` of the condition and
+  // decides again.
+  //
+  // Absent if `next` of the condition is beyond the head: the context was deleted and created again, or the
+  // database lost commits. The client discards what it has read, and reads from the start.
+  ConflictingEvent event = 1;
+
+  // The head of the context: the position that the next event receives.
+  int64 head = 2;
+}
+
+// An event that violates a condition.
+message ConflictingEvent {
+  int64 position = 1;
+  string name = 2;
+  repeated Tag tags = 3;
+}
+
+// The events to read.
+message ReadRequest {
+  // Each returned event matches one of the criteria. Without criteria, every event is returned. The criteria
+  // can have 1024 tags and names, unless the server has another limit.
+  repeated Criterion criteria = 1;
+
+  // The lowest position to return, at least 0.
+  int64 from = 2;
+
+  // Only events below this position are returned. At least 0.
+  optional int64 before = 3;
+
+  // Returns the events with the highest positions first, from the head or from below `before`.
+  //
+  // To continue below the events of a read with a `limit`, the client sets `before` to the last position that
+  // it received. The `next` for a condition or a later read is the one of the first of these reads.
+  bool backward = 4;
+
+  // The number of events to return at most, not negative. 0 is no limit.
+  int64 limit = 5;
+
+  // Returns the events with their tags.
+  bool tags = 6;
+}
+
+// A part of the events that were read.
+message ReadResponse {
+  // At most 1 MiB, or one larger event. The client library has to allow messages of that size.
+  repeated StoredEvent events = 1;
+
+  // The next position, at which the condition of an append or a later read starts.
+  //
+  // A forward read has it in the last response, and without it, events are missing. The client has received
+  // every matching event from `from` up to it. It is the position after the last event if `limit` ended the
+  // read. Otherwise it is the head at the start of the read, or `before` if that is lower. It can be lower
+  // than `from`.
+  //
+  // A backward read has it in the first response. It is the head at the start of the read, or `before` if
+  // that is lower. Once the call has ended without a failure, the client has received every matching event
+  // between the last one that it received and this position.
+  optional int64 next = 2;
+}
+
+// The position that the next event of the context receives.
+message Head {}
+
+// The position to find.
+message FindRequest {
+  // Required.
+  oneof of {
+    Head head = 1;
+
+    // A time in milliseconds since the Unix epoch. If no event is after it, the position is the head. If every
+    // event is, the position is 0. Otherwise it is that of the event with the latest time that is not after it,
+    // and the highest one among equal times.
+    //
+    // The times are those that the clients set, so an event before the position can have the same time or a
+    // later one. A read from the position doesn't return it.
+    int64 time_ms = 2;
+  }
+}
+
+// The position that was found.
+message FindResponse {
+  int64 position = 1;
+}

@@ -1,0 +1,38 @@
+// What the database stores as the body of an event.
+//
+// Stored events are never rewritten. Every change must leave older bodies readable: a new field gets a new
+// number, and no field is renumbered, reused or given another type.
+syntax = "proto3";
+
+package lamport.store.v1;
+
+// The body of an event. Its position and its tags are stored beside it.
+message Event {
+  string identifier = 1;
+
+  // Milliseconds since the Unix epoch.
+  int64 time_ms = 2;
+
+  string name = 3;
+  string version = 4;
+  bytes payload = 5;
+  map<string, Value> metadata = 6;
+}
+
+// A metadata value with its type.
+message Value {
+  oneof kind {
+    string text = 1;
+    sint64 integer = 2;
+    bool boolean = 3;
+    double real = 4;
+    Binary binary = 5;
+  }
+}
+
+// Bytes with a description of their content.
+message Binary {
+  string type = 1;
+  string version = 2;
+  bytes data = 3;
+}

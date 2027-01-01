@@ -1,8 +1,9 @@
 //! A server in the test process, and its clients.
 
-#![allow(dead_code, reason = "each test file uses a part")]
+#![allow(dead_code, unused_imports, unused_macros, reason = "each test file uses a part")]
 
 pub mod contexts;
+pub mod events;
 pub mod queries;
 
 use std::net::SocketAddr;

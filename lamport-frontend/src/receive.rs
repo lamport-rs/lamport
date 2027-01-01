@@ -2,7 +2,9 @@
 //!
 //! The gRPC library collects a message in memory until its last byte arrives, before any check of the
 //! request. A client could start any number of messages and leave each one incomplete. The library also
-//! keeps a buffer as large as the largest message of a stream, so [`Inbound`] reads streams instead.
+//! keeps a buffer as large as the largest message of a stream, so [`Inbound`] reads streams instead. It reads
+//! appends as well, because the limits of an append are settings, which the library can't check before it
+//! decodes the message.
 //!
 //! The first bytes of a message are not counted, so small messages are accepted when the limit is reached,
 //! too.
@@ -32,6 +34,12 @@ const PREFIX_BYTES: usize = 5;
 /// Bytes of a message that are not counted: the largest frame of HTTP/2. A client that sends many small
 /// messages at once can have any of them split by the end of a frame.
 const FREE_BYTES: usize = 16 * 1024;
+
+/// The path of the call whose message can be larger than all others.
+const APPEND: &str = "/lamport.events.v1.EventsService/Append";
+
+/// A message without content. The library sees it in place of an append.
+const PLACEHOLDER: &[u8] = &[0; PREFIX_BYTES];
 
 /// Limits for messages that are not complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,11 +76,13 @@ impl Receiving {
     }
 }
 
-/// Applies the limits to the messages of `request`. Those of a stream are passed on as [`Inbound`].
-pub(crate) fn limit(request: Request, receiving: Arc<Receiving>) -> Request {
+/// Applies the limits to the messages of `request`. Those of a stream are passed on as [`Inbound`], and so is an
+/// append, which can have `largest_append` bytes.
+pub(crate) fn limit(request: Request, receiving: Arc<Receiving>, largest_append: usize) -> Request {
     // The library waits for the end of such a call before it handles the message. A client that doesn't
     // end it would keep the message in memory, so the end is taken for granted.
     let single = !is_stream(request.uri().path());
+    let append = request.uri().path() == APPEND;
     let until = single.then(|| Instant::now() + receiving.limits.timeout);
     let mut inbound = None;
     let mut request = request.map(|body| {
@@ -86,10 +96,14 @@ pub(crate) fn limit(request: Request, receiving: Arc<Receiving>) -> Request {
         };
         let state = Some((body.into_data_stream(), message));
         let body = Body::from_stream(unfold(state, move |state| next(state, single)));
+        if append {
+            inbound = Some(Passed::new(Inbound::new(body, largest_append)));
+            return Body::from(PLACEHOLDER);
+        }
         if single {
             return body;
         }
-        inbound = Some(Passed::new(Inbound::new(body)));
+        inbound = Some(Passed::new(Inbound::new(body, MAX_MESSAGE_BYTES)));
         Body::empty()
     });
     if let Some(inbound) = inbound {
@@ -119,9 +133,11 @@ async fn next(state: State, single: bool) -> Option<(Result<Bytes, BoxError>, St
     }
 }
 
-/// The messages of a stream.
+/// The messages of a stream, or the one of an append.
 pub(crate) struct Inbound {
     body: BodyDataStream,
+    /// Bytes that a message can have.
+    largest: usize,
     /// Bytes that belong to no message yet.
     arrived: Bytes,
     /// The bytes of the next message that were taken from `arrived`, with its prefix.
@@ -129,23 +145,46 @@ pub(crate) struct Inbound {
 }
 
 impl Inbound {
-    fn new(body: Body) -> Self {
+    fn new(body: Body, largest: usize) -> Self {
         Self {
             body: body.into_data_stream(),
+            largest,
             arrived: Bytes::new(),
             message: Vec::new(),
         }
     }
 
+    /// Takes the messages of `request`, which [`limit`] passed on.
+    pub(crate) fn of<T>(request: &tonic::Request<T>) -> Result<Self, Status> {
+        let inbound = request.extensions().get::<Passed<Self>>().and_then(Passed::take);
+        inbound.ok_or_else(|| failed(ErrorReason::Internal, "the server failed"))
+    }
+
     /// Returns the next message, or none at the end. No message is lost if the future is dropped.
     pub(crate) async fn next<T: Message + Name + Default>(&mut self) -> Result<Option<T>, Status> {
+        if !self.arrive().await? {
+            return Ok(None);
+        }
+        let message = decode(&self.message[PREFIX_BYTES..]);
+        self.message.clear();
+        // Small messages share the memory. A large one must not keep it.
+        self.message.shrink_to(FREE_BYTES);
+        message.map(Some)
+    }
+
+    /// Returns the first message, encoded.
+    pub(crate) async fn first(mut self) -> Result<Bytes, Status> {
+        if !self.arrive().await? {
+            return Err(invalid("the call has no message"));
+        }
+        Ok(Bytes::from(self.message).slice(PREFIX_BYTES..))
+    }
+
+    /// Waits until a message is complete. Returns `false` at the end.
+    async fn arrive(&mut self) -> Result<bool, Status> {
         loop {
             if self.complete()? {
-                let message = decode(&self.message[PREFIX_BYTES..]);
-                self.message.clear();
-                // Small messages share the memory. A large one must not keep it.
-                self.message.shrink_to(FREE_BYTES);
-                return message.map(Some);
+                return Ok(true);
             }
             match self.body.next().await {
                 Some(Ok(bytes)) => self.arrived = bytes,
@@ -153,12 +192,12 @@ impl Inbound {
                     let status = Status::from_error(error.into());
                     // The client is gone.
                     return if status.code() == Code::Cancelled {
-                        Ok(None)
+                        Ok(false)
                     } else {
                         Err(status)
                     };
                 }
-                None if self.message.is_empty() => return Ok(None),
+                None if self.message.is_empty() => return Ok(false),
                 None => return Err(invalid("the last message is not complete")),
             }
         }
@@ -176,9 +215,10 @@ impl Inbound {
             ));
         }
         let length = usize::try_from(u32::from_be_bytes(*length)).unwrap_or(usize::MAX);
-        if length > MAX_MESSAGE_BYTES {
+        if length > self.largest {
             return Err(too_large(format!(
-                "a message can have at most {MAX_MESSAGE_BYTES} bytes"
+                "the message can have at most {} bytes",
+                self.largest
             )));
         }
         self.take(PREFIX_BYTES + length);
@@ -294,6 +334,7 @@ mod tests {
 
     use super::{Inbound, Incomplete, ReceiveLimits, Receiving};
     use crate::proto::commands::{HandleRequest, Unsubscribe, handle_request::Kind};
+    use crate::request::MAX_MESSAGE_BYTES;
 
     fn receiving(bytes: usize) -> Arc<Receiving> {
         Arc::new(Receiving::new(ReceiveLimits {
@@ -383,7 +424,7 @@ mod tests {
 
     fn inbound(parts: Vec<Vec<u8>>) -> Inbound {
         let parts = parts.into_iter().map(|part| Ok::<_, Status>(Bytes::from(part)));
-        Inbound::new(Body::from_stream(futures_util::stream::iter(parts)))
+        Inbound::new(Body::from_stream(futures_util::stream::iter(parts)), MAX_MESSAGE_BYTES)
     }
 
     fn unsubscribe(bytes: usize) -> HandleRequest {

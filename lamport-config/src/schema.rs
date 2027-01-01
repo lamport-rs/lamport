@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn every_setting_is_declared_completely() {
         let settings = settings();
-        assert_eq!(settings.len(), 22);
+        assert_eq!(settings.len(), 28);
         for setting in settings {
             let key = setting.key();
             match setting.variable {

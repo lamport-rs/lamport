@@ -3,6 +3,7 @@
 //! The generated code ignores fields that it doesn't have, so the server would execute a request without
 //! the behavior that a newer client asked for. The number of fields is limited as well, because two bytes
 //! on the wire can become a name that uses 24 in memory. Both are checked before the request is decoded.
+//! An append has limits of its own, which [`crate::append`] checks.
 //!
 //! Responses are not checked: clients ignore what they don't support.
 
@@ -74,18 +75,23 @@ impl<U: Message + Default> Decoder for Checked<U> {
 
     fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<U>, Status> {
         let encoded = src.copy_to_bytes(src.remaining());
-        decode_as(self.request, &encoded).map(Some)
+        decode_as(self.request, &encoded, MAX_FIELDS).map(Some)
     }
 }
 
 /// Decodes a message of the type `U`. A request with a field that the contract doesn't have is rejected.
 pub(crate) fn decode<U: Message + Name + Default>(encoded: &[u8]) -> Result<U, Status> {
-    decode_as(CONTRACT.requests.get(&U::full_name()).copied(), encoded)
+    decode_as(CONTRACT.requests.get(&U::full_name()).copied(), encoded, MAX_FIELDS)
 }
 
-fn decode_as<U: Message + Default>(request: Option<usize>, encoded: &[u8]) -> Result<U, Status> {
+/// Decodes a message as [`decode`] does, with any number of fields. The caller has counted them.
+pub(crate) fn decode_counted<U: Message + Name + Default>(encoded: &[u8]) -> Result<U, Status> {
+    decode_as(CONTRACT.requests.get(&U::full_name()).copied(), encoded, usize::MAX)
+}
+
+fn decode_as<U: Message + Default>(request: Option<usize>, encoded: &[u8], fields: usize) -> Result<U, Status> {
     if let Some(request) = request {
-        let mut left = MAX_FIELDS;
+        let mut left = fields;
         CONTRACT.check(request, encoded, &mut left)?;
     }
     U::decode(encoded).map_err(|_error| undecodable())
@@ -151,9 +157,9 @@ impl Contract {
     /// contract, or more than `left` fields.
     ///
     /// No message of the contract contains its own type, so the depth has a limit.
-    fn check(&self, message: usize, mut encoded: &[u8], left: &mut usize) -> Result<(), Status> {
-        while !encoded.is_empty() {
-            let (number, content) = field(&mut encoded).ok_or_else(undecodable)?;
+    fn check(&self, message: usize, encoded: &[u8], left: &mut usize) -> Result<(), Status> {
+        for field in fields(encoded) {
+            let (number, content) = field?;
             *left = left
                 .checked_sub(1)
                 .ok_or_else(|| too_large(format!("a message can have at most {MAX_FIELDS} fields")))?;
@@ -178,6 +184,20 @@ fn collect<'a>(scope: &str, message: &'a DescriptorProto, found: &mut Vec<(Strin
         collect(&name, nested, found);
     }
     found.push((name, message));
+}
+
+/// Returns the fields of an encoded message: the number of each, and its content if it has a length.
+pub(crate) fn fields(mut encoded: &[u8]) -> impl Iterator<Item = Result<(u64, &[u8]), Status>> {
+    std::iter::from_fn(move || {
+        if encoded.is_empty() {
+            return None;
+        }
+        let next = field(&mut encoded).ok_or_else(undecodable);
+        if next.is_err() {
+            encoded = &[];
+        }
+        Some(next)
+    })
 }
 
 /// Takes the next field from `encoded`: its number, and its content if it has a length.
@@ -259,6 +279,9 @@ mod tests {
                 "lamport.admin.v1.ListContextsRequest",
                 "lamport.commands.v1.HandleRequest",
                 "lamport.commands.v1.InvokeRequest",
+                "lamport.events.v1.AppendRequest",
+                "lamport.events.v1.FindRequest",
+                "lamport.events.v1.ReadRequest",
                 "lamport.queries.v1.AskRequest",
                 "lamport.queries.v1.HandleRequest",
                 "lamport.queries.v1.WatchRequest"

@@ -8,8 +8,10 @@ use std::time::Duration;
 use lamport_frontend::proto::commands::handle_response::Kind as Told;
 use lamport_frontend::proto::commands::invoke_response::Outcome;
 use lamport_frontend::proto::commands::{Unknown, answer::Outcome as Answered, unknown};
+use lamport_frontend::proto::events::{Event, ReadRequest};
 use lamport_server::{Config, Error, Keepalive, Server};
-use support::{Handler, Node, answer, command, done, outcome, permits, reason, send, soon};
+use support::events::{Events, events, identified, rest, store};
+use support::{Handler, Node, answer, command, done, in_default, outcome, permits, reason, send, slow_channel, soon};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -314,4 +316,33 @@ async fn many_clients_that_come_and_go_leave_nothing_behind() {
         .await;
     }
     soon(node.stop()).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_server_that_stops_waits_for_a_client_that_still_reads_events() {
+    let node = Node::start().await;
+    let mut client = events(&node).await;
+    let large = Event {
+        payload: vec![7; 32 * 1024],
+        ..identified("large")
+    };
+    for _ in 0..6 {
+        store(&mut client, vec![large.clone(); 100]).await;
+    }
+    let mut slow = Events::new(in_default(slow_channel(&node).await));
+    let mut responses = slow.read(ReadRequest::default()).await.unwrap().into_inner();
+    let first = soon(responses.message()).await.unwrap().unwrap();
+
+    let mut ended = node.stop();
+    // Longer than the time that a stopping server has for what is left once no call is running.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(!ended.is_finished(), "the server doesn't wait for the client");
+    let others = rest(responses).await.unwrap();
+    let found: usize = [first]
+        .iter()
+        .chain(&others)
+        .map(|response| response.events.len())
+        .sum();
+    assert_eq!(found, 600);
+    soon(&mut ended).await.unwrap().unwrap();
 }

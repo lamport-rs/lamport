@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use lamport_eventstore::EventStore;
 use lamport_frontend::Frontend;
-use lamport_persistence::{AppendSettings, Store};
+use lamport_persistence::Store;
 use tokio::net::TcpListener;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub use lamport_persistence::{Database, Password, PostgresServer, Tls, TlsMode};
+pub use lamport_frontend::EventLimits;
+pub use lamport_persistence::{AppendSettings, Database, Durability, Password, PostgresServer, Tls, TlsMode};
 
 pub use crate::settings::{Config, Keepalive, postgres};
 
@@ -30,7 +31,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
 
 /// Calls that can run at once on a connection. The library sets no limit by itself, and each call can hold
-/// a message of 4 MiB that the client doesn't complete.
+/// a message that the client doesn't complete.
 const CONNECTION_CALLS: u32 = 1_000;
 
 /// Time for the last responses after the handlers have finished.
@@ -76,7 +77,7 @@ impl Server {
     ///
     /// Returns [`Error::Database`] if the database can't be opened, and [`Error::Listen`] if the address can't be used.
     pub async fn bind(config: Config) -> Result<Self, Error> {
-        let store = Store::open(&config.database, AppendSettings::default()).await?;
+        let store = Store::open(&config.database, config.appends).await?;
         let failed = |source| Error::Listen {
             address: config.address,
             source,
@@ -114,10 +115,19 @@ impl Server {
             keepalive,
             receive,
             sending_bytes,
+            events: event_limits,
+            reclaim_rows,
             ..
         } = self.config;
         let events = Arc::new(EventStore::new(self.store));
-        let frontend = Frontend::new(Arc::clone(&events), limits, queries, receive, sending_bytes);
+        let frontend = Frontend::new(
+            Arc::clone(&events),
+            limits,
+            queries,
+            event_limits,
+            receive,
+            sending_bytes,
+        );
         let accept = listener::Limits {
             connections,
             timeout: keepalive.timeout,
@@ -139,7 +149,7 @@ impl Server {
         let mut serving = pin!(async {
             tokio::select! {
                 ended = serving => ended,
-                () = events.follow() => Ok(()),
+                () = events.follow(reclaim_rows) => Ok(()),
             }
         });
         tokio::select! {

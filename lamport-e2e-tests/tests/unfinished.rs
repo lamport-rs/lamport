@@ -20,6 +20,7 @@ use tonic::{Code, Status};
 
 const INVOKE: &str = "/lamport.commands.v1.CommandsService/Invoke";
 const HANDLE: &str = "/lamport.commands.v1.CommandsService/Handle";
+const APPEND: &str = "/lamport.events.v1.EventsService/Append";
 
 /// An encoded `Invoke` request with a payload of `bytes`, as it is sent.
 fn message(id: &str, bytes: usize) -> Vec<u8> {
@@ -70,9 +71,9 @@ async fn unfinished_requests_of_all_clients_have_one_limit() {
     let node = Node::with(|config| config.receive.bytes = 4 * MIB + MIB / 2).await;
     let part = || message("unfinished", 2 * MIB)[..MIB + 5].to_vec();
     let mut open = Vec::new();
-    for _ in 0..6 {
+    for path in [INVOKE, APPEND].repeat(3) {
         // Each has its own connection.
-        open.push(start(&channel(node.address).await, INVOKE, part()));
+        open.push(start(&channel(node.address).await, path, part()));
     }
     // Four fit. More can be rejected, because all of them arrive at once.
     let rejected = async {
@@ -107,7 +108,15 @@ async fn a_message_that_is_not_complete_in_time_is_rejected() {
     let channel = channel(node.address).await;
     let expected = (Code::DeadlineExceeded, "REQUEST_TOO_SLOW".to_owned());
     // Also with a part of the length only, and for a call without any message.
-    for (path, part) in [(INVOKE, 0), (INVOKE, 3), (INVOKE, 50), (HANDLE, 3), (HANDLE, 50)] {
+    for (path, part) in [
+        (INVOKE, 0),
+        (INVOKE, 3),
+        (INVOKE, 50),
+        (APPEND, 0),
+        (APPEND, 50),
+        (HANDLE, 3),
+        (HANDLE, 50),
+    ] {
         let sent = message("c-1", 100)[..part].to_vec();
         let status = soon(start(&channel, path, sent)).await.unwrap();
         assert_eq!(reason(&status.unwrap()), expected, "{part} bytes to {path}");
