@@ -510,6 +510,7 @@ async fn a_new_context_has_no_subscription_of_a_deleted_one(storage: Storage) {
 }
 
 async fn subscriptions_survive_a_restart(database: &Database) {
+    let source;
     let before = {
         let node = Node::with(|config| config.database = database.clone()).await;
         let mut client = with_events(&node, 3).await;
@@ -521,15 +522,40 @@ async fn subscriptions_survive_a_restart(database: &Database) {
             create(&mut client, request).await.unwrap();
         }
         pause(&mut client, "mails").await.unwrap();
+        let shipments = CreateRequest {
+            order: Some(everything()),
+            segments: 1,
+            ..placed("shipments")
+        };
+        let (_, shipments) = create(&mut client, shipments).await.unwrap();
+        let mut consumer = Consumer::open(&client, &shipments, "shipper", 10).await;
+        source = consumer.granted().await.source;
+        assert_eq!(consumer.positions(1, 3).await, [0, 1, 2]);
+        assert_eq!(consumer.confirmed(1, 2).await, 2);
+        consumer.leave();
+        consumer.end().await.unwrap();
         let listed = list(&mut client).await.unwrap();
         drop(client);
         node.stop().await.unwrap().unwrap();
         listed
     };
-    assert_eq!(before.iter().map(nexts).collect::<Vec<_>>(), [[1, 1], [3, 3]]);
-    assert_eq!(before.iter().map(|one| one.paused).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(
+        before.iter().map(nexts).collect::<Vec<_>>(),
+        [vec![1, 1], vec![3, 3], vec![2]]
+    );
+    assert_eq!(
+        before.iter().map(|one| one.paused).collect::<Vec<_>>(),
+        [false, true, false]
+    );
     let node = Node::without_contexts(|config| config.database = database.clone()).await;
-    assert_eq!(list(&mut subscriptions(&node).await).await.unwrap(), before);
+    let mut client = subscriptions(&node).await;
+    assert_eq!(list(&mut client).await.unwrap(), before);
+
+    // A consumer continues after the last confirmed event, and can recognize the others as duplicates.
+    let mut consumer = Consumer::open(&client, &before[2], "shipper", 10).await;
+    let granted = consumer.granted().await;
+    assert_eq!((granted.next, granted.source), (2, source));
+    assert_eq!(consumer.positions(1, 1).await, [2]);
 }
 
 #[tokio::test]
