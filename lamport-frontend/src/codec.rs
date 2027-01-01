@@ -222,6 +222,7 @@ fn field<'a>(encoded: &mut &'a [u8]) -> Option<(u64, &'a [u8])> {
 #[cfg(test)]
 mod tests {
     use prost::Message as _;
+    use prost_types::FileDescriptorSet;
     use tonic::Code;
 
     use super::{CONTRACT, MAX_FIELDS};
@@ -241,6 +242,22 @@ mod tests {
                 "/lamport.subscriptions.v1.SubscriptionsService/Consume"
             ]
         );
+    }
+
+    #[test]
+    fn every_file_of_the_contract_sets_the_java_options() {
+        let files: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/contract.bin"));
+        let contract = FileDescriptorSet::decode(files).unwrap();
+        for file in contract.file.iter().filter(|file| file.name().starts_with("lamport/")) {
+            let options = file.options.clone().unwrap_or_default();
+            assert_eq!(options.java_multiple_files, Some(true), "{}", file.name());
+            assert_eq!(
+                options.java_package,
+                Some(format!("rs.{}", file.package())),
+                "{}",
+                file.name()
+            );
+        }
     }
 
     fn check(request: &str, encoded: &[u8]) -> Result<(), Code> {
