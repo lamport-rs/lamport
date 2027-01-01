@@ -1853,6 +1853,7 @@ dependencies = [
  "lamport-server",
  "lamport-testing",
  "prost",
+ "sqlx",
  "tokio",
  "tonic",
  "tonic-types",

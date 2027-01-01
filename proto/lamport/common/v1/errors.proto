@@ -53,9 +53,9 @@ enum ErrorReason {
   // UNIMPLEMENTED: the request is compressed in a way that the server doesn't support.
   COMPRESSION_UNKNOWN = 9;
 
-  // RESOURCE_EXHAUSTED: the messages that all clients have started and not completed, or the appends that
-  // wait for the database, use the memory that the node has for them. The node did not execute the call, or
-  // it ended the stream of a handler. The client can repeat a call later.
+  // RESOURCE_EXHAUSTED: the messages that all clients have started and not completed, or the appends and
+  // snapshots that wait for the database, use the memory that the node has for them. The node did not execute
+  // the call, or it ended the stream of a handler. The client can repeat a call later.
   NODE_BUSY = 10;
 
   // DEADLINE_EXCEEDED: a message was not complete within 30 seconds. The node did not execute the call,
@@ -73,7 +73,8 @@ enum ErrorReason {
   // stream of a handler.
   CONTEXT_MISSING = 14;
 
-  // OUT_OF_RANGE: the position to follow from is beyond the head. The context was deleted and created again, or
-  // the database lost commits. The client discards what it has received, and follows from the start.
+  // OUT_OF_RANGE: the position to follow from, or the one of a snapshot to store, is beyond the head. The
+  // context was deleted and created again, or the database lost commits. The client discards what it has
+  // received and the state that it computed, and follows or reads from the start.
   POSITION_BEYOND_HEAD = 15;
 }

@@ -5,6 +5,7 @@
 pub mod contexts;
 pub mod events;
 pub mod queries;
+pub mod snapshots;
 
 use std::net::SocketAddr;
 use std::time::Duration;

@@ -64,8 +64,7 @@ impl EventsService for Service {
         let context = request::context(request.metadata())?;
         let running = self.running.token();
         let mut read = Read::new(context, request.into_inner(), &self.limits)?;
-        let page = read.page(self.events.store()).await.map_err(storage)?;
-        let first = read.responses(page)?;
+        let first = read.start(self.events.store()).await?;
         let events = Arc::clone(&self.events);
         let rest = try_unfold(read, move |read| next_page(Arc::clone(&events), read));
         // The call is running until the client has read the last response.

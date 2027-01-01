@@ -32,6 +32,7 @@ select:
 - **Order**: oldest first, or newest first
 - **Number of events**: a limit, without which the read returns all of them
 - **Tags**: left out unless requested
+- **Snapshot**: the state to [start from](./snapshots.md#reading), in place of the lowest position
 
 | Read | Next position | Returned in |
 | --- | --- | --- |
@@ -42,8 +43,9 @@ select:
 For a decision that depends only on the latest matching event, a read of the newest event with a limit of 1 is
 sufficient. Its next position is valid for the condition of the append.
 
-- **Response size**: at most 1 MiB, or one larger event. gRPC client libraries reject messages of more than 4 MiB by
-  default, so a client that reads larger events must raise this limit.
+- **Response size**: at most 1 MiB, or one larger event. A snapshot has a response of its own, of at most 4 MiB. gRPC
+  client libraries reject messages of more than 4 MiB by default, so a client that reads larger events must raise this
+  limit.
 - **Deleted context**: a read fails with `CONTEXT_MISSING` if its context is deleted before the node has read the last
   page, also if a new context has the same name. The client must discard the events that it has received.
 

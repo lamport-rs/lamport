@@ -1,6 +1,6 @@
 //! What a deleted context leaves, and its removal.
 
-use lamport_persistence::{Error, Reclaimed, Store};
+use lamport_persistence::{Error, Reclaimed, Snapshot, Store};
 
 use sqlx::Executor as _;
 
@@ -49,19 +49,27 @@ async fn postgres_what_a_deleted_context_stored_is_removed_in_batches() {
     let subject = Subject::postgres().await;
     let store = subject.store().await;
     append(&store, vec![event("a", &[tag("k", "v")]); 7]).await;
+    for key in 0..4 {
+        let snapshot = Snapshot {
+            position: 7,
+            version: "1".to_owned(),
+            body: Vec::new(),
+        };
+        store.store_snapshot("c", &[key], snapshot).await.unwrap();
+    }
     let mut database = subject.connection().await;
-    let mut rows = async || -> (i64, i64, i64) {
+    let mut rows = async || -> (i64, i64, i64, i64) {
         let count = "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM event_tags), \
-                     (SELECT count(*) FROM contexts)";
+                     (SELECT count(*) FROM snapshots), (SELECT count(*) FROM contexts)";
         sqlx::query_as(count).fetch_one(&mut database).await.unwrap()
     };
     assert!(store.delete_context("c").await.unwrap());
-    assert_eq!(rows().await, (7, 7, 1));
+    assert_eq!(rows().await, (7, 7, 4, 1));
 
-    let batches = [3, 3, 1, 3, 3, 1].map(Reclaimed::Rows);
+    let batches = [3, 3, 1, 3, 3, 1, 3, 1].map(Reclaimed::Rows);
     let steps = reclaim_all(&store, 3).await;
     assert_eq!(steps, [&batches[..], &[Reclaimed::Context]].concat());
-    assert_eq!(rows().await, (0, 0, 0));
+    assert_eq!(rows().await, (0, 0, 0, 0));
 }
 
 /// The rows of other contexts come first in the tables.
@@ -77,17 +85,20 @@ async fn postgres_the_removal_does_not_read_the_rows_of_other_contexts() {
             "INSERT INTO events (context_id, position, timestamp, name, body, tag_keys, tag_values) \
              SELECT c, g, g, 'a', '', '{}', '{}' FROM generate_series(1, 2) c, generate_series(1, 20000) g; \
              INSERT INTO event_tags (context_id, position, key, value) \
-             SELECT c, g, 'k', 'v' FROM generate_series(1, 2) c, generate_series(1, 20000) g",
+             SELECT c, g, 'k', 'v' FROM generate_series(1, 2) c, generate_series(1, 20000) g; \
+             INSERT INTO snapshots (context_id, key, position, version, body) \
+             SELECT c, int4send(g), g, '1', '' FROM generate_series(1, 2) c, generate_series(1, 20000) g",
         )
         .await
         .unwrap();
     database.execute("ANALYZE").await.unwrap();
-    for table in ["event_tags", "events"] {
+    for table in ["event_tags", "events", "snapshots"] {
         for _ in 0..8 {
             assert_eq!(store.reclaim(100).await.unwrap(), Reclaimed::Rows(100), "{table}");
         }
-        database.execute("TRUNCATE event_tags").await.unwrap();
+        let truncate = format!("TRUNCATE {table}");
+        database.execute(sqlx::raw_sql(&truncate)).await.unwrap();
     }
     let read = rows_read(&mut database).await;
-    assert!(read <= 2 * 8 * 100, "{read} rows read to remove 1600");
+    assert!(read <= 3 * 8 * 100, "{read} rows read to remove 2400");
 }

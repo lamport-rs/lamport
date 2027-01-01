@@ -12,6 +12,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "common/v1/values",
         "events/v1/events",
         "queries/v1/queries",
+        "snapshots/v1/snapshots",
     ];
     let files = files.map(|name| root.join(format!("lamport/{name}.proto")));
     println!("cargo:rerun-if-changed={}", root.display());

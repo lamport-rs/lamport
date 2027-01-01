@@ -16,6 +16,7 @@ mod read;
 mod receive;
 mod request;
 mod send;
+mod snapshots;
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,6 +37,7 @@ use crate::proto::admin::contexts_service_server::ContextsServiceServer;
 use crate::proto::commands::commands_service_server::CommandsServiceServer;
 use crate::proto::events::events_service_server::EventsServiceServer;
 use crate::proto::queries::queries_service_server::QueriesServiceServer;
+use crate::proto::snapshots::snapshots_service_server::SnapshotsServiceServer;
 pub use crate::receive::ReceiveLimits;
 use crate::receive::Receiving;
 pub use crate::request::MAX_MESSAGE_BYTES;
@@ -69,7 +71,7 @@ impl fmt::Debug for Frontend {
 
 impl Frontend {
     /// Creates the services with a command bus that has `limits` and a query bus that has `query_limits`. The contexts
-    /// and their events are in `events`, and `event_limits` apply to appends and reads.
+    /// with their events and snapshots are in `events`, and `event_limits` apply to appends and reads.
     ///
     /// What is queued on both counts towards [`Limits::queued_bytes`].
     ///
@@ -133,12 +135,19 @@ impl Frontend {
             ended: self.ended.clone(),
         };
         let events = EventsServiceServer::new(events).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
+        let snapshots = snapshots::Service {
+            events: Arc::clone(&self.events),
+            sending: Arc::clone(&self.sending),
+            running: self.running.clone(),
+        };
+        let snapshots = SnapshotsServiceServer::new(snapshots).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
         let receiving = Arc::clone(&self.receiving);
         let largest_append = self.event_limits.largest_append();
         Routes::new(commands)
             .add_service(queries)
             .add_service(contexts)
             .add_service(events)
+            .add_service(snapshots)
             .prepare()
             .into_axum_router()
             .layer(axum::middleware::map_response(finish))

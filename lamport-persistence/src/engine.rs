@@ -10,12 +10,17 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::{Append, AppendListener, Appended, Changes, EventPage, PageQuery, Reclaimed, Result};
+use crate::{
+    Append, AppendListener, Appended, Changes, EventPage, FoundSnapshot, PageQuery, Reclaimed, Result, Snapshot,
+};
 
 /// A database engine: every concern of the store.
-pub(crate) trait Engine: Ownership + Contexts + Events + Notifications + Debug + Send + Sync + 'static {}
+pub(crate) trait Engine:
+    Ownership + Contexts + Events + Snapshots + Notifications + Debug + Send + Sync + 'static
+{
+}
 
-impl<T: Ownership + Contexts + Events + Notifications + Debug + Send + Sync + 'static> Engine for T {}
+impl<T: Ownership + Contexts + Events + Snapshots + Notifications + Debug + Send + Sync + 'static> Engine for T {}
 
 /// The one server of the database.
 #[async_trait]
@@ -42,6 +47,14 @@ pub(crate) trait Events {
     async fn read(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage>;
     async fn head(&self, context: &str) -> Result<i64>;
     async fn position_at(&self, context: &str, timestamp: i64) -> Result<i64>;
+}
+
+/// The snapshots of the contexts.
+#[async_trait]
+pub(crate) trait Snapshots {
+    async fn store_snapshot(&self, context: &str, key: &[u8], snapshot: Snapshot) -> Result<bool>;
+    async fn delete_snapshot(&self, context: &str, key: &[u8]) -> Result<()>;
+    async fn snapshot(&self, context: &str, key: &[u8], version: &str, last: i64) -> Result<FoundSnapshot>;
 }
 
 /// The changes made by any node.

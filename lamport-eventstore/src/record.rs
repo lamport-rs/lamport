@@ -1,4 +1,4 @@
-//! The stored form of an event, which is the body that the store keeps without looking into it.
+//! The stored forms of events and snapshots, which are the bodies that the store keeps without looking into them.
 //!
 //! The types are generated from `proto/record.proto`, and encoded as protocol buffers.
 
@@ -13,4 +13,4 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/lamport.store.v1.rs"));
 }
 
-pub use generated::{Binary, Event, Value, value};
+pub use generated::{Binary, Event, Snapshot, Value, value};

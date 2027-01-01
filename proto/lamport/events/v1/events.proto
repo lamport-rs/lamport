@@ -17,6 +17,7 @@ syntax = "proto3";
 package lamport.events.v1;
 
 import "lamport/common/v1/values.proto";
+import "lamport/snapshots/v1/snapshots.proto";
 
 option java_multiple_files = true;
 
@@ -33,7 +34,7 @@ service EventsService {
   //   - 64 MiB of events, where each tag and each entry of the metadata counts 128 bytes more
   //   - 1024 tags and names in the criteria of the condition
   //
-  // It fails with `NODE_BUSY` if too many appends wait for the database. Nothing is stored then.
+  // It fails with `NODE_BUSY` if too many appends and snapshots wait for the database. Nothing is stored then.
   rpc Append(AppendRequest) returns (AppendResponse);
 
   // Reads the events up to the head of the context, and ends. Events that are stored in the meantime are
@@ -202,6 +203,24 @@ message ReadRequest {
 
   // Returns the events with their tags.
   bool tags = 6;
+
+  // Starts from a snapshot. The first response then has the snapshot, and the events from its position on
+  // follow. `limit` doesn't count the snapshot.
+  //
+  // The read returns every matching event and no snapshot if the key has none, if it has another version, or
+  // if its position is beyond `before` or the head.
+  //
+  // Not together with `from` or `backward`.
+  SnapshotFilter snapshot = 7;
+}
+
+// Selects the snapshot of a key.
+message SnapshotFilter {
+  // The key, with 1 to 2048 bytes. Required.
+  bytes key = 1;
+
+  // The version that the client can use, without a null character. Required.
+  string version = 2;
 }
 
 // A part of the events that were read.
@@ -212,14 +231,17 @@ message ReadResponse {
   // The next position, at which the condition of an append or a later read starts.
   //
   // A forward read has it in the last response, and without it, events are missing. The client has received
-  // every matching event from `from` up to it. It is the position after the last event if `limit` ended the
-  // read. Otherwise it is the head at the start of the read, or `before` if that is lower. It can be lower
-  // than `from`.
+  // every matching event from `from`, or from the position of the snapshot, up to it. It is the position after
+  // the last event if `limit` ended the read. Otherwise it is the head at the start of the read, or `before`
+  // if that is lower. It can be lower than `from`.
   //
   // A backward read has it in the first response. It is the head at the start of the read, or `before` if
   // that is lower. Once the call has ended without a failure, the client has received every matching event
   // between the last one that it received and this position.
   optional int64 next = 2;
+
+  // The snapshot that the read starts from, alone in the first response. It is at most 4 MiB.
+  lamport.snapshots.v1.Snapshot snapshot = 3;
 }
 
 // The events to follow.

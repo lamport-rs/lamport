@@ -39,7 +39,18 @@ pub(crate) fn storage(error: Error) -> Status {
         Error::ContextMissing(_) => {
             return failed(ErrorReason::ContextMissing, "the context doesn't exist or was deleted");
         }
-        Error::TooManyAppends => return failed(ErrorReason::NodeBusy, "too many appends wait for the database"),
+        Error::TooManyWaiting => {
+            return failed(
+                ErrorReason::NodeBusy,
+                "too many appends and snapshots wait for the database",
+            );
+        }
+        Error::SnapshotBeyondHead { .. } => {
+            return failed(
+                ErrorReason::PositionBeyondHead,
+                "the position of the snapshot is beyond the head of the context",
+            );
+        }
         _ => {}
     }
     tracing::error!(name: "storage.failed", error = %error, "a storage operation failed");

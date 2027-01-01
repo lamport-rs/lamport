@@ -39,17 +39,17 @@ fn cost(append: &Append) -> usize {
     size_of::<Job>() + events + criteria + append.write_id.as_ref().map_or(0, String::len)
 }
 
-/// The memory for appends that wait for the database or are being written.
+/// The memory for appends and snapshots that wait for the database or are being written.
 #[derive(Debug)]
 struct Room {
     limit: usize,
     taken: AtomicUsize,
-    /// Whether an append was refused since the room was last empty.
+    /// Whether one was refused since the room was last empty.
     refused: AtomicBool,
 }
 
 impl Room {
-    /// Takes `bytes` for an append, if they are free. An append of any size is taken while no other waits.
+    /// Takes `bytes`, if they are free. Any number is taken while nothing else waits.
     ///
     /// Logs the first refusal, and no other until the room was empty.
     fn take(self: &Arc<Self>, bytes: usize) -> Option<Taken> {
@@ -63,7 +63,7 @@ impl Room {
                     name: "store.appends.full",
                     waiting,
                     limit = self.limit,
-                    "rejecting appends: those that wait for the database take {{waiting}} bytes, with a limit of {{limit}}",
+                    "rejecting appends and snapshots: those that wait take {{waiting}} bytes, with a limit of {{limit}}",
                 );
             }
             return None;
@@ -75,9 +75,9 @@ impl Room {
     }
 }
 
-/// The memory of one append, until this is dropped.
+/// The memory of one append or snapshot, until this is dropped.
 #[derive(Debug)]
-struct Taken {
+pub(crate) struct Taken {
     room: Arc<Room>,
     bytes: usize,
 }
@@ -199,9 +199,14 @@ impl<B: Batch> Appends<B> {
         let _there_is_one = self.listener.set(listener);
     }
 
+    /// Takes `bytes` of the memory for what waits for the database.
+    pub(crate) fn reserve(&self, bytes: usize) -> Result<Taken> {
+        self.room.take(bytes).ok_or(Error::TooManyWaiting)
+    }
+
     /// Stores `append` in `context`, in a transaction with the appends that wait with it.
     pub(crate) async fn submit(&self, context: &str, append: Append) -> Result<Appended> {
-        let room = self.room.take(cost(&append)).ok_or(Error::TooManyAppends)?;
+        let room = self.reserve(cost(&append))?;
         let (reply, outcome) = oneshot::channel();
         let job = Job {
             size: append.events.iter().map(NewEvent::size).sum(),
@@ -945,7 +950,7 @@ mod tests {
         let rejected = timeout(Duration::from_secs(5), waiting.appends.submit("other", named("3")))
             .await
             .expect("rejected at once");
-        assert!(matches!(rejected, Err(Error::TooManyAppends)), "{rejected:?}");
+        assert!(matches!(rejected, Err(Error::TooManyWaiting)), "{rejected:?}");
 
         waiting.appends.batch.released.add_permits(1);
         for caller in waiting.callers.drain(..) {

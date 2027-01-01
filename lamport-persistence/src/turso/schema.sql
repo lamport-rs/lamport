@@ -31,6 +31,15 @@ CREATE TABLE event_tags (
 );
 CREATE INDEX event_tags_position ON event_tags (context_id, position);
 
+CREATE TABLE snapshots (
+    context_id INTEGER NOT NULL,
+    key        BLOB    NOT NULL,
+    position   INTEGER NOT NULL,
+    version    TEXT    NOT NULL,
+    body       BLOB    NOT NULL,
+    PRIMARY KEY (context_id, key)
+);
+
 CREATE TABLE append_receipts (
     context_id     INTEGER NOT NULL,
     write_id       TEXT    NOT NULL,

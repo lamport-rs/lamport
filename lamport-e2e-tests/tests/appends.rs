@@ -20,6 +20,7 @@ use support::events::{
     Events, Storage, append, appending, at, criterion, event, events, find, identified, identifiers, on_both_databases,
     positions, postgres_on, read, store, stored, tag, unchanged,
 };
+use support::snapshots::{KEY, delete, keep, snapshots, state};
 use support::{Node, channel, in_context, reason};
 use tonic::{Code, Request};
 
@@ -449,11 +450,12 @@ async fn an_append_a_read_and_a_search_have_to_name_their_context() {
 
 /// Takes 30 seconds, because a node waits that long for its database.
 #[tokio::test]
-async fn postgres_that_stops_fails_appends_reads_and_searches() {
+async fn postgres_that_stops_fails_every_call_about_events_and_snapshots() {
     let postgres = Postgres::start().await;
     let node = Node::with(|config| config.database = postgres_on(postgres.port())).await;
-    let mut client = events(&node).await;
+    let (mut client, mut storing) = (events(&node).await, snapshots(&node).await);
     store(&mut client, vec![identified("e-1")]).await;
+    let mut deleting = storing.clone();
     postgres.stop().await;
     // From here on, a connection is checked before it is used.
     tokio::time::sleep(Duration::from_millis(1_500)).await;
@@ -468,11 +470,13 @@ async fn postgres_that_stops_fails_appends_reads_and_searches() {
             },
             async { reading.read(ReadRequest::default()).await.unwrap_err() },
             async { find(&mut searching, Of::Head(Head {})).await.unwrap_err() },
+            async { keep(&mut storing, state(1, "one")).await.unwrap_err() },
+            async { delete(&mut deleting, KEY).await.unwrap_err() },
         )
     };
     let failed = tokio::time::timeout(Duration::from_secs(40), calls).await;
-    let (appended, read, found) = failed.expect("the calls fail after 30 seconds");
-    for status in [appended, read, found] {
+    let (appended, read, found, kept, deleted) = failed.expect("the calls fail after 30 seconds");
+    for status in [appended, read, found, kept, deleted] {
         assert_eq!(
             reason(&status),
             refused(Code::Unavailable, "DATABASE_AWAY"),

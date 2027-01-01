@@ -1,0 +1,94 @@
+// Storing and deleting snapshots.
+//
+// A snapshot is a state that an application computed from events. A read of the events can start from it, see
+// `ReadRequest` in `lamport/events/v1/events.proto`. The server creates no snapshots.
+//
+// The call metadata `lamport-context` names the context of a call, with 1 to 255 visible ASCII
+// characters. It is required. A call without it fails with `REQUEST_INVALID`. A context that doesn't exist
+// fails the call with `CONTEXT_MISSING`.
+//
+// A request is at most 4 MiB when encoded and has at most 65,536 fields, including those of the messages in
+// it.
+//
+// A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. A call that needs the
+// unreachable database can take 30 seconds to fail with `DATABASE_AWAY`. Both calls can be repeated after any
+// failure.
+//
+// The contract is unstable and can change without notice.
+syntax = "proto3";
+
+package lamport.snapshots.v1;
+
+import "lamport/common/v1/values.proto";
+
+option java_multiple_files = true;
+
+// Stores the snapshots of a context, one for each key.
+service SnapshotsService {
+  // Stores the snapshot of a key. It replaces a stored one, unless that one has a higher position.
+  //
+  // The call fails with `POSITION_BEYOND_HEAD` if the position is beyond the head of the context, and with
+  // `NODE_BUSY` if too many appends and snapshots wait for the database. Nothing is stored then.
+  rpc Store(StoreRequest) returns (StoreResponse);
+
+  // Deletes the snapshot of a key. The call succeeds if there is none.
+  //
+  // To erase the content of an event, the snapshots that contain it have to be deleted too. An application
+  // that read the event or the snapshot before can store a snapshot with the content again.
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+}
+
+// A state, and the events that it contains.
+message Snapshot {
+  // The position, from 1 to the head. The state contains every event below it that matches the criteria of
+  // the application, and no other event. It is one of these:
+  //
+  //   - `next` of the forward read, without a `limit`, that the state was computed from
+  //   - `next` of a later append, if its condition had that `next` and the same criteria, and the state
+  //     contains the events of the append
+  //
+  // With a position that is too high, reads miss events. The server can't detect this.
+  int64 next = 1;
+
+  // The name of the state. The server doesn't compare it.
+  string name = 2;
+
+  // The version of the state, without a null character. Required.
+  //
+  // A read returns the snapshot only if it asks for this version. A change of the format, or of the code
+  // that computes the state from events, needs a new version.
+  string version = 3;
+
+  // The state, which the server doesn't interpret.
+  bytes payload = 4;
+
+  // The time of the snapshot, in milliseconds since the Unix epoch. The server doesn't set a missing time.
+  int64 time_ms = 5;
+
+  map<string, lamport.common.v1.Value> metadata = 6;
+}
+
+// The snapshot to store.
+message StoreRequest {
+  // Identifies what the state is of, such as an order, with 1 to 2048 bytes. A key belongs to one set of
+  // criteria. Read with other criteria, the state doesn't fit the events after it.
+  bytes key = 1;
+
+  // Required.
+  Snapshot snapshot = 2;
+}
+
+// The outcome of `Store`.
+message StoreResponse {
+  // False if the stored snapshot of the key has a higher position. It stays, and the client has nothing to do.
+  bool stored = 1;
+}
+
+// The snapshot to delete.
+message DeleteRequest {
+  // The key, with 1 to 2048 bytes.
+  bytes key = 1;
+}
+
+// The key has no snapshot.
+message DeleteResponse {}

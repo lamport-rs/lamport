@@ -171,7 +171,8 @@ pub(crate) fn server_on(port: u16) -> PostgresServer {
     }
 }
 
-/// Counts the rows of events and tags that PostgreSQL has read so far, in the database that `database` is connected to.
+/// Counts the rows of events, tags and snapshots that PostgreSQL has read so far, in the database that `database` is
+/// connected to.
 ///
 /// Ends all other sessions in the database, because a session reports what it read when it ends.
 pub(crate) async fn rows_read(database: &mut PgConnection) -> i64 {
@@ -179,7 +180,7 @@ pub(crate) async fn rows_read(database: &mut PgConnection) -> i64 {
                WHERE datname = current_database() AND pid <> pg_backend_pid()";
     database.execute(end).await.unwrap();
     let read = "SELECT (sum(seq_tup_read) + sum(idx_tup_fetch))::bigint FROM pg_stat_user_tables \
-                WHERE relname IN ('events', 'event_tags')";
+                WHERE relname IN ('events', 'event_tags', 'snapshots')";
     sqlx::query_scalar(read).fetch_one(database).await.unwrap()
 }
 
