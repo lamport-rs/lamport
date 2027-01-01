@@ -9,6 +9,7 @@ mod contexts;
 mod event;
 mod events;
 mod failure;
+mod follow;
 mod handle;
 mod queries;
 mod read;
@@ -25,6 +26,7 @@ use lamport_eventstore::EventStore;
 use lamport_gateway::{Limits, QueryLimits};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tonic::service::Routes;
 use tonic::{Code, Status};
@@ -51,6 +53,8 @@ pub struct Frontend {
     sending: Arc<Sending>,
     stopping: watch::Sender<Option<Instant>>,
     running: TaskTracker,
+    /// Cancelled once a stop has waited for the running calls.
+    ended: CancellationToken,
 }
 
 impl fmt::Debug for Frontend {
@@ -92,6 +96,7 @@ impl Frontend {
             sending: Arc::new(Sending::new(sending_bytes)),
             stopping: watch::Sender::new(None),
             running: TaskTracker::new(),
+            ended: CancellationToken::new(),
         }
     }
 
@@ -125,6 +130,7 @@ impl Frontend {
             sending: Arc::clone(&self.sending),
             limits: self.event_limits,
             running: self.running.clone(),
+            ended: self.ended.clone(),
         };
         let events = EventsServiceServer::new(events).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
         let receiving = Arc::clone(&self.receiving);
@@ -144,8 +150,8 @@ impl Frontend {
 
     /// Stops the delivery of commands and queries, and returns once no call is running, or at `until`.
     ///
-    /// Handlers can finish what they received until then, and senders can read it. Live queries after `Current` end
-    /// with `NODE_STOPPING` once the other calls are over. Calls about contexts don't extend the wait. The services
+    /// Handlers can finish what they received until then, and senders can read it. Live queries after `Current` and
+    /// followers of events end with `NODE_STOPPING` once the other calls are over. Calls about contexts don't extend the wait. The services
     /// still answer new calls: a command or a query that is not delivered fails with `NODE_STOPPING`.
     pub async fn stop(&self, until: Instant) {
         // The buses first, so that no delivery follows `Closing`.
@@ -157,6 +163,7 @@ impl Frontend {
         let _in_time = tokio::time::timeout_at(until, self.running.wait()).await;
         // Last, because live queries receive updates for as long as their handlers are connected.
         self.queries.close();
+        self.ended.cancel();
     }
 }
 

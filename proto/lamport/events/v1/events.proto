@@ -46,6 +46,21 @@ service EventsService {
   // call fails with `LEFT_UNREAD` if the client doesn't read a large response and the node needs its memory.
   rpc Read(ReadRequest) returns (stream ReadResponse);
 
+  // Returns the events from a position on, and then each new one once it is stored. The call never ends by
+  // itself.
+  //
+  // The first response arrives at once, also without an event. After any failure or a lost connection, the
+  // client follows again from `next` of the last response. Two failures need more than that:
+  //
+  //   - `CONTEXT_MISSING`: the context was deleted, also if a new context has the same name.
+  //   - `POSITION_BEYOND_HEAD`: the position is not one of this context.
+  //
+  // The call also fails with `LEFT_UNREAD`, as `Read` does, and with `NODE_STOPPING` at the end of a shutdown.
+  //
+  // The call can be silent for a long time. The client must send a keepalive ping after at most 10 seconds
+  // without traffic, because it doesn't detect a lost connection otherwise.
+  rpc Follow(FollowRequest) returns (stream FollowResponse);
+
   // Finds a position: the head of the context, or the position at a time.
   rpc Find(FindRequest) returns (FindResponse);
 }
@@ -200,6 +215,30 @@ message ReadResponse {
   // that is lower. Once the call has ended without a failure, the client has received every matching event
   // between the last one that it received and this position.
   optional int64 next = 2;
+}
+
+// The events to follow.
+message FollowRequest {
+  // Each returned event matches one of the criteria. Without criteria, every event is returned. The criteria
+  // can have 1024 tags and names, unless the server has another limit.
+  repeated Criterion criteria = 1;
+
+  // The lowest position to return, from 0 to the head.
+  int64 from = 2;
+
+  // Returns the events with their tags.
+  bool tags = 3;
+}
+
+// A part of the events that are followed, in the order of their positions.
+message FollowResponse {
+  // At most 1 MiB, or one larger event. The client library has to allow messages of that size.
+  //
+  // Empty if only events that don't match were stored.
+  repeated StoredEvent events = 1;
+
+  // The client has received every matching event below this position, and follows again from it.
+  int64 next = 2;
 }
 
 // The position that the next event of the context receives.

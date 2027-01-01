@@ -13,7 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use tokio::sync::oneshot;
@@ -116,6 +116,13 @@ pub(crate) enum Link {
     Down,
 }
 
+/// Learns of appends, also of those whose callers left.
+pub trait AppendListener: fmt::Debug + Send + Sync + 'static {
+    /// Called when a transaction stored events in `context`, or can have stored some because its commit failed. The
+    /// callers receive their answers afterwards.
+    fn appended(&self, context: &str);
+}
+
 /// What an engine does for appends: it writes several to one context in one transaction.
 #[async_trait]
 pub(crate) trait Batch: fmt::Debug + Send + Sync + 'static {
@@ -158,6 +165,7 @@ pub(crate) struct Appends<B> {
     queues: Queues,
     batch: Arc<B>,
     room: Arc<Room>,
+    listener: Arc<OnceLock<Arc<dyn AppendListener>>>,
 }
 
 impl<B> Clone for Appends<B> {
@@ -166,6 +174,7 @@ impl<B> Clone for Appends<B> {
             queues: Arc::clone(&self.queues),
             batch: Arc::clone(&self.batch),
             room: Arc::clone(&self.room),
+            listener: Arc::clone(&self.listener),
         }
     }
 }
@@ -181,7 +190,13 @@ impl<B: Batch> Appends<B> {
                 taken: AtomicUsize::new(0),
                 refused: AtomicBool::new(false),
             }),
+            listener: Arc::default(),
         }
+    }
+
+    /// Calls `listener` from now on, unless there is one already.
+    pub(crate) fn listen(&self, listener: Arc<dyn AppendListener>) {
+        let _there_is_one = self.listener.set(listener);
     }
 
     /// Stores `append` in `context`, in a transaction with the appends that wait with it.
@@ -236,9 +251,18 @@ impl<B: Batch> Drain<B> {
         };
         while let Some(jobs) = self.take() {
             let appends: Vec<&Append> = jobs.iter().map(|job| &job.append).collect();
-            let Together { outcomes, unreachable } =
-                write_each_or_together(&*self.appends.batch, &self.context, &appends).await;
+            let Together {
+                outcomes,
+                unknown,
+                unreachable,
+            } = write_each_or_together(&*self.appends.batch, &self.context, &appends).await;
             drop(appends);
+            let stored = |outcome: &Result<Appended>| outcome.as_ref().is_ok_and(|at| at.first < at.next);
+            if let Some(listener) = self.appends.listener.get()
+                && (unknown || outcomes.iter().any(stored))
+            {
+                listener.appended(&self.context);
+            }
             for (job, outcome) in jobs.into_iter().zip(outcomes) {
                 job.answer(outcome);
             }
@@ -310,6 +334,8 @@ impl Drop for QueueGuard {
 struct Together {
     /// The outcome of each append, in order.
     outcomes: Vec<Result<Appended>>,
+    /// Whether a commit failed, so that its appends were stored or not.
+    unknown: bool,
     /// The failure, if the database was unreachable.
     unreachable: Option<Arc<Error>>,
 }
@@ -318,12 +344,14 @@ impl Together {
     /// The outcome of `number` appends that share `failure`.
     fn failed(number: usize, failure: Failure) -> Self {
         let gave_up = matches!(failure, Failure::Unavailable { link: Link::Down, .. });
+        let unknown = matches!(failure, Failure::Commit(_));
         let (Failure::BeforeCommit(error) | Failure::Unavailable { error, .. } | Failure::Commit(error)) = failure;
         let shared = Arc::new(error);
         Self {
             outcomes: (0..number)
                 .map(|_| Err(Error::SharedTransaction(Arc::clone(&shared))))
                 .collect(),
+            unknown,
             unreachable: gave_up.then_some(shared),
         }
     }
@@ -375,6 +403,7 @@ async fn write_each_or_together<B: Batch>(batch: &B, context: &str, appends: &[&
         Ok(outcomes) => {
             return Together {
                 outcomes,
+                unknown: false,
                 unreachable: None,
             };
         }
@@ -390,6 +419,7 @@ async fn write_each_or_together<B: Batch>(batch: &B, context: &str, appends: &[&
     );
     let mut together = Together {
         outcomes: Vec::with_capacity(appends.len()),
+        unknown: false,
         unreachable: None,
     };
     for (index, append) in appends.iter().enumerate() {
@@ -399,6 +429,7 @@ async fn write_each_or_together<B: Batch>(batch: &B, context: &str, appends: &[&
             Err(failure) => {
                 let rest = Together::failed(appends.len() - index, failure);
                 together.outcomes.extend(rest.outcomes);
+                together.unknown = rest.unknown;
                 together.unreachable = rest.unreachable;
                 break;
             }
@@ -489,7 +520,8 @@ pub(crate) fn decide<'a>(
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, VecDeque};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use async_trait::async_trait;
@@ -497,7 +529,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    use super::{Appends, Batch, Failure, Link, QueueGuard, Queues, cost, decide};
+    use super::{AppendListener, Appends, Batch, Failure, Link, QueueGuard, Queues, cost, decide};
     use crate::{Append, Appended, Condition, Criterion, DatabaseError, Error, NewEvent, Result, Tag};
 
     fn tag() -> Tag {
@@ -799,6 +831,65 @@ mod tests {
         let (calls, outcomes) = waiting.settle().await;
         assert_eq!(calls[1], ["2", "3", "5", "6", "7", "8", "9", "10"]);
         assert!(outcomes.iter().all(Result::is_ok));
+    }
+
+    /// Counts the calls.
+    #[derive(Debug, Default)]
+    struct Listener(AtomicUsize);
+
+    impl AppendListener for Listener {
+        fn appended(&self, context: &str) {
+            assert_eq!(context, "c");
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Waiting {
+        /// Like [`Waiting::settle`], and returns how often a listener was called.
+        async fn heard(self) -> usize {
+            let listener = Arc::new(Listener::default());
+            self.appends.listen(Arc::<Listener>::clone(&listener));
+            self.settle().await;
+            listener.0.load(Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listener_learns_of_each_transaction_that_can_have_stored_events() {
+        assert_eq!(Waiting::behind(|_, _| None, nine()).await.heard().await, 2);
+        // Its events are stored or not, and no later append may come.
+        let lost = |_, _: &[String]| Some(Failure::Commit(Error::Database(DatabaseError::message("lost"))));
+        assert_eq!(Waiting::behind(lost, Vec::new()).await.heard().await, 1);
+        let one_fails = |_, names: &[String]| names.iter().any(|name| name == "5").then(refused);
+        assert_eq!(Waiting::behind(one_fails, nine()).await.heard().await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_listener_hears_nothing_of_a_transaction_that_stored_nothing() {
+        let nothing = Waiting::behind(|_, _| Some(unavailable(Link::Down)), nine()).await;
+        assert_eq!(nothing.heard().await, 0);
+        let mut violated = Waiting::behind(|call, _| (call == 1).then(refused), Vec::new()).await;
+        violated.submit(Append {
+            condition: append(None, Some(HEAD + 1)).condition,
+            ..named("2")
+        });
+        assert_eq!(violated.heard().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_listener_learns_of_an_append_whose_caller_left_during_the_transaction() {
+        let mut waiting = Waiting::behind(|_, _| None, Vec::new()).await;
+        let listener = Arc::new(Listener::default());
+        waiting.appends.listen(Arc::<Listener>::clone(&listener));
+        waiting.callers.remove(0).abort();
+        waiting.appends.batch.released.add_permits(1);
+        timeout(Duration::from_secs(5), async {
+            while listener.0.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the listener is called");
     }
 
     #[tokio::test]

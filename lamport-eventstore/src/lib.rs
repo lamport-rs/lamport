@@ -3,12 +3,16 @@
 //! The stream of a handler belongs to a context, and has to end when any node deletes that context. So each node
 //! follows the changes in the database ([`EventStore::follow`]), and ends the [`Watch`]es on a deleted context.
 //! Meanwhile, it removes what deleted contexts stored, and old append receipts.
+//!
+//! A follower of a context waits for an [`AppendWatch`], and then reads what is new. A node notifies the followers of the
+//! appends that it stores itself, because only one server uses a database.
 
 pub mod record;
 
 mod cleanup;
 mod watches;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use lamport_persistence::{Change, Result, Store};
@@ -24,7 +28,10 @@ const RETRY: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub struct EventStore {
     store: Store,
+    /// Who waits for the deletion of a context.
     watches: Watches,
+    /// Who waits for appends to a context.
+    followers: Arc<Watches>,
     /// Notified when the node is subscribed to changes again, and can have missed some.
     subscribed: Notify,
     /// Notified when a context was deleted, and what it stored can be removed.
@@ -42,13 +49,31 @@ impl Watch {
     }
 }
 
+/// A watch on the appends to a context.
+#[derive(Debug)]
+pub struct AppendWatch(watch::Receiver<()>);
+
+impl AppendWatch {
+    /// Waits until the context can have changed since this was last called, or since the watch began: by an append, or by
+    /// its deletion.
+    pub async fn changed(&mut self) {
+        if self.0.changed().await.is_err() {
+            // The sender stays for as long as the event store, and nothing changes after that.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 impl EventStore {
     /// Creates the event store on `store`. Deletions by other nodes are noticed while [`Self::follow`] runs.
     #[must_use]
     pub fn new(store: Store) -> Self {
+        let followers = Arc::new(Watches::default());
+        store.listen(Arc::<Watches>::clone(&followers));
         Self {
             store,
             watches: Watches::default(),
+            followers,
             subscribed: Notify::new(),
             deleted: Notify::new(),
         }
@@ -71,6 +96,13 @@ impl EventStore {
         Ok(self.store.has_context(context).await?.then_some(watch))
     }
 
+    /// Watches the appends to `context`, whether it exists or not. Begin before the first read, so that no append is
+    /// missed in between.
+    #[must_use]
+    pub fn watch_appends(&self, context: &str) -> AppendWatch {
+        AppendWatch(self.followers.subscribe(context))
+    }
+
     /// Deletes a context, and ends the watches on it. Returns `false` if it did not exist.
     ///
     /// # Errors
@@ -78,9 +110,15 @@ impl EventStore {
     /// Returns an error if the database fails.
     pub async fn delete_context(&self, name: &str) -> Result<bool> {
         let deleted = self.store.delete_context(name).await?;
-        self.watches.remove(name);
+        self.end(name);
         self.deleted.notify_one();
         Ok(deleted)
+    }
+
+    /// Ends the watches on a deleted context. Its followers find out with their next read, whose context is gone.
+    fn end(&self, name: &str) {
+        self.watches.remove(name);
+        self.followers.changed(name);
     }
 
     /// Ends the watches on contexts that other nodes delete, and removes what deleted contexts stored and old append
@@ -110,8 +148,10 @@ impl EventStore {
                 }
             };
             self.subscribed.notify_one();
+            // The database was away, and can have lost commits, or stored appends after their followers had looked.
+            self.followers.all_changed();
             while let Change::Deleted(context) = changes.next().await {
-                self.watches.remove(&context);
+                self.end(&context);
             }
             tracing::warn!(
                 name: "eventstore.subscription.interrupted",
@@ -149,10 +189,11 @@ impl EventStore {
 mod tests {
     use std::time::Duration;
 
-    use lamport_persistence::{AppendSettings, Database, Store};
+    use lamport_persistence::{Append, AppendSettings, Database, NewEvent, Password, PostgresServer, Store};
+    use lamport_testing::{PASSWORD, Postgres, Relay};
     use tokio::time::timeout;
 
-    use super::{EventStore, Watch};
+    use super::{AppendWatch, EventStore, Watch};
 
     const SOON: Duration = Duration::from_secs(5);
 
@@ -173,6 +214,69 @@ mod tests {
 
     async fn is_open(watch: &mut Watch) -> bool {
         timeout(Duration::from_millis(50), watch.deleted()).await.is_err()
+    }
+
+    async fn append(events: &EventStore, context: &str) {
+        let event = NewEvent {
+            timestamp: 0,
+            name: "Placed".to_owned(),
+            tags: Vec::new(),
+            body: Vec::new(),
+        };
+        let append = Append {
+            events: vec![event],
+            ..Append::default()
+        };
+        events.store().append(context, append).await.unwrap();
+    }
+
+    async fn is_quiet(watch: &mut AppendWatch) -> bool {
+        timeout(Duration::from_millis(50), watch.changed()).await.is_err()
+    }
+
+    #[tokio::test]
+    async fn an_append_and_a_deletion_wake_the_followers_of_their_context() {
+        let events = with_contexts().await;
+        let (mut orders, mut invoices) = (events.watch_appends("orders"), events.watch_appends("invoices"));
+        append(&events, "orders").await;
+        append(&events, "orders").await;
+        timeout(SOON, orders.changed()).await.unwrap();
+        assert!(is_quiet(&mut orders).await, "once is enough for both");
+        events.delete_context("orders").await.unwrap();
+        timeout(SOON, orders.changed()).await.unwrap();
+        assert!(is_quiet(&mut invoices).await);
+
+        // A new context with the same name.
+        events.store().create_context("orders").await.unwrap();
+        append(&events, "orders").await;
+        timeout(SOON, orders.changed()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_followers_look_again_after_the_database_was_away() {
+        let postgres = Postgres::start().await;
+        let mut relay = Relay::start(postgres.port()).await;
+        let database = Database::Postgres(PostgresServer {
+            host: "127.0.0.1".to_owned(),
+            port: relay.port(),
+            password: Password::Fixed(PASSWORD.to_owned()),
+            ..PostgresServer::default()
+        });
+        let store = Store::open(&database, AppendSettings::default()).await.unwrap();
+        let events = EventStore::new(store);
+        let mut orders = events.watch_appends("orders");
+        let away = async {
+            timeout(SOON, orders.changed()).await.expect("it is subscribed");
+            relay.refuse().await;
+            relay.close();
+            assert!(is_quiet(&mut orders).await);
+            relay.admit().await;
+            timeout(SOON, orders.changed()).await.expect("it is subscribed again");
+        };
+        tokio::select! {
+            () = events.follow(5000) => panic!("it never returns"),
+            () = away => {}
+        }
     }
 
     #[tokio::test]

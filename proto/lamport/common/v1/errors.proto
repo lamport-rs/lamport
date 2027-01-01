@@ -69,6 +69,11 @@ enum ErrorReason {
   // UNAVAILABLE: the node can't reach its database or sign in to it. It can have executed the call.
   DATABASE_AWAY = 13;
 
-  // NOT_FOUND: the context doesn't exist, or it was deleted, which ends a read and the stream of a handler.
+  // NOT_FOUND: the context doesn't exist, or it was deleted, which ends a read, a follower and the stream of a
+  // handler.
   CONTEXT_MISSING = 14;
+
+  // OUT_OF_RANGE: the position to follow from is beyond the head. The context was deleted and created again, or
+  // the database lost commits. The client discards what it has received, and follows from the start.
+  POSITION_BEYOND_HEAD = 15;
 }

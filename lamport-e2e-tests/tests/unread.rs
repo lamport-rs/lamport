@@ -10,10 +10,10 @@ use lamport_frontend::proto::commands::InvokeRequest;
 use lamport_frontend::proto::commands::answer::Outcome as Answered;
 use lamport_frontend::proto::commands::invoke_response::Outcome;
 use lamport_frontend::proto::commands::{not_run, unknown};
-use lamport_frontend::proto::events::{Event, ReadRequest};
+use lamport_frontend::proto::events::{Event, FollowRequest, ReadRequest};
 use lamport_frontend::proto::queries::WatchRequest;
 use lamport_frontend::proto::queries::handle_response::Kind as QueryTold;
-use support::events::{Storage, events, identified, on_both_databases, store};
+use support::events::{Storage, events, identified, on_both_databases, rest, store};
 use support::queries::{Answerer, Asker, completed, done as all, large, queries, question, updated};
 use support::{Client, Handler, Node, answer, command, done, in_default, outcome, reason, send, slow_channel, soon};
 use tokio::task::JoinHandle;
@@ -22,7 +22,10 @@ use tonic::{Code, Status};
 
 const MIB: usize = 1024 * 1024;
 
-on_both_databases!(of_reads_that_nobody_reads_the_one_that_waits_longest_ends);
+on_both_databases!(
+    of_reads_that_nobody_reads_the_one_that_waits_longest_ends,
+    a_follower_that_does_not_read_ends_for_others,
+);
 
 /// Calls `method` in the background. Returns the response without reading it, once it has started.
 ///
@@ -247,4 +250,32 @@ async fn of_reads_that_nobody_reads_the_one_that_waits_longest_ends(storage: Sto
     let (bytes, status) = read(second).await;
     assert!(bytes > 120 * 32 * 1024, "{bytes}");
     assert_eq!(status.code(), Code::Ok);
+}
+
+async fn a_follower_that_does_not_read_ends_for_others(storage: Storage) {
+    let node = storage.node_with(|config| config.sending_bytes = 5 * MIB).await;
+    let mut client = events(&node).await;
+    let large = Event {
+        payload: vec![7; 32 * 1024],
+        ..identified("large")
+    };
+    store(&mut client, vec![large; 120]).await;
+    let method = "/lamport.events.v1.EventsService/Follow";
+    let stalled = soon(post(&node, method, &FollowRequest::default()).await)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let responses = rest(client.read(ReadRequest::default()).await.unwrap().into_inner()).await;
+    assert_eq!(
+        responses
+            .unwrap()
+            .iter()
+            .map(|response| response.events.len())
+            .sum::<usize>(),
+        120
+    );
+
+    let (bytes, status) = read(stalled).await;
+    assert!(bytes < 200_000, "{bytes}");
+    assert_eq!(reason(&status), (Code::ResourceExhausted, "LEFT_UNREAD".to_owned()));
 }

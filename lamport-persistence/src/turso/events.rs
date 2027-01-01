@@ -21,7 +21,7 @@ use crate::events::selects_everything;
 use crate::page::{Body, Draft, Found, SENT_ALONG};
 use crate::turso::sql::{self, Rows, Sql};
 use crate::turso::{Db, Turso};
-use crate::{Append, Appended, Condition, Criterion, Error, EventPage, PageQuery, Result, Tag};
+use crate::{Append, AppendListener, Appended, Condition, Criterion, Error, EventPage, PageQuery, Result, Tag};
 
 /// The index of the primary key of `events`.
 const EVENTS_BY_POSITION: &str = "sqlite_autoindex_events_1";
@@ -281,6 +281,10 @@ impl Batch for Writer {
 
 #[async_trait]
 impl Events for Turso {
+    fn listen(&self, listener: Arc<dyn AppendListener>) {
+        self.appends.listen(listener);
+    }
+
     async fn append(&self, context: &str, append: Append) -> Result<Appended> {
         self.appends.submit(context, append).await
     }

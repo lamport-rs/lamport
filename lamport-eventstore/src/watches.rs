@@ -1,8 +1,9 @@
-//! What waits for the deletion of contexts, by name.
+//! What waits for changes of contexts, by name.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use lamport_persistence::AppendListener;
 use tokio::sync::watch;
 
 /// Number of names below which none is looked at to see whether it is still watched.
@@ -33,7 +34,7 @@ impl Default for Watched {
 }
 
 impl Watches {
-    /// Returns a receiver that is closed when `name` is removed.
+    /// Returns a receiver that is notified of each change of `name`, and closed when `name` is removed.
     pub(crate) fn subscribe(&self, name: &str) -> watch::Receiver<()> {
         let mut watched = self.watched();
         if let Some(sender) = watched.by_name.get(name) {
@@ -46,6 +47,20 @@ impl Watches {
         let (sender, receiver) = watch::channel(());
         watched.by_name.insert(name.to_owned(), sender);
         receiver
+    }
+
+    /// Notifies the receivers of `name`.
+    pub(crate) fn changed(&self, name: &str) {
+        if let Some(sender) = self.watched().by_name.get(name) {
+            sender.send_replace(());
+        }
+    }
+
+    /// Notifies all receivers.
+    pub(crate) fn all_changed(&self) {
+        for sender in self.watched().by_name.values() {
+            sender.send_replace(());
+        }
     }
 
     /// Closes the receivers of `name`.
@@ -61,6 +76,12 @@ impl Watches {
     fn watched(&self) -> MutexGuard<'_, Watched> {
         // No code under the lock panics halfway through a change.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl AppendListener for Watches {
+    fn appended(&self, context: &str) {
+        self.changed(context);
     }
 }
 
