@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Reasons for failed calls.
 //
 // The details of a failure status contain a `google.rpc.ErrorInfo` with the domain `lamport` and the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Managing contexts.
 //
 // A context isolates the events, commands and queries of its applications from those of other contexts.

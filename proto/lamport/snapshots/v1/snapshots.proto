@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Storing and deleting snapshots.
 //
 // A snapshot is a state that an application computed from events. A read of the events can start from it, see
