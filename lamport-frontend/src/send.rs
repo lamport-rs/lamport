@@ -42,8 +42,8 @@ const FREE_BYTES: usize = PIECE_BYTES + PREFIX_BYTES + 32 * 1024;
 /// Least time between two warnings about dropped messages.
 const WARNING_INTERVAL: Duration = Duration::from_mins(1);
 
-/// Pieces of a call that can wait for the network.
-const PIECES: usize = 4;
+/// Pieces of a large message that can wait for the network.
+const PIECES: u32 = 4;
 
 /// The large messages of all clients that are not read completely.
 #[derive(Debug)]
@@ -243,7 +243,7 @@ impl<S> Messages<S> {
         Self {
             sending,
             dropped,
-            pieces: PollSemaphore::new(Arc::new(Semaphore::new(PIECES))),
+            pieces: PollSemaphore::new(Arc::new(Semaphore::new(PIECES as usize))),
             call: Arc::new(Call(Mutex::new(Some(State {
                 messages,
                 ready: Vec::new(),
@@ -305,10 +305,6 @@ where
         if this.ended {
             return Poll::Ready(None);
         }
-        // Before the next message, so that a command stays in its queue until there is room.
-        let Some(permit) = ready!(this.pieces.poll_acquire(cx)) else {
-            return Poll::Ready(None);
-        };
         let mut call = this.call.state();
         let Some(state) = call.as_mut() else {
             this.ended = true;
@@ -317,6 +313,14 @@ where
                 "the client did not read a large message, and the server needed its memory",
             );
             return Poll::Ready(Some(Ok(trailers(&dropped))));
+        };
+        // The library asks once more after the client has no room left. The next message, such as a command,
+        // must stay in its queue then, and the end must wait, because the call is over with it. Both
+        // therefore come only once every piece has left.
+        let pieces = if state.ready.is_empty() { PIECES } else { 1 };
+        let permits = ready!(this.pieces.poll_acquire_many(cx, pieces));
+        let Some(permit) = permits.and_then(|mut permits| permits.split(1)) else {
+            return Poll::Ready(None);
         };
         if state.ready.is_empty() {
             ready!(state.poll_ready(cx));
@@ -525,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn a_call_has_four_pieces_that_wait_for_the_network() {
+    fn a_large_message_has_four_pieces_that_wait_for_the_network() {
         let sending = Arc::new(Sending::new(LARGE * 2));
         let mut call = large(&sending);
         let mut waiting: Vec<_> = (0..4).map(|_| data(&mut call)).collect();
@@ -533,6 +537,20 @@ mod tests {
         waiting.pop();
         waiting.push(data(&mut call));
         assert!(matches!(next(&mut call), Next::Waits));
+    }
+
+    /// The client may have no room for the next message, and is not done before it has the last one.
+    #[test]
+    fn the_next_message_and_the_end_wait_until_every_piece_has_left() {
+        let sending = Arc::new(Sending::new(0));
+        let mut call = call(&sending, [Ok(vec![1; 20_000]), Ok(vec![2; 20_000])]);
+        let first = data(&mut call);
+        assert!(matches!(next(&mut call), Next::Waits));
+        drop(first);
+        let second = data(&mut call);
+        assert!(matches!(next(&mut call), Next::Waits));
+        drop(second);
+        assert!(matches!(next(&mut call), Next::End(Code::Ok)));
     }
 
     #[test]

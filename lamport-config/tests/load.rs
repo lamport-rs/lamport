@@ -3,14 +3,17 @@
 use std::env::VarError;
 use std::ffi::OsString;
 
-use lamport_config::{Commands, Limits, Listen, Settings, Shutdown, load};
+use lamport_config::{Commands, Limits, Listen, Queries, Settings, Shutdown, load};
 
-const VARIABLES: [&str; 8] = [
+const VARIABLES: [&str; 11] = [
     "LAMPORT_GRPC_PORT",
     "LAMPORT_COMMAND_TIMEOUT_MS",
+    "LAMPORT_QUERY_TIMEOUT_MS",
     "LAMPORT_LIMIT_CONNECTIONS",
     "LAMPORT_LIMIT_RECEIVING_BYTES",
     "LAMPORT_LIMIT_SENDING_BYTES",
+    "LAMPORT_LIMIT_UNREAD_BYTES",
+    "LAMPORT_LIMIT_UNREAD_TOTAL_BYTES",
     "LAMPORT_LIMIT_WAITING_CALL_BYTES",
     "LAMPORT_LIMIT_SUBSCRIPTIONS",
     "LAMPORT_SHUTDOWN_DRAIN_MS",
@@ -29,10 +32,13 @@ fn defaults() -> Settings {
     Settings {
         listen: Listen { grpc_port: 19780 },
         commands: Commands { timeout_ms: 300_000 },
+        queries: Queries { timeout_ms: 300_000 },
         limits: Limits {
             connections: 1_000,
             receiving_bytes: 268_435_456,
             sending_bytes: 268_435_456,
+            unread_bytes: 67_108_864,
+            unread_total_bytes: 268_435_456,
             waiting_call_bytes: 268_435_456,
             subscriptions: 10_000,
         },
@@ -51,9 +57,12 @@ fn each_variable_sets_one_value() {
     let settings = read(&[
         ("LAMPORT_GRPC_PORT", "65535"),
         ("LAMPORT_COMMAND_TIMEOUT_MS", "31536000000"),
+        ("LAMPORT_QUERY_TIMEOUT_MS", "3"),
         ("LAMPORT_LIMIT_CONNECTIONS", "4294967295"),
         ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194304"),
         ("LAMPORT_LIMIT_SENDING_BYTES", "4194305"),
+        ("LAMPORT_LIMIT_UNREAD_BYTES", "4194306"),
+        ("LAMPORT_LIMIT_UNREAD_TOTAL_BYTES", "4194307"),
         ("LAMPORT_LIMIT_WAITING_CALL_BYTES", "2"),
         ("LAMPORT_LIMIT_SUBSCRIPTIONS", "18446744073709551615"),
         ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
@@ -63,10 +72,13 @@ fn each_variable_sets_one_value() {
         commands: Commands {
             timeout_ms: 31_536_000_000,
         },
+        queries: Queries { timeout_ms: 3 },
         limits: Limits {
             connections: u32::MAX,
             receiving_bytes: 4_194_304,
             sending_bytes: 4_194_305,
+            unread_bytes: 4_194_306,
+            unread_total_bytes: 4_194_307,
             waiting_call_bytes: 2,
             subscriptions: u64::MAX,
         },
@@ -90,9 +102,12 @@ fn a_variable_with_a_value_that_is_no_number_or_out_of_range_is_refused() {
         ("LAMPORT_GRPC_PORT", "65536", "from 1 to 65535"),
         ("LAMPORT_LIMIT_CONNECTIONS", "4294967296", "from 1 to 4294967295"),
         ("LAMPORT_COMMAND_TIMEOUT_MS", "31536000001", "from 1 to 31536000000"),
+        ("LAMPORT_QUERY_TIMEOUT_MS", "31536000001", "from 1 to 31536000000"),
         ("LAMPORT_SHUTDOWN_DRAIN_MS", "31536000001", "from 1 to 31536000000"),
         ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194303", "of at least 4194304"),
         ("LAMPORT_LIMIT_SENDING_BYTES", "4194303", "of at least 4194304"),
+        ("LAMPORT_LIMIT_UNREAD_BYTES", "4194303", "of at least 4194304"),
+        ("LAMPORT_LIMIT_UNREAD_TOTAL_BYTES", "4194303", "of at least 4194304"),
     ] {
         let error = read(&[(name, value)]).unwrap_err();
         assert_eq!(error, format!("{name} must be a whole number {range}"));

@@ -17,24 +17,70 @@ participate, including handlers that connect later.
 
 ### Permit and room
 
-A handler grants permits for the number of queries it accepts. Each query includes room, the number of results that
-the handler may send. The handler receives more room as the sender reads results.
+A handler subscribes to query names and grants permits for the number of queries it accepts. Each delivered query uses
+one permit. Without a permit, queries are queued for the handler.
+
+Each delivered query includes room for 16 results. The handler receives room for one more result whenever the sender
+takes one from the node. The end of a query needs no room.
+
+Two streams with the same handler name are two handlers, and both receive queries.
+
+### Outcome
+
+| Outcome | Meaning |
+| --- | --- |
+| Done | All results returned |
+| Refused | Rejected by a rule of the application |
+| Failed | Reported by the handler as not completed |
+| Not run | Not delivered to a handler |
+| Unanswered | Delivered, but not completed by the handler. Results can have arrived before |
+
+The outcomes "not run" and "unanswered" have a reason:
+
+| Outcome | Reason | Cause |
+| --- | --- | --- |
+| Not run | `NO_HANDLER` | No handler of the context subscribed to the name |
+| Not run | `TOO_MANY_WAITING` | [Limit](./flow-control.md#limits-on-queued-data) on queued queries reached, for the handler or the node |
+| Not run | `NO_PERMIT_IN_TIME` | Query still queued at its timeout |
+| Not run | `HANDLER_LOST` | Handler disconnected while the query was queued |
+| Unanswered | `HANDLER_LOST` | Handler disconnected, or its node shut down, before it completed the query |
+| Unanswered | `TIME_UP` | No further result and no end before the timeout |
+
+`QUERY_ID_TAKEN`, `LEFT_UNREAD` and `NODE_STOPPING` are gRPC statuses in place of an outcome. For these and the other
+failures, see [Answers and failures](./protocol.md#answers-and-failures).
 
 ## Asking
 
-A query is queued by priority until its handler grants a permit. If the handler is lost, the behavior depends on its
-progress:
+1. The bus selects the next handler of the name.
+2. The query is queued by priority, then by arrival, until the handler has a permit.
+3. The handler sends results, and the node streams them to the sender in the same order.
+4. The handler ends the query, and the sender receives the outcome after the last result.
 
-| Handler lost | Result |
-| --- | --- |
-| Before delivery of the query | Routed to another handler |
-| Before the first result | Routed to one other handler, once, with the remaining time |
-| After a result | Ended with an error |
+A query stays with its handler. If the handler disconnects, neither its queued nor its delivered queries are routed to
+another handler. The sender can repeat the query, because queries don't change state.
 
-The timeout applies to each result, not to the whole query. The default is 10 seconds. A sender can set a different
-timeout, by default up to 5 minutes (`LAMPORT_QUERY_TIMEOUT_MS`). After the first result, the timeout for each further
-result starts only when the sender has room for it. The node ends a call with an error if the sender reads
-nothing for `LAMPORT_QUERY_TIMEOUT_MS`.
+If a handler unsubscribes from a name, the queries of that name that are already queued for it stay in its queue. The
+handler still receives them if it has permits.
+
+If the sender cancels the call, a queued query is removed from the queue, and the handler of a delivered query is
+notified.
+
+### Time limits
+
+The timeout applies to each result, not to the whole query. The first period starts when the query arrives at the node
+and includes the time in the queue. A new period starts with each result. The default is 10 seconds. A sender can set a
+different timeout, by default up to 5 minutes (`LAMPORT_QUERY_TIMEOUT_MS`, at most one year). If the setting is shorter
+than 10 seconds, it is also the default timeout. For a live query, the timeout ends with the current results.
+
+The timeout doesn't run while the handler has no room because the node holds 16 results that the sender hasn't taken.
+Such a query stays open until the sender reads, cancels the call or disconnects, or until a [limit on unread
+results](./flow-control.md#limits-on-unread-query-results) ends the query.
+
+### Identifier
+
+A node rejects a query with `QUERY_ID_TAKEN` if another query of the context with the same identifier is open on that
+node. A query is open until its sender has received the end or its call has ended. A handler can still be working on the
+query at that time.
 
 ## Watching
 
@@ -60,14 +106,14 @@ two steps are normally not lost. The exception is a handler on an unreachable no
 for that node and then requests the results. An update can repeat data that the results already contain. Updates must
 therefore contain the new state, not the change.
 
-Updates are not stored. The client is notified when a handler connects or disconnects, because updates can be missing
-from that point. An update is lost without a notification if the node of its handler is unreachable.
+Updates are not stored. Updates can be missing after a handler disconnects, or while the node of a handler is
+unreachable. The client receives no notification in either case.
 
 ## Design decisions
 
 ### Queries are not stored
 
-- **Reason**: queries don't change state, so retrying a query is always safe.
+- **Reason**: queries don't change state, so repeating a query is always safe.
 - **Cost**: queries can't deliver data reliably. Data that must be delivered belongs in an event,
   delivered through a [subscription](./subscriptions.md).
 
@@ -76,11 +122,19 @@ from that point. An update is lost without a notification if the node of its han
 - **Benefit**: the sender doesn't have to merge results from several handlers.
 - **Cost**: querying several applications requires several queries.
 
-### A lost handler replaced once
+### Handlers take turns
 
-- **Reason**: before the first result, the sender has received nothing, so a retry isn't visible to it. With more than
-  one retry, a query that crashes its handler could crash all handlers in sequence.
-- **Cost**: query handlers must not change state.
+- **Benefit**: the selection is predictable and needs no measurement of the handlers. Each name has its own turn, so an
+  application that always sends the same queries in the same order still uses all handlers.
+- **Cost**: a query can wait for a busy handler while another handler of the name is free.
+
+### No retry on another handler
+
+- **Reason**: with a retry by the server, a query that crashes its handler could crash all handlers in sequence. The
+  sender can repeat a query at any time.
+- **Cost**: the restart of a handler is visible to senders. A query that the handler hasn't completed when it
+  disconnects fails, and the sender must repeat it. A handler that stops as planned unsubscribes first and completes
+  the queries that it still receives. It can't detect whether more queries are queued for it.
 
 ### No recovery of lost updates
 

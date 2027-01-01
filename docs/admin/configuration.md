@@ -88,17 +88,21 @@ The list is complete. The server ignores the variable of any other setting, and 
 | --- | --- | ---: | --- |
 | `listen.grpc_port`<br>`LAMPORT_GRPC_PORT` | Port for gRPC, on every IPv4 network interface | 19780 | 1 to 65535 |
 | `commands.timeout_ms`<br>`LAMPORT_COMMAND_TIMEOUT_MS` | Longest timeout that a sender can set for a command, in milliseconds | 300000 | 1 to 31536000000 |
+| `queries.timeout_ms`<br>`LAMPORT_QUERY_TIMEOUT_MS` | Longest timeout that a sender can set for each result of a query, in milliseconds | 300000 | 1 to 31536000000 |
 | `limits.connections`<br>`LAMPORT_LIMIT_CONNECTIONS` | Connections that are open at once, of all clients | 1000 | 1 to 4294967295 |
 | `limits.receiving_bytes`<br>`LAMPORT_LIMIT_RECEIVING_BYTES` | Bytes of incomplete messages, of all clients | 268435456 | At least 4194304 |
-| `limits.sending_bytes`<br>`LAMPORT_LIMIT_SENDING_BYTES` | Bytes of unread answers and commands of more than 32 KiB, of all clients | 268435456 | At least 4194304 |
-| `limits.waiting_call_bytes`<br>`LAMPORT_LIMIT_WAITING_CALL_BYTES` | Bytes of commands that wait for a handler, of all clients | 268435456 | At least 1 |
-| `limits.subscriptions`<br>`LAMPORT_LIMIT_SUBSCRIPTIONS` | Command names that one handler can subscribe to | 10000 | At least 1 |
-| `shutdown.drain_ms`<br>`LAMPORT_SHUTDOWN_DRAIN_MS` | Longest time for running commands to finish during a shutdown, in milliseconds | 10000 | 1 to 31536000000 |
+| `limits.sending_bytes`<br>`LAMPORT_LIMIT_SENDING_BYTES` | Bytes of unread messages of more than 32 KiB, of all clients | 268435456 | At least 4194304 |
+| `limits.unread_bytes`<br>`LAMPORT_LIMIT_UNREAD_BYTES` | Bytes of unread results of one query | 67108864 | At least 4194304 |
+| `limits.unread_total_bytes`<br>`LAMPORT_LIMIT_UNREAD_TOTAL_BYTES` | Bytes of unread results of all queries | 268435456 | At least 4194304 |
+| `limits.waiting_call_bytes`<br>`LAMPORT_LIMIT_WAITING_CALL_BYTES` | Bytes of commands and queries that wait for a handler, of all clients | 268435456 | At least 1 |
+| `limits.subscriptions`<br>`LAMPORT_LIMIT_SUBSCRIPTIONS` | Command or query names that one handler can subscribe to | 10000 | At least 1 |
+| `shutdown.drain_ms`<br>`LAMPORT_SHUTDOWN_DRAIN_MS` | Longest time for running commands and queries to finish during a shutdown, in milliseconds | 10000 | 1 to 31536000000 |
 
 <!-- Generated from lamport-config: end -->
 
 ## Related reading
 
 - [Flow control](../architecture/flow-control.md)
-- [Time limits of commands](../architecture/commands.md#time-limits)
+- Time limits of [commands](../architecture/commands.md#time-limits) and
+  [queries](../architecture/queries.md#time-limits)
 - [Health and shutdown](../architecture/health.md)

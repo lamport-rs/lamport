@@ -20,7 +20,14 @@ mod lamport {
             tonic::include_proto!("lamport.common.v1");
         }
     }
+
+    pub mod queries {
+        pub mod v1 {
+            tonic::include_proto!("lamport.queries.v1");
+        }
+    }
 }
 
 pub use lamport::commands::v1 as commands;
 pub use lamport::common::v1 as common;
+pub use lamport::queries::v1 as queries;

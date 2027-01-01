@@ -459,15 +459,25 @@ async fn a_handler_that_waits_for_a_command_receives_one_when_the_node_is_full()
     let _full = send(&bus, command("c-1", "stuck"));
     let too_many = |id| over(&bus, command(id, "idle")) == Ok(too_many_waiting("idle"));
 
-    assert_eq!(received(&idle), None);
+    // As a stream does, which asks, and then waits until it is worth another try.
+    let waits = || {
+        assert!(idle.try_next().is_none());
+        idle.ready()
+    };
+    let waiting = waits();
     assert!(too_many("without a permit"));
     idle.permit(3).unwrap();
     let _first = send(&bus, command("c-2", "idle"));
     assert!(too_many("behind another"));
     assert_eq!(received(&idle).as_deref(), Some("c-2"));
+    drop(waiting);
     assert!(too_many("without room on the stream"));
-    assert_eq!(received(&idle), None);
+    let waiting = waits();
     let _second = send(&bus, command("c-3", "idle"));
+    assert_eq!(received(&idle).as_deref(), Some("c-3"));
+    drop(waiting);
+    drop(waits());
+    assert!(too_many("after the stream did something else"));
 }
 
 /// What the task `waiting` received, which has to be woken within 5 seconds.

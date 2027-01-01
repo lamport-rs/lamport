@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Unit tests, in each crate | Logic without I/O: routing, claims, limits, settings | None |
 | Store tests | The contract of the store, on each engine | Docker, for PostgreSQL |
-| End-to-end tests, in `lamport-e2e-tests` | All behavior visible to clients, over gRPC and HTTP | Docker, for PostgreSQL. None for commands |
+| End-to-end tests, in `lamport-e2e-tests` | All behavior visible to clients, over gRPC and HTTP | Docker, for PostgreSQL. None for commands and queries |
 
 Tests of one crate through its public API are in the `tests` folder of that crate. Tests that need a running server are
 in `lamport-e2e-tests`.

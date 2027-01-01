@@ -96,13 +96,14 @@ impl Server {
         let Config {
             connections,
             limits,
+            queries,
             drain,
             keepalive,
             receive,
             sending_bytes,
             ..
         } = self.config;
-        let frontend = Frontend::new(limits, receive, sending_bytes);
+        let frontend = Frontend::new(limits, queries, receive, sending_bytes);
         let accept = listener::Limits {
             connections,
             timeout: keepalive.timeout,

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use lamport_config::Settings;
 use lamport_frontend::ReceiveLimits;
-use lamport_gateway::Limits;
+use lamport_gateway::{Limits, QueryLimits};
 
 /// What a server needs to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,11 +16,13 @@ pub struct Config {
     pub connections: u32,
     /// The limits of the command bus.
     pub limits: Limits,
+    /// The limits of the query bus.
+    pub queries: QueryLimits,
     /// The limits for messages that clients don't complete.
     pub receive: ReceiveLimits,
     /// Bytes of the large messages that clients don't read, of all clients. 256 MiB by default.
     pub sending_bytes: usize,
-    /// How long handlers can answer the commands that they received, once the server shuts down. 10
+    /// How long handlers can finish the commands and queries that they received, once the server shuts down. 10
     /// seconds by default.
     pub drain: Duration,
     /// When the server closes the connection of a client that doesn't respond.
@@ -33,6 +35,7 @@ impl Default for Config {
             address: SocketAddr::from(([0, 0, 0, 0], 19780)),
             connections: 1_000,
             limits: Limits::default(),
+            queries: QueryLimits::default(),
             receive: ReceiveLimits::default(),
             sending_bytes: 256 * 1024 * 1024,
             drain: Duration::from_secs(10),
@@ -70,6 +73,10 @@ impl From<Settings> for Config {
         config.limits.timeout = Duration::from_millis(settings.commands.timeout_ms);
         config.limits.queued_bytes = size(settings.limits.waiting_call_bytes);
         config.limits.subscriptions = size(settings.limits.subscriptions);
+        config.queries.timeout = Duration::from_millis(settings.queries.timeout_ms);
+        config.queries.subscriptions = size(settings.limits.subscriptions);
+        config.queries.unread_bytes = size(settings.limits.unread_bytes);
+        config.queries.unread_total_bytes = size(settings.limits.unread_total_bytes);
         config.receive.bytes = size(settings.limits.receiving_bytes);
         config.sending_bytes = size(settings.limits.sending_bytes);
         config.drain = Duration::from_millis(settings.shutdown.drain_ms);
@@ -81,7 +88,7 @@ impl From<Settings> for Config {
 mod tests {
     use std::time::Duration;
 
-    use lamport_config::{Commands, Limits, Listen, Settings, Shutdown};
+    use lamport_config::{Commands, Limits, Listen, Queries, Settings, Shutdown};
     use lamport_frontend::MAX_MESSAGE_BYTES;
 
     use super::Config;
@@ -101,10 +108,13 @@ mod tests {
         let config = Config::from(Settings {
             listen: Listen { grpc_port: 1 },
             commands: Commands { timeout_ms: 2 },
+            queries: Queries { timeout_ms: 9 },
             limits: Limits {
                 connections: 3,
                 receiving_bytes: 4,
                 sending_bytes: 5,
+                unread_bytes: 10,
+                unread_total_bytes: 11,
                 waiting_call_bytes: 6,
                 subscriptions: 7,
             },
@@ -117,6 +127,10 @@ mod tests {
         assert_eq!(config.sending_bytes, 5);
         assert_eq!(config.limits.queued_bytes, 6);
         assert_eq!(config.limits.subscriptions, 7);
+        assert_eq!(config.queries.timeout, Duration::from_millis(9));
+        assert_eq!(config.queries.subscriptions, 7);
+        assert_eq!(config.queries.unread_bytes, 10);
+        assert_eq!(config.queries.unread_total_bytes, 11);
         assert_eq!(config.drain, Duration::from_millis(8));
     }
 
@@ -125,7 +139,10 @@ mod tests {
     fn the_limits_for_messages_leave_room_for_the_largest_one() {
         let load = |bytes: usize| {
             lamport_config::load(None, |name| match name {
-                "LAMPORT_LIMIT_RECEIVING_BYTES" | "LAMPORT_LIMIT_SENDING_BYTES" => Ok(bytes.to_string()),
+                "LAMPORT_LIMIT_RECEIVING_BYTES"
+                | "LAMPORT_LIMIT_SENDING_BYTES"
+                | "LAMPORT_LIMIT_UNREAD_BYTES"
+                | "LAMPORT_LIMIT_UNREAD_TOTAL_BYTES" => Ok(bytes.to_string()),
                 _ => Err(std::env::VarError::NotPresent),
             })
         };

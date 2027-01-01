@@ -38,7 +38,7 @@ enum ErrorReason {
   COMMAND_ID_TAKEN = 5;
 
   // RESOURCE_EXHAUSTED: the client left too many messages of the stream unread, or a large one while
-  // the node needed its memory.
+  // the node needed its memory. For a query, it left too many results unread.
   LEFT_UNREAD = 6;
 
   // UNAVAILABLE: the node is shutting down. It did not execute the call, or it ended the stream. The
@@ -60,4 +60,8 @@ enum ErrorReason {
   // DEADLINE_EXCEEDED: a message was not complete within 30 seconds. The node did not execute the call,
   // or it ended the stream of a handler.
   REQUEST_TOO_SLOW = 11;
+
+  // ALREADY_EXISTS: another query with the same identifier is open on the node. The rejected query was
+  // not delivered.
+  QUERY_ID_TAKEN = 12;
 }

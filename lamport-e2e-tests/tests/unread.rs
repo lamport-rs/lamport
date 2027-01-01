@@ -3,37 +3,29 @@
 mod support;
 
 use std::pin::Pin;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use lamport_frontend::proto::commands::InvokeRequest;
 use lamport_frontend::proto::commands::answer::Outcome as Answered;
 use lamport_frontend::proto::commands::invoke_response::Outcome;
 use lamport_frontend::proto::commands::{not_run, unknown};
-use prost::Message as _;
-use support::{Client, Handler, Node, answer, command, done, outcome, reason, send, soon};
+use lamport_frontend::proto::queries::handle_response::Kind as QueryTold;
+use support::queries::{Answerer, Asker, completed, done as all, large, queries, question};
+use support::{Client, Handler, Node, answer, command, done, outcome, reason, send, slow_channel, soon};
+use tokio::task::JoinHandle;
 use tonic::codegen::{Body as _, Service as _, http};
-use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 
 const MIB: usize = 1024 * 1024;
 
-/// A connection whose calls receive 64 KiB until they are read.
-async fn slow_channel(node: &Node) -> Channel {
-    let endpoint = Endpoint::from_shared(format!("http://{}", node.address)).unwrap();
-    soon(endpoint.initial_stream_window_size(65_535).connect())
-        .await
-        .unwrap()
-}
-
-/// Sends a command. Returns the response without reading it, once it has started.
-async fn unread(node: &Node, handler: &mut Handler, id: &str, bytes: usize) -> tonic::body::Body {
-    let request = InvokeRequest {
-        command: Some(command(id, "name")),
-        timeout_ms: None,
-    };
+/// Calls `method` in the background. Returns the response without reading it, once it has started.
+///
+/// The client of the gRPC library hides the status of a message that isn't complete.
+async fn post(node: &Node, method: &str, request: &impl prost::Message) -> JoinHandle<tonic::body::Body> {
     let length = u32::try_from(request.encoded_len()).unwrap();
     let sent = [&[0][..], &length.to_be_bytes(), &request.encode_to_vec()].concat();
-    let request = http::Request::post("/lamport.commands.v1.CommandsService/Invoke")
+    let request = http::Request::post(method)
         .header("content-type", "application/grpc")
         .header("te", "trailers")
         .body(tonic::body::Body::new(Body::from(sent)))
@@ -42,12 +34,22 @@ async fn unread(node: &Node, handler: &mut Handler, id: &str, bytes: usize) -> t
     std::future::poll_fn(|context| channel.poll_ready(context))
         .await
         .unwrap();
-    let response = tokio::spawn(channel.call(request));
+    let response = channel.call(request);
+    tokio::spawn(async move { response.await.unwrap().into_body() })
+}
+
+/// Sends a command. Returns the response without reading it, once it has started.
+async fn unread(node: &Node, handler: &mut Handler, id: &str, bytes: usize) -> tonic::body::Body {
+    let request = InvokeRequest {
+        command: Some(command(id, "name")),
+        timeout_ms: None,
+    };
+    let response = post(node, "/lamport.commands.v1.CommandsService/Invoke", &request).await;
     let (delivery, _) = handler.received().await;
     handler
         .say(answer(delivery, Answered::Done(done(&"r".repeat(bytes)))))
         .await;
-    soon(response).await.unwrap().unwrap().into_body()
+    soon(response).await.unwrap()
 }
 
 /// Reads a response to its end. Returns the number of its bytes and its status.
@@ -130,4 +132,46 @@ async fn a_handler_that_does_not_read_a_large_command_is_disconnected_for_others
     };
     assert_eq!(not_run.reason(), not_run::Reason::NoHandler);
     stalled.end().await.unwrap_err();
+}
+
+#[tokio::test]
+async fn a_large_result_that_is_not_read_ends_its_query_for_others() {
+    let node = Node::with(|config| config.sending_bytes = 4 * MIB).await;
+    let client = queries(&node).await;
+    let mut handler = Answerer::connect(&client, "one", "find", 2).await;
+    let ask = "/lamport.queries.v1.QueriesService/Ask";
+    let stalled = post(&node, ask, &question("stalled", "find")).await;
+    let (stalled_number, _) = handler.received().await;
+    handler.answer(stalled_number, &[large(3 * MIB)]).await;
+    let stalled = soon(stalled).await.unwrap();
+    // The handler gets new room once the result is on its way.
+    assert!(matches!(handler.told().await, QueryTold::Room(_)));
+
+    let reads = Asker::ask(&client, question("reads", "find")).await;
+    let (number, _) = handler.received().await;
+    handler.answer(number, &[large(3 * MIB)]).await;
+    handler.say(completed(number, all())).await;
+    let (read, ended) = reads.rest().await;
+    assert_eq!(read[0].payload.len(), 3 * MIB);
+    ended.unwrap();
+    assert_eq!(handler.cancelled().await, stalled_number);
+    let (bytes, status) = self::read(stalled).await;
+    assert!(bytes < 200_000, "{bytes}");
+    assert_eq!(reason(&status), (Code::ResourceExhausted, "LEFT_UNREAD".to_owned()));
+}
+
+#[tokio::test]
+async fn a_server_that_stops_waits_for_a_sender_that_still_reads_its_answer() {
+    let node = Node::with(|config| config.drain = Duration::from_secs(4)).await;
+    let client = node.client().await;
+    let mut handler = Handler::connect(&client, "one", "name", 1).await;
+    let body = unread(&node, &mut handler, "c-1", 3 * MIB).await;
+    let ended = node.stop();
+    // Longer than the server gives for the last responses, once nothing is running.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    assert!(!ended.is_finished(), "the server doesn't wait for the sender");
+    let (bytes, status) = read(body).await;
+    assert!(bytes > 3 * MIB, "{bytes}");
+    assert_eq!(status.code(), Code::Ok);
+    soon(ended).await.unwrap().unwrap();
 }
