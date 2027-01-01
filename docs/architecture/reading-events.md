@@ -62,8 +62,8 @@ not missed.
 
 ## Reading from a replica
 
-If `LAMPORT_REPLICA_DATABASE_URL` is set, streams that follow a context read from a PostgreSQL hot standby. The node
-wakes these streams when the append is visible on the replica, not when the append is announced.
+If a [read replica](../admin/postgresql.md#read-replica) is configured, streams that follow a context read from it. The
+node wakes these streams when the append is visible on the replica, not when the append is announced.
 
 Reads that affect a decision always use the primary: reads before an append, snapshots, and the
 events and positions of [subscriptions](./subscriptions.md#events-and-positions-read-from-the-primary).

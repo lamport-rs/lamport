@@ -5,10 +5,7 @@ data that can be lost in a failover. For the design decisions, see [Persistence]
 
 ## Connection
 
-`LAMPORT_DATABASE_URL` contains the connection URL. For a URL in a file, see [Specify the
-database](./configuration.md#specify-the-database).
-
-Percent-encode special characters in the password: `p@ss/word` becomes `p%40ss%2Fword`.
+For the address, the password and TLS, see [Specify the database](./configuration.md#specify-the-database).
 
 ## Requirements
 
@@ -18,9 +15,7 @@ Percent-encode special characters in the password: `p@ss/word` becomes `p%40ss%2
 - **Connections**: 30 per node with default settings, and 2 more on nodes that archive events. See [Connections to
   PostgreSQL](../architecture/persistence.md#connections-to-postgresql).
 - **Encryption**: TLS is used if the database supports it. Otherwise, the connection is unencrypted, without a warning.
-  To require TLS, set `sslmode=require` in the database URL. To also verify the certificate, set `sslmode=verify-full`.
-  For a private certificate authority, also set `sslrootcert` to the path of its certificate. For a client certificate,
-  set `sslcert` and `sslkey`.
+  To require TLS, see [TLS](./configuration.md#tls).
 
 ## Connection poolers
 
@@ -57,11 +52,11 @@ seconds, such as the handler registry.
 
 ## Read replica
 
-`LAMPORT_REPLICA_DATABASE_URL` specifies a hot standby for event streams.
+A node can read event streams from a hot standby, the read replica.
 
 - The address must resolve to a single server, not to a load balancer with several servers.
 - Each node can use a different replica.
 - A node doesn't start with a replica of a different Lamport database. A replica of a copy of the database, such as a
-  restored backup, is not detected. After restoring the database, set `LAMPORT_REPLICA_DATABASE_URL` to a replica of
-  the restored database.
+  restored backup, is not detected. After restoring the database, configure a replica of the restored
+  database.
 - For the effect of an unavailable replica on readiness, see [Health](../architecture/health.md#checks).

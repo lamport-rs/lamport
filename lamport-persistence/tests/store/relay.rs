@@ -4,13 +4,13 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lamport_persistence::{Database, Store};
-use lamport_testing::{free_port, postgres_url};
+use lamport_persistence::{Database, PostgresServer, Store};
+use lamport_testing::free_port;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::subject::Subject;
+use crate::subject::{Subject, server_on};
 
 /// What happens to the connections that were open when the state changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,16 +62,15 @@ impl Relay {
             relayed,
             accepting,
         };
-        let store = Store::open(&relay.database(None)).await.expect("the store opens");
+        let store = Store::open(&Database::Postgres(relay.server()))
+            .await
+            .expect("the store opens");
         (relay, store)
     }
 
     /// The database behind the relay.
-    pub(crate) fn database(&self, connections: Option<u32>) -> Database {
-        Database::Postgres {
-            url: postgres_url(self.port),
-            connections,
-        }
+    pub(crate) fn server(&self) -> PostgresServer {
+        server_on(self.port)
     }
 
     /// The host vanishes: open connections stay open without an answer, and so do new ones.

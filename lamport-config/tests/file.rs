@@ -4,7 +4,7 @@ use std::env::VarError;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use lamport_config::{Limits, Listen, Purpose, Settings, load};
+use lamport_config::{Database, Limits, Listen, PasswordCommand, Purpose, Settings, Tls, TlsMode, load};
 
 /// A configuration file that is deleted at the end of the test.
 struct File(PathBuf);
@@ -42,7 +42,7 @@ fn read_for(purpose: Purpose, text: &str, variables: &[(&str, &str)]) -> Result<
     );
     settings.map_err(|error| {
         let error = error.to_string();
-        // Errors about another file have its path.
+        // An error about settings that contradict each other can come from a variable, and has no path.
         error
             .strip_prefix(&format!("{}: ", file.0.display()))
             .unwrap_or(&error)
@@ -145,89 +145,173 @@ fn a_mistake_in_the_form_is_refused_with_its_place() {
 }
 
 #[test]
-fn the_url_of_the_database_is_in_the_file_or_in_a_file_of_its_own() {
-    let url = |settings: &Settings| settings.database.url.as_ref().map(|url| url.reveal().to_owned());
-    let other = [("LAMPORT_DATABASE_URL", "postgres://other")];
-    let file = "database:\n  url: postgres://u:hunter2@h/db\n";
-    let settings = read(file).unwrap();
-    assert_eq!(url(&settings).as_deref(), Some("postgres://u:hunter2@h/db"));
+fn the_database_has_sections_of_its_own() {
+    let text = "
+database:
+  address: db:5433
+  password_command:
+    command: print
+    args: [--user, '5']
+  tls:
+    mode: verify-full
+    ca_file: /ca.pem
+";
+    let mut expected = Database {
+        address: Some("db:5433".to_owned()),
+        password_command: PasswordCommand {
+            command: Some("print".to_owned()),
+            args: vec!["--user".to_owned(), "5".to_owned()],
+        },
+        tls: Tls {
+            mode: TlsMode::VerifyFull,
+            ca_file: Some("/ca.pem".into()),
+            ..Tls::default()
+        },
+        ..Database::default()
+    };
+    assert_eq!(read(text).unwrap().database, expected);
+    expected.tls.ca_file = Some("/other.pem".into());
+    let variables = [("LAMPORT_DATABASE_TLS_CA_FILE", "/other.pem")];
+    assert_eq!(read_with(text, &variables).unwrap().database, expected);
+}
+
+#[test]
+fn the_password_is_not_shown() {
+    let settings = read("database:\n  password: hunter2\n").unwrap();
+    assert_eq!(settings.database.password.as_ref().unwrap().reveal(), "hunter2");
     assert!(!format!("{settings:?}").contains("hunter2"), "{settings:?}");
-    assert_eq!(
-        url(&read_with(file, &other).unwrap()).as_deref(),
-        Some("postgres://other")
-    );
+}
 
-    let secret = File::new("postgres://own\n");
-    let named = format!("database:\n  url_file: {}\n", secret.0.display());
-    assert_eq!(url(&read(&named).unwrap()).as_deref(), Some("postgres://own"));
-    assert_eq!(
-        url(&read_with(&named, &other).unwrap()).as_deref(),
-        Some("postgres://other")
-    );
-    // Both are valid. A server uses the variable, and a development server needs neither.
-    let missing = "database:\n  url_file: /missing/url\n";
-    assert_eq!(
-        url(&read_with(missing, &other).unwrap()).as_deref(),
-        Some("postgres://other")
-    );
-    assert_eq!(url(&read_for(Purpose::Check, missing, &[]).unwrap()), None);
-    assert_eq!(url(&read_for(Purpose::Development, missing, &other).unwrap()), None);
-    assert_eq!(read(missing).unwrap_err(), "cannot read /missing/url");
-
-    let empty = File::new("\n");
-    let named = format!("database:\n  url_file: {}\n", empty.0.display());
-    assert_eq!(
-        read(&named).unwrap_err(),
-        format!("{}: the file is empty", empty.0.display())
-    );
+#[test]
+fn an_address_is_a_host_or_a_folder_with_an_optional_port() {
+    let read = |address: &str| read(&format!("database:\n  address: '{address}'\n"));
+    for (address, host, port) in [
+        ("db", "db", 5432),
+        ("db.example.com:6432", "db.example.com", 6432),
+        ("10.0.0.5:1", "10.0.0.5", 1),
+        ("[::1]", "::1", 5432),
+        ("[::1]:6432", "::1", 6432),
+        ("/run/postgresql", "/run/postgresql", 5432),
+        ("/run/postgresql:6432", "/run/postgresql", 6432),
+    ] {
+        assert_eq!(
+            read(address).unwrap().database.endpoint(),
+            Some((host, port)),
+            "{address}"
+        );
+    }
+    for address in [
+        ":5432",
+        "db:",
+        "db:0",
+        "db:65536",
+        "db:port",
+        "::1",
+        "[db]:5432",
+        "run/postgresql",
+        "postgres://lamport:hunter2@db:5432/lamport",
+        "postgres://db",
+        "lamport:hunter2@db",
+        "lamport@db",
+    ] {
+        let error = read(address).unwrap_err();
+        assert!(
+            error.starts_with("database.address must be a host and a port"),
+            "{error}"
+        );
+        assert!(!error.contains("hunter2"), "{error}");
+    }
 }
 
 #[test]
 fn a_wrong_setting_of_the_database_is_refused() {
     for (text, expected) in [
-        ("  url:\n", "database.url has no value"),
-        ("  url: ''\n", "database.url has no value"),
-        ("  url: 81237412\n", "database.url must be text"),
-        ("  url: [hunter2]\n", "database.url must be text"),
-        ("  url_file: true\n", "database.url_file must be text"),
+        ("  address:\n", "database.address has no value"),
+        ("  password: ''\n", "database.password has no value"),
+        ("  password: 81237412\n", "database.password must be text"),
+        ("  name: [hunter2]\n", "database.name must be text"),
+        ("  tls:\n", "database.tls has no settings"),
+        ("  tls: hunter2\n", "database.tls must contain settings"),
         (
-            "  url: hunter2\n  url_file: /missing/url\n",
-            "database.url and database.url_file are alternatives. Set one of them",
+            "  tls:\n    mode: hunter2\n",
+            "database.tls.mode must be one of: disable, prefer, require, verify-full",
+        ),
+        (
+            "  password_command:\n    args: hunter2\n",
+            "database.password_command.args must be a list of texts",
+        ),
+        (
+            "  password_command:\n    args: [5]\n",
+            "database.password_command.args must be a list of texts",
         ),
         (
             "  max_connections: 262144\n",
             "database.max_connections must be a whole number from 1 to 262143",
         ),
     ] {
-        for purpose in [Purpose::Server, Purpose::Development, Purpose::Check] {
+        for purpose in [Purpose::Server, Purpose::Development] {
             let error = read_for(purpose, &format!("database:\n{text}"), &[]).unwrap_err();
             assert_eq!(error, expected, "{text:?}");
         }
     }
 }
 
+/// A development server doesn't use them.
+#[test]
+fn settings_of_the_database_that_contradict_each_other_are_refused_except_in_development() {
+    let command = "  password_command:\n    command: print\n";
+    let both_in_the_file = format!("  password: hunter2\n{command}");
+    let both = "database.password and database.password_command are alternatives. Set one of them";
+    for (text, variables, expected) in [
+        (both_in_the_file.as_str(), &[][..], both),
+        (command, &[("LAMPORT_DATABASE_PASSWORD", "hunter2")], both),
+        (
+            "  password_command:\n    args: [a]\n",
+            &[],
+            "database.password_command.args requires database.password_command.command",
+        ),
+        (
+            "  tls:\n    mode: require\n    ca_file: /ca.pem\n",
+            &[],
+            "database.tls.ca_file requires `verify-full` as database.tls.mode",
+        ),
+        (
+            "  tls:\n    cert_file: /client.pem\n",
+            &[],
+            "database.tls.cert_file and database.tls.key_file require each other",
+        ),
+    ] {
+        let text = format!("database:\n{text}");
+        assert_eq!(read_with(&text, variables).unwrap_err(), expected, "{text}");
+        read_for(Purpose::Development, &text, variables).unwrap();
+    }
+    // The file alone would be wrong.
+    let text = "database:\n  tls:\n    ca_file: /ca.pem\n";
+    read_with(text, &[("LAMPORT_DATABASE_TLS_MODE", "verify-full")]).unwrap();
+}
+
 /// An older server can read a file with settings that it doesn't have.
 #[test]
 fn no_message_contains_a_secret() {
     for text in [
-        "database:\n  ur: postgres://u:hunter2@h/db\n",
-        "database:\n  url: postgres://u:hunter2@h/db\n  ur: 5\n",
-        "database: {url:postgres://u:hunter2@h/db}\n",
-        "limits:\n  url: postgres://u:hunter2@h/db\n",
+        "database:\n  pasword: hunter2\n",
+        "database:\n  password: hunter2\n  pasword: 5\n",
+        "database: {password:hunter2}\n",
+        "limits:\n  password: hunter2\n",
         "limits: hunter2\n",
         "limits:\n  connections: hunter2\n",
         "hunter2\n",
         "{token:hunter2}\n",
         "limits: {token:hunter2}\n",
         "{token:hunter2, token:hunter2}\n",
-        "database:\n  url: 'hunter2\n",
-        "database:\n  url: a: hunter2\n",
-        "limits: [\ndatabase:\n  url: hunter2\n",
-        "database:\n  url: *hunter2\n",
+        "database:\n  password: 'hunter2\n",
+        "database:\n  password: a: hunter2\n",
+        "limits: [\ndatabase:\n  password: hunter2\n",
+        "database:\n  password: *hunter2\n",
         // Numbers that are too large for the library.
-        "database:\n  password: 8123e7412\n",
+        "database:\n  token: 8123e7412\n",
         "limits:\n  connections: 8123e7412\n",
-        "database:\n  password: 81237412812374128123\n",
+        "database:\n  token: 81237412812374128123\n",
     ] {
         let error = read(text).unwrap_err();
         assert!(

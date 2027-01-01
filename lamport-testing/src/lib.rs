@@ -8,7 +8,10 @@ use testcontainers_modules::testcontainers::core::IntoContainerPort as _;
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt as _};
 
-/// PostgreSQL in a container of its own, which is removed when this is dropped.
+/// The password of the user `lamport` in a [`Postgres`].
+pub const PASSWORD: &str = "p@ss/word";
+
+/// PostgreSQL in a container of its own, which is removed when this is dropped. Its database and user are `lamport`.
 #[derive(Debug)]
 pub struct Postgres {
     container: ContainerAsync<Image>,
@@ -24,6 +27,9 @@ impl Postgres {
     pub async fn start() -> Self {
         let port = free_port();
         let container = Image::default()
+            .with_user("lamport")
+            .with_password(PASSWORD)
+            .with_db_name("lamport")
             .with_tag("18.7")
             .with_mapped_port(port, 5432.tcp())
             .start()
@@ -36,12 +42,6 @@ impl Postgres {
     #[must_use]
     pub fn port(&self) -> u16 {
         self.port
-    }
-
-    /// The connection URL.
-    #[must_use]
-    pub fn url(&self) -> String {
-        postgres_url(self.port)
     }
 
     /// Stops PostgreSQL, which closes its connections.
@@ -61,12 +61,6 @@ impl Postgres {
     pub async fn start_again(&self) {
         self.container.start().await.expect("PostgreSQL starts again");
     }
-}
-
-/// The URL of a [`Postgres`] that is reached on `port` of 127.0.0.1.
-#[must_use]
-pub fn postgres_url(port: u16) -> String {
-    format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres")
 }
 
 /// Returns a free port that the system doesn't assign by itself.

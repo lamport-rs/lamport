@@ -10,8 +10,8 @@ use lamport_frontend::proto::admin::create_context_response::Outcome;
 use lamport_frontend::proto::admin::{CreateContextRequest, DeleteContextRequest, ListContextsRequest};
 use lamport_frontend::proto::commands::answer::Outcome as Answered;
 use lamport_frontend::proto::commands::invoke_response;
-use lamport_server::Database;
-use lamport_testing::Postgres;
+use lamport_server::{Database, Password, PostgresServer};
+use lamport_testing::{PASSWORD, Postgres};
 use support::{Handler, Node, answer, channel, command, done, outcome, reason, send, soon};
 use tokio::time::timeout;
 use tonic::metadata::MetadataValue;
@@ -48,10 +48,12 @@ async fn start_on(database: &Database) -> Node {
 }
 
 fn on(postgres: &Postgres) -> Database {
-    Database::Postgres {
-        url: postgres.url(),
-        connections: None,
-    }
+    Database::Postgres(PostgresServer {
+        host: "127.0.0.1".to_owned(),
+        port: postgres.port(),
+        password: Password::Fixed(PASSWORD.to_owned()),
+        ..PostgresServer::default()
+    })
 }
 
 /// Creates, lists and deletes contexts, and leaves `orders`.

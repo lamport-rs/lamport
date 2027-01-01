@@ -64,9 +64,9 @@ impl Connections {
     /// Gives up every connection, and ends each wait on one or for one with an error. Later statements use new
     /// connections.
     pub(super) fn give_up(&self) {
-        let options = self.options();
         // While the host stays away, this runs again with every attempt to reach it.
         if self.0.used.swap(false, Ordering::Relaxed) {
+            let options = self.options();
             tracing::warn!(
                 name: "store.database.given_up",
                 host = options.get_host(),
@@ -74,10 +74,21 @@ impl Connections {
                 "the database stopped responding, so its connections are replaced",
             );
         }
-        let next = self.0.pool.borrow().options().clone().connect_lazy_with(options);
-        let gone = self.0.pool.send_replace(next);
-        // Closing says goodbye to a host that may not answer. It ends when TCP gives up.
-        tokio::spawn(async move { gone.close().await });
+        self.0.pool.send_modify(|pool| {
+            // The options as they are now, so that no new password is lost.
+            let options = (*pool.connect_options()).clone();
+            let next = pool.options().clone().connect_lazy_with(options);
+            let gone = std::mem::replace(pool, next);
+            // Closing says goodbye to a host that may not answer. It ends when TCP gives up.
+            tokio::spawn(async move { gone.close().await });
+        });
+    }
+
+    /// Uses `password` for new connections. Open ones stay.
+    pub(super) fn sign_in_with(&self, password: &str) {
+        // Borrowed until the end, so that the pool isn't replaced in between.
+        let pool = self.0.pool.borrow();
+        pool.set_connect_options((*pool.connect_options()).clone().password(password));
     }
 
     /// Starts every wait for a connection again, because the database is known to accept connections. Those that

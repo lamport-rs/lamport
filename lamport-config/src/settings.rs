@@ -4,6 +4,8 @@
 //! so it is written for operators. `x-env` is the environment variable. A setting without a default has an example.
 
 use std::fmt;
+use std::net::Ipv6Addr;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
@@ -77,15 +79,22 @@ impl Default for Listen {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Database {
-    /// Connection URL of PostgreSQL. Required, except by `lamport start-dev`.
-    #[schemars(
-        extend("x-env" = "LAMPORT_DATABASE_URL"),
-        example = "postgres://lamport:password@localhost:5432/lamport"
-    )]
-    pub url: Option<Secret>,
-    /// File that contains the connection URL, in place of `database.url`.
-    #[schemars(example = "/run/secrets/lamport-database-url")]
-    pub url_file: Option<PathBuf>,
+    /// Host and port of PostgreSQL, or the folder of its Unix socket. Required, except by `lamport start-dev`.
+    #[schemars(extend("x-env" = "LAMPORT_DATABASE_ADDRESS"), example = "localhost:5432")]
+    pub address: Option<String>,
+    /// Name of the database.
+    #[schemars(extend("x-env" = "LAMPORT_DATABASE_NAME"))]
+    pub name: String,
+    /// User that owns the tables.
+    #[schemars(extend("x-env" = "LAMPORT_DATABASE_USER"))]
+    pub user: String,
+    /// Password of the user.
+    #[schemars(extend("x-env" = "LAMPORT_DATABASE_PASSWORD"), example = &"secret")]
+    pub password: Option<Secret>,
+    /// Program that prints the password, in place of `database.password`.
+    pub password_command: PasswordCommand,
+    /// Encryption of the connections.
+    pub tls: Tls,
     /// Connections to PostgreSQL for statements. Further statements wait in the server.
     // The maximum is that of `max_connections` in PostgreSQL.
     #[schemars(range(min = 1, max = 262_143), extend("x-env" = "LAMPORT_DATABASE_MAX_CONNECTIONS"))]
@@ -95,11 +104,77 @@ pub struct Database {
 impl Default for Database {
     fn default() -> Self {
         Self {
-            url: None,
-            url_file: None,
+            address: None,
+            name: "lamport".to_owned(),
+            user: "lamport".to_owned(),
+            password: None,
+            password_command: PasswordCommand::default(),
+            tls: Tls::default(),
             max_connections: 12,
         }
     }
+}
+
+impl Database {
+    /// Returns the host, or the folder of the Unix socket, and the port. `None` if the address is missing or wrong.
+    #[must_use]
+    pub fn endpoint(&self) -> Option<(&str, u16)> {
+        let address = self.address.as_deref()?;
+        let (host, port) = match address.rsplit_once(':') {
+            Some((host, port)) if !address.ends_with(']') => (host, port.parse::<NonZeroU16>().ok()?.get()),
+            _ => (address, 5432),
+        };
+        if let Some(bare) = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+            return bare.parse::<Ipv6Addr>().is_ok().then_some((bare, port));
+        }
+        let is_name = !host.is_empty() && !host.contains([':', '/', '@', ' ']);
+        (is_name || host.starts_with('/')).then_some((host, port))
+    }
+}
+
+/// Program that prints the password of the database.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PasswordCommand {
+    /// Program that prints the password, in place of `database.password`. It runs every 5 minutes.
+    #[schemars(example = "/usr/local/bin/database-password")]
+    pub command: Option<String>,
+    /// Arguments of the program.
+    #[schemars(extend("examples" = [["--user", "lamport"]]))]
+    pub args: Vec<String>,
+}
+
+/// Encryption of the connections to the database.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tls {
+    /// Use of TLS. Only `verify-full` checks the certificate. `prefer` connects without TLS if the database has none.
+    #[schemars(extend("x-env" = "LAMPORT_DATABASE_TLS_MODE"))]
+    pub mode: TlsMode,
+    /// Certificates of further authorities to trust, as PEM, for `verify-full`. Those of the system are always trusted.
+    #[schemars(extend("x-env" = "LAMPORT_DATABASE_TLS_CA_FILE"), example = "/certs/ca.pem")]
+    pub ca_file: Option<PathBuf>,
+    /// Certificate that the server presents to the database, as PEM.
+    #[schemars(extend("x-env" = "LAMPORT_DATABASE_TLS_CERT_FILE"), example = "/certs/client.pem")]
+    pub cert_file: Option<PathBuf>,
+    /// Private key of `database.tls.cert_file`, as PEM.
+    #[schemars(extend("x-env" = "LAMPORT_DATABASE_TLS_KEY_FILE"), example = "/certs/client.key")]
+    pub key_file: Option<PathBuf>,
+}
+
+/// Use of TLS for the connections to the database, as in PostgreSQL's own clients.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsMode {
+    /// Never.
+    Disable,
+    /// If the database supports it.
+    #[default]
+    Prefer,
+    /// Always, without a check of the certificate.
+    Require,
+    /// Always, with a check of the certificate and of the host name in it.
+    VerifyFull,
 }
 
 /// Commands and their handlers.

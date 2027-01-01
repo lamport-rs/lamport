@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 
-use lamport_persistence::{Change, Changes, Database, Store};
-use lamport_testing::Postgres;
+use lamport_persistence::{Change, Changes, Database, Password, PostgresServer, Store};
+use lamport_testing::{PASSWORD, Postgres};
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection as _, Executor as _, PgConnection};
 use tokio::time::timeout;
 
@@ -50,10 +51,7 @@ impl Subject {
     pub(crate) async fn postgres() -> Self {
         let postgres = Postgres::start().await;
         Self {
-            database: Database::Postgres {
-                url: postgres.url(),
-                connections: None,
-            },
+            database: Database::Postgres(server_on(postgres.port())),
             postgres: Some(postgres),
         }
     }
@@ -70,7 +68,23 @@ impl Subject {
 
     /// Opens a connection of its own to PostgreSQL.
     pub(crate) async fn connection(&self) -> PgConnection {
-        PgConnection::connect(&self.server().url()).await.unwrap()
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(self.server().port())
+            .username("lamport")
+            .password(PASSWORD)
+            .database("lamport");
+        PgConnection::connect_with(&options).await.unwrap()
+    }
+}
+
+/// A container of PostgreSQL that is reached on `port` of 127.0.0.1.
+pub(crate) fn server_on(port: u16) -> PostgresServer {
+    PostgresServer {
+        host: "127.0.0.1".to_owned(),
+        port,
+        password: Password::Fixed(PASSWORD.to_owned()),
+        ..PostgresServer::default()
     }
 }
 

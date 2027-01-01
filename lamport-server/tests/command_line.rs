@@ -2,13 +2,11 @@
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::time::Duration;
 
-use lamport_testing::{Postgres, free_port, postgres_url};
+use lamport_testing::{PASSWORD, Postgres, free_port};
 use tokio::time::Instant;
 
 fn lamport(arguments: &[&str]) -> Command {
@@ -153,10 +151,9 @@ fn checks_a_file_without_a_start() {
     assert_eq!(output_of_right.status.code(), Some(0), "{errors}");
     assert_eq!(
         String::from_utf8_lossy(&output_of_right.stdout),
-        "the settings are valid\nonly `lamport start-dev` can use them, because database.url is missing\n"
+        "the settings are valid\nonly `lamport start-dev` can use them, because database.address is missing\n"
     );
-    // The file with the URL can be missing on this machine.
-    let named = file("named", "database:\n  url_file: /missing/url\n");
+    let named = file("named", "database:\n  address: db\n");
     let (output_of_named, errors) = output(&mut lamport(&["config", "check", &named]));
     assert_eq!(output_of_named.status.code(), Some(0), "{errors}");
     assert_eq!(
@@ -191,19 +188,32 @@ fn prints_a_template_that_can_be_used() {
 fn does_not_start_without_a_database() {
     let (output_without, errors) = output(&mut lamport(&[]));
     assert_eq!(output_without.status.code(), Some(1));
-    assert!(errors.contains("LAMPORT_DATABASE_URL is required"), "{errors}");
+    assert!(errors.contains("LAMPORT_DATABASE_ADDRESS is required"), "{errors}");
 
-    let (output_with_wrong, errors) = output(lamport(&[]).env("LAMPORT_DATABASE_URL", "hunter2"));
+    // The folder of a Unix socket.
+    let (output_with_wrong, errors) = output(lamport(&[]).env("LAMPORT_DATABASE_ADDRESS", "/missing"));
     assert_eq!(output_with_wrong.status.code(), Some(1));
-    let once = "cannot open the database: error with configuration: relative URL without a base\n";
-    assert!(errors.ends_with(once), "{errors}");
-    assert!(!errors.contains("hunter2"), "{errors}");
+    assert!(errors.contains("cannot open the database: "), "{errors}");
+    assert_eq!(
+        errors.matches("(os error").count(),
+        1,
+        "the cause is there once: {errors}"
+    );
 
-    // The driver ignores the first parameter, and refuses the second.
-    let url = "postgres://db/lamport?sslpassword=hunter2&sslmode=none";
-    let (output_with_unknown, errors) = output(lamport(&[]).env("LAMPORT_DATABASE_URL", url));
-    assert_eq!(output_with_unknown.status.code(), Some(1));
-    assert!(errors.contains("sslpassword"), "{errors}");
+    let url = "postgres://lamport:hunter2@db/lamport";
+    let (output_with_url, errors) = output(lamport(&[]).env("LAMPORT_DATABASE_ADDRESS", url));
+    assert_eq!(output_with_url.status.code(), Some(1));
+    assert!(errors.contains("database.address must be a host"), "{errors}");
+    assert!(!errors.contains("hunter2"), "{errors}");
+}
+
+#[test]
+fn does_not_start_if_the_password_command_fails() {
+    let text = "database:\n  address: db\n  password_command:\n    command: /missing/program\n    args: [hunter2]\n";
+    let (output, errors) = output(&mut lamport(&["--config-file", &file("command", text)]));
+    assert_eq!(output.status.code(), Some(1));
+    let expected = "cannot open the database: the password command /missing/program cannot run: ";
+    assert!(errors.contains(expected), "{errors}");
     assert!(!errors.contains("hunter2"), "{errors}");
 }
 
@@ -276,21 +286,10 @@ fn stops_while_it_waits_for_the_database() {
     // Accepts connections, and never answers.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = silent.local_addr().unwrap().port();
-    // Without a password, the driver looks for one in this file. The line lacks a field.
-    let passwords = file("passwords", &format!("127.0.0.1:{port}:lamport:hunter2\n"));
-    std::fs::set_permissions(&passwords, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut server = Process::start(
-        lamport(&[])
-            .env(
-                "LAMPORT_DATABASE_URL",
-                format!("postgres://lamport@127.0.0.1:{port}/lamport"),
-            )
-            .env("PGPASSFILE", passwords),
-    );
+    let address = format!("127.0.0.1:{port}");
+    let mut server = Process::start(lamport(&[]).env("LAMPORT_DATABASE_ADDRESS", address));
     let start = server.logs("opening the database");
     assert!(start.contains(&format!("port={port}")), "{start}");
-    assert!(start.contains("Malformed line in pgpass file"), "{start}");
-    assert!(!start.contains("hunter2"), "{start}");
     let _connection = silent.accept().unwrap();
 
     let asked = Instant::now();
@@ -299,8 +298,8 @@ fn stops_while_it_waits_for_the_database() {
     assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
 }
 
-/// The lookup of the database's name blocks a thread for as long as the resolver takes. So does the file in this test, a
-/// pipe that nobody writes to.
+/// The lookup of the database's name blocks a thread for as long as the resolver takes. So does the file in this
+/// test, a pipe that nobody writes to.
 #[cfg(unix)]
 #[test]
 fn stops_while_its_start_blocks_a_thread() {
@@ -308,9 +307,12 @@ fn stops_while_its_start_blocks_a_thread() {
     let pipe = pipe.to_str().unwrap();
     assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
     let database = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = postgres_url(database.local_addr().unwrap().port());
-    let url = format!("{url}?sslmode=verify-ca&sslrootcert={pipe}");
-    let server = Process::start(lamport(&[]).env("LAMPORT_DATABASE_URL", url));
+    let server = Process::start(
+        lamport(&[])
+            .env("LAMPORT_DATABASE_ADDRESS", database.local_addr().unwrap().to_string())
+            .env("LAMPORT_DATABASE_TLS_MODE", "verify-full")
+            .env("LAMPORT_DATABASE_TLS_CA_FILE", pipe),
+    );
     let (mut connection, _) = database.accept().unwrap();
     connection.read_exact(&mut [0; 8]).unwrap();
     // The answer to the request for TLS. The driver then reads the certificate.
@@ -325,21 +327,33 @@ fn stops_while_its_start_blocks_a_thread() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn postgres_is_found_through_the_variable_or_the_file_with_its_url() {
+async fn postgres_accepts_the_password_of_the_settings_and_of_a_command() {
     let postgres = Postgres::start().await;
-    let secret = file("url", &format!("{}\n", postgres.url()));
-    let named = file("with_url_file", &format!("database:\n  url_file: {secret}\n"));
+    let printed = file("password", &format!("{PASSWORD}\n"));
+    let command = format!("database:\n  password_command:\n    command: cat\n    args: ['{printed}']\n");
+    let command = file("with_command", &command);
     for (arguments, variables) in [
-        (&[][..], &[("LAMPORT_DATABASE_URL", postgres.url())][..]),
-        (&["--config-file", &named], &[]),
+        (&[][..], &[("LAMPORT_DATABASE_PASSWORD", PASSWORD)][..]),
+        (&["--config-file", &command], &[]),
     ] {
         let mut server = Process::start(
             lamport(arguments)
-                .envs(variables.iter().cloned())
+                .envs(variables.iter().copied())
+                .env("LAMPORT_DATABASE_ADDRESS", format!("127.0.0.1:{}", postgres.port()))
                 .env("LAMPORT_GRPC_PORT", free_port().to_string()),
         );
-        server.logs("the server accepts connections");
+        let start = server.logs("the server accepts connections");
+        assert!(!start.contains(PASSWORD), "{start}");
         let end = server.stop("TERM");
         assert!(end.contains("the server has shut down"), "{end}");
     }
+
+    let (output, errors) = output(
+        lamport(&[])
+            .env("LAMPORT_DATABASE_PASSWORD", "hunter2")
+            .env("LAMPORT_DATABASE_ADDRESS", format!("127.0.0.1:{}", postgres.port())),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(errors.contains("password authentication failed"), "{errors}");
+    assert!(!errors.contains("hunter2"), "{errors}");
 }

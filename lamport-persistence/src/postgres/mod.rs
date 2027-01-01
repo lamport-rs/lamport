@@ -4,17 +4,18 @@
 
 mod connections;
 mod notifications;
-mod url;
+mod sign_in;
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::Executor as _;
 use sqlx::postgres::{PgConnection, PgPoolOptions};
+use tokio::task::JoinSet;
 
 use crate::engine::Contexts;
 use crate::postgres::connections::Connections;
-use crate::{DatabaseError, Error, Result};
+use crate::{DatabaseError, Error, Password, PostgresServer, Result};
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
@@ -111,19 +112,21 @@ fn pool_options(connections: u32) -> PgPoolOptions {
 #[derive(Debug)]
 pub(crate) struct Postgres {
     pool: Connections,
+    /// Renews the password, and ends with this.
+    _renewal: JoinSet<()>,
 }
 
 impl Postgres {
-    /// Connects to the database at `url` and brings its schema up to date.
-    pub(crate) async fn connect(url: &str, connections: u32) -> Result<Self> {
-        let options = url::parse(url)?;
+    /// Connects to the database of `server` and brings its schema up to date.
+    pub(crate) async fn connect(server: &PostgresServer) -> Result<Self> {
+        let options = sign_in::options(server).await?;
         tracing::info!(
             name: "store.database.opening",
-            host = options.get_host(),
-            port = options.get_port(),
+            host = server.host,
+            port = server.port,
             "opening the database",
         );
-        let pool = match pool_options(connections).connect_with(options.clone()).await {
+        let pool = match pool_options(server.connections).connect_with(options.clone()).await {
             // The pool retried until its timeout, and doesn't report why it got no connection.
             Err(sqlx::Error::PoolTimedOut) => {
                 answered_within(ALIVE_TIMEOUT, notifications::admitted(&options)).await?;
@@ -132,8 +135,19 @@ impl Postgres {
             pool => pool?,
         };
         sqlx::migrate!("./migrations").run(&pool).await?;
+        let pool = Connections::new(pool);
+        let mut renewal = JoinSet::new();
+        if let Password::Command { program, args } = &server.password {
+            renewal.spawn(sign_in::renew(
+                pool.clone(),
+                program.clone(),
+                args.clone(),
+                sign_in::RENEWAL,
+            ));
+        }
         Ok(Self {
-            pool: Connections::new(pool),
+            pool,
+            _renewal: renewal,
         })
     }
 }

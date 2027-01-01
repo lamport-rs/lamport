@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub use lamport_persistence::Database;
+pub use lamport_persistence::{Database, Password, PostgresServer, Tls, TlsMode};
 
 pub use crate::settings::{Config, Keepalive, postgres};
 

@@ -11,7 +11,7 @@ use lamport_config::{Purpose, Settings};
 use lamport_server::{Config, Database, Server, VERSION, postgres};
 
 const USAGE: &str = "usage: lamport [--config-file FILE]
-           start a server on the PostgreSQL database of LAMPORT_DATABASE_URL
+           start a server on the PostgreSQL database at LAMPORT_DATABASE_ADDRESS
        lamport start-dev [--db-file FILE] [--config-file FILE]
            start a development server, with its data in memory or in the file of --db-file
        lamport config check FILE
@@ -96,7 +96,7 @@ fn main() -> ExitCode {
     };
     let printed = match mode {
         Mode::Serve(data, file) => return start(data, file.as_deref()),
-        Mode::Check(file) => settings(Some(&file), Purpose::Check).map(|valid| checked(&valid)),
+        Mode::Check(file) => settings(Some(&file), Purpose::Server).map(|valid| checked(&valid)),
         Mode::Template => Ok(lamport_config::template()),
         Mode::Version => Ok(format!("lamport {VERSION}\n")),
     };
@@ -120,8 +120,8 @@ fn settings(file: Option<&Path>, purpose: Purpose) -> Result<Settings, lamport_c
 /// Describes settings that are valid.
 fn checked(settings: &Settings) -> String {
     let mut text = "the settings are valid\n".to_owned();
-    if settings.database.url.is_none() && settings.database.url_file.is_none() {
-        text.push_str("only `lamport start-dev` can use them, because database.url is missing\n");
+    if settings.database.address.is_none() {
+        text.push_str("only `lamport start-dev` can use them, because database.address is missing\n");
     }
     text
 }
@@ -158,7 +158,7 @@ fn config(data: Data, file: Option<&Path>) -> Result<Config, Box<dyn Error>> {
         Data::Postgres => {
             let settings = settings(file, Purpose::Server)?;
             let database = postgres(&settings.database).ok_or(
-                "database.url or LAMPORT_DATABASE_URL is required. `lamport start-dev` starts a development server \
+                "database.address or LAMPORT_DATABASE_ADDRESS is required. `lamport start-dev` starts a development server \
                  without PostgreSQL",
             )?;
             (settings, database)
@@ -183,7 +183,7 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     // Before the server opens its database and listens, so that no signal is missed.
     let mut stop = pin!(stop_signal()?);
     match &config.database {
-        Database::Postgres { .. } => {}
+        Database::Postgres(_) => {}
         Database::Embedded { path: None } => tracing::info!(
             name: "server.development",
             "this is a development server, not for production. Its data is lost when it stops",

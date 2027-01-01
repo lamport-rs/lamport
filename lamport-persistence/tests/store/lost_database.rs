@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lamport_persistence::{Change, Database, Store};
+use lamport_persistence::{Change, Database, PostgresServer, Store};
 use sqlx::Executor as _;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
@@ -89,7 +89,11 @@ async fn postgres_a_subscription_without_changes_stays_open() {
 async fn postgres_an_idle_connection_to_a_vanished_host_is_replaced() {
     let subject = Subject::postgres().await;
     let (mut relay, _) = Relay::start(&subject).await;
-    let store = Store::open(&relay.database(Some(1))).await.unwrap();
+    let database = Database::Postgres(PostgresServer {
+        connections: 1,
+        ..relay.server()
+    });
+    let store = Store::open(&database).await.unwrap();
     sleep(CHECKED).await;
 
     relay.replace_host().await;
@@ -107,8 +111,9 @@ async fn postgres_statements_on_a_vanished_host_fail_and_later_ones_use_the_next
     let mut changes = store.changes().await.unwrap();
     store.create_context("orders").await.unwrap();
     let mut lock = Lock::on(&subject).await;
-    let waiting: Vec<_> = (0..Database::DEFAULT_CONNECTIONS).map(|_| listing(&store)).collect();
-    lock.holds_up(i64::from(Database::DEFAULT_CONNECTIONS)).await;
+    let connections = relay.server().connections;
+    let waiting: Vec<_> = (0..connections).map(|_| listing(&store)).collect();
+    lock.holds_up(i64::from(connections)).await;
 
     relay.replace_host().await;
     lock.release().await;
@@ -150,8 +155,8 @@ async fn postgres_a_node_that_vanished_in_a_transaction_blocks_no_other_node() {
     let subject = Subject::postgres().await;
     let (relay, store) = Relay::start(&subject).await;
     let other = subject.open().await;
-    // The connection knows the statement from now on, and sends it in one message. Otherwise the node would vanish while
-    // PostgreSQL prepares the statement, before it locks the row.
+    // The connection knows the statement from now on, and sends it in one message. Otherwise the node would vanish
+    // while PostgreSQL prepares the statement, before it locks the row.
     store.create_context("orders").await.unwrap();
     store.delete_context("orders").await.unwrap();
     store.create_context("orders").await.unwrap();
