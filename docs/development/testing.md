@@ -21,6 +21,12 @@ cargo test -p lamport-persistence --lib
 
 The second command runs the unit tests of the PostgreSQL engine, which the first one skips because of their names.
 
+CI runs the tests with [cargo-nextest](https://nexte.st), which starts a process for each test:
+
+```bash
+cargo nextest run --workspace
+```
+
 ## Best practices
 
 ### Separate logic from I/O
@@ -46,6 +52,11 @@ Write each store test once and run it on PostgreSQL and Turso, with the macro `o
 Start PostgreSQL with `Postgres` from `lamport-testing`. Take the host port of any other container from `free_port` in
 the same crate. Docker can assign a port that another program uses on 127.0.0.1, and the test then connects to that
 program.
+
+### Keep tests independent of their process
+
+`cargo test` runs the tests of one file in one process, and cargo-nextest runs each test in its own. A `static` counter
+therefore doesn't make a file name unique. Add the process ID to the name.
 
 ### Control which node leads
 
