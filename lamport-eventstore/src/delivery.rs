@@ -331,17 +331,14 @@ impl Service<'_> {
             if self.outbox.is_closed() {
                 return Err(End::Left);
             }
-            // Without its grant, a read would only delay that of the others.
-            reading = reading.filter(|reading| self.grants.wants(reading.turn));
             if reading.is_none() && self.outbox.wants_more() {
                 reading = self.grants.next_turn().map(|turn| self.read(turn));
             }
-            let is_reading = reading.is_some();
             let deadline = or_never(self.grants.deadline());
             let patience = or_never(self.outbox.patience());
             tokio::select! {
                 asked = next(&mut requests) => self.hear(asked, &mut requests).await?,
-                page = finished(&mut reading), if is_reading => self.deliver(page?),
+                page = finished(&mut reading) => self.deliver(page?),
                 divided = self.membership.divided() => {
                     if !divided {
                         return Err(End::Undivided);
@@ -351,8 +348,7 @@ impl Service<'_> {
                     let taken = self.grants.take(&claims);
                     self.tell(taken);
                 }
-                // An append during a read can be missing in the page, so it counts after it.
-                () = appends.changed(), if !is_reading => self.grants.wake(),
+                () = appends.changed() => self.grants.wake(),
                 _ = store_passed.tick() => {
                     let passed = self.grants.passed();
                     self.store_positions(passed, false).await?;

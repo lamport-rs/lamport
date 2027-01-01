@@ -69,8 +69,6 @@ pub(super) struct Taken {
 /// A page to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Turn {
-    /// The grant that wants it.
-    pub(super) grant: i64,
     pub(super) context_id: i64,
     pub(super) from: i64,
     /// Number of events that are worth reading.
@@ -88,6 +86,8 @@ pub(super) struct Grants {
     last: i64,
     /// The grant that was read for last.
     turn: i64,
+    /// Whether there can be new events since the last turn, which its page can be without.
+    woken: bool,
     /// Number of segments that the events are divided into.
     segments: i32,
     /// Whether the server stops, and the consumer gets nothing more.
@@ -101,6 +101,7 @@ impl Grants {
             given: BTreeMap::new(),
             last: 0,
             turn: 0,
+            woken: false,
             segments: 1,
             leaving: false,
         }
@@ -188,11 +189,6 @@ impl Grants {
 
     pub(super) fn is_empty(&self) -> bool {
         self.given.is_empty()
-    }
-
-    /// Whether `turn` is still worth reading: its grant gets events.
-    pub(super) fn wants(&self, turn: Turn) -> bool {
-        self.given.get(&turn.grant).is_some_and(|grant| grant.revoked.is_none())
     }
 
     pub(super) fn is_leaving(&self) -> bool {
@@ -301,6 +297,7 @@ impl Grants {
 
     /// Takes note that there can be new events.
     pub(super) fn wake(&mut self) {
+        self.woken = true;
         for grant in self.given.values_mut() {
             grant.caught_up = false;
         }
@@ -314,9 +311,9 @@ impl Grants {
         let mut from_there = after.chain(self.given.range(..=self.turn));
         let (number, grant) = from_there.find(|(_, grant)| grant.wants(self.window))?;
         self.turn = *number;
+        self.woken = false;
         let room = i64::try_from(self.window - grant.waiting.len()).unwrap_or(i64::MAX);
         Some(Turn {
-            grant: *number,
             context_id: grant.context_id,
             from: grant.next,
             room: room.saturating_mul(self.segments.into()),
@@ -366,7 +363,7 @@ impl Grants {
         for (number, grant) in reached.into_values() {
             if !full.contains(&number) {
                 grant.next = covered;
-                grant.caught_up = covered >= head;
+                grant.caught_up = covered >= head && !self.woken;
             }
         }
         let delivered = delivered.into_iter();
@@ -485,9 +482,8 @@ mod tests {
         }
     }
 
-    fn turn(grant: i64, from: i64, room: i64) -> Turn {
+    fn turn(from: i64, room: i64) -> Turn {
         Turn {
-            grant,
             context_id: 1,
             from,
             room,
@@ -520,7 +516,7 @@ mod tests {
     fn at_work() -> Grants {
         let mut grants = Grants::new(10);
         grants.take(&[claim(5, 0, 0)]);
-        assert_eq!(grants.next_turn(), Some(turn(1, 0, 20)), "10 for each of two segments");
+        assert_eq!(grants.next_turn(), Some(turn(0, 20)), "10 for each of two segments");
         let said = grants.deliver(&everything(), 0, 3, 3, events(0..3));
         assert_eq!(sent(said), [(1, vec![0, 1, 2])]);
         grants
@@ -545,17 +541,30 @@ mod tests {
     }
 
     #[test]
+    fn an_append_during_a_read_is_read_next() {
+        let mut grants = Grants::new(10);
+        grants.take(&[claim(5, 0, 0)]);
+        assert_eq!(grants.next_turn(), Some(turn(0, 20)));
+        grants.wake();
+        // The page is from before the append.
+        grants.deliver(&everything(), 0, 3, 3, events(0..3));
+        assert_eq!(grants.next_turn(), Some(turn(3, 14)));
+        grants.deliver(&everything(), 3, 3, 3, events([]));
+        assert_eq!(grants.next_turn(), None);
+    }
+
+    #[test]
     fn a_window_stops_before_the_first_event_without_room_and_continues_there() {
         let mut grants = Grants::new(2);
         grants.take(&[claim(1, 0, 10)]);
-        assert_eq!(grants.next_turn(), Some(turn(1, 10, 4)));
+        assert_eq!(grants.next_turn(), Some(turn(10, 4)));
         let said = grants.deliver(&everything(), 10, 20, 20, events([11, 13, 17, 18]));
         assert_eq!(sent(said), [(1, vec![11, 13])]);
         assert_eq!(grants.next_turn(), None);
 
         grants.confirm(1, 12).unwrap();
         assert_eq!(grants.settle(), store(12, 17));
-        assert_eq!(grants.next_turn(), Some(turn(1, 17, 2)));
+        assert_eq!(grants.next_turn(), Some(turn(17, 2)));
         let said = grants.deliver(&everything(), 17, 20, 20, events([17, 18]));
         assert_eq!(sent(said), [(1, vec![17])]);
     }
@@ -579,7 +588,7 @@ mod tests {
         let mut grants = Grants::new(10);
         grants.take(&[claim(1, 0, 0), claim(2, 1, 3)]);
         let page = vec![tagged(0, zero), tagged(1, one), tagged(3, one), tagged(4, zero)];
-        assert_eq!(grants.next_turn(), Some(turn(1, 0, 20)));
+        assert_eq!(grants.next_turn(), Some(turn(0, 20)));
         let said = grants.deliver(&order, 0, 5, 5, page);
         assert_eq!(sent(said), [(1, vec![0, 4]), (2, vec![3])]);
         assert_eq!(grants.next_turn(), None, "both have read everything");
@@ -609,7 +618,7 @@ mod tests {
         grants.wake();
         assert_eq!(
             grants.next_turn(),
-            Some(turn(1, 3, 18)),
+            Some(turn(3, 18)),
             "one of its 10 is at the consumer"
         );
         grants.deliver(&everything(), 3, 9, 9, Vec::new());
@@ -661,7 +670,6 @@ mod tests {
             assert_eq!(grants.take(&claims), expected);
             grants.wake();
             assert_eq!(grants.next_turn(), None, "no more events of it");
-            assert!(!grants.wants(turn(1, 3, 20)), "a page that is being read isn't for it");
             assert_eq!(grants.take(&claims), Taken::default(), "it is told once");
             assert_eq!(grants.end(now), Taken::default());
             assert_eq!(grants.deadline(), Some(until));

@@ -436,7 +436,8 @@ message Ended {
   }
   int64 grant = 1;
 
-  // It can differ from the one in `Revoking`, if the subscription was changed or reset in between.
+  // It can differ from the one in `Revoking`, if the subscription was changed or reset in between, or the database
+  // lost its latest commits.
   Reason reason = 2;
 }
 

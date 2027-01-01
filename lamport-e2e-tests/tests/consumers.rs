@@ -1180,6 +1180,40 @@ async fn postgres_a_read_delays_neither_confirmations_nor_changes() {
     assert_eq!(rest, (0..6).collect::<Vec<_>>());
 }
 
+/// A segment can have many events to pass that are for another one, for example behind an event that failed.
+#[tokio::test]
+async fn postgres_a_segment_far_behind_does_not_delay_the_new_events_of_another() {
+    let storage = Storage::postgres().await;
+    let node = storage.node().await;
+    let mut client = subscriptions(&node).await;
+    append(&node, "Placed", 0..8).await;
+    let mails = by_order(&mut client, "mails", 2).await;
+    let mut consumer = Consumer::open(&client, &mails, "before", 8).await;
+    consumer.granted().await;
+    consumer.granted().await;
+    let had = received(&mut consumer, 8).await;
+    drop(consumer);
+    let [behind, ahead] = [1, 2].map(|grant| usize::try_from(had[&grant][0]).unwrap());
+    for _ in 0..4 {
+        append(&node, "Placed", std::iter::repeat_n(ahead, 5_000)).await;
+    }
+    let done = "UPDATE subscription_segments SET next_position = 20008 WHERE segment = 1";
+    connection(storage.port().unwrap()).await.execute(done).await.unwrap();
+
+    // With a small window, the node reads the events in many small pages.
+    let mut consumer = Consumer::open(&client, &mails, "after", 8).await;
+    consumer.granted().await;
+    consumer.granted().await;
+    received(&mut consumer, had[&1].len()).await;
+    let since = Instant::now();
+    append(&node, "Placed", [ahead, behind]).await;
+    assert_eq!(consumer.positions(2, 1).await, [20_008]);
+    let of_ahead = since.elapsed();
+    assert_eq!(consumer.positions(1, 1).await, [20_009]);
+    let of_behind = since.elapsed();
+    assert!(of_ahead * 2 < of_behind, "{of_ahead:?} and {of_behind:?}");
+}
+
 /// Other events get the positions of those that were lost, before the node looks at the subscription.
 #[tokio::test]
 async fn postgres_events_that_replace_lost_ones_are_not_skipped() {
