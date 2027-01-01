@@ -110,4 +110,4 @@ rewritten as `revert: ...`.
 | What changed | What the code does now that it didn't do before |
 | Why | The problem, and a link to the issue if there is one: `Closes #123` |
 | How it was tested | The tests that were added or changed, and what else was run |
-| Risks | Each change to the wire protocol, to the format of stored events or to a public API, or "None" |
+| Risks | What can go wrong for a user, for stored data or for a running server: when, and how to avoid it or recover. Otherwise only "None." What is unchanged or compatible is not a risk |

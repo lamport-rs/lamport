@@ -12,4 +12,4 @@
 
 ## Risks
 
-<!-- What could break. Name each change to the wire protocol, to the format of stored events or to a public API. Write "None" if there is nothing. -->
+<!-- What can go wrong for a user, for stored data or for a running server: when, and how to avoid it or recover. Otherwise only "None." Leave out what is unchanged or compatible. -->
