@@ -26,6 +26,10 @@ env:
   # Line tables keep backtraces readable at a fraction of the size of full debug information.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUST_BACKTRACE: 1
+  # cargo-nextest. Not named CARGO_, because rust-cache starts a new cache when such a variable changes.
+  TEST_RUNNER_VERSION: 0.9.154
+  TEST_RUNNER_SHA256: 20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1
+  IMAGE: ghcr.io/lamport-rs/lamport-server
 
 jobs:
   # The repository merges by squash, so the title becomes the subject of the commit on main.
@@ -34,7 +38,7 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - name: Check that the title is a Conventional Commits subject
+      - name: title
         env:
           TITLE: ${{ github.event.pull_request.title }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -50,28 +54,109 @@ jobs:
             exit 1
           fi
 
-  rust:
-    name: rust
+  lint:
+    name: lint
     if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      # A pull request restores the cache that the last run on main saved.
+      - name: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: format
+        run: cargo fmt --all -- --check
+      - name: lint
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      # Without default features.
+      - name: check
+        run: cargo check --locked --workspace --all-targets --no-default-features
+
+  # Compiles the tests once, for all parts of the job "test".
+  build:
+    name: build
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: toolchain
+        run: rustup toolchain install
+      - name: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - &install-nextest
+        name: install nextest
+        run: |
+          archive="cargo-nextest-${TEST_RUNNER_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${TEST_RUNNER_VERSION}/$archive"
+          echo "${TEST_RUNNER_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: build
+        run: cargo nextest archive --locked --workspace --archive-file "$RUNNER_TEMP/tests.tar.zst"
+      # cargo-nextest runs no documentation tests.
+      - name: doctest
+        run: cargo test --locked --workspace --doc
+      - name: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests
+          path: ${{ runner.temp }}/tests.tar.zst
+          if-no-files-found: error
+          # The archive is compressed already.
+          compression-level: 0
+          retention-days: 1
+
+  # All tests, divided over four machines. cargo-nextest runs each test in a process of its own.
+  test:
+    name: test (${{ matrix.part }}/4)
+    if: github.event_name != 'schedule'
+    needs: build
+    strategy:
+      # A failure in one part leaves the others running, so that a run names every test that fails.
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Installs the toolchain that rust-toolchain.toml names.
-      - run: rustup toolchain install
-      # A pull request restores the cache that the last run on main saved.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - *install-nextest
+      - name: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - run: cargo check --locked --workspace --all-targets --no-default-features
-      # Includes the documentation's tests.
-      - run: cargo test --locked --workspace
+          name: tests
+          path: ${{ runner.temp }}
+      # In place, because the tests contain the paths of the job "build". The archive lacks the folder for temporary
+      # files. Without "cargo" in front, no Rust is installed.
+      - name: test
+        run: |
+          mkdir -p target/tmp
+          cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst" --extract-to . --extract-overwrite \
+            --no-fail-fast --partition slice:${{ matrix.part }}/4
 
   dependencies:
     name: dependencies
@@ -83,11 +168,13 @@ jobs:
       CARGO_DENY_VERSION: 0.20.2
       CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install
-      - name: Install cargo-deny
+      - name: toolchain
+        run: rustup toolchain install
+      - name: install cargo-deny
         run: |
           archive="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
           curl -sSfL -o "$RUNNER_TEMP/$archive.tar.gz" \
@@ -95,7 +182,8 @@ jobs:
           echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/$archive.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
-      - run: cargo deny --locked check
+      - name: deny
+        run: cargo deny --locked check
 
   # The proto files, by the rules in buf.yaml.
   contracts:
@@ -109,18 +197,116 @@ jobs:
       BUF_VERSION: 1.76.0
       BUF_SHA256: a5207dc47826c273d84ce310b803e802c44d5de7d00e999ab3f240905696a0b8
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install buf
+      - name: install buf
         run: |
           curl -sSfL -o "$RUNNER_TEMP/buf" \
             "https://github.com/bufbuild/buf/releases/download/v${BUF_VERSION}/buf-Linux-x86_64"
           echo "${BUF_SHA256}  $RUNNER_TEMP/buf" | sha256sum --check
           install -D -m 755 "$RUNNER_TEMP/buf" "$RUNNER_TEMP/bin/buf"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - run: buf lint
-      - run: buf format --diff --exit-code
+      - name: lint
+        run: buf lint
+      - name: format
+        run: buf format --diff --exit-code
+
+  # The image of the server, built and started on a machine of each architecture. Only a run on main pushes it.
+  image:
+    name: image (${{ matrix.arch }})
+    if: github.event_name != 'schedule'
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    # One name per architecture, because the jobs of a matrix share their outputs.
+    outputs:
+      amd64: ${{ steps.push.outputs.amd64 }}
+      arm64: ${{ steps.push.outputs.arm64 }}
+    env:
+      # Link-time optimization makes the build slower, so a pull request goes without it.
+      LTO: ${{ github.event_name == 'pull_request' && 'off' || 'thin' }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The builder of Docker itself can't push an image without a tag.
+      - name: builder
+        run: docker buildx create --use
+      - name: build
+        run: >-
+          docker buildx build -f docker/Dockerfile --provenance=false
+          --build-arg "CARGO_PROFILE_RELEASE_LTO=$LTO"
+          --label "org.opencontainers.image.revision=$GITHUB_SHA"
+          --load --tag lamport-server .
+      # As a development server, and on PostgreSQL.
+      - name: start
+        run: |
+          docker network create try
+          docker run -d --name database --network try -e POSTGRES_PASSWORD=try postgres:18.7
+          docker run -d --name development lamport-server start-dev --db-file /data/lamport.db
+          docker run -d --name server --network try \
+            -e LAMPORT_DATABASE_ADDRESS=database:5432 -e LAMPORT_DATABASE_NAME=postgres \
+            -e LAMPORT_DATABASE_USER=postgres -e LAMPORT_DATABASE_PASSWORD=try lamport-server
+          for name in development server; do
+            timeout 60 bash -c "until docker logs $name 2>&1 | grep 'the server accepts connections'; do sleep 1; done"
+          done
+      - name: logs
+        if: failure()
+        run: for name in database development server; do docker logs "$name" || true; done
+      # Without a tag, so that "latest" changes only after every check has passed.
+      - name: push
+        id: push
+        if: github.ref == 'refs/heads/main'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          docker buildx build -f docker/Dockerfile --provenance=false \
+            --build-arg "CARGO_PROFILE_RELEASE_LTO=$LTO" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --metadata-file "$RUNNER_TEMP/pushed.json" \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" .
+          echo "$ARCH=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/pushed.json")" >> "$GITHUB_OUTPUT"
+
+  # Joins the images of both architectures under the tag "latest".
+  latest:
+    name: latest
+    if: github.event_name == 'push'
+    needs: [lint, build, test, dependencies, contracts, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - name: tag
+        # With pipefail, unlike the default, so that a failed lookup of main fails the job.
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AMD64: ${{ needs.image.outputs.amd64 }}
+          ARM64: ${{ needs.image.outputs.arm64 }}
+        run: |
+          # A run of an older commit that is started again must not replace a newer image.
+          head=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
+          if [[ $head != "$GITHUB_SHA" ]]; then
+            echo "::notice::main is at $head, whose own run publishes the image."
+            exit 0
+          fi
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$AMD64" "$IMAGE@$ARM64"
 
   # The one check that the rule set for main requires, so it runs for pull requests only. On main and
   # in the daily run, a failed job fails the run. Add each new job to "needs". A skipped job counts as
@@ -128,10 +314,10 @@ jobs:
   checks:
     name: checks
     if: always() && github.event_name == 'pull_request'
-    needs: [title, rust, dependencies, contracts]
+    needs: [title, lint, build, test, dependencies, contracts, image]
     runs-on: ubuntu-latest
     steps:
-      - name: Fail unless every job succeeded
+      - name: results
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |

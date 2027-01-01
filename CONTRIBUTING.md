@@ -34,6 +34,21 @@ buf lint
 buf format --write
 ```
 
+### Container image
+
+Each merge into `main` publishes `ghcr.io/lamport-rs/lamport-server:latest`, for Intel and ARM Linux. To start a
+development server from the image:
+
+```bash
+docker run --rm --pull always -p 19780:19780 ghcr.io/lamport-rs/lamport-server:latest start-dev
+```
+
+To build the image from the source:
+
+```bash
+docker build -f docker/Dockerfile -t lamport-server .
+```
+
 ## Checks
 
 The workflow `CI` runs these jobs:
@@ -41,10 +56,14 @@ The workflow `CI` runs these jobs:
 | Job | Checks | Runs |
 | --- | --- | --- |
 | `title` | The title of the pull request, as described under [The title is the commit](#the-title-is-the-commit) | On a pull request |
-| `rust` | Formatting, Clippy with warnings as errors, a build without default features, the tests | On a pull request and after its merge into `main` |
+| `lint` | Formatting, Clippy with warnings as errors, a build without default features | On a pull request and after its merge into `main` |
+| `build` | The tests compile, and the documentation tests pass | On a pull request and after its merge into `main` |
+| `test` | All other tests, compiled by `build` and divided over four machines by [cargo-nextest](https://nexte.st), which runs each test in its own process | On a pull request and after its merge into `main` |
 | `dependencies` | `cargo deny check`: advisories, bans, licences and sources | On a pull request, after its merge into `main`, and daily |
 | `contracts` | `buf lint` and `buf format` for the proto files | On a pull request and after its merge into `main` |
-| `checks` | The result of the four other jobs | On a pull request |
+| `image` | The [container image](#container-image) on Intel and ARM: its build, and its start with and without PostgreSQL | On a pull request and after its merge into `main` |
+| `latest` | None. Publishes the image if all other jobs succeed and `main` has no newer commit | After a merge into `main` |
+| `checks` | The result of `title`, `lint`, `build`, `test`, `dependencies`, `contracts` and `image` | On a pull request |
 
 ## From a branch to `main`
 
