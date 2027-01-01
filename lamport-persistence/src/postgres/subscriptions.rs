@@ -1,8 +1,8 @@
 //! The subscriptions on PostgreSQL.
 //!
-//! Each change is a transaction that locks the row of the subscription first. Later statements of the transaction then
-//! see every change that was committed before, also of the segments. In the statement that waits for the lock, they
-//! could be older.
+//! Each change is a transaction that locks the context and then the row of the subscription. Later statements of the
+//! transaction then see every change that was committed before, also of the segments. In the statement that waits for
+//! the lock, they could be older.
 
 use async_trait::async_trait;
 use sqlx::{Executor, Postgres as Pg, Row as _};
@@ -21,13 +21,21 @@ struct Locked {
     head: i64,
 }
 
+/// Keeps the context from being deleted until the transaction ends, and returns its identifier and its head.
+///
+/// Otherwise `reclaim` could pass a row that the transaction is writing, and leave it. Appends don't wait for this
+/// lock.
+async fn lock_context(tx: &mut Session, context: &str) -> Result<(i64, i64)> {
+    sqlx::query_as("SELECT id, next_position FROM contexts WHERE name = $1 FOR KEY SHARE")
+        .bind(context)
+        .fetch_optional(tx)
+        .await?
+        .ok_or_else(|| Error::ContextMissing(context.to_owned()))
+}
+
 /// Locks the subscription `name`, if it exists.
 async fn lock(tx: &mut Session, context: &str, name: &str) -> Result<Option<Locked>> {
-    let (context_id, head): (i64, i64) = sqlx::query_as("SELECT id, next_position FROM contexts WHERE name = $1")
-        .bind(context)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| Error::ContextMissing(context.to_owned()))?;
+    let (context_id, head) = lock_context(tx, context).await?;
     let found: Option<(i64, Vec<u8>)> =
         sqlx::query_as("SELECT id, selection FROM subscriptions WHERE context_id = $1 AND name = $2 FOR UPDATE")
             .bind(context_id)
@@ -120,15 +128,9 @@ impl Locked {
 
 #[async_trait]
 impl Subscriptions for Postgres {
-    /// The lock on the context keeps it from being deleted until the subscription is stored. Appends don't wait for it.
     async fn create_subscription(&self, context: &str, new: NewSubscription<'_>) -> Result<(bool, Subscription)> {
         let mut tx = self.pool.begin().await?;
-        let (context_id, head): (i64, i64) =
-            sqlx::query_as("SELECT id, next_position FROM contexts WHERE name = $1 FOR KEY SHARE")
-                .bind(context)
-                .fetch_optional(&mut tx)
-                .await?
-                .ok_or_else(|| Error::ContextMissing(context.to_owned()))?;
+        let (context_id, head) = lock_context(&mut tx, context).await?;
         loop {
             if let Some(found) = find(&mut tx, context, new.name).await? {
                 return Ok((false, found));
@@ -212,7 +214,8 @@ impl Subscriptions for Postgres {
             });
         }
         sqlx::query(
-            "UPDATE subscription_segments SET next_position = $3 WHERE context_id = $1 AND subscription_id = $2",
+            "UPDATE subscription_segments SET next_position = $3, failure = '' \
+                 WHERE context_id = $1 AND subscription_id = $2",
         )
         .bind(locked.context_id)
         .bind(locked.id)

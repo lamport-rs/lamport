@@ -345,7 +345,8 @@ impl Store {
         self.engine.change_subscription(context, name, change).await
     }
 
-    /// Sets all segments of the subscription `name` to `position`. Returns `false` if it doesn't exist.
+    /// Sets all segments of the subscription `name` to `position`, without a failure. Returns `false` if it
+    /// doesn't exist.
     ///
     /// # Errors
     ///

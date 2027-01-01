@@ -53,7 +53,7 @@ CREATE TABLE snapshots (
     PRIMARY KEY (context_id, key)
 );
 
--- The subscriptions. Each change locks the row before anything else, also before the rows of the segments.
+-- The subscriptions. Each change locks the row before it reads or changes the segments.
 CREATE TABLE subscriptions (
     context_id bigint  NOT NULL,
     -- Sorted by bytes, as on Turso.

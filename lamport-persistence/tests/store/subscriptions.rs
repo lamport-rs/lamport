@@ -366,6 +366,7 @@ async fn postgres_a_subscription_does_not_wait_for_an_append() {
     let calls = async {
         store.create_subscription("c", new(5)).await.unwrap();
         store.reset_subscription("c", "s", 4).await.unwrap();
+        store.pause_subscription("c", "s", true).await.unwrap();
     };
     timeout(Duration::from_secs(5), calls).await.expect("they don't wait");
 }
@@ -393,4 +394,35 @@ async fn postgres_another_number_of_segments_starts_at_the_lowest_position() {
     let fewer = change(b"two", b"two", Some(2));
     let changed = store.change_subscription("c", "s", fewer).await.unwrap();
     assert_eq!(changed, Some((true, with(b"two", &[2, 2]))));
+}
+
+/// The failure is about the event at the old position.
+#[tokio::test]
+async fn postgres_a_reset_removes_the_failures() {
+    let subject = Subject::postgres().await;
+    let store = store(&subject).await;
+    store.create_subscription("c", new(1)).await.unwrap();
+    let fail = "UPDATE subscription_segments SET failure = 'no such order'";
+    subject.connection().await.execute(fail).await.unwrap();
+    assert!(store.reset_subscription("c", "s", 2).await.unwrap());
+    assert_eq!(stored(&store).await, Some(with(b"one", &[2, 2])));
+}
+
+/// Otherwise the change could write a row that the removal of the context has already passed.
+#[tokio::test]
+async fn postgres_a_subscription_is_not_changed_in_a_context_that_is_being_deleted() {
+    let subject = Subject::postgres().await;
+    let store = store(&subject).await;
+    store.create_subscription("c", new(5)).await.unwrap();
+    let mut deleting = subject.connection().await;
+    deleting
+        .execute("BEGIN; UPDATE contexts SET former_name = name, name = NULL, deleted_at = now()")
+        .await
+        .unwrap();
+    let commit = async {
+        subject.waits_for_a_lock().await;
+        deleting.execute("COMMIT").await.unwrap();
+    };
+    let (paused, ()) = tokio::join!(store.pause_subscription("c", "s", true), commit);
+    assert!(matches!(paused, Err(Error::ContextMissing(_))), "{paused:?}");
 }

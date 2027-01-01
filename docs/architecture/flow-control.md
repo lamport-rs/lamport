@@ -82,6 +82,8 @@ The node keeps a message in memory until its last byte arrives.
 
 - **Size**: the size in memory, not the encoded size.
 - **Single append or snapshot**: accepted at any size while no other one waits.
+- **`Create` and `Change` of a subscription**: not counted. Each call holds up to 2.5 MiB of criteria while it waits for
+  the database.
 - **Live queries**: a live query counts from its start until it ends, also while no handler is connected. The
   node also uses about 100 bytes for each handler of a live query. These bytes don't count towards the limit. Updates
   count as [unread results](#limits-on-unread-query-results) instead.
@@ -128,9 +130,12 @@ The node keeps a large message in memory until its receiver has read it.
   about 8 MiB, or 4 MiB and one larger event.
 - **List of subscriptions**: each subscription of more than 32 KiB counts as one message of up to 4 MiB. The node reads
   the next one only when the send buffer of the client has space.
-- **Commands, queries, reads, event streams and lists of subscriptions share this limit.** Unread query results or
+- **`Create` and `Change` of a subscription**: a response of more than 32 KiB counts as one message.
+- **Commands, queries, reads, event streams and calls about subscriptions share this limit.** Unread query results or
   events can cause the loss of a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
+  `INTERNAL`.
+- **Dropped response of `Create` or `Change`**: the subscription can be stored or changed. The call fails with
   `INTERNAL`.
 - **Dropped query result or update**: the call fails with `LEFT_UNREAD`, and the handlers of the query are notified.
 - **Dropped page of a read or an event stream, or dropped subscription of a list**: the call fails with `LEFT_UNREAD`.
@@ -145,7 +150,8 @@ The node keeps a large message in memory until its receiver has read it.
 > messages that are not counted. The limit on connections doesn't protect the memory from clients that leave messages
 > unread. A call can hold up to 32 KiB of a small answer, 64 KiB of a large message, or about 48 KiB of small messages
 > on a stream. An unread read of events and an open event stream also hold their criteria, up to about 2 MiB each with
-> the default limit, which are not counted either.
+> the default limit, which are not counted either. An unread list of subscriptions holds the names of all subscriptions
+> of the context, whose number has no limit.
 
 ## Limits on a handler stream
 

@@ -14,7 +14,7 @@
 // expect, such as a name that exists, is an outcome in the response. A call that needs the unreachable
 // database can take 30 seconds to fail with `DATABASE_AWAY`.
 //
-// A client library must not repeat `Reset`, `Delete` and a `Change` of the number of segments by itself after
+// A client library must not repeat `Reset`, `Delete` and a `Change` with a number of segments by itself after
 // a failure, because the server can have executed the call. The comment of each says what a repetition does.
 // The other calls can be repeated.
 //
@@ -42,22 +42,24 @@ service SubscriptionsService {
 
   // Changes the criteria of a subscription, its number of segments, or both. The limits are those of `Create`.
   //
-  // A repetition of a change of the criteria returns `OUTCOME_DIFFERENT` if the first call was executed. A late
-  // repetition with a number of segments alone undoes a newer change of the number, because the version doesn't
+  // A repetition of a change to other criteria returns `OUTCOME_DIFFERENT` if the first call was executed. A
+  // late repetition with a number of segments can undo a newer change of the number, because the version doesn't
   // contain it.
   rpc Change(ChangeRequest) returns (ChangeResponse);
 
-  // Sets all segments of a subscription to a position. The events from there on are delivered again.
+  // Sets all segments of a subscription to a position, from which the delivery continues. Events from a lower
+  // position are delivered again, and events below a higher one are skipped.
   //
   // The call fails with `POSITION_BEYOND_HEAD` if the position is beyond the head of the context. A repetition
   // discards the progress since the first call.
   rpc Reset(ResetRequest) returns (ResetResponse);
 
   // Stops the delivery of a subscription until `Resume`, also across restarts of the server. A paused
-  // subscription can be changed, reset and deleted.
+  // subscription can be changed, reset and deleted. A late repetition undoes a newer `Resume`.
   rpc Pause(PauseRequest) returns (PauseResponse);
 
-  // Continues the delivery of a paused subscription, from the position of each segment.
+  // Continues the delivery of a paused subscription, from the position of each segment. A late
+  // repetition undoes a newer `Pause`.
   rpc Resume(ResumeRequest) returns (ResumeResponse);
 
   // Deletes a subscription with its positions. A repetition deletes a subscription that was created in the
@@ -159,7 +161,7 @@ message Segment {
   int64 next = 2;
 
   // Why a consumer can't handle the next event of the segment. Empty if none reported a failure since the last
-  // confirmation.
+  // confirmation, reset or change of the number of segments.
   string failure = 3;
 }
 

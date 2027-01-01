@@ -165,7 +165,7 @@ impl Subscriptions for Turso {
         let mut update = Sql::new("UPDATE subscription_segments SET next_position = ");
         update
             .bind(position)
-            .push(" WHERE context_id = ")
+            .push(", failure = '' WHERE context_id = ")
             .bind(found.context_id);
         sql::execute(&tx, update.push(" AND subscription_id = ").bind(found.id)).await?;
         sql::run(&tx, "COMMIT").await?;
@@ -206,7 +206,7 @@ mod tests {
 
     /// Consumers have confirmed events of some segments, and failed at others.
     #[tokio::test]
-    async fn another_number_of_segments_starts_at_the_lowest_position() {
+    async fn another_number_of_segments_and_a_reset_remove_the_failures() {
         let turso = Turso::open(None, AppendSettings::default()).await.unwrap();
         turso.create_context("c").await.unwrap();
         let new = NewSubscription {
@@ -244,5 +244,12 @@ mod tests {
             let changed = turso.change_subscription("c", "s", change).await.unwrap();
             assert_eq!(changed, Some((true, left)));
         }
+
+        // A failure is about the event at the old position.
+        let fail = "UPDATE subscription_segments SET failure = 'no such order'";
+        sql::run(&turso.db.connection().await.unwrap(), fail).await.unwrap();
+        assert!(turso.reset_subscription("c", "s", 0).await.unwrap());
+        let reset = turso.subscription("c", "s").await.unwrap();
+        assert_eq!(reset, Some(with(&[(0, ""), (0, "")])));
     }
 }

@@ -8,7 +8,8 @@ consumer stopped. Multiple instances of an application can share a subscription 
 ### Segment
 
 A subscription is divided into segments. Each segment has its own position and delivers its events in order. Segments
-are the unit of assignment to consumers. A subscription has 1 to 1024 segments (`LAMPORT_LIMIT_SEGMENTS`).
+are the unit of assignment to consumers. A subscription has 1 to 1024 segments. `LAMPORT_LIMIT_SEGMENTS`
+lowers the maximum.
 
 ### Order
 
@@ -36,14 +37,14 @@ Clients manage subscriptions with `lamport.subscriptions.v1.SubscriptionsService
 | Call | Effect | Repeated call |
 | --- | --- | --- |
 | `Create` | Creates a subscription at a position, unless the name exists | Safe |
-| `Change` of the criteria | Changes the [criteria](#changed-criteria) | Safe. Returns `DIFFERENT` if the first call was executed |
-| `Change` of the number of segments | Divides the events into [other segments](#changed-number-of-segments) | Undoes a newer change of the number |
-| `Reset` | Sets all segments to a position | Discards the progress since the first call |
-| `Pause`, `Resume` | [Pauses](#pausing) a subscription, or resumes it | Safe |
+| `Change` of the criteria alone | Changes the [criteria](#changed-criteria) | Safe. Returns `DIFFERENT` if the first call was executed |
+| `Change` with a number of segments | Divides the events into [other segments](#changed-number-of-segments) | Can undo a newer change of the number |
+| `Reset` | Sets all segments to a position. Events below a higher position are skipped | Discards the progress since the first call |
+| `Pause`, `Resume` | [Pauses](#pausing) a subscription, or resumes it | Safe. A late one undoes a newer `Resume` or `Pause` |
 | `Delete` | Deletes a subscription with its positions | Deletes a new subscription with the same name |
 | `List` | Returns all subscriptions, sorted by name, with the position and the failure of each segment | Safe |
 
-A client library must not repeat an unsafe call automatically.
+A client library must not repeat `Reset`, `Delete` and a `Change` with a number of segments automatically.
 
 | Case | Result |
 | --- | --- |
@@ -52,7 +53,7 @@ A client library must not repeat an unsafe call automatically.
 | `Change` based on another version than the stored one | `DIFFERENT`, with the stored subscription. Nothing changed |
 | `Change`, subscription missing | `MISSING` |
 | `Reset`, `Pause`, `Resume` or `Delete`, subscription missing | Reported in the response |
-| Position beyond the head | `POSITION_BEYOND_HEAD`, except for `Create` if the name exists |
+| Position beyond the head | `POSITION_BEYOND_HEAD`, unless `Create` finds the name or `Reset` finds no subscription |
 
 Every instance of an application can call `Create` at every start, because the call never changes a stored
 subscription. To start at the head or at a time, a client [requests the

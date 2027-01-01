@@ -1,7 +1,7 @@
 // What the database stores as the body of an event or a snapshot, and as the selection of a subscription.
 //
-// Stored bytes are never rewritten. Every change must leave older ones readable: a new field gets a new
-// number, and no field is renumbered, reused or given another type.
+// A new version of Lamport doesn't rewrite stored bytes. Every change must leave older ones readable: a new
+// field gets a new number, and no field is renumbered, reused or given another type.
 syntax = "proto3";
 
 package lamport.store.v1;
