@@ -110,9 +110,9 @@ async fn a_live_query_goes_on_while_handlers_come_and_leave() {
     let mut one = Answerer::connect(&client, "one", "find", 5).await;
     let mut two = Answerer::connect(&client, "two", "find", 5).await;
     // Updates follow long after the timeout for the current results.
-    let mut watcher = Watcher::watch(&client, within("q-1", "find", 300)).await;
+    let mut watcher = Watcher::watch(&client, within("q-1", "find", 1_000)).await;
     begun(&mut watcher, &mut one, &mut [&mut two]).await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
 
     one.unsubscribe(&["find"]).await;
     one.update(1, "from one that unsubscribed").await;
@@ -222,7 +222,7 @@ async fn a_live_query_ends_as_the_query_for_its_results_does() {
     assert_eq!(handler.unwatched().await, 2);
 
     handler.say(permits(2)).await;
-    let watcher = Watcher::watch(&client, within("q-4", "find", 200)).await;
+    let watcher = Watcher::watch(&client, within("q-4", "find", 1_000)).await;
     assert_eq!(handler.watched().await.0, 3);
     let (delivery, _) = handler.received().await;
     handler.answer(delivery, &[found("one")]).await;
@@ -302,10 +302,10 @@ async fn a_live_query_ends_when_its_sender_leaves_too_much_unread() {
     assert_eq!(handler.unwatched().await, 1);
     let (seen, ended) = watcher.rest().await;
     assert!(seen.len() < 30, "{}", seen.len());
-    assert_eq!(
-        reason(&ended.unwrap_err()),
-        failed(Code::ResourceExhausted, "LEFT_UNREAD")
-    );
+    let status = ended.unwrap_err();
+    assert_eq!(reason(&status), failed(Code::ResourceExhausted, "LEFT_UNREAD"));
+    // Clients limit the size of the headers, in which it is sent.
+    assert!(!status.message().contains("q-1"), "{}", status.message());
 }
 
 /// An update and the message that starts a live query can be as large as gRPC clients accept.
@@ -332,7 +332,7 @@ async fn the_largest_update_and_the_largest_live_query_arrive() {
     );
 }
 
-/// The other handler reads nothing, and has live queries and a query that it never answers.
+/// The other handler reads nothing, and has live queries, and queries that wait for a permit.
 #[tokio::test]
 async fn a_handler_that_does_not_read_delays_no_live_query_of_others() {
     let node = Node::start().await;
@@ -401,54 +401,6 @@ async fn updates_arrive_while_a_server_that_stops_waits_for_a_query() {
     assert_eq!(asker.outcome().await, DONE);
     assert_eq!(reason(&watcher.seen().await.unwrap_err()), node_stopping());
     soon(ended).await.unwrap().unwrap();
-}
-
-/// Also the one that is over already, and the one that ends only now.
-#[tokio::test]
-async fn a_server_that_stops_waits_for_the_sender_of_a_live_query_that_still_reads() {
-    for completed in [true, false] {
-        let node = Node::with(|config| config.drain = Duration::from_secs(5)).await;
-        let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
-        let mut handler = Answerer::connect(&client, "one", "find", 1).await;
-        let mut watcher = Watcher::watch(&slow, question("q-1", "find")).await;
-        begun(&mut watcher, &mut handler, &mut []).await;
-        for _ in 0..16 {
-            handler.say(updated(1, large(50_000))).await;
-        }
-        if completed {
-            handler.say(updates_completed(1, NoMore::Done(Done {}))).await;
-        }
-        tokio::time::sleep(SETTLE).await;
-        let ended = node.stop();
-        // Longer than the server gives for the last responses, once nothing is running.
-        for _ in 0..5 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            watcher.update().await;
-        }
-        assert!(!ended.is_finished(), "the server doesn't wait for the sender");
-        let (seen, outcome) = watcher.rest().await;
-        assert_eq!(seen.len(), 11);
-        if completed {
-            assert_eq!(outcome.unwrap(), DONE);
-        } else {
-            assert_eq!(reason(&outcome.unwrap_err()), node_stopping());
-        }
-        soon(ended).await.unwrap().unwrap();
-    }
-}
-
-#[tokio::test]
-async fn a_server_that_stops_gives_up_on_the_sender_of_a_live_query_that_does_not_read() {
-    let node = Node::with(|config| config.drain = Duration::from_millis(300)).await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
-    let mut handler = Answerer::connect(&client, "one", "find", 1).await;
-    let mut watcher = Watcher::watch(&slow, question("q-1", "find")).await;
-    begun(&mut watcher, &mut handler, &mut []).await;
-    for _ in 0..16 {
-        handler.say(updated(1, large(50_000))).await;
-    }
-    tokio::time::sleep(SETTLE).await;
-    soon(node.stop()).await.unwrap().unwrap();
 }
 
 #[tokio::test]

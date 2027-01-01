@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use lamport_gateway::{Command, Error, Query};
-use prost::Message as _;
+use prost::Message;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
 
@@ -67,14 +67,18 @@ pub(crate) fn timeout(timeout_ms: Option<u32>, longest: Duration) -> Result<Dura
     Ok(timeout)
 }
 
+/// Checks the encoded size of `message`, which is `what`.
+fn fits(what: &str, message: &impl Message) -> Result<(), Status> {
+    if message.encoded_len() > MAX_CONTENT_BYTES {
+        return Err(too_large(format!("{what} can have at most {MAX_CONTENT_BYTES} bytes")));
+    }
+    Ok(())
+}
+
 /// Returns the command as the bus takes it.
 pub(crate) fn command(command: Option<commands::Command>) -> Result<Command<commands::Command>, Status> {
     let command = command.ok_or_else(|| invalid("`command` is missing"))?;
-    if command.encoded_len() > MAX_CONTENT_BYTES {
-        return Err(too_large(format!(
-            "a command can have at most {MAX_CONTENT_BYTES} bytes"
-        )));
-    }
+    fits("a command", &command)?;
     identifier("a command", &command.id)?;
     call_name("a command", &command.name)?;
     let routing_key = Some(command.routing_key.clone()).filter(|key| !key.is_empty());
@@ -91,9 +95,7 @@ pub(crate) fn command(command: Option<commands::Command>) -> Result<Command<comm
 /// Returns the query as the bus takes it.
 pub(crate) fn query(query: Option<queries::Query>) -> Result<Query<queries::Query>, Status> {
     let query = query.ok_or_else(|| invalid("`query` is missing"))?;
-    if query.encoded_len() > MAX_CONTENT_BYTES {
-        return Err(too_large(format!("a query can have at most {MAX_CONTENT_BYTES} bytes")));
-    }
+    fits("a query", &query)?;
     identifier("a query", &query.id)?;
     call_name("a query", &query.name)?;
     // The bus has its own copy of the identifier.
@@ -208,11 +210,7 @@ pub(crate) fn query_names(kind: &str, names: &[String]) -> Result<(), Status> {
 
 /// Returns the outcome of an answer.
 pub(crate) fn answer(answer: commands::Answer) -> Result<(u64, answer::Outcome), Status> {
-    if answer.encoded_len() > MAX_CONTENT_BYTES {
-        return Err(too_large(format!(
-            "an answer can have at most {MAX_CONTENT_BYTES} bytes"
-        )));
-    }
+    fits("an answer", &answer)?;
     let outcome = answer
         .outcome
         .ok_or_else(|| invalid("the `outcome` of an answer is missing"))?;
@@ -221,11 +219,7 @@ pub(crate) fn answer(answer: commands::Answer) -> Result<(u64, answer::Outcome),
 
 /// Returns the results of a delivery, each with its size.
 pub(crate) fn results(results: DeliveryResults) -> Result<(u64, Vec<(usize, QueryResult)>), Status> {
-    if results.encoded_len() > MAX_CONTENT_BYTES {
-        return Err(too_large(format!(
-            "a message with results can have at most {MAX_CONTENT_BYTES} bytes"
-        )));
-    }
+    fits("a message with results", &results)?;
     if results.results.is_empty() {
         return Err(invalid("`results` needs at least one result"));
     }
@@ -235,11 +229,7 @@ pub(crate) fn results(results: DeliveryResults) -> Result<(u64, Vec<(usize, Quer
 
 /// Returns the end of a delivery, with its size.
 pub(crate) fn completed(completed: Completed) -> Result<(u64, usize, completed::Outcome), Status> {
-    if completed.encoded_len() > MAX_CONTENT_BYTES {
-        return Err(too_large(format!(
-            "the end of a delivery can have at most {MAX_CONTENT_BYTES} bytes"
-        )));
-    }
+    fits("the end of a delivery", &completed)?;
     let outcome = completed
         .outcome
         .ok_or_else(|| invalid("the `outcome` of `completed` is missing"))?;
@@ -248,11 +238,7 @@ pub(crate) fn completed(completed: Completed) -> Result<(u64, usize, completed::
 
 /// Returns an update for a live query, with its size.
 pub(crate) fn update(update: Update) -> Result<(u64, usize, QueryResult), Status> {
-    if update.encoded_len() > MAX_CONTENT_BYTES {
-        return Err(too_large(format!(
-            "an update can have at most {MAX_CONTENT_BYTES} bytes"
-        )));
-    }
+    fits("an update", &update)?;
     let result = update.update.ok_or_else(|| invalid("`update` has no content"))?;
     Ok((update.live_query_id, result_size(&result), result))
 }
@@ -261,11 +247,7 @@ pub(crate) fn update(update: Update) -> Result<(u64, usize, QueryResult), Status
 pub(crate) fn updates_completed(completed: UpdatesCompleted) -> Result<(u64, usize, completed::Outcome), Status> {
     use updates_completed::Outcome;
 
-    if completed.encoded_len() > MAX_CONTENT_BYTES {
-        return Err(too_large(format!(
-            "the end of the updates can have at most {MAX_CONTENT_BYTES} bytes"
-        )));
-    }
+    fits("the end of the updates", &completed)?;
     let outcome = match completed.outcome {
         Some(Outcome::Done(done)) => completed::Outcome::Done(done),
         Some(Outcome::Refused(refused)) => completed::Outcome::Refused(refused),
@@ -534,6 +516,17 @@ mod tests {
         assert!(size > least, "{size}");
 
         let (message, detail) = ("m".repeat(PAYLOAD), Some(result));
+        let end = UpdatesCompleted {
+            live_query_id: 8,
+            outcome: Some(updates_completed::Outcome::Refused(queries::Refused {
+                message: message.clone(),
+                detail: detail.clone(),
+            })),
+        };
+        let (number, size, _) = super::updates_completed(end).unwrap();
+        assert_eq!(number, 8);
+        assert!(size > PAYLOAD + least, "{size}");
+
         for outcome in [
             Outcome::Refused(queries::Refused {
                 message: message.clone(),

@@ -1,7 +1,8 @@
 //! Live queries: the results of a query, and then the updates that its handlers send.
 //!
-//! Every handler of the name is told of a live query before one of them receives the query, and each that
-//! subscribes later is told as well. It goes on while handlers come and go, until its sender leaves or a
+//! The announcement of a live query is queued for every handler of its name before one of them is given the
+//! query. Nothing waits until the others have received it. Each handler that subscribes later is told as well.
+//! The live query goes on while handlers come and go, until its sender leaves or a
 //! handler completes the updates.
 
 use std::collections::hash_map::Entry;
@@ -11,9 +12,6 @@ use std::sync::Arc;
 
 use super::{Open, Place, QueryDelivery, QueryLimits, Reply, Results, State};
 use crate::commands::Error;
-
-/// What the bus keeps for each handler of each live query, in bytes. It counts as queued, like the query.
-const HANDLER_BYTES: usize = 100;
 
 /// What an open query has in addition if it is a live one.
 pub(super) struct Watching<Q, R, E> {
@@ -40,7 +38,7 @@ enum Stage {
 }
 
 /// What handlers are told of a live query.
-pub(super) struct Told<Q> {
+struct Told<Q> {
     context: String,
     name: String,
     body: Arc<Q>,
@@ -115,8 +113,6 @@ impl<Q, R, E> State<Q, R, E> {
         };
         if let Entry::Vacant(entry) = told.handlers.entry(connection) {
             entry.insert(None);
-            // A handler is never refused for it, and the next live query is.
-            self.queued_bytes.add(HANDLER_BYTES, true);
             handler.watched.starting.insert(query);
             handler.ready.notify_one();
         }
@@ -236,7 +232,6 @@ impl<Q, R, E> State<Q, R, E> {
         let Some(told) = live.and_then(|live| live.told.take()) else {
             return;
         };
-        self.queued_bytes.remove(told.handlers.len() * HANDLER_BYTES);
         if let Some(names) = self.live.get_mut(&told.context) {
             if let Some(live) = names.get_mut(&told.name) {
                 live.remove(&query);
@@ -270,9 +265,8 @@ impl<Q, R, E> State<Q, R, E> {
     }
 
     fn forget(&mut self, connection: u64, query: u64) {
-        let handler = told(&mut self.queries, query).and_then(|told| told.handlers.remove(&connection));
-        if handler.is_some() {
-            self.queued_bytes.remove(HANDLER_BYTES);
+        if let Some(told) = told(&mut self.queries, query) {
+            told.handlers.remove(&connection);
         }
     }
 
@@ -328,7 +322,6 @@ impl<Q, R, E> State<Q, R, E> {
             };
             assert!(live.end.is_none() && !matches!(open.place, Place::Over(_)));
             assert!(self.live[&told.context][&told.name].contains(query));
-            kept += told.handlers.len() * HANDLER_BYTES;
             for (connection, number) in &told.handlers {
                 let watched = &self.handlers[connection].watched;
                 match number {

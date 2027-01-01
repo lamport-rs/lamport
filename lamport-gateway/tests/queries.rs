@@ -738,7 +738,7 @@ async fn a_live_query_has_the_current_results_and_then_the_updates_of_every_hand
     let bus = bus();
     let [one, two] = ["one", "two"].map(|client| handler(&bus, client, "name", 5));
     let mut sender = watch(&bus, "q-1");
-    // It is announced to all before one is asked, and uses no permit.
+    // It is announced to each of them, to the one that is asked before the query, and uses no permit.
     assert_eq!(sent(&one), ["live 1: q-1", "1: q-1"]);
     assert_eq!(sent(&two), ["live 1: q-1"]);
 
@@ -795,7 +795,9 @@ async fn the_sides_of_a_live_query_are_woken_by_each_other_and_it_has_no_timeout
         assert_eq!(sender.next().await, Some(Reply::Completed("no more")));
         assert_eq!(sender.next().await, None);
     };
-    tokio::join!(handled, watched);
+    tokio::time::timeout(200 * TIMEOUT, async { tokio::join!(handled, watched) })
+        .await
+        .expect("a side was not woken");
 }
 
 #[tokio::test]
@@ -988,15 +990,14 @@ async fn a_live_query_ends_once_its_sender_left_too_much_unread() {
 
 #[tokio::test]
 async fn a_live_query_shares_identifiers_and_queued_bytes_until_it_ends() {
-    // A live query counts 100 bytes more for each of its handlers.
-    let bus = bus_with(QueryLimits::default(), 200);
+    let bus = bus_with(QueryLimits::default(), 10);
     let handler = handler(&bus, "one", "name", 10);
     let sized = |id: &str, size| Query {
         size,
         ..query(id, "name")
     };
     let open = |id, size| bus.watch("context", sized(id, size), TIMEOUT);
-    let mut live = open("q-1", 60).unwrap();
+    let mut live = open("q-1", 6).unwrap();
     assert!(matches!(open("q-1", 1), Err(Error::IdTaken)));
     assert!(matches!(
         bus.ask("context", sized("q-1", 1), TIMEOUT),
@@ -1011,7 +1012,7 @@ async fn a_live_query_shares_identifiers_and_queued_bytes_until_it_ends() {
     // That also holds for a handler that waits for one.
     let _waits = handler.ready();
     let too_many = (vec![Reply::TooManyWaiting { handler: name("one") }], true);
-    assert_eq!(replies(&mut open("q-2", 41).unwrap()), too_many);
+    assert_eq!(replies(&mut open("q-2", 5).unwrap()), too_many);
     assert_eq!(sent(&handler), NOTHING);
 
     handler.complete_updates(1, 1, "no more").unwrap();
@@ -1021,7 +1022,7 @@ async fn a_live_query_shares_identifiers_and_queued_bytes_until_it_ends() {
     );
     assert_eq!(replies(&mut live), (vec![Reply::Completed("no more")], true));
     // The updates can end before the query for the results, which the node then still keeps.
-    let mut early = open("q-1", 200).unwrap();
+    let mut early = open("q-1", 10).unwrap();
     assert!(matches!(
         handler.try_next(),
         Some(QueryDelivery::LiveQueryStarted { number: 2, .. })
@@ -1030,43 +1031,8 @@ async fn a_live_query_shares_identifiers_and_queued_bytes_until_it_ends() {
     assert_eq!(replies(&mut open("q-2", 1).unwrap()), too_many);
     assert_eq!(sent(&handler), ["2: q-1"]);
     handler.complete(2, 1, Ok("done")).unwrap();
-    assert!(!replies(&mut open("q-2", 200).unwrap()).1);
+    assert!(!replies(&mut open("q-2", 10).unwrap()).1);
     assert!(replies(&mut early).1);
-}
-
-/// The bus keeps something for each pair of them, and both can be many.
-#[tokio::test]
-async fn each_handler_of_a_live_query_counts_as_queued_while_it_has_the_live_query() {
-    let bus = bus_with(QueryLimits::default(), 1_000);
-    let mut handlers: Vec<_> = ["one", "two", "three", "four"]
-        .map(|client| handler(&bus, client, "name", 0))
-        .into();
-    let refused = |id| matches!(replies(&mut watch(&bus, id)), (seen, true) if matches!(seen[..], [Reply::TooManyWaiting { .. }]));
-    let mut senders: Vec<_> = ["q-1", "q-2"].map(|id| watch(&bus, id)).into();
-    // A handler that subscribes is never refused.
-    handlers.push(handler(&bus, "five", "name", 0));
-    assert!(refused("q-3"));
-    for handler in &handlers[..3] {
-        assert_eq!(sent(handler), ["live 1: q-1", "live 2: q-2"]);
-    }
-
-    // One received them, and one did not.
-    handlers.remove(4);
-    handlers.remove(0);
-    senders.push(watch(&bus, "q-3"));
-    assert!(!replies(&mut senders[2]).1);
-    // It is over for the one that completes the updates and for the others.
-    handlers[0].complete_updates(1, 1, "no more").unwrap();
-    drop((handlers, senders));
-
-    let _handler = handler(&bus, "six", "name", 0);
-    let large = |id, size| Query {
-        size,
-        ..query(id, "name")
-    };
-    let mut all = ask(&bus, large("all", 1_000));
-    assert_eq!(replies(&mut all), (vec![], false), "nothing is counted any more");
-    assert!(replies(&mut ask(&bus, large("more", 1))).1);
 }
 
 #[tokio::test]
@@ -1114,17 +1080,15 @@ async fn a_bus_that_stops_ends_live_queries_before_they_are_current_and_the_othe
 async fn live_queries_go_on_while_one_handler_does_not_read() {
     let bus = bus();
     let (reads, silent) = (handler(&bus, "one", "name", 9), handler(&bus, "two", "name", 0));
-    for turn in 0..3 {
-        // Every second query is for the one that doesn't read.
-        let mut sender = watch(&bus, "q-1");
-        let given = sent(&reads);
-        if let [_, delivery] = &*given {
-            let number = delivery.split(':').next().unwrap().parse().unwrap();
-            reads.complete(number, 1, Ok("done")).unwrap();
-            assert_eq!(replies(&mut sender), (vec![Reply::Current], false), "{turn}");
-        }
-        drop(sender);
-        assert_eq!(sent(&reads).len(), 1);
-    }
+    let mut given = watch(&bus, "q-1");
+    // The second one is queued for the handler that doesn't read.
+    let waits = watch(&bus, "q-2");
+    assert_eq!(sent(&reads), ["live 1: q-1", "live 2: q-2", "1: q-1"]);
+    reads.complete(1, 1, Ok("done")).unwrap();
+    update(&reads, 1, "a");
+    assert_eq!(replies(&mut given), (vec![Reply::Current, Reply::Update("a")], false));
+
+    drop((given, waits));
+    assert_eq!(sent(&reads), ["live 1: over", "live 2: over"]);
     assert_eq!(sent(&silent), NOTHING);
 }

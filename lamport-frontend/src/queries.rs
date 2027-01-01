@@ -42,8 +42,6 @@ pub(crate) struct Service {
     pub(crate) stopping: watch::Receiver<Option<Instant>>,
     /// The calls that a stop waits for.
     pub(crate) running: TaskTracker,
-    /// The live queries, which a stop ends after the other calls.
-    pub(crate) watching: TaskTracker,
 }
 
 #[tonic::async_trait]
@@ -71,9 +69,9 @@ impl QueriesService for Service {
         let timeout = request::timeout(timeout_ms, self.timeout)?;
         let query = request::query(query)?;
         let label = format!("live query {} ({})", query.id, query.name);
-        let watching = self.watching.token();
+        // Not `running`, because a live query has no end that a stop could wait for.
         let asked = self.bus.watch(&context, query, timeout).map_err(rejected)?;
-        let replies = responses(asked, label, watch_response).inspect(move |_reply| _ = &watching);
+        let replies = responses(asked, label, watch_response);
         Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), replies))
     }
 
@@ -285,7 +283,7 @@ fn ended(query: &str, end: Replied) -> Result<Ended, Status> {
         Reply::LeftUnread => {
             return Err(failed(
                 ErrorReason::LeftUnread,
-                format!("the client left too much of the {query} unread"),
+                "the client left too many results or updates unread",
             ));
         }
         Reply::Stopping => return Err(node_stopping()),

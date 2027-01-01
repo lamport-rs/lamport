@@ -120,7 +120,7 @@ pub enum Reply<R, E> {
         /// The name of the handler.
         handler: Arc<str>,
     },
-    /// The sender left too many results unread. Those that it had not taken are lost.
+    /// The sender left too many results or updates unread. Those that it had not taken are lost.
     LeftUnread,
     /// The node stops, so no handler receives further queries.
     Stopping,
@@ -242,6 +242,10 @@ impl<Q, R, E> Queries<Q, R, E> {
     /// # Errors
     ///
     /// Returns [`Error::IdTaken`] if a query of the context with the same identifier is open.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime if the query is queued for a handler.
     pub fn ask(self: &Arc<Self>, context: &str, query: Query<Q>, timeout: Duration) -> Result<Asked<Q, R, E>, Error>
     where
         Q: Send + Sync + 'static,
@@ -251,18 +255,23 @@ impl<Q, R, E> Queries<Q, R, E> {
         self.open(context, query, timeout, false)
     }
 
-    /// Gives `query` to a handler of its name as [`Queries::ask`] does, and then passes on the updates that the
-    /// handlers of the name send for it.
+    /// Opens a live query, and returns where its results and updates are read.
+    ///
+    /// One handler of the name receives `query` as with [`Queries::ask`], with the same `timeout` for its results.
     ///
     /// Every handler of the name receives [`QueryDelivery::LiveQueryStarted`], also one that subscribes later.
     /// The sender receives the results, then [`Reply::Current`], then the updates. There is no timeout after
     /// the results. If the query ends before these are complete, the live query ends in the same way.
     ///
-    /// The query counts as queued until the live query ends, with 100 bytes more for each handler that has it.
+    /// The query counts as queued until the live query ends.
     ///
     /// # Errors
     ///
     /// Returns [`Error::IdTaken`] if a query of the context with the same identifier is open.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside a Tokio runtime if the query is queued for a handler.
     pub fn watch(self: &Arc<Self>, context: &str, query: Query<Q>, timeout: Duration) -> Result<Asked<Q, R, E>, Error>
     where
         Q: Send + Sync + 'static,
@@ -531,8 +540,8 @@ impl<Q, R, E> QueryHandler<Q, R, E> {
     /// Ends the delivery `number`, whose sender receives `end` after the results. `size` is that of `end` in
     /// bytes, which counts like a result.
     ///
-    /// `end` is `Ok` if the handler returned all results. A live query then goes on, and its sender receives
-    /// [`Reply::Current`] in place of `end`.
+    /// `end` is `Ok` if the handler returned all results. The sender of a live query then receives
+    /// [`Reply::Current`] in place of `end`, and the live query goes on unless its updates were completed already.
     ///
     /// The end of a delivery that is over is ignored.
     ///
@@ -596,7 +605,8 @@ impl<Q, R, E> QueryHandler<Q, R, E> {
 }
 
 impl<Q, R, E> Drop for QueryHandler<Q, R, E> {
-    /// Ends every query that the handler was given, as [`Reply::HandlerLost`].
+    /// Ends the queries that are queued for the handler or open with it, as [`Reply::HandlerLost`]. Other live
+    /// queries go on.
     fn drop(&mut self) {
         self.disconnect();
     }
@@ -639,9 +649,10 @@ struct State<Q, R, E> {
     queries: HashMap<u64, Open<Q, R, E>>,
     /// The numbers of the same queries.
     identifiers: HashMap<Arc<Identifier>, u64>,
+    /// The live queries that handlers are told of, by context and query name.
     live: Names,
-    /// The queries with unread results or an unread end. The first one is that whose sender has taken nothing for the longest
-    /// time.
+    /// The queries with unread results or an unread end. The first one is that whose sender has taken nothing for
+    /// the longest time.
     unread: BTreeMap<u64, u64>,
     /// The size of all unread results, updates and ends.
     unread_bytes: usize,
@@ -1177,10 +1188,10 @@ impl<Q, R, E> State<Q, R, E> {
         };
         let names = handler.subscriptions.clone();
         self.unsubscribe(connection, &names);
-        let Some(mut handler) = self.handlers.remove(&connection) else {
+        let Some(handler) = self.handlers.remove(&connection) else {
             return;
         };
-        self.leave_watched(connection, mem::take(&mut handler.watched));
+        self.leave_watched(connection, handler.watched);
         for ((_, query), waiting) in handler.waiting {
             self.queued_bytes.remove(waiting.size);
             let handler = Arc::clone(&handler.name);
@@ -1343,7 +1354,7 @@ mod tests {
     }
 
     async fn run(steps: Vec<Step>) {
-        let bus = Arc::new(Bus::new(LIMITS, Arc::new(QueuedBytes::new(600))));
+        let bus = Arc::new(Bus::new(LIMITS, Arc::new(QueuedBytes::new(6))));
         let mut handlers: Vec<QueryHandler<(), (), ()>> = Vec::new();
         let mut senders: Vec<Asked<(), (), ()>> = Vec::new();
         let mut context = Context::from_waker(Waker::noop());
@@ -1396,8 +1407,7 @@ mod tests {
                         id: id.to_string(),
                         name: name.to_string(),
                         priority,
-                        // So that both queries and live queries reach the limit.
-                        size: size * 50,
+                        size,
                         body: (),
                     };
                     senders.extend(if live {

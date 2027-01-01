@@ -40,7 +40,6 @@ pub struct Frontend {
     sending: Arc<Sending>,
     stopping: watch::Sender<Option<Instant>>,
     running: TaskTracker,
-    watching: TaskTracker,
 }
 
 impl fmt::Debug for Frontend {
@@ -72,7 +71,6 @@ impl Frontend {
             sending: Arc::new(Sending::new(sending_bytes)),
             stopping: watch::Sender::new(None),
             running: TaskTracker::new(),
-            watching: TaskTracker::new(),
         }
     }
 
@@ -92,7 +90,6 @@ impl Frontend {
             timeout: self.query_limits.timeout,
             stopping: self.stopping.subscribe(),
             running: self.running.clone(),
-            watching: self.watching.clone(),
         };
         let queries = QueriesServiceServer::new(queries).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
         let receiving = Arc::clone(&self.receiving);
@@ -109,20 +106,19 @@ impl Frontend {
 
     /// Stops the delivery of commands and queries, and returns once no call is running, or at `until`.
     ///
-    /// Handlers can finish what they received until then, and senders can read it. The services still answer new calls: a command
-    /// or a query that is not delivered fails with `NODE_STOPPING`.
+    /// Handlers can finish what they received until then, and senders can read it. Live queries after `Current` end
+    /// with `NODE_STOPPING` once the other calls are over. The services still answer new calls: a command or a query
+    /// that is not delivered fails with `NODE_STOPPING`.
     pub async fn stop(&self, until: Instant) {
         // The buses first, so that no delivery follows `Closing`.
         self.commands.stop();
         self.queries.stop();
         self.stopping.send_replace(Some(until));
         self.running.close();
-        self.watching.close();
         // What is left after that time ends with the connections.
         let _in_time = tokio::time::timeout_at(until, self.running.wait()).await;
-        // Last, because live queries have no end of their own, and receive updates while handlers are connected.
+        // Last, because live queries receive updates for as long as their handlers are connected.
         self.queries.close();
-        let _in_time = tokio::time::timeout_at(until, self.watching.wait()).await;
     }
 }
 
