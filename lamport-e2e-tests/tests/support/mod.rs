@@ -2,6 +2,8 @@
 
 #![allow(dead_code, reason = "each test file uses a part")]
 
+pub mod queries;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -70,6 +72,14 @@ impl Node {
 pub async fn channel(address: SocketAddr) -> Channel {
     let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
     soon(endpoint.connect()).await.unwrap()
+}
+
+/// A connection whose calls receive 64 KiB until they are read.
+pub async fn slow_channel(node: &Node) -> Channel {
+    let endpoint = Endpoint::from_shared(format!("http://{}", node.address)).unwrap();
+    soon(endpoint.initial_stream_window_size(65_535).connect())
+        .await
+        .unwrap()
 }
 
 /// The code and the reason of a failed call.

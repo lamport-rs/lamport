@@ -4,23 +4,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{Empty, empty, iter};
-use lamport_gateway::{NotRun, Outcome, Unknown};
+use lamport_gateway::{Commands, Handler, NotRun, Outcome, Unknown};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::Passed;
-use crate::failure::{failed, node_stopping};
-use crate::handle::{Bus, handle};
+use crate::failure::{failed, invalid, node_stopping};
+use crate::handle::{Connected, Say, Session, handle, left_ms};
 use crate::proto::commands::commands_service_server::CommandsService;
+use crate::proto::commands::handle_request::Kind as Said;
+use crate::proto::commands::handle_response::Kind;
 use crate::proto::commands::{
-    self, HandleRequest, HandleResponse, InvokeRequest, InvokeResponse, answer, invoke_response, not_run, unknown,
+    self, Closing, Command, Delivery, HandleRequest, HandleResponse, InvokeRequest, InvokeResponse, Opened, Permits,
+    Subscribe, Subscribed, Unsubscribe, Unsubscribed, answer, invoke_response, not_run, unknown,
 };
 use crate::proto::common::ErrorReason;
 use crate::receive::Inbound;
 use crate::request;
 use crate::send::{Sending, respond};
+
+/// The bus with the types of the protocol.
+pub(crate) type Bus = Commands<Command, answer::Outcome>;
 
 /// The service `lamport.commands.v1.CommandsService`.
 pub(crate) struct Service {
@@ -62,7 +68,7 @@ impl CommandsService for Service {
         let Some(inbound) = inbound else {
             return Err(failed(ErrorReason::Internal, "the server failed"));
         };
-        let responses = handle(
+        let responses = handle::<Handler<_, _>>(
             Arc::clone(&self.bus),
             context,
             inbound,
@@ -70,6 +76,84 @@ impl CommandsService for Service {
             &self.streams,
         );
         Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), responses))
+    }
+}
+
+impl Connected for Handler<Command, answer::Outcome> {
+    type Bus = Bus;
+    type Request = HandleRequest;
+    type Said = Said;
+    type Response = HandleResponse;
+
+    fn connect(bus: &Arc<Bus>, context: &str, name: &str) -> Self {
+        bus.connect(context, name)
+    }
+
+    fn said(request: HandleRequest) -> Option<Said> {
+        request.kind
+    }
+
+    fn opens(said: &Said) -> Option<&str> {
+        match said {
+            Said::Open(open) => Some(&open.handler),
+            _ => None,
+        }
+    }
+
+    fn apply(&self, session: &Session<Self>, said: Said) -> Result<(), Status> {
+        match said {
+            Said::Open(_) => Err(invalid("a stream is opened once")),
+            Said::Subscribe(Subscribe { subscriptions }) => {
+                let names = request::subscriptions(subscriptions)?;
+                session.confirm(Say::Subscribed, || self.subscribe(names).map_err(request::rejected))
+            }
+            Said::Unsubscribe(Unsubscribe { names }) => {
+                request::unsubscribed(&names)?;
+                session.confirm(Say::Unsubscribed, || {
+                    self.unsubscribe(names);
+                    Ok(())
+                })
+            }
+            Said::Permits(Permits { commands: 0 }) => Err(invalid("`permits` must be at least 1")),
+            Said::Permits(Permits { commands }) => self.permit(commands).map_err(request::rejected),
+            Said::Answer(answer) => {
+                let (delivery, outcome) = request::answer(answer)?;
+                self.answer(delivery, outcome).map_err(request::rejected)
+            }
+        }
+    }
+
+    fn try_next(&self) -> Option<HandleResponse> {
+        let delivery = self.try_next()?;
+        let kind = Some(Kind::Delivery(Delivery {
+            id: delivery.number,
+            command: Some(delivery.body),
+        }));
+        Some(HandleResponse { kind })
+    }
+
+    fn ready(&self) -> impl Future<Output = ()> + Send {
+        self.ready()
+    }
+
+    fn settled(&self) -> impl Future<Output = ()> + Send {
+        self.settled()
+    }
+
+    fn disconnect(&self) {
+        self.disconnect();
+    }
+
+    fn response(say: Say) -> HandleResponse {
+        let kind = Some(match say {
+            Say::Opened => Kind::Opened(Opened {}),
+            Say::Subscribed => Kind::Subscribed(Subscribed {}),
+            Say::Unsubscribed => Kind::Unsubscribed(Unsubscribed {}),
+            Say::Closing(until) => Kind::Closing(Closing {
+                left_ms: left_ms(until),
+            }),
+        });
+        HandleResponse { kind }
     }
 }
 

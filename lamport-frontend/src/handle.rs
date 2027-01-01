@@ -1,52 +1,72 @@
-//! The stream of a handler.
+//! The stream of a handler, of commands or of queries.
 //!
 //! One task reads what the client sends. What the server sends is made only when HTTP asks for the next
-//! bytes, so a command stays in its queue until the stream has room. The two share a [`Session`].
+//! bytes, so a call stays in its queue until the stream has room. The two share a [`Session`].
 
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use futures_util::Stream;
 use futures_util::stream::unfold;
-use lamport_gateway::{Commands, Handler};
+use prost::{Message, Name};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tonic::Status;
 
 use crate::failure::{failed, invalid, node_stopping, with_reason};
-use crate::proto::commands::handle_request::Kind as Received;
-use crate::proto::commands::handle_response::Kind;
-use crate::proto::commands::{
-    Closing, Command, Delivery, HandleRequest, HandleResponse, Open, Opened, Permits, Subscribe, Subscribed,
-    Unsubscribe, Unsubscribed, answer,
-};
 use crate::proto::common::ErrorReason;
 use crate::receive::Inbound;
 use crate::request;
 
-/// The bus with the types of the protocol.
-pub(crate) type Bus = Commands<Command, answer::Outcome>;
+/// A handler that is connected to a bus, and how its messages are written in the protocol.
+pub(crate) trait Connected: Sized + Send + Sync + 'static {
+    type Bus: Send + Sync + 'static;
+    type Request: Message + Name + Default + 'static;
+    /// What a request says.
+    type Said: Send;
+    type Response: Message + 'static;
 
-type Connected = Handler<Command, answer::Outcome>;
+    fn connect(bus: &Arc<Self::Bus>, context: &str, name: &str) -> Self;
+
+    fn said(request: Self::Request) -> Option<Self::Said>;
+
+    /// Returns the name of the handler if this opens the stream.
+    fn opens(said: &Self::Said) -> Option<&str>;
+
+    /// Does what a message after the first one asks for.
+    fn apply(&self, session: &Session<Self>, said: Self::Said) -> Result<(), Status>;
+
+    /// Returns what the bus has for the handler, if there is anything.
+    fn try_next(&self) -> Option<Self::Response>;
+
+    /// Waits until it is worth another try.
+    fn ready(&self) -> impl Future<Output = ()> + Send;
+
+    /// Waits until the handler has finished what it received.
+    fn settled(&self) -> impl Future<Output = ()> + Send;
+
+    fn disconnect(&self);
+
+    fn response(say: Say) -> Self::Response;
+}
 
 /// The messages of the server.
-type Responses = Pin<Box<dyn Stream<Item = Result<HandleResponse, Status>> + Send>>;
+type Responses<H> = Pin<Box<dyn Stream<Item = Result<<H as Connected>::Response, Status>> + Send>>;
 
 /// Number of confirmations that can wait for a client to read them.
 const MAX_UNREAD: usize = 100;
 
 /// Serves the handler that sends `inbound`. `tasks` has one task for each stream until it ends.
-pub(crate) fn handle(
-    bus: Arc<Bus>,
+pub(crate) fn handle<H: Connected>(
+    bus: Arc<H::Bus>,
     context: String,
     inbound: Inbound,
     stopping: watch::Receiver<Option<Instant>>,
     tasks: &TaskTracker,
-) -> Responses {
-    let session = Arc::new(Session::default());
+) -> Responses<H> {
+    let session = Arc::new(Session::<H>::default());
     let ending = Ending(Arc::clone(&session));
     // If the client is gone, gRPC drops the responses, which stops the task.
     let task = AbortOnDropHandle::new(tasks.spawn(async move {
@@ -60,9 +80,9 @@ pub(crate) fn handle(
 }
 
 /// Ends the session if its task ends without doing so, as after a panic.
-struct Ending(Arc<Session>);
+struct Ending<H: Connected>(Arc<Session<H>>);
 
-impl Drop for Ending {
+impl<H: Connected> Drop for Ending<H> {
     fn drop(&mut self) {
         self.0.end(Some(failed(ErrorReason::Internal, "the server failed")));
     }
@@ -73,31 +93,33 @@ impl Drop for Ending {
 /// # Errors
 ///
 /// Returns the status that the stream ends with, if not `OK`.
-async fn receive(
-    session: &Session,
-    bus: &Arc<Bus>,
+async fn receive<H: Connected>(
+    session: &Session<H>,
+    bus: &Arc<H::Bus>,
     context: &str,
     mut inbound: Inbound,
     mut stopping: watch::Receiver<Option<Instant>>,
 ) -> Result<(), Status> {
-    let mut handler: Option<Arc<Connected>> = None;
+    let mut handler: Option<Arc<H>> = None;
     let mut stopped = false;
     // Kept across messages, because each new wait looks at every delivery without an answer.
     let mut finished: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(std::future::pending());
     loop {
         tokio::select! {
-            message = inbound.next() => match message.map_err(with_reason)? {
-                None => return Ok(()),
-                Some(HandleRequest { kind: None }) => return Err(invalid("the `kind` of a message is missing")),
-                Some(HandleRequest { kind: Some(kind) }) => match (&handler, kind) {
-                    (Some(handler), kind) => session.apply(handler, kind)?,
-                    (None, Received::Open(Open { handler: name })) => {
-                        request::handler_name(&name)?;
-                        handler = Some(session.open(bus.connect(context, &name)));
+            message = inbound.next() => {
+                let Some(request) = message.map_err(with_reason)? else {
+                    return Ok(());
+                };
+                let said = H::said(request).ok_or_else(|| invalid("the `kind` of a message is missing"))?;
+                match (&handler, H::opens(&said)) {
+                    (Some(handler), _) => handler.apply(session, said)?,
+                    (None, Some(name)) => {
+                        request::handler_name(name)?;
+                        handler = Some(session.open(H::connect(bus, context, name)));
                     }
-                    (None, _) => return Err(invalid("the first message must be `open`")),
-                },
-            },
+                    (None, None) => return Err(invalid("the first message must be `open`")),
+                }
+            }
             stop = stopping.wait_for(Option::is_some), if !stopped => {
                 // Without a sender the server is gone, which is a stop as well.
                 let until = stop.ok().and_then(|stop| *stop).unwrap_or_else(Instant::now);
@@ -117,18 +139,16 @@ async fn receive(
 }
 
 /// What the two directions of a stream share.
-#[derive(Default)]
-struct Session {
-    state: Mutex<State>,
+pub(crate) struct Session<H> {
+    state: Mutex<State<H>>,
     /// Wakes the responses after a change of the state.
     changed: Notify,
 }
 
-#[derive(Default)]
-struct State {
+struct State<H> {
     /// Absent before `Open` and after the end.
-    handler: Option<Arc<Connected>>,
-    /// What the client is told before the next command.
+    handler: Option<Arc<H>>,
+    /// What the client is told before what the bus has for it.
     unsaid: VecDeque<Say>,
     end: Option<End>,
 }
@@ -136,9 +156,9 @@ struct State {
 /// The end of a stream. The status is taken when it is sent, and absent for `OK`.
 struct End(Option<Status>);
 
-/// A message without a command.
+/// A message that is about the stream itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Say {
+pub(crate) enum Say {
     Opened,
     Subscribed,
     Unsubscribed,
@@ -150,31 +170,35 @@ impl Say {
     fn is_confirmation(self) -> bool {
         matches!(self, Self::Subscribed | Self::Unsubscribed)
     }
+}
 
-    fn kind(self) -> Kind {
-        match self {
-            Self::Opened => Kind::Opened(Opened {}),
-            Self::Subscribed => Kind::Subscribed(Subscribed {}),
-            Self::Unsubscribed => Kind::Unsubscribed(Unsubscribed {}),
-            Self::Closing(until) => {
-                let left = until.saturating_duration_since(Instant::now());
-                Kind::Closing(Closing { left_ms: millis(left) })
-            }
+/// Returns the time until `until`, in milliseconds.
+pub(crate) fn left_ms(until: Instant) -> u64 {
+    let left = until.saturating_duration_since(Instant::now());
+    u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl<H> Default for Session<H> {
+    fn default() -> Self {
+        let state = State {
+            handler: None,
+            unsaid: VecDeque::new(),
+            end: None,
+        };
+        Self {
+            state: Mutex::new(state),
+            changed: Notify::new(),
         }
     }
 }
 
-fn millis(time: Duration) -> u64 {
-    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
-}
-
-impl Session {
-    fn state(&self) -> MutexGuard<'_, State> {
+impl<H: Connected> Session<H> {
+    fn state(&self) -> MutexGuard<'_, State<H>> {
         // No code under the lock panics halfway through a change.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn open(&self, handler: Connected) -> Arc<Connected> {
+    fn open(&self, handler: H) -> Arc<H> {
         let handler = Arc::new(handler);
         self.state().handler = Some(Arc::clone(&handler));
         self.say(Say::Opened);
@@ -186,35 +210,11 @@ impl Session {
         self.changed.notify_one();
     }
 
-    /// Does what the message `kind` asks for.
-    fn apply(&self, handler: &Connected, kind: Received) -> Result<(), Status> {
-        match kind {
-            Received::Open(_) => Err(invalid("a stream is opened once")),
-            Received::Subscribe(Subscribe { subscriptions }) => {
-                let names = request::subscriptions(subscriptions)?;
-                self.confirm(Say::Subscribed, || handler.subscribe(names).map_err(request::rejected))
-            }
-            Received::Unsubscribe(Unsubscribe { names }) => {
-                request::unsubscribed(&names)?;
-                self.confirm(Say::Unsubscribed, || {
-                    handler.unsubscribe(names);
-                    Ok(())
-                })
-            }
-            Received::Permits(Permits { commands: 0 }) => Err(invalid("`permits` must be at least 1")),
-            Received::Permits(Permits { commands }) => handler.permit(commands).map_err(request::rejected),
-            Received::Answer(answer) => {
-                let (delivery, outcome) = request::answer(answer)?;
-                handler.answer(delivery, outcome).map_err(request::rejected)
-            }
-        }
-    }
-
     /// Makes `change` and confirms it with `say`.
     ///
-    /// No command is taken from the bus in between, so the confirmation comes before the first command of
-    /// a new subscription, and after the last one of an old subscription.
-    fn confirm(&self, say: Say, change: impl FnOnce() -> Result<(), Status>) -> Result<(), Status> {
+    /// Nothing is taken from the bus in between, so the confirmation comes before the first call of a new
+    /// subscription, and after what was delivered before the change.
+    pub(crate) fn confirm(&self, say: Say, change: impl FnOnce() -> Result<(), Status>) -> Result<(), Status> {
         let mut state = self.state();
         let unread = state.unsaid.iter().filter(|say| say.is_confirmation()).count();
         if unread >= MAX_UNREAD {
@@ -246,22 +246,18 @@ impl Session {
     }
 
     /// Returns the next message of the server, or none after the last one.
-    async fn next(&self) -> Option<Result<HandleResponse, Status>> {
-        let response = |kind| HandleResponse { kind: Some(kind) };
+    async fn next(&self) -> Option<Result<H::Response, Status>> {
         loop {
             let handler = {
                 let mut state = self.state();
                 if let Some(say) = state.unsaid.pop_front() {
-                    return Some(Ok(response(say.kind())));
+                    return Some(Ok(H::response(say)));
                 }
                 if let Some(End(status)) = &mut state.end {
                     return status.take().map(Err);
                 }
-                if let Some(delivery) = state.handler.as_ref().and_then(|handler| handler.try_next()) {
-                    return Some(Ok(response(Kind::Delivery(Delivery {
-                        id: delivery.number,
-                        command: Some(delivery.body),
-                    }))));
+                if let Some(response) = state.handler.as_ref().and_then(|handler| handler.try_next()) {
+                    return Some(Ok(response));
                 }
                 state.handler.clone()
             };

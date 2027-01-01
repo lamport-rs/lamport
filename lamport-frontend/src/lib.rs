@@ -6,6 +6,7 @@ mod codec;
 mod commands;
 mod failure;
 mod handle;
+mod queries;
 mod receive;
 mod request;
 mod send;
@@ -15,15 +16,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::body::Body;
 use axum::response::{IntoResponse as _, Response};
-use lamport_gateway::Limits;
+use lamport_gateway::{Limits, QueryLimits};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 use tonic::service::Routes;
 use tonic::{Code, Status};
 
-use crate::handle::Bus;
 use crate::proto::commands::commands_service_server::CommandsServiceServer;
+use crate::proto::queries::queries_service_server::QueriesServiceServer;
 pub use crate::receive::ReceiveLimits;
 use crate::receive::Receiving;
 pub use crate::request::MAX_MESSAGE_BYTES;
@@ -31,8 +32,10 @@ use crate::send::Sending;
 
 /// The services of a node for its clients.
 pub struct Frontend {
-    bus: Arc<Bus>,
+    commands: Arc<commands::Bus>,
+    queries: Arc<queries::Bus>,
     limits: Limits,
+    query_limits: QueryLimits,
     receiving: Arc<Receiving>,
     sending: Arc<Sending>,
     stopping: watch::Sender<Option<Instant>>,
@@ -42,21 +45,28 @@ pub struct Frontend {
 impl fmt::Debug for Frontend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Frontend")
-            .field("bus", &self.bus)
+            .field("commands", &self.commands)
+            .field("queries", &self.queries)
             .field("streams", &self.streams.len())
             .finish_non_exhaustive()
     }
 }
 
 impl Frontend {
-    /// Creates the services with a command bus that has `limits`.
+    /// Creates the services with a command bus that has `limits` and a query bus that has `query_limits`.
+    ///
+    /// What is queued on both counts towards [`Limits::queued_bytes`].
     ///
     /// Large messages that clients don't read have at most `sending_bytes` in sum.
     #[must_use]
-    pub fn new(limits: Limits, receive: ReceiveLimits, sending_bytes: usize) -> Self {
+    pub fn new(limits: Limits, query_limits: QueryLimits, receive: ReceiveLimits, sending_bytes: usize) -> Self {
+        let commands = commands::Bus::new(limits);
+        let queries = queries::Bus::new(query_limits, commands.queued_bytes());
         Self {
-            bus: Arc::new(Bus::new(limits)),
+            commands: Arc::new(commands),
+            queries: Arc::new(queries),
             limits,
+            query_limits,
             receiving: Arc::new(Receiving::new(receive)),
             sending: Arc::new(Sending::new(sending_bytes)),
             stopping: watch::Sender::new(None),
@@ -67,15 +77,24 @@ impl Frontend {
     /// Returns the services, for a gRPC server.
     pub fn routes(&self) -> Routes {
         let commands = commands::Service {
-            bus: Arc::clone(&self.bus),
+            bus: Arc::clone(&self.commands),
             sending: Arc::clone(&self.sending),
             timeout: self.limits.timeout,
             stopping: self.stopping.subscribe(),
             streams: self.streams.clone(),
         };
         let commands = CommandsServiceServer::new(commands).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
+        let queries = queries::Service {
+            bus: Arc::clone(&self.queries),
+            sending: Arc::clone(&self.sending),
+            timeout: self.query_limits.timeout,
+            stopping: self.stopping.subscribe(),
+            streams: self.streams.clone(),
+        };
+        let queries = QueriesServiceServer::new(queries).max_decoding_message_size(request::MAX_MESSAGE_BYTES);
         let receiving = Arc::clone(&self.receiving);
         Routes::new(commands)
+            .add_service(queries)
             .prepare()
             .into_axum_router()
             .layer(axum::middleware::map_response(finish))
@@ -85,13 +104,14 @@ impl Frontend {
             .into()
     }
 
-    /// Stops the delivery of commands, and returns once every handler stream has ended.
+    /// Stops the delivery of commands and queries, and returns once every handler stream has ended.
     ///
-    /// Handlers can answer the commands that they received until `until`. The services still answer new
-    /// calls: a command that is not delivered fails with `NODE_STOPPING`.
+    /// Handlers can finish what they received until `until`. The services still answer new calls: a command
+    /// or a query that is not delivered fails with `NODE_STOPPING`.
     pub async fn stop(&self, until: Instant) {
-        // The bus first, so that no command follows `Closing`.
-        self.bus.stop();
+        // The buses first, so that no delivery follows `Closing`.
+        self.commands.stop();
+        self.queries.stop();
         self.stopping.send_replace(Some(until));
         self.streams.close();
         self.streams.wait().await;

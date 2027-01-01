@@ -1,8 +1,9 @@
 //! Checks the values of a request against the rules of the contract.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
-use lamport_gateway::{Command, Error};
+use lamport_gateway::{Command, Error, Query};
 use prost::Message as _;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
@@ -10,15 +11,17 @@ use tonic::metadata::MetadataMap;
 use crate::failure::{failed, invalid, too_large};
 use crate::proto::commands::{self, Subscription, answer};
 use crate::proto::common::{ErrorReason, Value, value};
+use crate::proto::queries::{self, Completed, DeliveryResults, QueryResult, completed};
 
 /// Size of an encoded message, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Size of an encoded command or answer, in bytes. It leaves room for the message around it.
+/// Size of an encoded command, query, answer, or message with results, in bytes. It leaves room for the message around it.
 const MAX_CONTENT_BYTES: usize = MAX_MESSAGE_BYTES - 64 * 1024;
 
 const MAX_ID_CHARACTERS: usize = 128;
-const MAX_COMMAND_NAME_BYTES: usize = 2048;
+/// Size of the name of a command or a query.
+const MAX_NAME_BYTES: usize = 2048;
 const MAX_HANDLER_NAME_BYTES: usize = 255;
 const MAX_CONTEXT_CHARACTERS: usize = 255;
 const MAX_LOAD_FACTOR: u32 = 10_000;
@@ -70,12 +73,8 @@ pub(crate) fn command(command: Option<commands::Command>) -> Result<Command<comm
             "a command can have at most {MAX_CONTENT_BYTES} bytes"
         )));
     }
-    if !visible(command.id.as_bytes(), MAX_ID_CHARACTERS) {
-        return Err(invalid(format!(
-            "the `id` of a command must have 1 to {MAX_ID_CHARACTERS} visible ASCII characters"
-        )));
-    }
-    command_name(&command.name)?;
+    identifier("a command", &command.id)?;
+    call_name("a command", &command.name)?;
     let routing_key = Some(command.routing_key.clone()).filter(|key| !key.is_empty());
     Ok(Command {
         id: command.id.clone(),
@@ -87,9 +86,43 @@ pub(crate) fn command(command: Option<commands::Command>) -> Result<Command<comm
     })
 }
 
+/// Returns the query as the bus takes it.
+pub(crate) fn query(query: Option<queries::Query>) -> Result<Query<queries::Query>, Status> {
+    let query = query.ok_or_else(|| invalid("`query` is missing"))?;
+    if query.encoded_len() > MAX_CONTENT_BYTES {
+        return Err(too_large(format!("a query can have at most {MAX_CONTENT_BYTES} bytes")));
+    }
+    identifier("a query", &query.id)?;
+    call_name("a query", &query.name)?;
+    // The bus has its own copy of the identifier.
+    let size = size_of::<Query<queries::Query>>()
+        + 2 * query.id.len()
+        + query.name.len()
+        + query.version.len()
+        + query.payload.len()
+        + metadata_size(&query.metadata);
+    Ok(Query {
+        id: query.id.clone(),
+        name: query.name.clone(),
+        priority: query.priority,
+        size,
+        body: query,
+    })
+}
+
 /// Returns the memory that `command` uses while it is queued, in bytes.
 fn size(command: &commands::Command) -> usize {
-    let metadata = command.metadata.iter().map(|(key, value)| {
+    // The bus has its own copy of the identifier, the name and the key.
+    size_of::<Command<commands::Command>>()
+        + 2 * (command.id.len() + command.name.len() + command.routing_key.len())
+        + command.version.len()
+        + command.payload.len()
+        + metadata_size(&command.metadata)
+}
+
+/// Returns the memory that `metadata` uses beside the map itself, in bytes.
+fn metadata_size(metadata: &HashMap<String, Value>) -> usize {
+    let entries = metadata.iter().map(|(key, value)| {
         let content = match &value.kind {
             Some(value::Kind::Text(text)) => text.len(),
             Some(value::Kind::Binary(binary)) => binary.r#type.len() + binary.version.len() + binary.data.len(),
@@ -97,12 +130,16 @@ fn size(command: &commands::Command) -> usize {
         };
         ENTRY_BYTES + key.len() + content
     });
-    // The bus has its own copy of the identifier, the name and the key.
-    size_of::<Command<commands::Command>>()
-        + 2 * (command.id.len() + command.name.len() + command.routing_key.len())
-        + command.version.len()
-        + command.payload.len()
-        + metadata.sum::<usize>()
+    entries.sum()
+}
+
+/// Returns the memory that `result` uses while it is unread, in bytes.
+fn result_size(result: &QueryResult) -> usize {
+    size_of::<(usize, QueryResult)>()
+        + result.r#type.len()
+        + result.version.len()
+        + result.payload.len()
+        + metadata_size(&result.metadata)
 }
 
 pub(crate) fn handler_name(name: &str) -> Result<(), Status> {
@@ -114,10 +151,21 @@ pub(crate) fn handler_name(name: &str) -> Result<(), Status> {
     Ok(())
 }
 
-fn command_name(name: &str) -> Result<(), Status> {
-    if !named(name, MAX_COMMAND_NAME_BYTES) {
+/// Checks the identifier of `call`, such as `a command`.
+fn identifier(call: &str, id: &str) -> Result<(), Status> {
+    if !visible(id.as_bytes(), MAX_ID_CHARACTERS) {
         return Err(invalid(format!(
-            "the name of a command must have 1 to {MAX_COMMAND_NAME_BYTES} bytes without a null character"
+            "the `id` of {call} must have 1 to {MAX_ID_CHARACTERS} visible ASCII characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the name of `call`, such as `a command`.
+fn call_name(call: &str, name: &str) -> Result<(), Status> {
+    if !named(name, MAX_NAME_BYTES) {
+        return Err(invalid(format!(
+            "the name of {call} must have 1 to {MAX_NAME_BYTES} bytes without a null character"
         )));
     }
     Ok(())
@@ -129,7 +177,7 @@ pub(crate) fn subscriptions(subscriptions: Vec<Subscription>) -> Result<Vec<(Str
         return Err(invalid("`subscribe` needs at least one subscription"));
     }
     let checked = subscriptions.into_iter().map(|Subscription { name, load_factor }| {
-        command_name(&name)?;
+        call_name("a command", &name)?;
         if load_factor > MAX_LOAD_FACTOR {
             return Err(invalid(format!("`load_factor` can be at most {MAX_LOAD_FACTOR}")));
         }
@@ -143,7 +191,15 @@ pub(crate) fn unsubscribed(names: &[String]) -> Result<(), Status> {
     if names.is_empty() {
         return Err(invalid("`unsubscribe` needs at least one name"));
     }
-    names.iter().try_for_each(|name| command_name(name))
+    names.iter().try_for_each(|name| call_name("a command", name))
+}
+
+/// Checks the query names of the message `kind`.
+pub(crate) fn query_names(kind: &str, names: &[String]) -> Result<(), Status> {
+    if names.is_empty() {
+        return Err(invalid(format!("`{kind}` needs at least one name")));
+    }
+    names.iter().try_for_each(|name| call_name("a query", name))
 }
 
 /// Returns the outcome of an answer.
@@ -157,6 +213,41 @@ pub(crate) fn answer(answer: commands::Answer) -> Result<(u64, answer::Outcome),
         .outcome
         .ok_or_else(|| invalid("the `outcome` of an answer is missing"))?;
     Ok((answer.delivery_id, outcome))
+}
+
+/// Returns the results of a delivery, each with its size.
+pub(crate) fn results(results: DeliveryResults) -> Result<(u64, Vec<(usize, QueryResult)>), Status> {
+    if results.encoded_len() > MAX_CONTENT_BYTES {
+        return Err(too_large(format!(
+            "a message with results can have at most {MAX_CONTENT_BYTES} bytes"
+        )));
+    }
+    if results.results.is_empty() {
+        return Err(invalid("`results` needs at least one result"));
+    }
+    let sized = results.results.into_iter().map(|result| (result_size(&result), result));
+    Ok((results.delivery_id, sized.collect()))
+}
+
+/// Returns the end of a delivery, with its size.
+pub(crate) fn completed(completed: Completed) -> Result<(u64, usize, completed::Outcome), Status> {
+    use completed::Outcome;
+
+    if completed.encoded_len() > MAX_CONTENT_BYTES {
+        return Err(too_large(format!(
+            "the end of a delivery can have at most {MAX_CONTENT_BYTES} bytes"
+        )));
+    }
+    let outcome = completed
+        .outcome
+        .ok_or_else(|| invalid("the `outcome` of `completed` is missing"))?;
+    let (message, detail) = match &outcome {
+        Outcome::Done(_) => (0, None),
+        Outcome::Refused(refused) => (refused.message.len(), refused.detail.as_ref()),
+        Outcome::Failed(failed) => (failed.message.len(), failed.detail.as_ref()),
+    };
+    let size = size_of::<Outcome>() + message + detail.map_or(0, result_size);
+    Ok((completed.delivery_id, size, outcome))
 }
 
 /// Returns the status of a request that the bus rejects.

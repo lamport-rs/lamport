@@ -122,7 +122,7 @@ mod tests {
     #[test]
     fn every_setting_is_declared_completely() {
         let settings = settings();
-        assert_eq!(settings.len(), 8);
+        assert_eq!(settings.len(), 11);
         for setting in settings {
             let key = setting.key();
             assert!(setting.variable.starts_with("LAMPORT_"), "{key}");

@@ -9,4 +9,4 @@ mod settings;
 
 pub use crate::load::{Error, load};
 pub use crate::schema::template;
-pub use crate::settings::{Commands, Limits, Listen, Settings, Shutdown};
+pub use crate::settings::{Commands, Limits, Listen, Queries, Settings, Shutdown};

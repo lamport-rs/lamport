@@ -20,6 +20,8 @@ pub struct Settings {
     pub listen: Listen,
     /// Commands and their handlers.
     pub commands: Commands,
+    /// Queries and their handlers.
+    pub queries: Queries,
     /// Limits for clients.
     pub limits: Limits,
     /// Shutdown of the server.
@@ -56,6 +58,21 @@ impl Default for Commands {
     }
 }
 
+/// Queries and their handlers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Queries {
+    /// Longest timeout that a sender can set for each result of a query, in milliseconds.
+    #[schemars(range(min = 1, max = LONGEST_MS), extend("x-env" = "LAMPORT_QUERY_TIMEOUT_MS"))]
+    pub timeout_ms: u64,
+}
+
+impl Default for Queries {
+    fn default() -> Self {
+        Self { timeout_ms: 300_000 }
+    }
+}
+
 /// Limits for clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -66,13 +83,19 @@ pub struct Limits {
     /// Bytes of incomplete messages, of all clients.
     #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_RECEIVING_BYTES"))]
     pub receiving_bytes: u64,
-    /// Bytes of unread answers and commands of more than 32 KiB, of all clients.
+    /// Bytes of unread messages of more than 32 KiB, of all clients.
     #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_SENDING_BYTES"))]
     pub sending_bytes: u64,
-    /// Bytes of commands that wait for a handler, of all clients.
+    /// Bytes of unread results of one query.
+    #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_UNREAD_BYTES"))]
+    pub unread_bytes: u64,
+    /// Bytes of unread results of all queries.
+    #[schemars(range(min = LARGEST_MESSAGE), extend("x-env" = "LAMPORT_LIMIT_UNREAD_TOTAL_BYTES"))]
+    pub unread_total_bytes: u64,
+    /// Bytes of commands and queries that wait for a handler, of all clients.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_WAITING_CALL_BYTES"))]
     pub waiting_call_bytes: u64,
-    /// Command names that one handler can subscribe to.
+    /// Command or query names that one handler can subscribe to.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_SUBSCRIPTIONS"))]
     pub subscriptions: u64,
 }
@@ -83,6 +106,8 @@ impl Default for Limits {
             connections: 1_000,
             receiving_bytes: 256 * 1024 * 1024,
             sending_bytes: 256 * 1024 * 1024,
+            unread_bytes: 64 * 1024 * 1024,
+            unread_total_bytes: 256 * 1024 * 1024,
             waiting_call_bytes: 256 * 1024 * 1024,
             subscriptions: 10_000,
         }
@@ -93,7 +118,7 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Shutdown {
-    /// Longest time for running commands to finish during a shutdown, in milliseconds.
+    /// Longest time for running commands and queries to finish during a shutdown, in milliseconds.
     #[schemars(range(min = 1, max = LONGEST_MS), extend("x-env" = "LAMPORT_SHUTDOWN_DRAIN_MS"))]
     pub drain_ms: u64,
 }
