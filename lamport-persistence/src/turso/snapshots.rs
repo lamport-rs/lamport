@@ -20,7 +20,7 @@ impl Snapshots for Turso {
         let tx = self.db.begin().await?;
         let (id, head) = find_context(&tx, context, None).await?;
         if position > head {
-            return Err(Error::SnapshotBeyondHead { position, head });
+            return Err(Error::PositionBeyondHead { position, head });
         }
         let mut insert = Sql::new("INSERT INTO snapshots (context_id, key, position, version, body) VALUES (");
         insert.bind(id).push(", ").bind(key.to_vec()).push(", ").bind(position);

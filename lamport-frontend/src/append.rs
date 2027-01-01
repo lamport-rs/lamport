@@ -20,7 +20,7 @@ const ENTRY_BYTES: usize = 128;
 /// Bytes before an event in the message at most: the number of the field, and the length.
 const EVENT_PREFIX_BYTES: usize = 6;
 
-/// The limits of an append and of criteria.
+/// The limits of an append, of criteria and of a subscription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventLimits {
     /// Events in one append. 10,000 by default.
@@ -28,9 +28,11 @@ pub struct EventLimits {
     /// Bytes of the events in one append, where each tag and each entry of the metadata counts 128 bytes more. 64 MiB
     /// by default.
     pub append_bytes: usize,
-    /// Tags and names in the criteria of one append, read or follower. A criterion without any counts as one. 1,024 by
-    /// default.
+    /// Tags and names in the criteria of one append, read, follower or subscription. A criterion without any counts as
+    /// one. 1,024 by default.
     pub criteria_terms: usize,
+    /// Segments of one subscription. 1,024 by default.
+    pub segments: usize,
 }
 
 impl Default for EventLimits {
@@ -39,6 +41,7 @@ impl Default for EventLimits {
             append_events: 10_000,
             append_bytes: 64 * 1024 * 1024,
             criteria_terms: 1_024,
+            segments: 1_024,
         }
     }
 }
@@ -213,6 +216,7 @@ mod tests {
         append_events: 3,
         append_bytes: 1_000,
         criteria_terms: 4,
+        segments: 1,
     };
 
     fn code(encoded: &[u8]) -> Code {

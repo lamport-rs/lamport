@@ -9,7 +9,7 @@ use lamport_config::{
 };
 
 /// The variables that contain a number.
-const VARIABLES: [&str; 17] = [
+const VARIABLES: [&str; 18] = [
     "LAMPORT_GRPC_PORT",
     "LAMPORT_DATABASE_MAX_CONNECTIONS",
     "LAMPORT_COMMAND_TIMEOUT_MS",
@@ -25,6 +25,7 @@ const VARIABLES: [&str; 17] = [
     "LAMPORT_LIMIT_APPEND_EVENTS",
     "LAMPORT_LIMIT_APPEND_BYTES",
     "LAMPORT_LIMIT_CRITERIA_TERMS",
+    "LAMPORT_LIMIT_SEGMENTS",
     "LAMPORT_RECLAIM_BATCH_ROWS",
     "LAMPORT_SHUTDOWN_DRAIN_MS",
 ];
@@ -79,6 +80,7 @@ fn defaults() -> Settings {
             append_events: 10_000,
             append_bytes: 67_108_864,
             criteria_terms: 1_024,
+            segments: 1_024,
         },
         reclaim: Reclaim { batch_rows: 5_000 },
         shutdown: Shutdown { drain_ms: 10_000 },
@@ -123,6 +125,7 @@ fn each_variable_sets_one_value() {
         ("LAMPORT_LIMIT_APPEND_EVENTS", "2"),
         ("LAMPORT_LIMIT_APPEND_BYTES", "7"),
         ("LAMPORT_LIMIT_CRITERIA_TERMS", "4096"),
+        ("LAMPORT_LIMIT_SEGMENTS", "1023"),
         ("LAMPORT_RECLAIM_BATCH_ROWS", "9223372036854775807"),
         ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
     ]);
@@ -161,6 +164,7 @@ fn each_variable_sets_one_value() {
             append_events: 2,
             append_bytes: 7,
             criteria_terms: 4_096,
+            segments: 1_023,
         },
         reclaim: Reclaim { batch_rows: i64::MAX },
         shutdown: Shutdown { drain_ms: 1 },
@@ -190,6 +194,7 @@ fn a_variable_with_a_value_that_is_no_number_or_out_of_range_is_refused() {
         ("LAMPORT_LIMIT_APPEND_EVENTS", "2147483648", "from 1 to 2147483647"),
         ("LAMPORT_LIMIT_APPEND_BYTES", "536870913", "from 1 to 536870912"),
         ("LAMPORT_LIMIT_CRITERIA_TERMS", "4097", "from 1 to 4096"),
+        ("LAMPORT_LIMIT_SEGMENTS", "1025", "from 1 to 1024"),
         (
             "LAMPORT_RECLAIM_BATCH_ROWS",
             "9223372036854775808",

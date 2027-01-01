@@ -11,16 +11,20 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::{
-    Append, AppendListener, Appended, Changes, EventPage, FoundSnapshot, PageQuery, Reclaimed, Result, Snapshot,
+    Append, AppendListener, Appended, Changes, EventPage, FoundSnapshot, NewSubscription, PageQuery, Reclaimed, Result,
+    Snapshot, Subscription, SubscriptionChange,
 };
 
 /// A database engine: every concern of the store.
 pub(crate) trait Engine:
-    Ownership + Contexts + Events + Snapshots + Notifications + Debug + Send + Sync + 'static
+    Ownership + Contexts + Events + Snapshots + Subscriptions + Notifications + Debug + Send + Sync + 'static
 {
 }
 
-impl<T: Ownership + Contexts + Events + Snapshots + Notifications + Debug + Send + Sync + 'static> Engine for T {}
+impl<T: Ownership + Contexts + Events + Snapshots + Subscriptions + Notifications + Debug + Send + Sync + 'static>
+    Engine for T
+{
+}
 
 /// The one server of the database.
 #[async_trait]
@@ -55,6 +59,23 @@ pub(crate) trait Snapshots {
     async fn store_snapshot(&self, context: &str, key: &[u8], snapshot: Snapshot) -> Result<bool>;
     async fn delete_snapshot(&self, context: &str, key: &[u8]) -> Result<()>;
     async fn snapshot(&self, context: &str, key: &[u8], version: &str, last: i64) -> Result<FoundSnapshot>;
+}
+
+/// The subscriptions of the contexts.
+#[async_trait]
+pub(crate) trait Subscriptions {
+    async fn create_subscription(&self, context: &str, new: NewSubscription<'_>) -> Result<(bool, Subscription)>;
+    async fn subscriptions(&self, context: &str) -> Result<Vec<String>>;
+    async fn subscription(&self, context: &str, name: &str) -> Result<Option<Subscription>>;
+    async fn change_subscription(
+        &self,
+        context: &str,
+        name: &str,
+        change: SubscriptionChange<'_>,
+    ) -> Result<Option<(bool, Subscription)>>;
+    async fn reset_subscription(&self, context: &str, name: &str, position: i64) -> Result<bool>;
+    async fn pause_subscription(&self, context: &str, name: &str, paused: bool) -> Result<bool>;
+    async fn delete_subscription(&self, context: &str, name: &str) -> Result<bool>;
 }
 
 /// The changes made by any node.

@@ -1,0 +1,264 @@
+// Managing subscriptions.
+//
+// A subscription is a read of events whose position the server stores. Its events are divided into segments, and
+// each segment has its own position.
+//
+// The call metadata `lamport-context` names the context of a call, with 1 to 255 visible ASCII
+// characters. It is required. A call without it fails with `REQUEST_INVALID`. A context that doesn't exist
+// fails the call with `CONTEXT_MISSING`.
+//
+// A request is at most 4 MiB when encoded and has at most 65,536 fields, including those of the messages in
+// it.
+//
+// A failed call returns a status with a reason from `lamport/common/v1/errors.proto`. What a client has to
+// expect, such as a name that exists, is an outcome in the response. A call that needs the unreachable
+// database can take 30 seconds to fail with `DATABASE_AWAY`.
+//
+// A client library must not repeat `Reset`, `Delete` and a `Change` of the number of segments by itself after
+// a failure, because the server can have executed the call. The comment of each says what a repetition does.
+// The other calls can be repeated.
+//
+// The contract is unstable and can change without notice.
+syntax = "proto3";
+
+package lamport.subscriptions.v1;
+
+import "lamport/events/v1/events.proto";
+
+option java_multiple_files = true;
+
+// Manages the subscriptions of a context.
+service SubscriptionsService {
+  // Creates a subscription, unless the name exists. Every instance of an application can call it at every
+  // start, because it never changes a stored subscription.
+  //
+  // The call fails with `POSITION_BEYOND_HEAD` if it would create a subscription with a position beyond the
+  // head of the context, and with `REQUEST_TOO_LARGE` above these limits:
+  //
+  //   - 1024 segments, or fewer if the server has a lower limit
+  //   - 1024 tags and names in the criteria, unless the server has another limit
+  //   - 2.5 MiB of criteria
+  rpc Create(CreateRequest) returns (CreateResponse);
+
+  // Changes the criteria of a subscription, its number of segments, or both. The limits are those of `Create`.
+  //
+  // A repetition of a change of the criteria returns `OUTCOME_DIFFERENT` if the first call was executed. A late
+  // repetition with a number of segments alone undoes a newer change of the number, because the version doesn't
+  // contain it.
+  rpc Change(ChangeRequest) returns (ChangeResponse);
+
+  // Sets all segments of a subscription to a position. The events from there on are delivered again.
+  //
+  // The call fails with `POSITION_BEYOND_HEAD` if the position is beyond the head of the context. A repetition
+  // discards the progress since the first call.
+  rpc Reset(ResetRequest) returns (ResetResponse);
+
+  // Stops the delivery of a subscription until `Resume`, also across restarts of the server. A paused
+  // subscription can be changed, reset and deleted.
+  rpc Pause(PauseRequest) returns (PauseResponse);
+
+  // Continues the delivery of a paused subscription, from the position of each segment.
+  rpc Resume(ResumeRequest) returns (ResumeResponse);
+
+  // Deletes a subscription with its positions. A repetition deletes a subscription that was created in the
+  // meantime with the same name.
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+
+  // Returns the subscriptions of the context in the order of their names, by bytes. Each response has one, so
+  // a context without subscriptions returns no response.
+  //
+  // The server reads one subscription after the other. The responses can therefore show different points in
+  // time.
+  rpc List(ListRequest) returns (stream ListResponse);
+}
+
+// Selects the events that match one of the criteria, or every event if there are none.
+message Criteria {
+  repeated lamport.events.v1.Criterion any = 1;
+}
+
+// All events in sequence.
+message Everything {}
+
+// The events that are delivered in sequence. The order can't be changed after the creation.
+message Order {
+  // Required.
+  oneof by {
+    // All events. The subscription has one segment.
+    Everything everything = 1;
+
+    // The events with the same value of the tag with this key, 1 to 2048 bytes. For an event with several
+    // values, the first one counts. Events without the tag belong together.
+    bytes tag = 2;
+  }
+}
+
+// The subscription to create.
+message CreateRequest {
+  // The name, 1 to 255 bytes without a null character.
+  string name = 1;
+
+  Criteria criteria = 2;
+
+  // Required.
+  Order order = 3;
+
+  // The number of segments, at least 1. It is the number of consumers that can share the work.
+  int32 segments = 4;
+
+  // The position to start from, from 0 to the head. Required.
+  //
+  // `Find` in `lamport/events/v1/events.proto` returns the head, or the position at a time.
+  optional int64 next = 5;
+}
+
+// The outcome of `Create`.
+message CreateResponse {
+  // Whether the subscription was created.
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+
+    OUTCOME_CREATED = 1;
+
+    // The name exists with the same criteria and the same order. The sequence of the criteria, and of the tags
+    // and names in them, doesn't count. The number of segments can differ.
+    OUTCOME_SAME = 2;
+
+    // The name exists with other criteria or another order.
+    OUTCOME_DIFFERENT = 3;
+  }
+  Outcome outcome = 1;
+
+  // The subscription as it is stored.
+  Subscription subscription = 2;
+}
+
+// A subscription as it is stored.
+message Subscription {
+  string name = 1;
+
+  // The criteria without repetitions, in a sequence that the server chooses.
+  Criteria criteria = 2;
+
+  Order order = 3;
+
+  // Identifies the criteria and the order. The same ones always have the same version.
+  string version = 4;
+
+  // In the order of their numbers, which start at 0.
+  repeated Segment segments = 5;
+
+  bool paused = 6;
+}
+
+// The state of a segment.
+message Segment {
+  int32 segment = 1;
+
+  // Every event of the segment below this position is done.
+  int64 next = 2;
+
+  // Why a consumer can't handle the next event of the segment. Empty if none reported a failure since the last
+  // confirmation.
+  string failure = 3;
+}
+
+// The change to make.
+message ChangeRequest {
+  // The name, 1 to 255 bytes without a null character.
+  string name = 1;
+
+  // The version that the change is based on. Required.
+  string version = 2;
+
+  // The new criteria. Absent to keep the current ones. At least one of `criteria` and `segments` is required.
+  //
+  // They apply from the position of each segment. Events below it aren't delivered, even if they match.
+  Criteria criteria = 3;
+
+  // The new number of segments. Absent to keep the current one.
+  //
+  // Another number moves events between segments. All segments then start at the lowest position that one of
+  // them had, and events are delivered again.
+  optional int32 segments = 4;
+}
+
+// The outcome of `Change`.
+message ChangeResponse {
+  // Whether the subscription was changed.
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+
+    // The subscription is as requested.
+    OUTCOME_CHANGED = 1;
+
+    // The subscription has another version. Nothing was changed.
+    OUTCOME_DIFFERENT = 2;
+
+    // The subscription doesn't exist.
+    OUTCOME_MISSING = 3;
+  }
+  Outcome outcome = 1;
+
+  // The subscription as it is stored. Absent if it doesn't exist.
+  Subscription subscription = 2;
+}
+
+// The subscription to reset, and its new position.
+message ResetRequest {
+  // The name, 1 to 255 bytes without a null character.
+  string name = 1;
+
+  // The position of the next event to deliver, from 0 to the head. Required.
+  optional int64 next = 2;
+}
+
+// The outcome of `Reset`.
+message ResetResponse {
+  // False if the subscription doesn't exist.
+  bool reset = 1;
+}
+
+// The subscription to pause.
+message PauseRequest {
+  // The name, 1 to 255 bytes without a null character.
+  string name = 1;
+}
+
+// The outcome of `Pause`.
+message PauseResponse {
+  // False if the subscription doesn't exist.
+  bool paused = 1;
+}
+
+// The subscription to resume.
+message ResumeRequest {
+  // The name, 1 to 255 bytes without a null character.
+  string name = 1;
+}
+
+// The outcome of `Resume`.
+message ResumeResponse {
+  // False if the subscription doesn't exist.
+  bool resumed = 1;
+}
+
+// The subscription to delete.
+message DeleteRequest {
+  // The name, 1 to 255 bytes without a null character.
+  string name = 1;
+}
+
+// The outcome of `Delete`.
+message DeleteResponse {
+  // False if the subscription didn't exist.
+  bool deleted = 1;
+}
+
+// Requests all subscriptions of the context.
+message ListRequest {}
+
+// One of the subscriptions.
+message ListResponse {
+  Subscription subscription = 1;
+}

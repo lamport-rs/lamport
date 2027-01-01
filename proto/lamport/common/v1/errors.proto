@@ -73,8 +73,8 @@ enum ErrorReason {
   // stream of a handler.
   CONTEXT_MISSING = 14;
 
-  // OUT_OF_RANGE: the position to follow from, or the one of a snapshot to store, is beyond the head. The
-  // context was deleted and created again, or the database lost commits. The client discards what it has
-  // received and the state that it computed, and follows or reads from the start.
+  // OUT_OF_RANGE: the position to follow from, to start a subscription at, or of a snapshot to store, is beyond
+  // the head. The context was deleted and created again, or the database lost commits. The client discards what
+  // it has received and the state that it computed, and follows or reads from the start.
   POSITION_BEYOND_HEAD = 15;
 }

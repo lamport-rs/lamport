@@ -99,6 +99,10 @@ impl Subject {
         store
     }
 
+    pub(crate) fn is_postgres(&self) -> bool {
+        self.postgres.is_some()
+    }
+
     /// The container of PostgreSQL.
     pub(crate) fn server(&self) -> &Postgres {
         self.postgres.as_ref().expect("a PostgreSQL database")
@@ -171,7 +175,7 @@ pub(crate) fn server_on(port: u16) -> PostgresServer {
     }
 }
 
-/// Counts the rows of events, tags and snapshots that PostgreSQL has read so far, in the database that `database` is
+/// Counts the rows of what a context stores that PostgreSQL has read so far, in the database that `database` is
 /// connected to.
 ///
 /// Ends all other sessions in the database, because a session reports what it read when it ends.
@@ -180,7 +184,7 @@ pub(crate) async fn rows_read(database: &mut PgConnection) -> i64 {
                WHERE datname = current_database() AND pid <> pg_backend_pid()";
     database.execute(end).await.unwrap();
     let read = "SELECT (sum(seq_tup_read) + sum(idx_tup_fetch))::bigint FROM pg_stat_user_tables \
-                WHERE relname IN ('events', 'event_tags', 'snapshots')";
+                WHERE relname IN ('events', 'event_tags', 'snapshots', 'subscriptions', 'subscription_segments')";
     sqlx::query_scalar(read).fetch_one(database).await.unwrap()
 }
 

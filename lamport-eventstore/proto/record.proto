@@ -1,6 +1,6 @@
-// What the database stores as the body of an event or a snapshot.
+// What the database stores as the body of an event or a snapshot, and as the selection of a subscription.
 //
-// Stored bodies are never rewritten. Every change must leave older bodies readable: a new field gets a new
+// Stored bytes are never rewritten. Every change must leave older ones readable: a new field gets a new
 // number, and no field is renumbered, reused or given another type.
 syntax = "proto3";
 
@@ -28,6 +28,37 @@ message Snapshot {
   int64 time_ms = 3;
 
   map<string, Value> metadata = 4;
+}
+
+// What a subscription selects, and what it delivers in sequence. Its name and its positions are stored beside it.
+//
+// The version of the subscription is a hash of the bytes. So the same selection has to be encoded in the same way in
+// every version of Lamport.
+message Selection {
+  // An event is selected if it matches one of them, or if there are none.
+  repeated Criterion criteria = 1;
+
+  oneof order {
+    Everything everything = 2;
+
+    // The key of a tag. The events with the same value of it are in sequence.
+    bytes tag = 3;
+  }
+}
+
+// All events in sequence.
+message Everything {}
+
+// Selects the events that have all of the tags and, if there are names, one of the names.
+message Criterion {
+  repeated Tag tags = 1;
+  repeated string names = 2;
+}
+
+// A label of an event.
+message Tag {
+  bytes key = 1;
+  bytes value = 2;
 }
 
 // A metadata value with its type.

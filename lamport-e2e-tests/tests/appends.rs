@@ -298,6 +298,7 @@ async fn an_append_above_a_limit_stores_nothing(storage: Storage) {
                 append_events: 3,
                 append_bytes: 10_000,
                 criteria_terms: 2,
+                ..EventLimits::default()
             };
         })
         .await;

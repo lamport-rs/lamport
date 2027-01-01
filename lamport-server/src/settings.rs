@@ -141,6 +141,7 @@ impl Config {
             append_events: size(settings.limits.append_events),
             append_bytes: size(settings.limits.append_bytes),
             criteria_terms: size(settings.limits.criteria_terms),
+            segments: size(settings.limits.segments),
         };
         config.reclaim_rows = settings.reclaim.batch_rows;
         config.receive.bytes = size(settings.limits.receiving_bytes);
@@ -214,6 +215,7 @@ mod tests {
                 append_events: 13,
                 append_bytes: 14,
                 criteria_terms: 15,
+                segments: 17,
             },
             reclaim: Reclaim { batch_rows: 16 },
             shutdown: Shutdown { drain_ms: 8 },
@@ -265,6 +267,7 @@ mod tests {
         assert_eq!(config.events.append_events, 13);
         assert_eq!(config.events.append_bytes, 14);
         assert_eq!(config.events.criteria_terms, 15);
+        assert_eq!(config.events.segments, 17);
         assert_eq!(config.reclaim_rows, 16);
         assert_eq!(config.drain, Duration::from_millis(8));
     }

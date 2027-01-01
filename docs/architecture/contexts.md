@@ -9,8 +9,9 @@ context, and access can be granted for a single context. All contexts share the 
 
 Clients address a context by name. The database also assigns each context an immutable identifier. An identifier is
 reused only if the database [was restored](./tiered-storage.md#history-identifier) to an earlier time. Events, tags,
-snapshots and append receipts reference the identifier. Each statement resolves the name to the identifier. A read or
-stream keeps the identifier it started with, so it never continues in a new context with the same name.
+snapshots, subscriptions and append receipts reference the identifier. Each statement resolves the name to the
+identifier. A read or stream keeps the identifier it started with, so it never continues in a new context with the same
+name.
 
 ### Revision
 

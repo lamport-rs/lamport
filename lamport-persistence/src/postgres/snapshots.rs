@@ -33,7 +33,7 @@ impl Snapshots for Postgres {
         .await?
         .ok_or_else(|| Error::ContextMissing(context.to_owned()))?;
         if snapshot.position > head {
-            return Err(Error::SnapshotBeyondHead {
+            return Err(Error::PositionBeyondHead {
                 position: snapshot.position,
                 head,
             });

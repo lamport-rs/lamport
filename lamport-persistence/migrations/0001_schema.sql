@@ -53,6 +53,31 @@ CREATE TABLE snapshots (
     PRIMARY KEY (context_id, key)
 );
 
+-- The subscriptions. Each change locks the row before anything else, also before the rows of the segments.
+CREATE TABLE subscriptions (
+    context_id bigint  NOT NULL,
+    -- Sorted by bytes, as on Turso.
+    name       text    NOT NULL COLLATE "C",
+    -- Random, so that no later subscription has it, also after the database lost commits.
+    id         bigint  NOT NULL DEFAULT hashtextextended(gen_random_uuid()::text, 0),
+    -- The criteria and the order, encoded.
+    selection  bytea   NOT NULL,
+    paused     boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (context_id, name)
+);
+
+-- The segments of the subscriptions, numbered from 0 without gaps.
+CREATE TABLE subscription_segments (
+    context_id      bigint  NOT NULL,
+    subscription_id bigint  NOT NULL,
+    segment         integer NOT NULL,
+    -- Every event of the segment below this position is done.
+    next_position   bigint  NOT NULL,
+    -- Why a consumer can't handle the next event. Empty if it can.
+    failure         text    NOT NULL DEFAULT '',
+    PRIMARY KEY (context_id, subscription_id, segment)
+);
+
 -- The positions of appends with a write identifier, so that a repeated append isn't stored again. The nodes remove
 -- old rows, also those of deleted contexts.
 CREATE TABLE append_receipts (

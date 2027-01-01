@@ -44,6 +44,12 @@ mod lamport {
             tonic::include_proto!("lamport.snapshots.v1");
         }
     }
+
+    pub mod subscriptions {
+        pub mod v1 {
+            tonic::include_proto!("lamport.subscriptions.v1");
+        }
+    }
 }
 
 pub use lamport::admin::v1 as admin;
@@ -52,3 +58,4 @@ pub use lamport::common::v1 as common;
 pub use lamport::events::v1 as events;
 pub use lamport::queries::v1 as queries;
 pub use lamport::snapshots::v1 as snapshots;
+pub use lamport::subscriptions::v1 as subscriptions;

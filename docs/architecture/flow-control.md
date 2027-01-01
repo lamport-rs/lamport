@@ -28,8 +28,9 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 | --- | ---: | --- |
 | Events per append | 10,000 | `LAMPORT_LIMIT_APPEND_EVENTS` |
 | Bytes of the events per append. Each tag and each metadata entry counts 128 bytes more | 64 MiB | `LAMPORT_LIMIT_APPEND_BYTES` |
-| Tags and names in the criteria of an append, a read or an event stream. A criterion without any counts as one | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
-| Segments per subscription | 1024 | `LAMPORT_LIMIT_STREAM_SEGMENTS` |
+| Tags and names in the criteria of an append, a read, an event stream or a subscription. A criterion without any counts as one | 1024 | `LAMPORT_LIMIT_CRITERIA_TERMS` |
+| Segments per subscription | 1024 | `LAMPORT_LIMIT_SEGMENTS`, at most 1024 |
+| Bytes of the criteria of a subscription | 2.5 MiB | Fixed |
 | Names per handler | 10,000 | `LAMPORT_LIMIT_SUBSCRIPTIONS` |
 | Bytes per command, answer, query or update | 4 MiB minus 64 KiB | Fixed |
 | Bytes per message with query results, or with the end of a query or of updates | 4 MiB minus 64 KiB | Fixed |
@@ -38,6 +39,8 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 | Bytes per event name | 2048 | Fixed |
 | Bytes per tag, key and value together | 2048 | Fixed |
 | Bytes per key of a snapshot | 2048 | Fixed |
+| Bytes per key of the tag in the order of a subscription | 2048 | Fixed |
+| Bytes per subscription name | 255 | Fixed |
 | Characters per write identifier | 128 | Fixed |
 | Bytes per command or query name | 2048 | Fixed |
 | Bytes per handler name | 255 | Fixed |
@@ -123,12 +126,14 @@ The node keeps a large message in memory until its receiver has read it.
 - **Reads and event streams**: a [page](./reading-events.md#page) of more than 32 KiB counts as one message. The
   [snapshot](./snapshots.md#reading) that a read starts from counts together with the first page: at most
   about 8 MiB, or 4 MiB and one larger event.
-- **Commands, queries, reads and event streams share this limit.** Unread query results or events can cause the loss of
-  a command's answer.
+- **List of subscriptions**: each subscription of more than 32 KiB counts as one message of up to 4 MiB. The node reads
+  the next one only when the send buffer of the client has space.
+- **Commands, queries, reads, event streams and lists of subscriptions share this limit.** Unread query results or
+  events can cause the loss of a command's answer.
 - **Dropped answer**: the handler executed the command, but the outcome is unknown to the sender. The call fails with
   `INTERNAL`.
 - **Dropped query result or update**: the call fails with `LEFT_UNREAD`, and the handlers of the query are notified.
-- **Dropped page of a read or an event stream**: the call fails with `LEFT_UNREAD`.
+- **Dropped page of a read or an event stream, or dropped subscription of a list**: the call fails with `LEFT_UNREAD`.
 - **Dropped command, query or live query on a handler stream**: the node [ends the handler
   stream](#end-of-a-handler-stream) with `LEFT_UNREAD`.
 - **Partly received message**: the client library can report `INTERNAL` in place of `LEFT_UNREAD`.

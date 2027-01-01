@@ -287,7 +287,14 @@ mod tests {
                 "lamport.queries.v1.HandleRequest",
                 "lamport.queries.v1.WatchRequest",
                 "lamport.snapshots.v1.DeleteRequest",
-                "lamport.snapshots.v1.StoreRequest"
+                "lamport.snapshots.v1.StoreRequest",
+                "lamport.subscriptions.v1.ChangeRequest",
+                "lamport.subscriptions.v1.CreateRequest",
+                "lamport.subscriptions.v1.DeleteRequest",
+                "lamport.subscriptions.v1.ListRequest",
+                "lamport.subscriptions.v1.PauseRequest",
+                "lamport.subscriptions.v1.ResetRequest",
+                "lamport.subscriptions.v1.ResumeRequest"
             ]
         );
     }

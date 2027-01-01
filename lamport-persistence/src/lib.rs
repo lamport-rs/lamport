@@ -1,8 +1,8 @@
 //! The storage of a Lamport node.
 //!
-//! [`Store`] is the single entry point. It holds the contexts, their events and their snapshots, in one of two
-//! database engines: PostgreSQL for every deployment, and Turso, inside the process, for development. [`Database`]
-//! selects the engine. Once a store is open, both engines behave the same.
+//! [`Store`] is the single entry point. It holds the contexts with their events, snapshots and subscriptions, in one
+//! of two database engines: PostgreSQL for every deployment, and Turso, inside the process, for development.
+//! [`Database`] selects the engine. Once a store is open, both engines behave the same.
 
 mod append;
 mod changes;
@@ -12,6 +12,7 @@ mod events;
 mod page;
 mod postgres;
 mod snapshots;
+mod subscriptions;
 mod turso;
 
 use std::fmt;
@@ -28,6 +29,7 @@ pub use crate::events::{
     StoredEvent, Tag,
 };
 pub use crate::snapshots::{FoundSnapshot, Snapshot};
+pub use crate::subscriptions::{NewSubscription, Segment, Subscription, SubscriptionChange};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -83,10 +85,10 @@ pub enum Error {
         /// Head of the context.
         head: i64,
     },
-    /// The position of the snapshot is beyond the head of the context. It was not stored.
-    #[error("the position {position} of the snapshot is beyond the head {head} of the context")]
-    SnapshotBeyondHead {
-        /// Position of the snapshot.
+    /// The position of a snapshot or a subscription is beyond the head of the context. Nothing was stored.
+    #[error("the position {position} is beyond the head {head} of the context")]
+    PositionBeyondHead {
+        /// The position.
         position: i64,
         /// Head of the context.
         head: i64,
@@ -114,7 +116,7 @@ impl Error {
             | Self::ContextMissing(_)
             | Self::ConditionNotMet
             | Self::ConditionBeyondHead { .. }
-            | Self::SnapshotBeyondHead { .. }
+            | Self::PositionBeyondHead { .. }
             | Self::TooManyWaiting => false,
         }
     }
@@ -169,8 +171,8 @@ impl Store {
     /// Deletes a context. Returns `false` if it did not exist.
     ///
     /// Every subscription to the changes receives [`Change::Deleted`]. The name can be used for a new context at
-    /// once. On PostgreSQL, the events and snapshots stay stored until [`Self::reclaim`] removes them, but no call
-    /// returns them.
+    /// once. On PostgreSQL, everything that it stored stays until [`Self::reclaim`] removes it, but no call
+    /// returns it.
     ///
     /// # Errors
     ///
@@ -298,6 +300,76 @@ impl Store {
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn snapshot(&self, context: &str, key: &[u8], version: &str, last: i64) -> Result<FoundSnapshot> {
         self.engine.snapshot(context, key, version, last).await
+    }
+
+    /// Creates a subscription, unless the name exists. Returns whether it did, and the subscription as it is stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and stores nothing, if the context doesn't exist, or if the name doesn't exist and the
+    /// position is beyond the head. If the database fails, the subscription can be stored.
+    pub async fn create_subscription(&self, context: &str, new: NewSubscription<'_>) -> Result<(bool, Subscription)> {
+        self.engine.create_subscription(context, new).await
+    }
+
+    /// Lists the names of the subscriptions of a context, in the order of their bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn subscriptions(&self, context: &str) -> Result<Vec<String>> {
+        self.engine.subscriptions(context).await
+    }
+
+    /// Returns the subscription `name`, if it exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn subscription(&self, context: &str, name: &str) -> Result<Option<Subscription>> {
+        self.engine.subscription(context, name).await
+    }
+
+    /// Changes the subscription `name` if its selection is the expected one. Returns whether it is, and the
+    /// subscription as it is stored then. Returns `None` if it doesn't exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn change_subscription(
+        &self,
+        context: &str,
+        name: &str,
+        change: SubscriptionChange<'_>,
+    ) -> Result<Option<(bool, Subscription)>> {
+        self.engine.change_subscription(context, name, change).await
+    }
+
+    /// Sets all segments of the subscription `name` to `position`. Returns `false` if it doesn't exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist, the position is beyond its head, or the database fails.
+    pub async fn reset_subscription(&self, context: &str, name: &str, position: i64) -> Result<bool> {
+        self.engine.reset_subscription(context, name, position).await
+    }
+
+    /// Pauses the subscription `name`, or resumes it. Returns `false` if it doesn't exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn pause_subscription(&self, context: &str, name: &str, paused: bool) -> Result<bool> {
+        self.engine.pause_subscription(context, name, paused).await
+    }
+
+    /// Deletes the subscription `name` with its segments. Returns `false` if it didn't exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist or the database fails.
+    pub async fn delete_subscription(&self, context: &str, name: &str) -> Result<bool> {
+        self.engine.delete_subscription(context, name).await
     }
 
     /// Subscribes to the deletions of contexts, by any node that shares the database.
