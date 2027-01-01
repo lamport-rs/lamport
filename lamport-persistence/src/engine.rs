@@ -5,15 +5,16 @@
 //! and the same tests check it on both engines.
 
 use std::fmt::Debug;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
-use crate::{Changes, Result};
+use crate::{Append, Appended, Changes, EventPage, PageQuery, Reclaimed, Result};
 
 /// A database engine: every concern of the store.
-pub(crate) trait Engine: Contexts + Notifications + Debug + Send + Sync + 'static {}
+pub(crate) trait Engine: Contexts + Events + Notifications + Debug + Send + Sync + 'static {}
 
-impl<T: Contexts + Notifications + Debug + Send + Sync + 'static> Engine for T {}
+impl<T: Contexts + Events + Notifications + Debug + Send + Sync + 'static> Engine for T {}
 
 /// The contexts.
 #[async_trait]
@@ -22,6 +23,17 @@ pub(crate) trait Contexts {
     async fn delete_context(&self, name: &str) -> Result<bool>;
     async fn has_context(&self, name: &str) -> Result<bool>;
     async fn contexts(&self) -> Result<Vec<String>>;
+    async fn reclaim(&self, rows: i64) -> Result<Reclaimed>;
+}
+
+/// The events of the contexts.
+#[async_trait]
+pub(crate) trait Events {
+    async fn append(&self, context: &str, append: Append) -> Result<Appended>;
+    async fn remove_receipts(&self, age: Duration) -> Result<u64>;
+    async fn read(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage>;
+    async fn head(&self, context: &str) -> Result<i64>;
+    async fn position_at(&self, context: &str, timestamp: i64) -> Result<i64>;
 }
 
 /// The changes made by any node.

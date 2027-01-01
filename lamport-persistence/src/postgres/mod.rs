@@ -2,7 +2,9 @@
 //!
 //! Nodes learn of contexts that another node deleted through notifications.
 
+mod append;
 mod connections;
+mod events;
 mod notifications;
 pub(crate) mod sign_in;
 
@@ -13,10 +15,11 @@ use sqlx::Executor as _;
 use sqlx::postgres::{PgConnection, PgPoolOptions};
 use tokio::task::JoinSet;
 
+use crate::append::Appends;
 use crate::engine::Contexts;
-use crate::postgres::connections::Connections;
+use crate::postgres::connections::{Connections, Pools};
 use crate::postgres::sign_in::PasswordCommand;
-use crate::{DatabaseError, Error, PostgresServer, Result};
+use crate::{AppendSettings, DatabaseError, Error, PostgresServer, Reclaimed, Result};
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
@@ -95,16 +98,33 @@ const SESSION_SETTINGS: &str = "\
     SET tcp_user_timeout = '30000'; \
     SET idle_in_transaction_session_timeout = '5000'";
 
-/// Configures a pool of at most `connections`.
+/// Number of connections for appends at most: one per context that receives appends at the same time.
+const APPEND_CONNECTIONS: u32 = 12;
+
+/// More settings of the sessions for appends, so that PostgreSQL plans each statement once, by key.
+///
+/// The statement that stores events has arrays of their fields. PostgreSQL otherwise plans it again for the lengths of
+/// each array, which takes longer than storing them. It makes the plan when the session first runs the statement, and
+/// for a table that is still empty, it would prefer to read the whole table.
+const APPEND_SETTINGS: &str = "\
+    SET plan_cache_mode = 'force_generic_plan'; \
+    SET enable_seqscan = off; \
+    SET enable_bitmapscan = off; \
+    SET enable_hashjoin = off; \
+    SET enable_mergejoin = off; \
+    SET jit = off";
+
+/// Configures a pool of at most `connections`, whose sessions get `settings` besides [`SESSION_SETTINGS`].
 ///
 /// A connection is checked before use only if it was idle for longer than [`TRUSTED_IDLE`], because the check
 /// costs a round trip. One that doesn't answer is replaced.
-fn pool_options(connections: u32) -> PgPoolOptions {
+fn pool_options(connections: u32, settings: &'static str) -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(connections.max(1))
-        .after_connect(|connection, _metadata| {
+        .after_connect(move |connection, _metadata| {
             Box::pin(async move {
-                connection.execute(sqlx::raw_sql(SESSION_SETTINGS)).await?;
+                let settings = format!("{SESSION_SETTINGS}; {settings}");
+                connection.execute(sqlx::raw_sql(&settings)).await?;
                 Ok(())
             })
         })
@@ -123,6 +143,7 @@ fn pool_options(connections: u32) -> PgPoolOptions {
 #[derive(Debug)]
 pub(crate) struct Postgres {
     pool: Connections,
+    appends: Appends<append::Writer>,
     /// Renews the password, and ends with this.
     _renewal: JoinSet<()>,
 }
@@ -130,7 +151,7 @@ pub(crate) struct Postgres {
 impl Postgres {
     /// Connects to the database of `server` and brings its schema up to date. A password command runs again every
     /// `renewal`.
-    pub(crate) async fn connect(server: &PostgresServer, renewal: Duration) -> Result<Self> {
+    pub(crate) async fn connect(server: &PostgresServer, appends: AppendSettings, renewal: Duration) -> Result<Self> {
         let options = sign_in::options(server).await?;
         tracing::info!(
             name: "store.database.opening",
@@ -138,7 +159,7 @@ impl Postgres {
             port = server.port,
             "opening the database",
         );
-        let pool = match pool_options(server.connections).connect_with(options.clone()).await {
+        let pool = match pool_options(server.connections, "").connect_with(options.clone()).await {
             // The pool retried until its timeout, and doesn't report why it got no connection.
             Err(sqlx::Error::PoolTimedOut) => {
                 answered_within(ALIVE_TIMEOUT, notifications::admitted(&options)).await?;
@@ -147,11 +168,23 @@ impl Postgres {
             pool => pool?,
         };
         sqlx::migrate!("./migrations").run(&pool).await?;
-        let pool = Connections::new(pool, PasswordCommand::of(&server.password));
+        let pools = Pools {
+            main: pool,
+            appends: pool_options(APPEND_CONNECTIONS, APPEND_SETTINGS).connect_lazy_with(options),
+        };
+        let pool = Connections::new(pools, PasswordCommand::of(&server.password));
+        let writer = append::Writer {
+            pool: pool.for_appends(),
+            durability: appends.durability,
+        };
         let mut tasks = JoinSet::new();
         let renewing = pool.clone();
         tasks.spawn(async move { renewing.renew_every(renewal).await });
-        Ok(Self { pool, _renewal: tasks })
+        Ok(Self {
+            pool,
+            appends: Appends::new(writer, appends.waiting_bytes),
+            _renewal: tasks,
+        })
     }
 }
 
@@ -167,10 +200,13 @@ impl Contexts for Postgres {
 
     async fn delete_context(&self, name: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let deleted = sqlx::query("DELETE FROM contexts WHERE name = $1")
-            .bind(name)
-            .execute(&mut tx)
-            .await?;
+        // The row stays until `reclaim` has removed what the context stored. An append under way has locked the row, and
+        // commits first.
+        let deleted =
+            sqlx::query("UPDATE contexts SET former_name = name, name = NULL, deleted_at = now() WHERE name = $1")
+                .bind(name)
+                .execute(&mut tx)
+                .await?;
         if deleted.rows_affected() == 0 {
             tx.rollback().await?;
             return Ok(false);
@@ -195,10 +231,42 @@ impl Contexts for Postgres {
 
     async fn contexts(&self) -> Result<Vec<String>> {
         // The collation of the database can differ from the order of the bytes, which Turso sorts by.
-        let names = sqlx::query_scalar("SELECT name FROM contexts ORDER BY name COLLATE \"C\"")
+        let names = sqlx::query_scalar("SELECT name FROM contexts WHERE name IS NOT NULL ORDER BY name COLLATE \"C\"")
             .fetch_all(&self.pool)
             .await?;
         Ok(names)
+    }
+
+    async fn reclaim(&self, rows: i64) -> Result<Reclaimed> {
+        let mut tx = self.pool.begin().await?;
+        // Each node works on a deleted context of its own.
+        let deleted: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM contexts WHERE name IS NULL ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED")
+                .fetch_optional(&mut tx)
+                .await?;
+        let Some(id) = deleted else {
+            tx.rollback().await?;
+            return Ok(Reclaimed::Nothing);
+        };
+        for table in ["event_tags", "events"] {
+            let removed = sqlx::query(&format!(
+                "DELETE FROM {table} WHERE ctid = ANY(ARRAY(SELECT ctid FROM {table} WHERE context_id = $1 LIMIT $2))"
+            ))
+            .bind(id)
+            .bind(rows)
+            .execute(&mut tx)
+            .await?;
+            if removed.rows_affected() > 0 {
+                tx.commit().await?;
+                return Ok(Reclaimed::Rows(removed.rows_affected()));
+            }
+        }
+        sqlx::query("DELETE FROM contexts WHERE id = $1")
+            .bind(id)
+            .execute(&mut tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Reclaimed::Context)
     }
 }
 
@@ -215,7 +283,7 @@ mod tests {
 
     use super::{Postgres, is_away, is_leaving, sign_in};
     use crate::engine::Notifications as _;
-    use crate::{Password, PostgresServer};
+    use crate::{AppendSettings, Password, PostgresServer};
 
     #[test]
     fn a_database_that_is_away_is_told_from_one_that_answers() {
@@ -256,7 +324,9 @@ mod tests {
             ..PostgresServer::default()
         };
         let runs = || std::fs::read_to_string(&file).unwrap().lines().count();
-        let store = Postgres::connect(&server, Duration::from_millis(50)).await.unwrap();
+        let store = Postgres::connect(&server, AppendSettings::default(), Duration::from_millis(50))
+            .await
+            .unwrap();
         let renewed = async {
             while runs() < 3 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -290,7 +360,9 @@ mod tests {
             },
             ..PostgresServer::default()
         };
-        let store = Postgres::connect(&server, sign_in::RENEWAL).await.unwrap();
+        let store = Postgres::connect(&server, AppendSettings::default(), sign_in::RENEWAL)
+            .await
+            .unwrap();
         let change = "ALTER USER lamport PASSWORD 'changed'";
         sqlx::query(change).execute(&store.pool).await.unwrap();
 

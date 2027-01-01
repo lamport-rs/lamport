@@ -3,20 +3,23 @@
 //! One node uses it, over one connection that runs one statement at a time. Notifications are a channel of the
 //! process.
 
+mod events;
 mod sql;
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use ::turso::Connection;
 use async_trait::async_trait;
-use tokio::sync::Mutex;
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{Mutex, MutexGuard};
 
+use crate::append::Appends;
 use crate::changes::ChangeFeed;
 use crate::engine::{Contexts, Notifications};
 use crate::turso::sql::Sql;
-use crate::{Change, Changes, DatabaseError, Error, Result};
+use crate::{AppendSettings, Change, Changes, DatabaseError, Durability, Error, Reclaimed, Result};
 
 impl From<::turso::Error> for Error {
     fn from(error: ::turso::Error) -> Self {
@@ -24,24 +27,50 @@ impl From<::turso::Error> for Error {
     }
 }
 
-/// Version of the schema in `schema.sql`. Databases with version 1 exist, from before the first release.
-const SCHEMA_VERSION: i64 = 2;
+/// Version of the schema in `schema.sql`. Databases with lower versions exist, from before the first release.
+const SCHEMA_VERSION: i64 = 3;
 
 /// Number of changes that a subscriber can be behind before its subscription ends.
 const CHANGE_BUFFER: usize = 4096;
 
-/// The Turso engine.
+/// The database, with its one connection.
 #[derive(Debug)]
-pub(crate) struct Turso {
+struct Db {
     connection: Mutex<Connection>,
-    changes: broadcast::Sender<Change>,
     /// Holds the exclusive lock of a database file for as long as the database is open.
     _owner: Option<File>,
 }
 
+impl Db {
+    /// Waits for the connection, and rolls back a transaction that its last user left open, because it failed or its
+    /// caller left.
+    async fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
+        let connection = self.connection.lock().await;
+        if !connection.is_autocommit()? {
+            sql::run(&connection, "ROLLBACK").await?;
+        }
+        Ok(connection)
+    }
+
+    /// Starts a transaction, which has to end with `COMMIT`. Otherwise it is rolled back.
+    async fn begin(&self) -> Result<MutexGuard<'_, Connection>> {
+        let connection = self.connection().await?;
+        sql::run(&connection, "BEGIN IMMEDIATE").await?;
+        Ok(connection)
+    }
+}
+
+/// The Turso engine.
+#[derive(Debug)]
+pub(crate) struct Turso {
+    db: Arc<Db>,
+    appends: Appends<events::Writer>,
+    changes: broadcast::Sender<Change>,
+}
+
 impl Turso {
     /// Opens the database in the file at `path`, or in memory, and brings its schema up to date.
-    pub(crate) async fn open(path: Option<&Path>) -> Result<Self> {
+    pub(crate) async fn open(path: Option<&Path>, appends: AppendSettings) -> Result<Self> {
         let location = match path {
             Some(path) => path
                 .to_str()
@@ -51,10 +80,17 @@ impl Turso {
         let owner = path.map(own).transpose()?;
         let connection = ::turso::Builder::new_local(location).build().await?.connect()?;
         migrate(&connection).await?;
-        Ok(Self {
+        if appends.durability == Durability::Deferred {
+            connection.execute("PRAGMA synchronous = NORMAL", ()).await?;
+        }
+        let db = Arc::new(Db {
             connection: Mutex::new(connection),
-            changes: broadcast::channel(CHANGE_BUFFER).0,
             _owner: owner,
+        });
+        Ok(Self {
+            appends: Appends::new(events::Writer(Arc::clone(&db)), appends.waiting_bytes),
+            db,
+            changes: broadcast::channel(CHANGE_BUFFER).0,
         })
     }
 }
@@ -111,30 +147,42 @@ async fn migrate(connection: &Connection) -> Result<()> {
 #[async_trait]
 impl Contexts for Turso {
     async fn create_context(&self, name: &str) -> Result<bool> {
-        let connection = self.connection.lock().await;
+        let connection = self.db.connection().await?;
         let mut insert = Sql::new("INSERT INTO contexts (name) VALUES (");
         let created = sql::execute(&connection, insert.bind(name).push(") ON CONFLICT DO NOTHING")).await?;
         Ok(created == 1)
     }
 
     async fn delete_context(&self, name: &str) -> Result<bool> {
-        let connection = self.connection.lock().await;
-        let deleted = sql::execute(&connection, Sql::new("DELETE FROM contexts WHERE name = ").bind(name)).await?;
-        if deleted == 1 {
-            // Under the lock of the connection, so changes are announced in their order. Fails only without a subscriber.
-            let _no_subscriber = self.changes.send(Change::Deleted(name.to_owned()));
+        let tx = self.db.begin().await?;
+        let found = sql::query(&tx, Sql::new("SELECT id FROM contexts WHERE name = ").bind(name)).await?;
+        let Some(row) = found.first() else {
+            return Ok(false);
+        };
+        let id = row.int(0)?;
+        for table in ["event_tags", "events", "append_receipts"] {
+            let mut delete = Sql::new(&format!("DELETE FROM {table} WHERE context_id = "));
+            sql::execute(&tx, delete.bind(id)).await?;
         }
-        Ok(deleted == 1)
+        sql::execute(&tx, Sql::new("DELETE FROM contexts WHERE id = ").bind(id)).await?;
+        sql::run(&tx, "COMMIT").await?;
+        // Under the lock of the connection, so changes are announced in their order. Fails only without a subscriber.
+        let _no_subscriber = self.changes.send(Change::Deleted(name.to_owned()));
+        Ok(true)
+    }
+
+    async fn reclaim(&self, _rows: i64) -> Result<Reclaimed> {
+        Ok(Reclaimed::Nothing)
     }
 
     async fn has_context(&self, name: &str) -> Result<bool> {
-        let connection = self.connection.lock().await;
+        let connection = self.db.connection().await?;
         let found = sql::query(&connection, Sql::new("SELECT 1 FROM contexts WHERE name = ").bind(name)).await?;
         Ok(found.first().is_some())
     }
 
     async fn contexts(&self) -> Result<Vec<String>> {
-        let connection = self.connection.lock().await;
+        let connection = self.db.connection().await?;
         let rows = sql::query(&connection, &Sql::new("SELECT name FROM contexts ORDER BY name")).await?;
         rows.iter().map(|row| row.text(0)).collect()
     }
@@ -164,13 +212,13 @@ impl Notifications for Turso {
 #[cfg(test)]
 mod tests {
     use super::{SCHEMA_VERSION, Turso};
-    use crate::Error;
     use crate::turso::sql::{self, Sql};
+    use crate::{AppendSettings, Error};
 
     #[tokio::test]
     async fn a_database_with_the_schema_of_another_version_is_refused() {
-        let turso = Turso::open(None).await.unwrap();
-        let connection = turso.connection.lock().await;
+        let turso = Turso::open(None, AppendSettings::default()).await.unwrap();
+        let connection = turso.db.connection.lock().await;
         super::migrate(&connection).await.unwrap();
         for other in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
             sql::execute(

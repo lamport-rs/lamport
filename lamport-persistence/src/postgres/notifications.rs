@@ -120,7 +120,7 @@ impl Notifications for Postgres {
             }
         };
         // A pool of its own: after the host vanished, a listener returns its connection only when TCP gives up.
-        let pool = pool_options(1)
+        let pool = pool_options(1, "")
             .idle_timeout(None)
             .max_lifetime(None)
             .connect_lazy_with(options);

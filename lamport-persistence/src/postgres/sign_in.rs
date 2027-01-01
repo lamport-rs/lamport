@@ -181,7 +181,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{PasswordCommand, options, printed};
-    use crate::postgres::connections::Connections;
+    use crate::postgres::connections::{Connections, Pools};
     use crate::postgres::is_away;
     use crate::{Password, PostgresServer, Tls, TlsMode};
 
@@ -361,7 +361,11 @@ mod tests {
             program: "sh".to_owned(),
             args: ["-c", script, file, seconds].map(str::to_owned).to_vec(),
         };
-        Connections::new(pool, PasswordCommand::of(&command))
+        let pools = Pools {
+            main: pool.clone(),
+            appends: pool,
+        };
+        Connections::new(pools, PasswordCommand::of(&command))
     }
 
     /// Removes the files of a test, and returns how often the command ran.

@@ -33,6 +33,17 @@ impl Sql {
         self
     }
 
+    /// Appends a parameter for each of `values`, separated by commas.
+    pub(crate) fn bind_all<V: Into<Value>>(&mut self, values: impl IntoIterator<Item = V>) -> &mut Self {
+        for (index, value) in values.into_iter().enumerate() {
+            if index > 0 {
+                self.text.push_str(", ");
+            }
+            self.bind(value);
+        }
+        self
+    }
+
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
@@ -113,6 +124,19 @@ impl Row {
             other => Err(Self::unexpected(column, &other, "text")),
         }
     }
+
+    pub(crate) fn blob(&self, column: usize) -> Result<Vec<u8>> {
+        self.opt_blob(column)?
+            .ok_or_else(|| Self::unexpected(column, &Value::Null, "a blob"))
+    }
+
+    pub(crate) fn opt_blob(&self, column: usize) -> Result<Option<Vec<u8>>> {
+        match self.value(column)? {
+            Value::Null => Ok(None),
+            Value::Blob(value) => Ok(Some(value)),
+            other => Err(Self::unexpected(column, &other, "a blob")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -124,8 +148,9 @@ mod tests {
     #[test]
     fn every_bound_value_gets_a_placeholder_in_order() {
         let mut sql = Sql::new("SELECT 1 WHERE a = ");
-        sql.bind(1_i64).push(" AND b = ").bind("x").push(" LIMIT 1");
-        assert_eq!(sql.text(), "SELECT 1 WHERE a = ? AND b = ? LIMIT 1");
-        assert_eq!(sql.params(), [Value::Integer(1), Value::Text("x".to_owned())]);
+        sql.bind(1_i64).push(" AND b IN (").bind_all(["x", "y"]).push(")");
+        assert_eq!(sql.text(), "SELECT 1 WHERE a = ? AND b IN (?, ?)");
+        let text = |value: &str| Value::Text(value.to_owned());
+        assert_eq!(sql.params(), [Value::Integer(1), text("x"), text("y")]);
     }
 }

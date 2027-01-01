@@ -9,8 +9,8 @@ context, and access can be granted for a single context. All contexts share the 
 
 Clients address a context by name. The database also assigns each context an immutable identifier. An identifier is
 reused only if the database [was restored](./tiered-storage.md#history-identifier) to an earlier time. Events, tags,
-snapshots and append receipts reference the identifier. Each statement resolves the name to the identifier. A stream
-keeps the identifier it started with, so it never continues in another context with the same name.
+snapshots and append receipts reference the identifier. Each statement resolves the name to the identifier. A read or
+stream keeps the identifier it started with, so it never continues in another context with the same name.
 
 A context that is deleted and created again with the same name is a new context.
 
@@ -54,6 +54,11 @@ context](./protocol.md#no-default-context).
    objects](./tiered-storage.md#deletion-of-a-context) of the context, if there are any, after the [restore
    window](./tiered-storage.md#restore-window) is over.
 4. The context row is deleted last. If a node stops during the deletion, another node continues it.
+
+The [append receipts](./event-store.md#append-receipts) of a deleted context expire like all others. They have no effect
+on a new context with the same name.
+
+On [Turso](./persistence.md#engines), one transaction deletes the context and everything that it stored.
 
 ## Handlers of a context
 
