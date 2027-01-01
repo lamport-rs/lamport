@@ -7,7 +7,7 @@ use std::time::Duration;
 use lamport_frontend::proto::commands::answer::Outcome as Answered;
 use lamport_frontend::proto::commands::invoke_response::Outcome;
 use support::contexts::Contexts;
-use support::{Client, Handler, Node, answer, channel, command, done, outcome, send, soon};
+use support::{Client, Handler, Node, answer, channel, command, done, in_default, outcome, send, soon};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tonic::transport::Endpoint;
@@ -16,7 +16,7 @@ use tonic::transport::Endpoint;
 async fn first_client(node: &Node) -> Client {
     let channel = channel(node.address).await;
     Contexts::on(channel.clone()).create("default").await.unwrap();
-    Client::new(channel)
+    Client::new(in_default(channel))
 }
 
 /// Opens a connection. Returns it if the server keeps it.
@@ -98,7 +98,7 @@ async fn a_client_that_freezes_while_it_receives_gives_its_connection_back() {
             let endpoint = endpoint
                 .initial_stream_window_size(1 << 30)
                 .initial_connection_window_size(1 << 30);
-            let client = Client::new(endpoint.connect().await.unwrap());
+            let client = Client::new(in_default(endpoint.connect().await.unwrap()));
             let mut handler = Handler::connect(&client, "one", "name", 1_000).await;
             // The answer shows that the server has the permits.
             handler.subscribe(&[("other", 0)]).await;

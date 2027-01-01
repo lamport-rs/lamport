@@ -18,7 +18,7 @@ use support::queries::{
     Answerer, Asker, Queries, SETTLE, Watcher, completed, done, found, large, not_run, permits, queries, question,
     unanswered, updated, updates_completed, within,
 };
-use support::{Node, reason, slow_channel, soon};
+use support::{Node, in_default, reason, slow_channel, soon};
 use tokio::time::Instant;
 use tonic::{Code, Request};
 
@@ -290,7 +290,10 @@ async fn an_invalid_live_query_is_rejected() {
 #[tokio::test]
 async fn a_live_query_ends_when_its_sender_leaves_too_much_unread() {
     let node = Node::with(|config| config.queries.unread_bytes = 300_000).await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let (client, slow) = (
+        queries(&node).await,
+        Queries::new(in_default(slow_channel(&node).await)),
+    );
     let mut handler = Answerer::connect(&client, "one", "find", 1).await;
     let mut watcher = Watcher::watch(&slow, question("q-1", "find")).await;
     begun(&mut watcher, &mut handler, &mut []).await;
@@ -336,7 +339,10 @@ async fn the_largest_update_and_the_largest_live_query_arrive() {
 #[tokio::test]
 async fn a_handler_that_does_not_read_delays_no_live_query_of_others() {
     let node = Node::start().await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let (client, slow) = (
+        queries(&node).await,
+        Queries::new(in_default(slow_channel(&node).await)),
+    );
     let _silent = Answerer::connect(&slow, "silent", "find", 0).await;
     let mut reads = Answerer::connect(&client, "reads", "find", 1_000).await;
     let mut kept = Vec::new();

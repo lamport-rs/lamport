@@ -15,7 +15,7 @@ use support::queries::{
     Answerer, Asker, Queries, ROOM, SETTLE, completed, done, found, large, not_run, open, permits, queries, query,
     question, results, subscribe, unanswered, unsubscribe, within,
 };
-use support::{Handler, Node, command, outcome, reason, send, slow_channel, soon};
+use support::{Handler, Node, command, in_default, outcome, reason, send, slow_channel, soon};
 use tokio::time::Instant;
 use tonic::{Code, Request};
 
@@ -208,7 +208,10 @@ async fn a_query_for_which_there_is_no_memory_is_not_run() {
 #[tokio::test]
 async fn a_query_waits_if_the_stream_of_its_handler_is_full() {
     let node = Node::with(|config| config.limits.queued_bytes = 1_000_000).await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let (client, slow) = (
+        queries(&node).await,
+        Queries::new(in_default(slow_channel(&node).await)),
+    );
     let sized = |id: &str, bytes| AskRequest {
         query: Some(Query {
             payload: vec![7; bytes],
@@ -386,7 +389,10 @@ async fn a_handler_that_stops_cleanly_loses_nothing() {
 #[tokio::test]
 async fn a_slow_sender_receives_every_result_and_delays_nobody_else() {
     let node = Node::start().await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let (client, slow) = (
+        queries(&node).await,
+        Queries::new(in_default(slow_channel(&node).await)),
+    );
     let mut handler = Answerer::connect(&client, "one", "find", 100).await;
     let mut asker = Asker::ask(&slow, question("slow", "find")).await;
     let (number, _) = handler.received().await;
@@ -430,7 +436,10 @@ async fn a_slow_sender_receives_every_result_and_delays_nobody_else() {
 #[tokio::test]
 async fn the_time_of_a_query_is_up_although_its_sender_does_not_read() {
     let node = Node::start().await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let (client, slow) = (
+        queries(&node).await,
+        Queries::new(in_default(slow_channel(&node).await)),
+    );
     let mut handler = Answerer::connect(&client, "one", "find", 1).await;
     let asker = Asker::ask(&slow, within("q-1", "find", 500)).await;
     let (number, _) = handler.received().await;
@@ -446,7 +455,10 @@ async fn the_time_of_a_query_is_up_although_its_sender_does_not_read() {
 #[tokio::test]
 async fn a_query_ends_when_its_sender_leaves_too_much_unread() {
     let node = Node::with(|config| config.queries.unread_bytes = 300_000).await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let (client, slow) = (
+        queries(&node).await,
+        Queries::new(in_default(slow_channel(&node).await)),
+    );
     let mut handler = Answerer::connect(&client, "one", "find", 1).await;
     let asker = Asker::ask(&slow, question("q-1", "find")).await;
     let (number, _) = handler.received().await;
@@ -462,7 +474,10 @@ async fn a_query_ends_when_its_sender_leaves_too_much_unread() {
 #[tokio::test]
 async fn above_the_total_the_query_that_was_read_last_the_longest_ago_ends() {
     let node = Node::with(|config| config.queries.unread_total_bytes = 1_000_000).await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let (client, slow) = (
+        queries(&node).await,
+        Queries::new(in_default(slow_channel(&node).await)),
+    );
     let mut handler = Answerer::connect(&client, "one", "find", 2).await;
     let first = Asker::ask(&slow, question("first", "find")).await;
     let (first_number, _) = handler.received().await;
@@ -623,7 +638,10 @@ async fn a_server_that_stops_lets_handlers_finish_and_runs_no_further_query() {
 #[tokio::test]
 async fn a_server_that_stops_waits_for_a_sender_that_still_reads() {
     let node = Node::with(|config| config.drain = Duration::from_secs(4)).await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let (client, slow) = (
+        queries(&node).await,
+        Queries::new(in_default(slow_channel(&node).await)),
+    );
     let mut handler = Answerer::connect(&client, "one", "find", 1).await;
     let mut asker = Asker::ask(&slow, question("q-1", "find")).await;
     let (number, _) = handler.received().await;
@@ -647,7 +665,10 @@ async fn a_server_that_stops_waits_for_a_sender_that_still_reads() {
 #[tokio::test]
 async fn a_server_that_stops_waits_until_the_outcome_has_left() {
     let node = Node::with(|config| config.drain = Duration::from_secs(4)).await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let (client, slow) = (
+        queries(&node).await,
+        Queries::new(in_default(slow_channel(&node).await)),
+    );
     let mut handler = Answerer::connect(&client, "one", "find", 1).await;
     let asker = Asker::ask(&slow, question("q-1", "find")).await;
     let (number, _) = handler.received().await;
@@ -673,7 +694,10 @@ async fn a_server_that_stops_waits_until_the_outcome_has_left() {
 #[tokio::test]
 async fn a_server_that_stops_gives_up_on_a_sender_that_does_not_read() {
     let node = Node::with(|config| config.drain = Duration::from_millis(300)).await;
-    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let (client, slow) = (
+        queries(&node).await,
+        Queries::new(in_default(slow_channel(&node).await)),
+    );
     let mut handler = Answerer::connect(&client, "one", "find", 1).await;
     let _asker = Asker::ask(&slow, question("q-1", "find")).await;
     let (number, _) = handler.received().await;

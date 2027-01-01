@@ -1,7 +1,7 @@
 // Sending and handling commands.
 //
 // The call metadata `lamport-context` names the context of a call, with 1 to 255 visible ASCII
-// characters. Without it, the context is `default`.
+// characters. It is required. A call without it fails with `REQUEST_INVALID`.
 //
 // A request, and a message of a handler, is at most 4 MiB when encoded and has at most 65,536 fields,
 // including those of the messages in it. A handler with more names sends several `Subscribe`.

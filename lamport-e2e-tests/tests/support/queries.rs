@@ -16,12 +16,11 @@ use lamport_frontend::proto::queries::{
     WatchRequest, WatchResponse, not_run, unanswered,
 };
 use tokio::sync::mpsc;
-use tonic::transport::Channel;
 use tonic::{IntoRequest, Status, Streaming};
 
-use super::{Node, channel, soon};
+use super::{InDefault, Node, channel, in_default, soon};
 
-pub type Queries = QueriesServiceClient<Channel>;
+pub type Queries = QueriesServiceClient<InDefault>;
 
 /// Number of results that a handler can send before its sender reads.
 pub const ROOM: u32 = 16;
@@ -30,7 +29,7 @@ pub const ROOM: u32 = 16;
 pub const SETTLE: Duration = Duration::from_millis(100);
 
 pub async fn queries(node: &Node) -> Queries {
-    QueriesServiceClient::new(channel(node.address).await)
+    Queries::new(in_default(channel(node.address).await))
 }
 
 pub fn query(id: &str, name: &str) -> Query {

@@ -20,13 +20,17 @@ use lamport_server::{Config, Error, Server};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::metadata::MetadataValue;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, IntoStreamingRequest as _, Request, Status, Streaming};
 use tonic_types::StatusExt as _;
 
 use self::contexts::Contexts;
 
-pub type Client = CommandsServiceClient<Channel>;
+/// A connection whose calls are in the context `default`, unless a test names another one.
+pub type InDefault = InterceptedService<Channel, fn(Request<()>) -> Result<Request<()>, Status>>;
+
+pub type Client = CommandsServiceClient<InDefault>;
 
 /// How long a test waits for something that should happen at once.
 const SOON: Duration = Duration::from_secs(5);
@@ -77,7 +81,7 @@ impl Node {
     }
 
     pub async fn client(&self) -> Client {
-        Client::new(channel(self.address).await)
+        Client::new(in_default(channel(self.address).await))
     }
 }
 
@@ -92,6 +96,15 @@ pub async fn slow_channel(node: &Node) -> Channel {
     soon(endpoint.initial_stream_window_size(65_535).connect())
         .await
         .unwrap()
+}
+
+pub fn in_default(channel: Channel) -> InDefault {
+    InterceptedService::new(channel, |mut request| {
+        if !request.metadata().contains_key("lamport-context") {
+            request = in_context("default", request);
+        }
+        Ok(request)
+    })
 }
 
 /// Names the context of a call.

@@ -13,7 +13,7 @@ use lamport_frontend::proto::commands::{not_run, unknown};
 use lamport_frontend::proto::queries::WatchRequest;
 use lamport_frontend::proto::queries::handle_response::Kind as QueryTold;
 use support::queries::{Answerer, Asker, completed, done as all, large, queries, question, updated};
-use support::{Client, Handler, Node, answer, command, done, outcome, reason, send, slow_channel, soon};
+use support::{Client, Handler, Node, answer, command, done, in_default, outcome, reason, send, slow_channel, soon};
 use tokio::task::JoinHandle;
 use tonic::codegen::{Body as _, Service as _, http};
 use tonic::{Code, Status};
@@ -29,6 +29,7 @@ async fn post(node: &Node, method: &str, request: &impl prost::Message) -> JoinH
     let request = http::Request::post(method)
         .header("content-type", "application/grpc")
         .header("te", "trailers")
+        .header("lamport-context", "default")
         .body(tonic::body::Body::new(Body::from(sent)))
         .unwrap();
     let mut channel = slow_channel(node).await;
@@ -107,7 +108,7 @@ async fn a_handler_that_does_not_read_a_large_command_is_disconnected_for_others
         command.payload = vec![7; 3 * MIB];
         command
     };
-    let mut stalled = Handler::connect(&Client::new(slow_channel(&node).await), "one", "name", 100).await;
+    let mut stalled = Handler::connect(&Client::new(in_default(slow_channel(&node).await)), "one", "name", 100).await;
     let lost = send(&client, large("lost", "name"));
     let mut reads = Handler::connect(&client, "two", "other", 100).await;
     // The first one can overtake the command above.

@@ -9,15 +9,17 @@ use futures_util::stream;
 use lamport_frontend::proto::admin::DeleteContextRequest;
 use lamport_frontend::proto::admin::create_context_response::Outcome;
 use lamport_frontend::proto::commands::answer::Outcome as Answered;
-use lamport_frontend::proto::commands::{invoke_response, not_run, unknown};
+use lamport_frontend::proto::commands::commands_service_client::CommandsServiceClient;
+use lamport_frontend::proto::commands::{InvokeRequest, invoke_response, not_run, unknown};
 use lamport_frontend::proto::queries::ended::Outcome as QueryEnd;
+use lamport_frontend::proto::queries::queries_service_client::QueriesServiceClient;
 use lamport_frontend::proto::queries::watch_response::Kind as Seen;
-use lamport_frontend::proto::queries::{not_run as query_not_run, unanswered};
+use lamport_frontend::proto::queries::{WatchRequest, not_run as query_not_run, unanswered};
 use lamport_server::{Database, Password, PostgresServer};
 use lamport_testing::{PASSWORD, Postgres, Relay};
 use support::contexts::Contexts;
 use support::queries::{Answerer, Asker, Watcher, found, queries, question};
-use support::{Client, Handler, Node, answer, command, done, in_context, outcome, reason, send, soon};
+use support::{Client, Handler, Node, answer, channel, command, done, in_context, outcome, reason, send, soon};
 use tokio::time::timeout;
 use tonic::{Code, Request, Status};
 
@@ -94,7 +96,7 @@ async fn postgres_contexts_survive_a_restart() {
     contexts_survive_a_restart(&postgres_on(postgres.port())).await;
 }
 
-/// A call without the metadata is about `default` in the services for commands and queries.
+/// The metadata that names the context of other calls has no effect.
 #[tokio::test]
 async fn a_request_without_a_valid_name_changes_nothing() {
     let node = Node::start().await;
@@ -211,6 +213,36 @@ async fn nobody_handles(node: &Node) {
     let (_, watched) = Watcher::watch(&asking, question("nobody", "find")).await.rest().await;
     for ended in [asked, watched.unwrap()] {
         assert_eq!(support::queries::not_run(ended).0, query_not_run::Reason::NoHandler);
+    }
+}
+
+#[tokio::test]
+async fn a_command_a_query_and_a_handler_have_to_name_their_context() {
+    let node = Node::start().await;
+    let channel = channel(node.address).await;
+    let (mut commands, mut queries) = (
+        CommandsServiceClient::new(channel.clone()),
+        QueriesServiceClient::new(channel),
+    );
+    let invoke = InvokeRequest {
+        command: Some(command("c-1", "name")),
+        timeout_ms: None,
+    };
+    let ask = question("q-1", "find");
+    let watch = WatchRequest {
+        query: ask.query.clone(),
+        timeout_ms: None,
+    };
+    let refused = [
+        commands.invoke(invoke).await.unwrap_err(),
+        commands.handle(stream::pending()).await.unwrap_err(),
+        queries.ask(ask).await.unwrap_err(),
+        queries.watch(watch).await.unwrap_err(),
+        queries.handle(stream::pending()).await.unwrap_err(),
+    ];
+    for status in refused {
+        assert_eq!(reason(&status), (Code::InvalidArgument, "REQUEST_INVALID".to_owned()));
+        assert!(status.message().contains("lamport-context"), "{}", status.message());
     }
 }
 

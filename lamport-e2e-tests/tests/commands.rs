@@ -14,7 +14,8 @@ use lamport_frontend::proto::commands::{
 };
 use lamport_frontend::proto::common::{Binary, Value, value};
 use support::{
-    Client, Handler, Node, answer, command, done, outcome, permits, reason, result, send, send_for, slow_channel, soon,
+    Client, Handler, Node, answer, command, done, in_default, outcome, permits, reason, result, send, send_for,
+    slow_channel, soon,
 };
 use tonic::{Code, Request};
 
@@ -174,7 +175,7 @@ async fn a_command_that_exceeds_the_queues_is_not_run() {
 #[tokio::test]
 async fn a_command_waits_if_the_stream_of_its_handler_is_full() {
     let node = Node::with(|config| config.limits.queued_bytes = 1_000_000).await;
-    let (client, slow) = (node.client().await, Client::new(slow_channel(&node).await));
+    let (client, slow) = (node.client().await, Client::new(in_default(slow_channel(&node).await)));
     let sized = |id: &str, bytes| Command {
         payload: vec![7; bytes],
         ..command(id, "name")
@@ -331,7 +332,7 @@ async fn commands_with_one_key_reach_one_handler_and_load_factors_share_the_keys
 }
 
 #[tokio::test]
-async fn contexts_are_separate_and_default_without_metadata() {
+async fn contexts_are_separate() {
     let node = Node::start().await;
     let client = node.client().await;
     let mut handler = Handler::connect(&client, "one", "name", 1).await;
@@ -452,7 +453,7 @@ async fn a_command_is_delivered_only_when_the_stream_has_room() {
     let narrow = endpoint
         .initial_stream_window_size(65_535)
         .initial_connection_window_size(65_535);
-    let narrow = support::Client::new(narrow.connect().await.unwrap());
+    let narrow = support::Client::new(in_default(narrow.connect().await.unwrap()));
     let mut handler = Handler::connect(&narrow, "one", "name", 100).await;
     let sent: Vec<_> = (0..20)
         .map(|id| {

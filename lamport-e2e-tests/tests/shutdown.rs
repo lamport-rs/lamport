@@ -157,7 +157,7 @@ async fn a_client_that_does_not_read_delays_the_stop_by_one_second_at_most() {
     let node = Node::with(|config| config.drain = Duration::from_millis(100)).await;
     let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{}", node.address)).unwrap();
     let narrow = endpoint.initial_stream_window_size(65_535);
-    let narrow = support::Client::new(narrow.connect().await.unwrap());
+    let narrow = support::Client::new(support::in_default(narrow.connect().await.unwrap()));
     let _handler = Handler::connect(&narrow, "one", "name", 10).await;
     let client = node.client().await;
     // Unknown means delivered, so the stream is full.
@@ -243,7 +243,9 @@ async fn a_client_that_is_gone_is_disconnected_and_an_idle_one_is_not() {
     };
     let node = Node::with(|config| config.keepalive = keepalive).await;
     let (silence, silent) = watch::channel(false);
-    let gone_client = support::Client::new(support::channel(proxy(node.address, silent).await).await);
+    let gone_client = support::Client::new(support::in_default(
+        support::channel(proxy(node.address, silent).await).await,
+    ));
     let mut gone = Handler::connect(&gone_client, "gone", "name", 1).await;
     let client = node.client().await;
     let mut idle = Handler::connect(&client, "idle", "other", 1).await;
