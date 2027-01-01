@@ -24,6 +24,7 @@ package lamport.snapshots.v1;
 import "lamport/common/v1/values.proto";
 
 option java_multiple_files = true;
+option java_package = "rs.lamport.snapshots.v1";
 
 // Stores the snapshots of a context, one for each key.
 service SnapshotsService {

@@ -19,6 +19,7 @@ package lamport.queries.v1;
 import "lamport/common/v1/values.proto";
 
 option java_multiple_files = true;
+option java_package = "rs.lamport.queries.v1";
 
 // Routes each query to one handler and returns its results to the sender. A live query stays open and also
 // returns updates. Neither queries nor updates are stored.
