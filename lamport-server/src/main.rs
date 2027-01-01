@@ -143,10 +143,12 @@ fn start(data: Data, file: Option<&Path>) -> ExitCode {
     }
 }
 
+/// Describes `error` with its causes, except those that its own text contains.
 fn with_causes(error: &(dyn Error + 'static)) -> String {
-    match error.source() {
-        Some(cause) => format!("{error}: {}", with_causes(cause)),
-        None => error.to_string(),
+    let text = error.to_string();
+    match error.source().map(with_causes) {
+        Some(cause) if !text.ends_with(&cause) => format!("{text}: {cause}"),
+        _ => text,
     }
 }
 
@@ -181,11 +183,15 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
     // Before the server opens its database and listens, so that no signal is missed.
     let mut stop = pin!(stop_signal()?);
     match &config.database {
-        Database::Postgres { .. } => tracing::info!(name: "server.database.opening", "opening the database"),
-        Database::Embedded { path } => tracing::info!(
+        Database::Postgres { .. } => {}
+        Database::Embedded { path: None } => tracing::info!(
             name: "server.development",
-            file = path.as_ref().map(|path| tracing::field::display(path.display())),
-            "this is a development server, not for production. Without a file, its data is lost when it stops",
+            "this is a development server, not for production. Its data is lost when it stops",
+        ),
+        Database::Embedded { path: Some(file) } => tracing::info!(
+            name: "server.development",
+            file = %file.display(),
+            "this is a development server, not for production",
         ),
     }
     let server = tokio::select! {

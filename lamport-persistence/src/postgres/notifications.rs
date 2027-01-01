@@ -89,7 +89,7 @@ async fn listen(pool: &PgPool) -> sqlx::Result<PgListener> {
 ///
 /// A pool retries until its timeout, less and less often, so it reports no refusal and is slow to detect that the
 /// database is back.
-async fn admitted(options: &PgConnectOptions) -> sqlx::Result<()> {
+pub(super) async fn admitted(options: &PgConnectOptions) -> sqlx::Result<()> {
     match PgConnection::connect_with(options).await {
         Ok(connection) => connection.close().await,
         // A database that stops refuses this way the connections that it had not accepted yet.

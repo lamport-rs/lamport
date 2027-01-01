@@ -4,12 +4,13 @@
 
 mod connections;
 mod notifications;
+mod url;
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::Executor as _;
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
+use sqlx::postgres::{PgConnection, PgPoolOptions};
 
 use crate::engine::Contexts;
 use crate::postgres::connections::Connections;
@@ -115,8 +116,21 @@ pub(crate) struct Postgres {
 impl Postgres {
     /// Connects to the database at `url` and brings its schema up to date.
     pub(crate) async fn connect(url: &str, connections: u32) -> Result<Self> {
-        let options: PgConnectOptions = url.parse()?;
-        let pool = pool_options(connections).connect_with(options).await?;
+        let options = url::parse(url)?;
+        tracing::info!(
+            name: "store.database.opening",
+            host = options.get_host(),
+            port = options.get_port(),
+            "opening the database",
+        );
+        let pool = match pool_options(connections).connect_with(options.clone()).await {
+            // The pool retried until its timeout, and doesn't report why it got no connection.
+            Err(sqlx::Error::PoolTimedOut) => {
+                answered_within(ALIVE_TIMEOUT, notifications::admitted(&options)).await?;
+                return Err(sqlx::Error::PoolTimedOut.into());
+            }
+            pool => pool?,
+        };
         sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Self {
             pool: Connections::new(pool),

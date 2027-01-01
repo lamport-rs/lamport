@@ -1,7 +1,7 @@
 # Configure a server
 
 A server reads its settings from an optional YAML file and from environment variables. Only the URL of the database is
-required. All other settings have a default. For the design decisions, see
+required. For the design decisions, see
 [Configuration](../architecture/configuration.md).
 
 ## Specify the database
@@ -23,8 +23,10 @@ database:
 `database.url` and `database.url_file` can't be used together in the configuration file. `LAMPORT_DATABASE_URL`
 overrides both.
 
-The server creates its tables in an empty database. It doesn't start without a URL. If the database accepts no
-connections, the server tries to connect for 30 seconds and then exits.
+The server creates its tables in an empty database. It doesn't start without a URL. While the port refuses connections
+or PostgreSQL is starting, the server retries for 30 seconds and then exits. It exits at once after any other error,
+such as an unknown host name. A container of PostgreSQL that is starting can also cause such an error. Configure the
+container runtime to restart the server.
 
 ### Development server
 
@@ -35,12 +37,15 @@ the data, specify a file:
 lamport start-dev --db-file lamport.db
 ```
 
-A development server uses all other settings, and ignores those of the section `database`. It is a single node, and is
-not supported in production.
+The server also creates `lamport.db-wal` and `lamport.db.lock`. To copy the data, stop the server and copy `lamport.db`
+and `lamport.db-wal`.
+
+A development server doesn't use the settings of the section `database`, and ignores their environment variables. It is
+a single node, and is not supported in production.
 
 ## Start with a file
 
-1. Create a file with every setting and its default, all commented out:
+1. Create a file with every setting and its default or an example, all commented out:
 
    ```bash
    lamport config template > lamport.yaml
@@ -51,6 +56,9 @@ not supported in production.
    ```yaml
    listen:
      grpc_port: 19790
+
+   database:
+     url_file: /run/secrets/lamport-database-url
 
    limits:
      connections: 2000
@@ -103,7 +111,8 @@ file must be valid even if a variable overrides it.
 | `limits:` without a setting | Section without settings |
 
 `lamport config check` reports the same errors. It ignores `LAMPORT_CONFIG_FILE`, and doesn't check whether the port is
-free or the database is reachable. It doesn't read the file of `database.url_file`. Without a URL for the database, the
+free or the database is reachable. It doesn't validate the format of the URL, and doesn't read the file of
+`database.url_file`. Without a URL for the database, the
 settings are valid for a development server only, and the command says so.
 
 | Exit code | Meaning |

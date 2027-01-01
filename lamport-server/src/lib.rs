@@ -68,7 +68,7 @@ pub struct Server {
 impl Server {
     /// Opens the database of `config`, and then listens on its address.
     ///
-    /// A database that accepts no connections is tried for 30 seconds.
+    /// While the port of the database refuses connections, or PostgreSQL is starting, it is tried for 30 seconds.
     ///
     /// # Errors
     ///
@@ -149,7 +149,7 @@ impl Server {
             Ok(ended) => ended?,
             Err(_elapsed) => tracing::warn!(
                 name: "server.connections.open",
-                "closing the connections of clients that did not read their last responses",
+                "closing the connections with calls that are still open",
             ),
         }
         Ok(())

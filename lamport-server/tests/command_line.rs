@@ -1,7 +1,9 @@
 //! What the `lamport` command prints and how it exits.
 
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::time::Duration;
@@ -193,7 +195,15 @@ fn does_not_start_without_a_database() {
 
     let (output_with_wrong, errors) = output(lamport(&[]).env("LAMPORT_DATABASE_URL", "hunter2"));
     assert_eq!(output_with_wrong.status.code(), Some(1));
-    assert!(errors.contains("cannot open the database: "), "{errors}");
+    let once = "cannot open the database: error with configuration: relative URL without a base\n";
+    assert!(errors.ends_with(once), "{errors}");
+    assert!(!errors.contains("hunter2"), "{errors}");
+
+    // The driver ignores the first parameter, and refuses the second.
+    let url = "postgres://db/lamport?sslpassword=hunter2&sslmode=none";
+    let (output_with_unknown, errors) = output(lamport(&[]).env("LAMPORT_DATABASE_URL", url));
+    assert_eq!(output_with_unknown.status.code(), Some(1));
+    assert!(errors.contains("sslpassword"), "{errors}");
     assert!(!errors.contains("hunter2"), "{errors}");
 }
 
@@ -265,15 +275,52 @@ fn serves_until_it_is_asked_to_stop() {
 fn stops_while_it_waits_for_the_database() {
     // Accepts connections, and never answers.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = postgres_url(silent.local_addr().unwrap().port());
-    let mut server = Process::start(lamport(&[]).env("LAMPORT_DATABASE_URL", url));
-    server.logs("opening the database");
+    let port = silent.local_addr().unwrap().port();
+    // Without a password, the driver looks for one in this file. The line lacks a field.
+    let passwords = file("passwords", &format!("127.0.0.1:{port}:lamport:hunter2\n"));
+    std::fs::set_permissions(&passwords, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut server = Process::start(
+        lamport(&[])
+            .env(
+                "LAMPORT_DATABASE_URL",
+                format!("postgres://lamport@127.0.0.1:{port}/lamport"),
+            )
+            .env("PGPASSFILE", passwords),
+    );
+    let start = server.logs("opening the database");
+    assert!(start.contains(&format!("port={port}")), "{start}");
+    assert!(start.contains("Malformed line in pgpass file"), "{start}");
+    assert!(!start.contains("hunter2"), "{start}");
     let _connection = silent.accept().unwrap();
 
     let asked = Instant::now();
     let end = server.stop("TERM");
     assert!(end.contains("before it had started"), "{end}");
     assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+}
+
+/// The lookup of the database's name blocks a thread for as long as the resolver takes. So does the file in this test, a
+/// pipe that nobody writes to.
+#[cfg(unix)]
+#[test]
+fn stops_while_its_start_blocks_a_thread() {
+    let pipe = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("pipe-{}", std::process::id()));
+    let pipe = pipe.to_str().unwrap();
+    assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
+    let database = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = postgres_url(database.local_addr().unwrap().port());
+    let url = format!("{url}?sslmode=verify-ca&sslrootcert={pipe}");
+    let server = Process::start(lamport(&[]).env("LAMPORT_DATABASE_URL", url));
+    let (mut connection, _) = database.accept().unwrap();
+    connection.read_exact(&mut [0; 8]).unwrap();
+    // The answer to the request for TLS. The driver then reads the certificate.
+    connection.write_all(b"S").unwrap();
+    // Returns when the other end is open.
+    let _silent = std::fs::File::options().write(true).open(pipe).unwrap();
+    std::fs::remove_file(pipe).unwrap();
+
+    let end = server.stop("TERM");
+    assert!(end.contains("before it had started"), "{end}");
 }
 
 #[cfg(unix)]

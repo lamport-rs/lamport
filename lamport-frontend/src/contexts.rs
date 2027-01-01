@@ -78,3 +78,18 @@ fn status(error: Error) -> Status {
     }
     failed(ErrorReason::Internal, "a storage operation failed")
 }
+
+#[cfg(test)]
+mod tests {
+    use lamport_persistence::{Database, Store};
+    use tonic::Code;
+
+    use super::status;
+
+    #[tokio::test]
+    async fn a_database_that_fails_is_not_reported_as_away() {
+        let path = Some("/missing/lamport.db".into());
+        let error = Store::open(&Database::Embedded { path }).await.unwrap_err();
+        assert_eq!(status(error).code(), Code::Internal);
+    }
+}

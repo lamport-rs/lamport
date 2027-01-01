@@ -27,8 +27,8 @@ The proto files in [`proto/`](../../proto) define the services, messages and fai
 ## Call metadata
 
 The call metadata `lamport-context` names the [context](./contexts.md), with 1 to 255 visible ASCII characters.
-Without it, the context is `default`. Calls that [manage contexts](./contexts.md#management)
-name the context in the request and ignore the metadata.
+Without it, the context is `default`. Calls that [manage contexts](./contexts.md#management) name the context in the
+request and ignore the metadata.
 
 ## Answers and failures
 

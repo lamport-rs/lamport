@@ -8,6 +8,8 @@ data that can be lost in a failover. For the design decisions, see [Persistence]
 `LAMPORT_DATABASE_URL` contains the connection URL. For a URL in a file, see [Specify the
 database](./configuration.md#specify-the-database).
 
+Percent-encode special characters in the password: `p@ss/word` becomes `p%40ss%2Fword`.
+
 ## Requirements
 
 - **Version**: PostgreSQL 18.
@@ -17,6 +19,8 @@ database](./configuration.md#specify-the-database).
   PostgreSQL](../architecture/persistence.md#connections-to-postgresql).
 - **Encryption**: TLS is used if the database supports it. Otherwise, the connection is unencrypted, without a warning.
   To require TLS, set `sslmode=require` in the database URL. To also verify the certificate, set `sslmode=verify-full`.
+  For a private certificate authority, also set `sslrootcert` to the path of its certificate. For a client certificate,
+  set `sslcert` and `sslkey`.
 
 ## Connection poolers
 

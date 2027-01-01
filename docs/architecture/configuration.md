@@ -12,13 +12,14 @@ restart. For the settings and the steps to use a file, see [Configure a server](
 3. Default value. The URL of the database has none, and the server doesn't start without it.
 
 Precedence applies to each setting individually. Dependencies between settings are validated after all sources are
-merged.
+merged. A secret and the file that contains it are alternatives within the configuration file.
 
 ## Declaring a setting
 
 Each setting is declared as one field in `lamport-config`, with its comment, default, range and environment variable.
-The template that `lamport config template` prints and the [list of settings](../admin/configuration.md#settings) are
-generated from these declarations. A test fails if the list is outdated. To update the list:
+A setting with text has an example in place of the default and the range. The template that `lamport config template`
+prints and the [list of settings](../admin/configuration.md#settings) are generated from these declarations. A test
+fails if the list is outdated. To update the list:
 
 ```bash
 UPDATE_GENERATED_FILES=1 cargo test -p lamport-config
@@ -29,7 +30,8 @@ UPDATE_GENERATED_FILES=1 cargo test -p lamport-config
 - Each secret has a second setting with the suffix `_file`, which specifies a file that contains the secret.
 - An environment variable with the secret overrides both settings.
 - Secrets never appear in messages. The YAML library can quote the lines around an error, which may contain a secret.
-  Lamport disables these quotes. Error messages still state the problem and its position.
+  Lamport disables these quotes. Error messages still state the problem and its position. The PostgreSQL driver logs
+  parameters of the URL that it doesn't know. Lamport logs only their names.
 
 ## Validation at startup
 
