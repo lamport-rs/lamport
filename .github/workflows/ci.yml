@@ -292,6 +292,8 @@ jobs:
       packages: write
     steps:
       - name: tag
+        # With pipefail, unlike the default, so that a failed lookup of main fails the job.
+        shell: bash
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AMD64: ${{ needs.image.outputs.amd64 }}
