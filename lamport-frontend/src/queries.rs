@@ -10,7 +10,6 @@ use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::Passed;
 use crate::failure::{failed, invalid, node_stopping};
 use crate::handle::{Connected, Say, Session, handle, left_ms};
 use crate::proto::common::ErrorReason;
@@ -24,7 +23,6 @@ use crate::proto::queries::{
     Query, QueryResult, Results, Room, Subscribe, Subscribed, Unsubscribe, Unsubscribed, ask_response, not_run,
     unanswered,
 };
-use crate::receive::Inbound;
 use crate::request;
 use crate::send::{Sending, respond};
 
@@ -39,8 +37,8 @@ pub(crate) struct Service {
     pub(crate) timeout: Duration,
     /// Until when handlers can complete their deliveries, once the node stops.
     pub(crate) stopping: watch::Receiver<Option<Instant>>,
-    /// The streams of the handlers.
-    pub(crate) streams: TaskTracker,
+    /// The calls that a stop waits for.
+    pub(crate) running: TaskTracker,
 }
 
 #[tonic::async_trait]
@@ -56,9 +54,10 @@ impl QueriesService for Service {
         let label = format!("query {} ({})", query.id, query.name);
         let asked = self.bus.ask(&context, query, timeout).map_err(rejected)?;
         // A reply is taken only when HTTP asks for the next bytes, which gives the handler room for another.
-        let replies = unfold((asked, label), async |(mut asked, label)| {
+        let running = self.running.token();
+        let replies = unfold((asked, label, running), async |(mut asked, label, running)| {
             let reply = asked.next().await?;
-            Some((response(&label, reply), (asked, label)))
+            Some((response(&label, reply), (asked, label, running)))
         });
         Ok(respond(
             &self.sending,
@@ -69,22 +68,7 @@ impl QueriesService for Service {
     }
 
     async fn handle(&self, request: Request<Streaming<HandleRequest>>) -> Result<Response<Self::HandleStream>, Status> {
-        let context = request::context(request.metadata())?;
-        if self.stopping.borrow().is_some() {
-            return Err(node_stopping());
-        }
-        let inbound = request.extensions().get::<Passed<Inbound>>().and_then(Passed::take);
-        let Some(inbound) = inbound else {
-            return Err(failed(ErrorReason::Internal, "the server failed"));
-        };
-        let responses = handle::<QueryHandler<_, _, _>>(
-            Arc::clone(&self.bus),
-            context,
-            inbound,
-            self.stopping.clone(),
-            &self.streams,
-        );
-        Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), responses))
+        handle::<QueryHandler<_, _, _>>(&self.bus, &request, &self.sending, &self.stopping, &self.running)
     }
 }
 

@@ -116,7 +116,7 @@ fn serve(file: Option<&Path>) -> Result<(), Box<dyn Error>> {
         tracing::info!(name: "server.listening", address = %server.address(), "the server accepts connections");
         tracing::warn!(
             name: "server.access.open",
-            "access is open: every client that can reach the server can send and handle commands",
+            "access is open: every client that can reach the server can send and handle commands and queries",
         );
         server.run(stop).await?;
         tracing::info!(name: "server.stopped", "the server has shut down");

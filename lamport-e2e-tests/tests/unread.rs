@@ -3,6 +3,7 @@
 mod support;
 
 use std::pin::Pin;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use lamport_frontend::proto::commands::InvokeRequest;
@@ -157,4 +158,20 @@ async fn a_large_result_that_is_not_read_ends_its_query_for_others() {
     let (bytes, status) = self::read(stalled).await;
     assert!(bytes < 200_000, "{bytes}");
     assert_eq!(reason(&status), (Code::ResourceExhausted, "LEFT_UNREAD".to_owned()));
+}
+
+#[tokio::test]
+async fn a_server_that_stops_waits_for_a_sender_that_still_reads_its_answer() {
+    let node = Node::with(|config| config.drain = Duration::from_secs(4)).await;
+    let client = node.client().await;
+    let mut handler = Handler::connect(&client, "one", "name", 1).await;
+    let body = unread(&node, &mut handler, "c-1", 3 * MIB).await;
+    let ended = node.stop();
+    // Longer than the server gives for the last responses, once nothing is running.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    assert!(!ended.is_finished(), "the server doesn't wait for the sender");
+    let (bytes, status) = read(body).await;
+    assert!(bytes > 3 * MIB, "{bytes}");
+    assert_eq!(status.code(), Code::Ok);
+    soon(ended).await.unwrap().unwrap();
 }

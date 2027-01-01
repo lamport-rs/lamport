@@ -369,7 +369,7 @@ impl<C, R> Handler<C, R> {
 
     /// Waits until the handler may receive a command, after [`Handler::try_next`] returned none.
     pub fn ready(&self) -> impl Future<Output = ()> {
-        let waits = Waits(self);
+        let waits = Waits::new(self);
         async move {
             // All of it, not only the reference in it, so that it is dropped with the future.
             let waits = waits;
@@ -426,8 +426,21 @@ impl<C, R> Drop for Handler<C, R> {
     }
 }
 
-/// A stream that waits for its handler. Once it is dropped, nothing may take the next delivery soon.
+/// A stream that waits for the next delivery, and takes it at once.
 struct Waits<'a, C, R>(&'a Handler<C, R>);
+
+impl<'a, C, R> Waits<'a, C, R> {
+    fn new(stream: &'a Handler<C, R>) -> Self {
+        if let Some(handler) = stream.bus.state().handlers.get_mut(&stream.connection) {
+            handler.waits = true;
+            // One can have been queued since the stream found none.
+            if !handler.queue.is_empty() {
+                handler.wake();
+            }
+        }
+        Self(stream)
+    }
+}
 
 impl<C, R> Drop for Waits<'_, C, R> {
     fn drop(&mut self) {
@@ -480,7 +493,7 @@ struct Connected<C> {
     subscriptions: HashSet<String>,
     permits: u32,
     queue: BTreeMap<Turn, Queued<C>>,
-    /// Whether the stream has room, asked for a command, and got none.
+    /// Whether the stream has room and waits for a command, as [`Waits`] does.
     waits: bool,
     /// The number of its last delivery.
     delivered: u64,
@@ -657,8 +670,7 @@ impl<C, R> State<C, R> {
     fn deliver(&mut self, connection: u64) -> Option<Delivery<C>> {
         loop {
             let handler = self.handlers.get_mut(&connection)?;
-            handler.waits = !handler.can_receive() || handler.queue.is_empty();
-            if handler.waits {
+            if !handler.can_receive() {
                 return None;
             }
             let ((_, number), Queued { command, until }) = handler.queue.pop_first()?;

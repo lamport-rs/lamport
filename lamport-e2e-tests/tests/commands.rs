@@ -13,7 +13,9 @@ use lamport_frontend::proto::commands::{
     not_run, unknown,
 };
 use lamport_frontend::proto::common::{Binary, Value, value};
-use support::{Handler, Node, answer, command, done, outcome, permits, reason, result, send, send_for, soon};
+use support::{
+    Client, Handler, Node, answer, command, done, outcome, permits, reason, result, send, send_for, slow_channel, soon,
+};
 use tonic::{Code, Request};
 
 fn not_run(outcome: Outcome) -> (not_run::Reason, String) {
@@ -166,6 +168,32 @@ async fn a_command_that_exceeds_the_queues_is_not_run() {
     handler.say(permits(1)).await;
     assert_eq!(handler.received_id().await, "c-1");
     first.abort();
+}
+
+/// A command for a handler that waits for one is delivered at once, so it may exceed the memory for what waits.
+#[tokio::test]
+async fn a_command_waits_if_the_stream_of_its_handler_is_full() {
+    let node = Node::with(|config| config.limits.queued_bytes = 1_000_000).await;
+    let (client, slow) = (node.client().await, Client::new(slow_channel(&node).await));
+    let sized = |id: &str, bytes| Command {
+        payload: vec![7; bytes],
+        ..command(id, "name")
+    };
+    let pause = || tokio::time::sleep(Duration::from_millis(50));
+    let mut reads = Handler::connect(&client, "one", "name", 10).await;
+    pause().await;
+    let _delivered = send(&client, sized("at-once", 3_000_000));
+    assert_eq!(reads.received_id().await, "at-once");
+    drop(reads);
+    pause().await;
+
+    let _full = Handler::connect(&slow, "two", "name", 10).await;
+    for id in 0..6 {
+        let _open = send(&client, sized(&id.to_string(), 16_000));
+        pause().await;
+    }
+    let (reason, _) = not_run(outcome(send(&client, sized("large", 3_000_000))).await.unwrap());
+    assert_eq!(reason, not_run::Reason::TooManyWaiting);
 }
 
 #[tokio::test]

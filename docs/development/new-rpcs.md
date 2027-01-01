@@ -14,6 +14,8 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    - **Response**: return it with `send::respond`. The limit on unread messages doesn't apply to any other response.
    - **Stream of a client**: take `Passed<Inbound>` from the extensions of the request. The `Streaming` of the gRPC
      library is empty.
+   - **Shutdown**: keep a token of `Frontend::running` until the client has read the response. A
+     [shutdown](../architecture/health.md#shutdown) waits only for calls with a token.
 5. **Outcomes and failures**: return expected outcomes in the response. Assign each failure a reason from the contract.
 6. **Leader**: send writes through leader [forwarding](../architecture/leadership.md#forwarding), and make them safe to
    retry.

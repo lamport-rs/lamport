@@ -130,7 +130,9 @@ fn metadata_size(metadata: &HashMap<String, Value>) -> usize {
         };
         ENTRY_BYTES + key.len() + content
     });
-    entries.sum()
+    // The smallest map has space for several entries.
+    let smallest = if metadata.is_empty() { 0 } else { ENTRY_BYTES };
+    smallest + entries.sum::<usize>()
 }
 
 /// Returns the memory that `result` uses while it is unread, in bytes.
@@ -501,6 +503,19 @@ mod tests {
             let (number, size, _) = completed(end).unwrap();
             assert_eq!(number, 7);
             assert!(size > PAYLOAD + least, "{size}");
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_few_entries_covers_the_smallest_map() {
+        let mut metadata = std::collections::HashMap::new();
+        for number in 0..20 {
+            let kind = Some(value::Kind::Boolean(true));
+            metadata.insert(number.to_string(), Value { kind });
+            // A map keeps at least an eighth of its places free, and the smallest one has four.
+            let places = (metadata.capacity() + 1).next_power_of_two();
+            let map = places * size_of::<(String, Value)>();
+            assert!(super::metadata_size(&metadata) >= map, "{number}");
         }
     }
 }

@@ -204,6 +204,34 @@ async fn a_query_for_which_there_is_no_memory_is_not_run() {
     assert_eq!(fits.outcome().await, DONE);
 }
 
+/// A query for a handler that waits for one is delivered at once, so it may exceed the memory for what waits.
+#[tokio::test]
+async fn a_query_waits_if_the_stream_of_its_handler_is_full() {
+    let node = Node::with(|config| config.limits.queued_bytes = 1_000_000).await;
+    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let sized = |id: &str, bytes| AskRequest {
+        query: Some(Query {
+            payload: vec![7; bytes],
+            ..query(id, "find")
+        }),
+        timeout_ms: None,
+    };
+    let mut reads = Answerer::connect(&client, "one", "find", 10).await;
+    tokio::time::sleep(SETTLE).await;
+    let _delivered = Asker::ask(&client, sized("at-once", 3_000_000)).await;
+    assert_eq!(reads.received_id().await, "at-once");
+    drop(reads);
+
+    let _full = Answerer::connect(&slow, "two", "find", 10).await;
+    let mut open = Vec::new();
+    for id in 0..6 {
+        open.push(Asker::ask(&client, sized(&id.to_string(), 16_000)).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let outcome = Asker::ask(&client, sized("large", 3_000_000)).await.outcome().await;
+    assert_eq!(not_run(outcome).0, not_run::Reason::TooManyWaiting);
+}
+
 #[tokio::test]
 async fn commands_and_queries_share_the_memory_for_what_waits() {
     let node = Node::with(|config| config.limits.queued_bytes = 10_000).await;
@@ -589,6 +617,45 @@ async fn a_server_that_stops_lets_handlers_finish_and_runs_no_further_query() {
     assert_eq!(delivered.outcome().await, DONE);
     assert_eq!(handler.failure().await, node_stopping());
     soon(ended).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_server_that_stops_waits_for_a_sender_that_still_reads() {
+    let node = Node::with(|config| config.drain = Duration::from_secs(4)).await;
+    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let mut handler = Answerer::connect(&client, "one", "find", 1).await;
+    let mut asker = Asker::ask(&slow, question("q-1", "find")).await;
+    let (number, _) = handler.received().await;
+    for _ in 0..16 {
+        handler.answer(number, &[large(50_000)]).await;
+    }
+    handler.done(number).await;
+    tokio::time::sleep(SETTLE).await;
+    let ended = node.stop();
+    // Longer than the server gives for the last responses, once nothing is running.
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        asker.result().await;
+    }
+    assert!(!ended.is_finished(), "the server doesn't wait for the sender");
+    let (read, outcome) = asker.rest().await;
+    assert_eq!((read.len(), outcome.unwrap()), (11, DONE));
+    soon(ended).await.unwrap().unwrap();
+}
+
+/// The server must not wait longer than the drain for it.
+#[tokio::test]
+async fn a_server_that_stops_gives_up_on_a_sender_that_does_not_read() {
+    let node = Node::with(|config| config.drain = Duration::from_millis(300)).await;
+    let (client, slow) = (queries(&node).await, Queries::new(slow_channel(&node).await));
+    let mut handler = Answerer::connect(&client, "one", "find", 1).await;
+    let _asker = Asker::ask(&slow, question("q-1", "find")).await;
+    let (number, _) = handler.received().await;
+    for _ in 0..16 {
+        handler.answer(number, &[large(50_000)]).await;
+    }
+    handler.done(number).await;
+    soon(node.stop()).await.unwrap().unwrap();
 }
 
 #[tokio::test]

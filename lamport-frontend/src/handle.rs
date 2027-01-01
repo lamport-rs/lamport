@@ -8,17 +8,19 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::Stream;
-use futures_util::stream::unfold;
+use futures_util::stream::{Empty, empty, unfold};
 use prost::{Message, Name};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
-use tonic::Status;
+use tonic::{Request, Response, Status, Streaming};
 
+use crate::Passed;
 use crate::failure::{failed, invalid, node_stopping, with_reason};
 use crate::proto::common::ErrorReason;
 use crate::receive::Inbound;
 use crate::request;
+use crate::send::{Sending, respond};
 
 /// A handler that is connected to a bus, and how its messages are written in the protocol.
 pub(crate) trait Connected: Sized + Send + Sync + 'static {
@@ -52,31 +54,48 @@ pub(crate) trait Connected: Sized + Send + Sync + 'static {
     fn response(say: Say) -> Self::Response;
 }
 
+/// The response to a stream that is opened. Its messages pass the gRPC library, as [`respond`] does it.
+type Accepted<H> = Response<Empty<Result<<H as Connected>::Response, Status>>>;
+
 /// The messages of the server.
 type Responses<H> = Pin<Box<dyn Stream<Item = Result<<H as Connected>::Response, Status>> + Send>>;
 
 /// Number of confirmations that can wait for a client to read them.
 const MAX_UNREAD: usize = 100;
 
-/// Serves the handler that sends `inbound`. `tasks` has one task for each stream until it ends.
+/// Serves the handler that sends `request`. `running` has one task for each stream until it ends.
+///
+/// # Errors
+///
+/// Returns the status of a stream that isn't opened.
 pub(crate) fn handle<H: Connected>(
-    bus: Arc<H::Bus>,
-    context: String,
-    inbound: Inbound,
-    stopping: watch::Receiver<Option<Instant>>,
-    tasks: &TaskTracker,
-) -> Responses<H> {
+    bus: &Arc<H::Bus>,
+    request: &Request<Streaming<H::Request>>,
+    sending: &Arc<Sending>,
+    stopping: &watch::Receiver<Option<Instant>>,
+    running: &TaskTracker,
+) -> Result<Accepted<H>, Status> {
+    let context = request::context(request.metadata())?;
+    if stopping.borrow().is_some() {
+        return Err(node_stopping());
+    }
+    let inbound = request.extensions().get::<Passed<Inbound>>().and_then(Passed::take);
+    let Some(inbound) = inbound else {
+        return Err(failed(ErrorReason::Internal, "the server failed"));
+    };
+    let (bus, stopping) = (Arc::clone(bus), stopping.clone());
     let session = Arc::new(Session::<H>::default());
     let ending = Ending(Arc::clone(&session));
     // If the client is gone, gRPC drops the responses, which stops the task.
-    let task = AbortOnDropHandle::new(tasks.spawn(async move {
+    let task = AbortOnDropHandle::new(running.spawn(async move {
         let end = receive(&ending.0, &bus, &context, inbound, stopping).await;
         ending.0.end(end.err());
     }));
-    Box::pin(unfold((session, task), async |(session, task)| {
+    let responses: Responses<H> = Box::pin(unfold((session, task), async |(session, task)| {
         let response = session.next().await?;
         Some((response, (session, task)))
-    }))
+    }));
+    Ok(respond(sending, ErrorReason::LeftUnread, empty(), responses))
 }
 
 /// Ends the session if its task ends without doing so, as after a panic.
@@ -247,6 +266,7 @@ impl<H: Connected> Session<H> {
 
     /// Returns the next message of the server, or none after the last one.
     async fn next(&self) -> Option<Result<H::Response, Status>> {
+        let mut looked = false;
         loop {
             let handler = {
                 let mut state = self.state();
@@ -261,6 +281,13 @@ impl<H: Connected> Session<H> {
                 }
                 state.handler.clone()
             };
+            // The body looks for another message after each one, even if the client has no room for it. That
+            // isn't a wait, so the first look ends here. Only a body that has room polls again.
+            if !looked {
+                looked = true;
+                tokio::task::yield_now().await;
+                continue;
+            }
             match handler {
                 None => self.changed.notified().await,
                 Some(handler) => tokio::select! {

@@ -646,6 +646,7 @@ async fn commands_and_queries_share_the_bytes_that_can_be_queued() {
     // A handler that waits for a query gets it at once.
     let waits = self::handler(&bus, "two", "other", 1);
     assert_eq!(sent(&waits), NOTHING);
+    let _waiting = waits.ready();
     let _large = ask(
         &bus,
         Query {

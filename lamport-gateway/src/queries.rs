@@ -191,7 +191,7 @@ impl<Q, R, E> Queries<Q, R, E> {
                 subscriptions: HashSet::new(),
                 permits: 0,
                 waiting: BTreeMap::new(),
-                asks: false,
+                waits: false,
                 delivered: 0,
                 open: HashMap::new(),
                 room: VecDeque::new(),
@@ -393,7 +393,7 @@ impl<Q, R, E> QueryHandler<Q, R, E> {
 
     /// Waits until the handler may receive something, after [`QueryHandler::try_next`] returned none.
     pub fn ready(&self) -> impl Future<Output = ()> {
-        let waits = Waits(self);
+        let waits = Waits::new(self);
         async move {
             // All of it, not only the reference in it, so that it is dropped with the future.
             let waits = waits;
@@ -464,13 +464,24 @@ impl<Q, R, E> Drop for QueryHandler<Q, R, E> {
     }
 }
 
-/// A stream that waits for its handler. Once it is dropped, nothing may take the next delivery soon.
+/// A stream that waits for the next delivery, and takes it at once.
 struct Waits<'a, Q, R, E>(&'a QueryHandler<Q, R, E>);
+
+impl<'a, Q, R, E> Waits<'a, Q, R, E> {
+    fn new(stream: &'a QueryHandler<Q, R, E>) -> Self {
+        if let Some(handler) = stream.bus.state().handlers.get_mut(&stream.connection) {
+            handler.waits = true;
+            // One can have been queued since the stream found none.
+            handler.wake();
+        }
+        Self(stream)
+    }
+}
 
 impl<Q, R, E> Drop for Waits<'_, Q, R, E> {
     fn drop(&mut self) {
         if let Some(handler) = self.0.bus.state().handlers.get_mut(&self.0.connection) {
-            handler.asks = false;
+            handler.waits = false;
         }
     }
 }
@@ -522,8 +533,8 @@ struct Connected<Q> {
     subscriptions: HashSet<String>,
     permits: u32,
     waiting: BTreeMap<Turn, Waiting<Q>>,
-    /// Whether the stream has room, asked for a query, and got none.
-    asks: bool,
+    /// Whether the stream has room and waits for a query, as [`Waits`] does.
+    waits: bool,
     /// The number of its last delivery.
     delivered: u64,
     /// The queries that it has not completed, by delivery.
@@ -601,7 +612,7 @@ impl<Q> Connected<Q> {
     /// Has the stream ask for a query again, if there is one that the handler can receive.
     fn wake(&mut self) {
         if self.can_receive() && !self.waiting.is_empty() {
-            self.asks = false;
+            self.waits = false;
             self.ready.notify_one();
         }
     }
@@ -655,7 +666,7 @@ impl<Q, R, E> State<Q, R, E> {
             return Place::Over(Reply::NoHandler);
         };
         // A handler that keeps up receives the query at once, so the queues of others don't matter to it.
-        let delivered = handler.asks && handler.can_receive();
+        let delivered = handler.waits && handler.can_receive();
         if handler.waiting.len() >= MAX_QUEUED || !self.queued_bytes.add(waiting.size, delivered) {
             let handler = Arc::clone(&handler.name);
             return Place::Over(Reply::TooManyWaiting { handler });
@@ -669,7 +680,6 @@ impl<Q, R, E> State<Q, R, E> {
     /// Returns what the handler `connection` receives next, if there is anything.
     fn deliver(&mut self, connection: u64) -> Option<QueryDelivery<Q>> {
         let handler = self.handlers.get_mut(&connection)?;
-        handler.asks = false;
         if let Some(number) = handler.cancelled.pop_front() {
             return Some(QueryDelivery::Cancelled { number });
         }
@@ -680,8 +690,7 @@ impl<Q, R, E> State<Q, R, E> {
                 return Some(QueryDelivery::Room { number, results });
             }
         }
-        handler.asks = !handler.can_receive() || handler.waiting.is_empty();
-        if handler.asks {
+        if !handler.can_receive() {
             return None;
         }
         let ((_, query), Waiting { size, body }) = handler.waiting.pop_first()?;
