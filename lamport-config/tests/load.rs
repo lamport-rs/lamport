@@ -9,8 +9,9 @@ use lamport_config::{
 };
 
 /// The variables that contain a number.
-const VARIABLES: [&str; 20] = [
+const VARIABLES: [&str; 21] = [
     "LAMPORT_GRPC_PORT",
+    "LAMPORT_METRICS_PORT",
     "LAMPORT_DATABASE_MAX_CONNECTIONS",
     "LAMPORT_COMMAND_TIMEOUT_MS",
     "LAMPORT_QUERY_TIMEOUT_MS",
@@ -47,7 +48,10 @@ fn read(variables: &[(&str, &str)]) -> Result<Settings, String> {
 /// The defaults that the documentation states.
 fn defaults() -> Settings {
     Settings {
-        listen: Listen { grpc_port: 19780 },
+        listen: Listen {
+            grpc_port: 19780,
+            metrics_port: 19782,
+        },
         database: Database {
             address: None,
             name: "lamport".to_owned(),
@@ -105,6 +109,7 @@ fn a_setting_without_a_value_has_its_default() {
 fn each_variable_sets_one_value() {
     let settings = read(&[
         ("LAMPORT_GRPC_PORT", "65535"),
+        ("LAMPORT_METRICS_PORT", "65534"),
         ("LAMPORT_DATABASE_ADDRESS", "db"),
         ("LAMPORT_DATABASE_NAME", "events"),
         ("LAMPORT_DATABASE_USER", "me"),
@@ -136,7 +141,10 @@ fn each_variable_sets_one_value() {
         ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
     ]);
     let expected = Settings {
-        listen: Listen { grpc_port: 65_535 },
+        listen: Listen {
+            grpc_port: 65_535,
+            metrics_port: 65_534,
+        },
         database: Database {
             address: Some("db".to_owned()),
             name: "events".to_owned(),
@@ -197,6 +205,7 @@ fn a_variable_with_a_value_that_is_no_number_or_out_of_range_is_refused() {
     }
     for (name, value, range) in [
         ("LAMPORT_GRPC_PORT", "65536", "from 1 to 65535"),
+        ("LAMPORT_METRICS_PORT", "65536", "from 1 to 65535"),
         ("LAMPORT_LIMIT_CONNECTIONS", "4294967296", "from 1 to 4294967295"),
         ("LAMPORT_COMMAND_TIMEOUT_MS", "31536000001", "from 1 to 31536000000"),
         ("LAMPORT_QUERY_TIMEOUT_MS", "31536000001", "from 1 to 31536000000"),

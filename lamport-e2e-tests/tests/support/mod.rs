@@ -46,6 +46,7 @@ pub async fn soon<T>(future: impl Future<Output = T>) -> T {
 /// A running server, whose database has the context `default` unless a function says otherwise.
 pub struct Node {
     pub address: SocketAddr,
+    pub metrics_address: SocketAddr,
     stop: oneshot::Sender<()>,
     ended: JoinHandle<Result<(), Error>>,
 }
@@ -66,15 +67,21 @@ impl Node {
     pub async fn without_contexts(change: impl FnOnce(&mut Config)) -> Self {
         let mut config = Config {
             address: ([127, 0, 0, 1], 0).into(),
+            metrics_address: ([127, 0, 0, 1], 0).into(),
             ..Config::default()
         };
         change(&mut config);
         let server = Server::bind(config).await.unwrap();
-        let address = server.address();
+        let (address, metrics_address) = (server.address(), server.metrics_address());
         let (stop, stopped) = oneshot::channel::<()>();
         // A test that ends drops the sender, which stops the server as well.
         let ended = tokio::spawn(server.run(async move { drop(stopped.await) }));
-        Self { address, stop, ended }
+        Self {
+            address,
+            metrics_address,
+            stop,
+            ended,
+        }
     }
 
     /// Asks the server to stop, and returns its end.

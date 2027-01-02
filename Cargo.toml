@@ -16,6 +16,8 @@ async-trait = "0.1"
 axum = { version = "0.8", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 http-body = "1.0.1"
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 prost = "0.14"

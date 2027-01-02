@@ -15,6 +15,8 @@ pub struct Config {
     pub database: Database,
     /// The address for gRPC. Port 19780 on every IPv4 interface by default.
     pub address: SocketAddr,
+    /// The address for the health checks over HTTP. Port 19782 on every IPv4 interface by default.
+    pub metrics_address: SocketAddr,
     /// Connections that can be open at once. 1,000 by default.
     pub connections: u32,
     /// The limits of the command bus.
@@ -43,6 +45,7 @@ impl Default for Config {
         Self {
             database: Database::Embedded { path: None },
             address: SocketAddr::from(([0, 0, 0, 0], 19780)),
+            metrics_address: SocketAddr::from(([0, 0, 0, 0], 19782)),
             connections: 1_000,
             limits: Limits::default(),
             queries: QueryLimits::default(),
@@ -122,6 +125,7 @@ impl Config {
             ..Self::default()
         };
         config.address.set_port(settings.listen.grpc_port);
+        config.metrics_address.set_port(settings.listen.metrics_port);
         config.connections = settings.limits.connections;
         config.limits.timeout = Duration::from_millis(settings.commands.timeout_ms);
         config.limits.queued_bytes = size(settings.limits.waiting_call_bytes);
@@ -177,6 +181,7 @@ mod tests {
         let config = Config::new(&settings, Database::Embedded { path: None });
         assert_eq!(config, Config::default());
         assert_eq!(config.address.to_string(), "0.0.0.0:19780");
+        assert_eq!(config.metrics_address.to_string(), "0.0.0.0:19782");
         assert_eq!(config.receive.timeout, Duration::from_secs(30));
         assert_eq!(config.keepalive.interval, Duration::from_secs(5));
         assert_eq!(config.keepalive.timeout, Duration::from_secs(10));
@@ -185,7 +190,10 @@ mod tests {
     #[test]
     fn each_setting_reaches_the_server() {
         let settings = Settings {
-            listen: Listen { grpc_port: 1 },
+            listen: Listen {
+                grpc_port: 1,
+                metrics_port: 21,
+            },
             database: lamport_config::Database {
                 address: Some("db:12".to_owned()),
                 name: "events".to_owned(),
@@ -256,6 +264,7 @@ mod tests {
         };
         assert_eq!(postgres(&with_command), Some(Database::Postgres(expected)));
         assert_eq!(config.address.port(), 1);
+        assert_eq!(config.metrics_address.port(), 21);
         assert_eq!(config.limits.timeout, Duration::from_millis(2));
         assert_eq!(config.connections, 3);
         assert_eq!(config.receive.bytes, 4);

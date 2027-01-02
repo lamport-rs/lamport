@@ -140,7 +140,7 @@ includes it.
 
 | Missing role | Effect |
 | --- | --- |
-| `events` | No appends, reads, subscriptions or snapshots. [Write readiness](./health.md#write-readiness) is `DOWN` |
+| `events` | No appends, reads, subscriptions or snapshots |
 | `messaging` | Commands and queries rejected. Events unaffected |
 | `archiver` | No archival, eviction or object deletion. Bodies that are not evicted yet stay in the database. Archived events remain readable |
 

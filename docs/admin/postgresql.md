@@ -77,4 +77,3 @@ A node can read event streams from a hot standby, the read replica.
 - A node doesn't start with a replica of a different Lamport database. A replica of a copy of the database, such as a
   restored backup, is not detected. After restoring the database, configure a replica of the restored
   database.
-- For the effect of an unavailable replica on readiness, see [Health](../architecture/health.md#checks).

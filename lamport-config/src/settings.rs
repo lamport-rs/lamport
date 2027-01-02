@@ -74,11 +74,17 @@ pub struct Listen {
     /// Port for gRPC, on every IPv4 network interface.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_GRPC_PORT"))]
     pub grpc_port: u16,
+    /// Port for the health checks over HTTP, on every IPv4 network interface.
+    #[schemars(range(min = 1), extend("x-env" = "LAMPORT_METRICS_PORT"))]
+    pub metrics_port: u16,
 }
 
 impl Default for Listen {
     fn default() -> Self {
-        Self { grpc_port: 19780 }
+        Self {
+            grpc_port: 19780,
+            metrics_port: 19782,
+        }
     }
 }
 

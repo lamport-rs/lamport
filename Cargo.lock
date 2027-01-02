@@ -1929,6 +1929,8 @@ name = "lamport-server"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "hyper",
+ "hyper-util",
  "lamport-config",
  "lamport-eventstore",
  "lamport-frontend",

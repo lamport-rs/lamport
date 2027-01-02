@@ -58,7 +58,10 @@ fn read(text: &str) -> Result<Settings, String> {
 fn a_file_sets_what_it_contains_and_a_variable_overrides_it() {
     let text = "listen:\n  grpc_port: 1\nlimits:\n  connections: 2\n  subscriptions: 3\n";
     let mut expected = Settings {
-        listen: Listen { grpc_port: 1 },
+        listen: Listen {
+            grpc_port: 1,
+            ..Listen::default()
+        },
         limits: Limits {
             connections: 2,
             subscriptions: 3,

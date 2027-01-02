@@ -31,5 +31,5 @@ LABEL org.opencontainers.image.source="https://github.com/lamport-rs/lamport" \
 COPY --from=build --chown=65532:65532 /data /data
 COPY --from=build /usr/local/bin/lamport /usr/local/bin/lamport
 COPY LICENSE.md /usr/share/doc/lamport/
-EXPOSE 19780
+EXPOSE 19780 19782
 ENTRYPOINT ["lamport"]
