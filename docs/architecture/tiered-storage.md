@@ -36,9 +36,6 @@ The [context identifier](./contexts.md#name-and-identifier) alone isn't sufficie
 an earlier time, a new context can get an identifier that was already assigned after that time. Objects of the earlier
 context can still exist under this identifier.
 
-The history identifier is not the [revision](./contexts.md#revision). Published segments stay valid when
-the revision changes.
-
 ### Manifest
 
 The manifest is the database record of the published segments. For each segment, it contains the range, the object
@@ -379,8 +376,8 @@ A deployment with eviction needs:
 
 ### Restored databases
 
-Lamport can detect that its database lost commits, but not whether the database was restored or copied. To the
-restored database, objects that were uploaded after the backup are orphans.
+Lamport can't detect whether its database was restored or copied. To the restored database, objects that were uploaded
+after the backup are orphans.
 
 > [!WARNING]
 > A copy of the database, such as a test environment, must have no credentials that can delete objects in the bucket of
@@ -484,5 +481,5 @@ storage. To store all bodies in the database again:
 
 - [Event store](./event-store.md): positions, conditions and appends
 - [Reading events](./reading-events.md): pages and streams
-- [Contexts](./contexts.md): identifiers and revision
+- [Contexts](./contexts.md): identifiers
 - [PostgreSQL](../admin/postgresql.md): durability and data loss on failover

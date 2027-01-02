@@ -56,6 +56,15 @@ impl Watches {
         }
     }
 
+    /// Whether `name` has a receiver.
+    pub(crate) fn is_watched(&self, name: &str) -> bool {
+        let watched = self.watched();
+        watched
+            .by_name
+            .get(name)
+            .is_some_and(|sender| sender.receiver_count() > 0)
+    }
+
     /// Notifies all receivers.
     pub(crate) fn all_changed(&self) {
         for sender in self.watched().by_name.values() {
@@ -83,6 +92,10 @@ impl AppendListener for Watches {
     fn appended(&self, context: &str) {
         self.changed(context);
     }
+
+    fn is_followed(&self, context: &str) -> bool {
+        self.is_watched(context)
+    }
 }
 
 #[cfg(test)]
@@ -97,6 +110,17 @@ mod tests {
         }
         let kept = watches.names().len();
         assert!(kept <= FEWEST_SWEPT, "{kept} names are kept, and none is watched");
+    }
+
+    #[test]
+    fn a_name_is_watched_as_long_as_it_has_a_receiver() {
+        let watches = Watches::default();
+        assert!(!watches.is_watched("name"));
+        let receivers = (watches.subscribe("name"), watches.subscribe("name"));
+        drop(receivers.0);
+        assert!(watches.is_watched("name") && !watches.is_watched("other"));
+        drop(receivers.1);
+        assert!(!watches.is_watched("name"));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::tail::Tail;
 use crate::{
     Append, AppendListener, Appended, Changes, EventPage, FoundSnapshot, Generation, NewSubscription, PageQuery,
     Progress, Reclaimed, Result, Snapshot, Subscription, SubscriptionChange,
@@ -46,6 +47,7 @@ pub(crate) trait Contexts {
 #[async_trait]
 pub(crate) trait Events {
     fn listen(&self, listener: Arc<dyn AppendListener>);
+    fn tail(&self) -> &Arc<Tail>;
     async fn append(&self, context: &str, append: Append) -> Result<Appended>;
     async fn remove_receipts(&self, age: Duration) -> Result<u64>;
     async fn read(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage>;

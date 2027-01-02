@@ -64,17 +64,23 @@ have the same timestamp or a later one. A read from that position doesn't return
 
 ## Memory
 
-Each node has three in-memory caches. After a database [lost commits](../admin/postgresql.md#durability), a cache can
-return a lost event until the first append to the context.
+Each node has three in-memory caches:
 
 | Cache | Contents | Serves | Limit |
 | --- | --- | --- | --- |
-| Tail | Latest events that the node appended to a context | Any read whose range is fully cached | 4096 events or 4 MiB per context, 256 MiB per node (`LAMPORT_TAIL_CACHE_MB`) |
+| New events | Latest events that the node appended to a context with an event stream or a consumer | Event streams and consumers that keep up | 4096 events or 4 MiB per context, 256 MiB per node (`LAMPORT_LIMIT_NEW_EVENTS_CACHE_BYTES`) |
 | Shared | New events appended by other nodes, read once | Streams at the head | 4 MiB per context, 16 contexts |
 | Histories | Bodies of events that were read by criteria | Event bodies only. The database determines which events match | 256 MiB (`LAMPORT_EVENT_CACHE_MB`) |
 
-- **Tail** is used only while the node receives notifications. A change of leader clears the cache. At the limit of
-  the node, the cache of the least recently used context is removed.
+- **New events** are cached only while the node receives notifications. A change of leader clears the cache. At the
+  limit of the node, the context whose last append is the oldest loses its events.
+- **Reader that is behind**: an event stream or a consumer whose next event is no longer in the cache reads from the
+  database.
+- **`Read`** always reads the head from the database, so it returns every append that was confirmed before the call.
+- **Lost commits**: an event stream or a consumer that is behind can receive an event that the database
+  [lost](../admin/postgresql.md#durability). The node [detects the loss of the
+  database](./clustering.md#loss-of-the-database) within 10 seconds, and then clears the cache. `Read` never returns a
+  lost event.
 - **Shared** is activated when the streams on a node would make two or more reads for each append. On any unexpected
   state, the node clears the cache and wakes the streams, which then read from the database. A cache fault causes
   additional reads but no missing events.
@@ -94,8 +100,8 @@ node->>db: read up to the head
 node-->>client: events, next position
 other->>node: Append
 node->>db: store the events
-node->>db: read new events
-node-->>client: matching events, next position
+node->>node: wake the stream
+node-->>client: matching events from memory, next position
 ```
 
 `Follow` in `lamport.events.v1.EventsService` returns the events from a position on, and then each new one once it is
@@ -131,8 +137,9 @@ pings](./protocol.md#client-keepalive) to detect a lost connection.
 
 ## Reading from a replica
 
-If a [read replica](../admin/postgresql.md#read-replica) is configured, streams that follow a context read from it. The
-node wakes these streams when the append is visible on the replica, not when the append is announced.
+If a [read replica](../admin/postgresql.md#read-replica) is configured, streams that follow a context read events that
+are not in memory from it. The node wakes these streams when the append is visible on the replica, not when the append
+is announced.
 
 Reads that affect a decision always use the primary: reads before an append, snapshots, and the
 events and positions of [subscriptions](./subscriptions.md#events-and-positions-read-from-the-primary).
@@ -149,7 +156,7 @@ events and positions of [subscriptions](./subscriptions.md#events-and-positions-
 - **Reason**: with one read per stream, the database load would grow with the number of streams.
 - **Cost**: the node reads every new event in full, even if no stream on the node matches it.
 
-### Tail cache limited per node
+### New events limited per node
 
 - **Reason**: with a limit per context only, a node that leads 5,000 busy contexts could use about 20 GiB.
 - **Cost**: with more busy contexts than fit into the limit, more reads go to the database.

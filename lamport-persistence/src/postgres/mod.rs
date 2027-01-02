@@ -196,7 +196,7 @@ impl Postgres {
         });
         Ok(Self {
             pool,
-            appends: Appends::new(writer, appends.waiting_bytes),
+            appends: Appends::new(writer, appends),
             owned,
             _tasks: tasks,
         })

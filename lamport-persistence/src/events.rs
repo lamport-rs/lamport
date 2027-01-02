@@ -1,5 +1,7 @@
 //! Events, the criteria that select them, and the calls that append and read them.
 
+use std::collections::{HashSet, VecDeque};
+
 /// A label of an event, by which criteria select it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Tag {
@@ -34,7 +36,7 @@ impl Criterion {
     }
 
     /// Whether the criterion selects `event`.
-    fn matches(&self, event: &NewEvent) -> bool {
+    pub(crate) fn matches(&self, event: &NewEvent) -> bool {
         (self.names.is_empty() || self.names.contains(&event.name))
             && self.tags.iter().all(|tag| event.tags.contains(tag))
     }
@@ -62,6 +64,13 @@ pub struct NewEvent {
 }
 
 impl NewEvent {
+    /// Keeps each tag once, where it was given first.
+    pub(crate) fn remove_repeated_tags(&mut self) {
+        let mut given = HashSet::with_capacity(self.tags.len());
+        let mut first: VecDeque<bool> = self.tags.iter().map(|tag| given.insert(tag)).collect();
+        self.tags.retain(|_| first.pop_front().unwrap_or(true));
+    }
+
     /// Approximate number of bytes on the way to the database.
     pub(crate) fn size(&self) -> usize {
         self.name.len() + self.body.len() + self.tags.iter().map(Tag::size).sum::<usize>()
@@ -131,6 +140,9 @@ pub struct AppendSettings {
     /// Number of bytes that the appends and snapshots waiting for the database take in memory at most, for all contexts
     /// together. A single append can exceed it.
     pub waiting_bytes: usize,
+    /// Number of bytes of new events that stay in memory for [`Store::read_next`](crate::Store::read_next) at most, for
+    /// all contexts together. With 0, none do.
+    pub cache_bytes: usize,
 }
 
 impl Default for AppendSettings {
@@ -138,6 +150,7 @@ impl Default for AppendSettings {
         Self {
             durability: Durability::Flushed,
             waiting_bytes: 256 << 20,
+            cache_bytes: 256 << 20,
         }
     }
 }

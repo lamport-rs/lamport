@@ -78,7 +78,7 @@ client->>node: Open
 node-->>client: Opened
 node-->>client: Granted: segment, position
 loop while the window has room
-node->>db: read a page of events
+node->>db: read a page of events,<br>unless they are in memory
 node-->>client: Delivery
 end
 client->>node: Confirm
@@ -164,7 +164,8 @@ A client library must:
 - **No skipping of failed events.** The position of a segment stays at a failed event until the consumer confirms it.
 
 Each consumer reads all events that match the criteria, also those in segments of other consumers. Ten consumers read
-the events ten times. Each confirmation is a commit in the database. Confirmations that arrive together share one.
+the events ten times. Consumers that keep up read new events [from memory](./reading-events.md#memory). Each
+confirmation is a commit in the database. Confirmations that arrive together share one.
 
 A consumer reads one page at a time for all its segments. If few events match the criteria, the database can need a long
 time to find the next ones for a segment. New events of the other segments of the consumer wait until then, also if the
@@ -224,6 +225,7 @@ Handlers of a stream that ended, and handlers that exceeded the revocation time,
 - **Reason**: a confirmed position covers all events that were checked, including events that didn't match. A replica
   that lags behind could return data of a deleted context with the same name, and events of the new context would be
   skipped.
+- **Events in memory**: only events that the node has committed to the primary.
 - **Cost**: a subscription that is catching up adds read load to the primary.
 
 ### Failed events left to the application

@@ -487,7 +487,7 @@ impl Service<'_> {
                 limit: turn.room.min(PAGE_EVENTS),
                 newest_first: false,
             };
-            store.read(&consumer.context, query).await
+            store.read_next(&consumer.context, query).await
         });
         Reading {
             turn,

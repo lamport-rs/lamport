@@ -136,6 +136,7 @@ impl Config {
                 AppendDurability::Deferred => Durability::Deferred,
             },
             waiting_bytes: size(settings.limits.waiting_append_bytes),
+            cache_bytes: size(settings.limits.new_events_cache_bytes),
         };
         config.events = EventLimits {
             append_events: size(settings.limits.append_events),
@@ -211,6 +212,7 @@ mod tests {
                 unread_total_bytes: 11,
                 waiting_call_bytes: 6,
                 waiting_append_bytes: 12,
+                new_events_cache_bytes: 18,
                 subscriptions: 7,
                 append_events: 13,
                 append_bytes: 14,
@@ -264,6 +266,7 @@ mod tests {
         assert_eq!(config.queries.unread_total_bytes, 11);
         assert_eq!(config.appends.durability, Durability::Deferred);
         assert_eq!(config.appends.waiting_bytes, 12);
+        assert_eq!(config.appends.cache_bytes, 18);
         assert_eq!(config.events.append_events, 13);
         assert_eq!(config.events.append_bytes, 14);
         assert_eq!(config.events.criteria_terms, 15);
