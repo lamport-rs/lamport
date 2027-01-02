@@ -146,10 +146,10 @@ of `--config-file`. Changes to the file or to a variable take effect after a res
 
 ## Override a setting
 
-An environment variable overrides its setting in the file. Nodes can therefore share a file:
+An environment variable overrides its setting in the file. Nodes can therefore share a file, also on one host:
 
 ```bash
-LAMPORT_GRPC_PORT=19791 lamport --config-file lamport.yaml
+LAMPORT_GRPC_PORT=19791 LAMPORT_METRICS_PORT=19792 lamport --config-file lamport.yaml
 ```
 
 An empty variable has no effect.

@@ -104,12 +104,12 @@ mod tests {
         let mut response = String::new();
         let soon = Duration::from_millis(200);
         timeout(soon, client.read_to_string(&mut response)).await.unwrap_err();
-        // Only now, because the clock would move while the clients connect.
+        // Only for a moment, because a paused clock can pass the limit of the client while its response is on the way.
         tokio::time::pause();
-        timeout(TIMEOUT, client.read_to_string(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::advance(TIMEOUT).await;
+        tokio::time::resume();
+        let response_in_time = timeout(TIMEOUT / 2, client.read_to_string(&mut response));
+        response_in_time.await.unwrap().unwrap();
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         assert_eq!(
             silent[0].read(&mut [0]).await.unwrap(),
