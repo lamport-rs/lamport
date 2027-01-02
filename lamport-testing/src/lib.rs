@@ -1,5 +1,6 @@
 //! What the tests of several crates share.
 
+mod certificates;
 mod collector;
 mod relay;
 
@@ -11,6 +12,7 @@ use testcontainers_modules::testcontainers::core::IntoContainerPort as _;
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt as _};
 
+pub use crate::certificates::{Authority, Folder, Identity};
 pub use crate::collector::Collector;
 pub use crate::relay::Relay;
 

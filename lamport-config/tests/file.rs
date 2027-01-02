@@ -309,6 +309,32 @@ fn settings_of_the_database_that_contradict_each_other_are_refused_except_in_dev
     read_with(text, &[("LAMPORT_DATABASE_TLS_MODE", "verify-full")]).unwrap();
 }
 
+/// Otherwise a server accepts connections without TLS, or without a certificate, and nobody notices.
+#[test]
+fn an_incomplete_configuration_of_tls_is_refused() {
+    let pair = "listen.grpc_tls.cert_file and listen.grpc_tls.key_file require each other";
+    for (text, expected) in [
+        ("cert_file: /a.pem", pair),
+        ("key_file: /a.key", pair),
+        (
+            "client_ca_file: /ca.pem",
+            "listen.grpc_tls.client_ca_file requires listen.grpc_tls.cert_file",
+        ),
+        (
+            "refresh_interval_ms: 1",
+            "listen.grpc_tls.refresh_interval_ms requires listen.grpc_tls.cert_file",
+        ),
+    ] {
+        let text = format!("listen:\n  grpc_tls:\n    {text}\n");
+        for purpose in [Purpose::Server, Purpose::Development] {
+            assert_eq!(read_for(purpose, &text, &[]).unwrap_err(), expected, "{text}");
+        }
+    }
+    // The file alone would be wrong.
+    let text = "listen:\n  grpc_tls:\n    cert_file: /a.pem\n";
+    read_with(text, &[("LAMPORT_GRPC_TLS_KEY_FILE", "/a.key")]).unwrap();
+}
+
 /// An older server can read a file with settings that it doesn't have.
 #[test]
 fn no_message_contains_a_secret() {

@@ -16,8 +16,8 @@ settings](../admin/configuration.md#settings) are generated from these declarati
 
 ## Secrets
 
-- Secrets are set in the configuration file or with environment variables. Only the private key of a client certificate
-  has a file of its own, `database.tls.key_file`. The password of the database can also come from a [password
+- Secrets are set in the configuration file or with environment variables. Only private keys have files of their own,
+  `listen.grpc_tls.key_file` and `database.tls.key_file`. The password of the database can also come from a [password
   command](../admin/configuration.md#password-command).
 - Secrets never appear in messages. The YAML library can quote the lines around an error, which may contain a secret.
   Lamport disables these quotes. Error messages still state the problem and its position.

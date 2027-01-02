@@ -9,7 +9,7 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
 | Limit | Default | When the limit is exceeded |
 | --- | ---: | --- |
 | Open connections | 1000 (`LAMPORT_LIMIT_CONNECTIONS`) | New connection closed immediately |
-| Time from the connection to the start of HTTP/2 | 10 seconds, fixed | Connection closed |
+| Time from the connection to the start of HTTP/2, with the TLS handshake | 10 seconds, fixed | Connection closed |
 | Time in which a client accepts no data | 10 seconds, fixed | Connection closed |
 | Calls at once per connection, open streams included | 1000, fixed | Call waits in the client library until another call ends |
 
@@ -19,6 +19,9 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
   as `CANCELLED` or `UNKNOWN`. The client can't distinguish the refusal from a lost connection.
 - **Log**: the node writes the warning `refused connections` at most once per minute. The warning contains the
   number of refused connections since the previous warning. The first warning always reports 1.
+- **Failed TLS handshake**: the node writes the warning `clients could not connect` at most once per minute, with the
+  number of failures since the previous warning and the reason of the last one. Clients that close the connection
+  without sending anything, such as the checks of a load balancer, are not counted.
 - **Open files**: each connection uses an open file. The operating system must allow the process more open files than
   this limit. Otherwise, the node writes the error `cannot accept a connection`, and new connections wait.
 

@@ -46,7 +46,7 @@ of the call has passed.
 
 | Reason | Status | Meaning |
 | --- | --- | --- |
-| `REQUEST_INVALID` | `INVALID_ARGUMENT` | Invalid value, request not decodable, or call without a [context](#call-metadata) |
+| `REQUEST_INVALID` | `INVALID_ARGUMENT` | Invalid value, request not decodable, call without a [context](#call-metadata), or call from a [website](./security.md#browsers) |
 | `REQUEST_TOO_LARGE` | `RESOURCE_EXHAUSTED` | Limit of the server exceeded |
 | `FIELD_UNKNOWN` | `UNIMPLEMENTED` | Field not supported by the server |
 | `METHOD_UNKNOWN` | `UNIMPLEMENTED` | Method not supported by the server |

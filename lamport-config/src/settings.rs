@@ -81,6 +81,8 @@ pub struct Listen {
     /// Port for the health checks, the metrics and the log level over HTTP, on every IPv4 network interface.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_METRICS_PORT"))]
     pub metrics_port: u16,
+    /// Encryption of the gRPC port.
+    pub grpc_tls: GrpcTls,
 }
 
 impl Default for Listen {
@@ -88,8 +90,27 @@ impl Default for Listen {
         Self {
             grpc_port: 19780,
             metrics_port: 19782,
+            grpc_tls: GrpcTls::default(),
         }
     }
+}
+
+/// Encryption of the gRPC port.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct GrpcTls {
+    /// Certificate that the server presents to clients, with its intermediate certificates, as PEM. Turns TLS on.
+    #[schemars(extend("x-env" = "LAMPORT_GRPC_TLS_CERT_FILE"), example = "/certs/server.pem")]
+    pub cert_file: Option<PathBuf>,
+    /// Private key of `listen.grpc_tls.cert_file`, as PEM.
+    #[schemars(extend("x-env" = "LAMPORT_GRPC_TLS_KEY_FILE"), example = "/certs/server.key")]
+    pub key_file: Option<PathBuf>,
+    /// Authorities for client certificates, as PEM. With it, each client needs a certificate of one of them.
+    #[schemars(extend("x-env" = "LAMPORT_GRPC_TLS_CLIENT_CA_FILE"), example = "/certs/clients-ca.pem")]
+    pub client_ca_file: Option<PathBuf>,
+    /// Time between two checks of the files for renewed certificates. With 0, they are read only at the start.
+    #[schemars(range(max = LONGEST_MS), extend("x-env" = "LAMPORT_GRPC_TLS_REFRESH_INTERVAL_MS"))]
+    pub refresh_interval_ms: u64,
 }
 
 /// Database of the server. A development server uses none of it.

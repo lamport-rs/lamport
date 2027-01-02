@@ -8,7 +8,7 @@ use http::Uri;
 use serde_json::{Map, Value, json};
 
 use crate::schema::{Kind, Setting, settings};
-use crate::{Database, Settings, TlsMode};
+use crate::{Database, GrpcTls, Settings, TlsMode};
 
 /// What the settings are read for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,10 +96,25 @@ pub fn load(
             "telemetry.otlp.endpoint must be a URL, such as `http://localhost:4317`".to_owned(),
         ));
     }
+    check_tls(&settings.listen.grpc_tls).map_err(|reason| Error::Setting(reason.to_owned()))?;
     if purpose == Purpose::Server {
         check(&settings.database).map_err(|reason| Error::Setting(reason.to_owned()))?;
     }
     Ok(settings)
+}
+
+/// Checks the settings of TLS that depend on each other.
+fn check_tls(tls: &GrpcTls) -> Result<(), &'static str> {
+    if tls.cert_file.is_some() != tls.key_file.is_some() {
+        return Err("listen.grpc_tls.cert_file and listen.grpc_tls.key_file require each other");
+    }
+    if tls.client_ca_file.is_some() && tls.cert_file.is_none() {
+        return Err("listen.grpc_tls.client_ca_file requires listen.grpc_tls.cert_file");
+    }
+    if tls.refresh_interval_ms > 0 && tls.cert_file.is_none() {
+        return Err("listen.grpc_tls.refresh_interval_ms requires listen.grpc_tls.cert_file");
+    }
+    Ok(())
 }
 
 /// Checks the settings of the database that depend on each other.

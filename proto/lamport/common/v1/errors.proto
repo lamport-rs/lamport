@@ -24,8 +24,8 @@ option java_package = "rs.lamport.common.v1";
 enum ErrorReason {
   ERROR_REASON_UNSPECIFIED = 0;
 
-  // INVALID_ARGUMENT: a field has an invalid value, the request can't be decoded, or the call doesn't name
-  // its context.
+  // INVALID_ARGUMENT: a field has an invalid value, the request can't be decoded, the call doesn't name its
+  // context, or a browser makes the call for a website.
   REQUEST_INVALID = 1;
 
   // RESOURCE_EXHAUSTED: the request exceeds a limit of the server.

@@ -4,6 +4,7 @@ mod health;
 mod listener;
 mod metrics;
 mod settings;
+mod tls;
 
 use std::io;
 use std::net::SocketAddr;
@@ -23,7 +24,9 @@ pub use lamport_frontend::EventLimits;
 pub use lamport_persistence::{Database, Durability, Password, PostgresServer, StoreSettings, Tls, TlsMode};
 
 use crate::health::Health;
-pub use crate::settings::{Config, Keepalive, postgres};
+pub use crate::settings::{Config, GrpcTls, Keepalive, postgres};
+use crate::tls::Certificates;
+pub use crate::tls::FileError;
 
 /// The version of this server, as `lamport --version` prints it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -55,6 +58,9 @@ pub enum Error {
         /// The error of the operating system.
         source: io::Error,
     },
+    /// A certificate or a key can't be used.
+    #[error(transparent)]
+    Tls(#[from] FileError),
     /// The gRPC server failed.
     #[error("the gRPC server failed")]
     Serve(#[from] tonic::transport::Error),
@@ -77,6 +83,8 @@ pub struct Server {
     metrics_address: SocketAddr,
     /// Absent if they are turned off.
     metrics: Option<PrometheusHandle>,
+    /// Absent without TLS.
+    certificates: Option<Certificates>,
 }
 
 impl Server {
@@ -87,11 +95,17 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Database`] if the database can't be opened, and [`Error::Listen`] if an address can't be used.
+    /// Returns [`Error::Tls`] if a certificate or a key can't be used, [`Error::Database`] if the database can't be
+    /// opened, and [`Error::Listen`] if an address can't be used.
     pub async fn bind(config: Config) -> Result<Self, Error> {
         let (metrics_listener, metrics_address) = listen(config.metrics_address).await?;
         let metrics = config.prometheus.then(lamport_telemetry::prometheus);
         let health = Health::serve(metrics_listener, metrics.clone());
+        // Before the database, which can take long.
+        let certificates = match config.tls.clone() {
+            Some(files) => Some(Certificates::read(files).await?),
+            None => None,
+        };
         let store = Store::open(&config.database, config.store).await?;
         let (listener, address) = listen(config.address).await?;
         Ok(Self {
@@ -102,6 +116,7 @@ impl Server {
             health,
             metrics_address,
             metrics,
+            certificates,
         })
     }
 
@@ -153,6 +168,7 @@ impl Server {
             connections,
             timeout: keepalive.timeout,
         };
+        let tls = self.certificates.as_ref().map(Certificates::config);
         // Two signals: the library tells clients to make no further calls once it shuts down, but the
         // handlers of a node that closed its listener can still make them.
         let (close, leave) = (CancellationToken::new(), CancellationToken::new());
@@ -163,9 +179,15 @@ impl Server {
             .http2_keepalive_timeout(Some(keepalive.timeout))
             .add_routes(frontend.routes())
             .serve_with_incoming_shutdown(
-                listener::connections(self.listener, accept, close.clone()),
+                listener::connections(self.listener, accept, tls, close.clone()),
                 leave.clone().cancelled_owned(),
             );
+        let renewal = async {
+            match self.certificates {
+                Some(certificates) => certificates.renew().await,
+                None => std::future::pending().await,
+            }
+        };
         // Nobody would see them otherwise.
         let collected = self.metrics.is_some() || otlp.metrics;
         // Until the last connection ends, because handlers stay connected while the server shuts down.
@@ -174,6 +196,7 @@ impl Server {
                 ended = serving => ended.map_err(Error::Serve),
                 () = events.follow(reclaim_rows) => Ok(()),
                 () = events.store().replaced() => Err(Error::Replaced),
+                () = renewal => Ok(()),
                 () = metrics::read(events.store(), self.metrics.as_ref()), if collected => Ok(()),
             }
         });

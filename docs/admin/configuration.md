@@ -108,6 +108,69 @@ Before a handler connects or an application stores events, [create the context](
 A development server doesn't use the settings of the section `database`, and ignores their environment variables. It is
 a single node, and is not supported in production.
 
+## Configure TLS for clients
+
+By default, clients connect without TLS. To turn TLS on, specify the certificate of the server and its private key, both
+as PEM:
+
+```yaml
+listen:
+  grpc_tls:
+    cert_file: /certs/tls.crt
+    key_file: /certs/tls.key
+```
+
+The gRPC port then refuses clients without TLS. `cert_file` contains the certificate of the server first, and then its
+intermediate certificates. The private key must not be encrypted. The [port for health checks and
+metrics](../architecture/security.md#tls) has no TLS.
+
+### Require client certificates
+
+With `client_ca_file`, each client needs a certificate (mTLS) of one of the authorities in the file:
+
+```yaml
+listen:
+  grpc_tls:
+    cert_file: /certs/tls.crt
+    key_file: /certs/tls.key
+    client_ca_file: /certs/clients.pem
+```
+
+> [!WARNING]
+> The server accepts every client certificate of these authorities. Use an authority that issues certificates only to
+> clients of the server.
+
+If a client certificate specifies an extended key usage, the usage must include client authentication. An expired
+authority in the file still admits its clients.
+
+### Renew certificates
+
+By default, a renewed certificate requires a restart. To check the files for changes while the server runs, set an
+interval:
+
+```yaml
+listen:
+  grpc_tls:
+    cert_file: /certs/tls.crt
+    key_file: /certs/tls.key
+    refresh_interval_ms: 60000
+```
+
+- **New connections**: use the certificates and authorities of the last check.
+- **Open connections**: continue, also if their certificate has expired or its authority was removed.
+- **Unusable files**: the server logs an error at each check, and continues with the previous certificates. This also
+  happens while a certificate is replaced and its key is not.
+
+To detect a missing renewal, monitor the [expiration](../architecture/observability.md#server) of the certificates.
+
+### Certificates in Kubernetes
+
+- **Permissions**: the container runs as user 65532. If the `defaultMode` of the Secret volume lets only the owner read,
+  such as 0400, set `fsGroup: 65532` in the security context of the pod.
+- **Renewal**: Kubernetes doesn't update files that are mounted with `subPath`. Mount the whole Secret.
+- **cert-manager**: don't use `ca.crt` from the Secret of the server as `client_ca_file`, unless the authority issues
+  certificates only to clients of the server.
+
 ## Start with a file
 
 1. Create a file with every setting and its default or an example, all commented out:
@@ -243,15 +306,18 @@ file must be valid even if a variable overrides it.
 | `prometheus: yes` | Not `true` or `false` |
 | `password: 123456` | Not text. `password: "123456"` is valid |
 | `password:` and `password_command:` | Alternatives, both set |
-| `ca_file:` without `mode: verify-full` | Setting without the one that it requires |
+| `ca_file:` without `mode: verify-full`, or `cert_file:` without `key_file:` | Setting without the one that it requires |
 | `receiving_bytes: 4194304` | Smaller than the [largest append](../architecture/flow-control.md#limits-on-a-request) |
 | `endpoint: otel:4317` with `traces: true` | Not a URL |
 | `limits:` without a setting | Section without settings |
 
-`lamport config check` reports the same errors. It ignores `LAMPORT_CONFIG_FILE`, and doesn't check whether the port is
-free or the database is reachable. It doesn't run the password command, doesn't read certificates, and doesn't check the
-headers for the collector. Without an address of the database, the settings are valid for a development server only, and
-the command says so.
+The server also doesn't start if it can't use a file of `listen.grpc_tls`. The error names the setting, the file and the
+reason. With an expired certificate, the server starts and logs a warning.
+
+`lamport config check` reports the errors in the table. It ignores `LAMPORT_CONFIG_FILE`, and doesn't check whether the
+port is free or the database is reachable. It doesn't run the password command, doesn't read certificates, and doesn't
+check the headers for the collector. Without an address of the database, the settings are valid for a development server
+only, and the command says so.
 
 | Exit code | Meaning |
 | ---: | --- |
@@ -274,6 +340,10 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | --- | --- | ---: | --- |
 | `listen.grpc_port`<br>`LAMPORT_GRPC_PORT` | Port for gRPC, on every IPv4 network interface | 19780 | 1 to 65535 |
 | `listen.metrics_port`<br>`LAMPORT_METRICS_PORT` | Port for the health checks, the metrics and the log level over HTTP, on every IPv4 network interface | 19782 | 1 to 65535 |
+| `listen.grpc_tls.cert_file`<br>`LAMPORT_GRPC_TLS_CERT_FILE` | Certificate that the server presents to clients, with its intermediate certificates, as PEM. Turns TLS on | None | Text |
+| `listen.grpc_tls.key_file`<br>`LAMPORT_GRPC_TLS_KEY_FILE` | Private key of `listen.grpc_tls.cert_file`, as PEM | None | Text |
+| `listen.grpc_tls.client_ca_file`<br>`LAMPORT_GRPC_TLS_CLIENT_CA_FILE` | Authorities for client certificates, as PEM. With it, each client needs a certificate of one of them | None | Text |
+| `listen.grpc_tls.refresh_interval_ms`<br>`LAMPORT_GRPC_TLS_REFRESH_INTERVAL_MS` | Time between two checks of the files for renewed certificates. With 0, they are read only at the start | 0 | 0 to 31536000000 |
 | `database.address`<br>`LAMPORT_DATABASE_ADDRESS` | Host and port of PostgreSQL, or the folder of its Unix socket. Required, except by `lamport start-dev` | None | Text |
 | `database.name`<br>`LAMPORT_DATABASE_NAME` | Name of the database | `lamport` | Text |
 | `database.user`<br>`LAMPORT_DATABASE_USER` | User that owns the tables | `lamport` | Text |

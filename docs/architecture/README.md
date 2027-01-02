@@ -76,13 +76,13 @@ Crates are located at the root of the repository.
 
 | Crate | Responsibility |
 | --- | --- |
-| `lamport-server` | The `lamport` binary: assembly, listeners, health checks, shutdown |
+| `lamport-server` | The `lamport` binary: assembly, listeners, TLS, health checks, shutdown |
 | `lamport-frontend` | Lamport's gRPC protocol and the JSON API |
 | `lamport-node` | Forwarding of writes to the leader, connections between nodes, handler registry |
 | `lamport-gateway` | Command bus and query bus, in memory |
 | `lamport-eventstore` | Change notifications, leadership, subscription delivery |
 | `lamport-persistence` | Storage in PostgreSQL and Turso |
-| `lamport-security` | Roles, tokens, TLS, audit log |
+| `lamport-security` | Roles, tokens, audit log |
 | `lamport-config` | Settings from a file and environment variables |
 | `lamport-telemetry` | Metrics, traces and their export, and the log |
 | `lamport-ui` | Web UI |

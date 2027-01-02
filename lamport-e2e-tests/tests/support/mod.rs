@@ -7,6 +7,7 @@ pub mod events;
 pub mod queries;
 pub mod snapshots;
 pub mod subscriptions;
+pub mod tls;
 
 use std::net::SocketAddr;
 use std::time::Duration;

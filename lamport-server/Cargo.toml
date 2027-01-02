@@ -16,6 +16,7 @@ name = "lamport"
 path = "src/main.rs"
 
 [dependencies]
+der = { workspace = true }
 futures-util = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
@@ -24,8 +25,9 @@ mimalloc = { workspace = true }
 socket2 = { workspace = true }
 sysinfo = { workspace = true, features = ["system"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tokio-util = { workspace = true, features = ["io-util", "rt"] }
 tonic = { workspace = true, features = ["server"] }
 tracing = { workspace = true }
 

@@ -212,6 +212,13 @@ pub const DATABASE_OPERATION_DURATION: &str = "lamport_database_operation_durati
 /// Gauge: open connections of gRPC clients.
 pub const CLIENT_CONNECTIONS: &str = "lamport_client_connections";
 
+/// Gauge: when the first of the certificates in use expires, in seconds since 1970.
+///
+/// | Label | Values |
+/// | --- | --- |
+/// | `file` | The path of the file that the server read them from |
+pub const TLS_CERTIFICATE_EXPIRY: &str = "lamport_tls_certificate_expiry_timestamp_seconds";
+
 /// Gauge: bytes of the events in memory.
 ///
 /// | Label | Values |
@@ -286,6 +293,10 @@ pub(crate) fn describe() {
         "Duration of database operations, including the wait for a connection"
     );
     describe_gauge!(CLIENT_CONNECTIONS, "Open connections of gRPC clients");
+    describe_gauge!(
+        TLS_CERTIFICATE_EXPIRY,
+        "Expiration of the certificates in use, in seconds since 1970"
+    );
     describe_gauge!(CACHE_BYTES, "Bytes of cached events");
     describe_counter!(CACHE_READS, "Reads of events, by cache and result");
     describe_counter!(PROCESS_CPU, "CPU time of the process, in whole seconds");
