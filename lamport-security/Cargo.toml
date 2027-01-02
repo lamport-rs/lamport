@@ -12,14 +12,28 @@ keywords = ["authorization", "roles"]
 categories = ["authentication"]
 
 [dependencies]
+futures-util = { workspace = true, features = ["std"] }
 http = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+regex = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls-native-certs = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "time"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 tracing = { workspace = true }
 
 lamport-telemetry = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+jsonwebtoken = { workspace = true, features = ["use_pem"] }
+rcgen = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
+
+lamport-testing = { workspace = true }
 
 [lints]
 workspace = true

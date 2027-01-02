@@ -11,6 +11,7 @@ mod consume;
 mod contexts;
 mod event;
 mod events;
+mod expiry;
 mod failure;
 mod follow;
 mod handle;

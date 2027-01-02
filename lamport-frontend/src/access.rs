@@ -14,6 +14,7 @@ use lamport_security::audit::Entry;
 use lamport_security::{Access, Authentication, Claims, Role, Scope, Unknown};
 use tonic::Status;
 
+use crate::expiry::Expiry;
 use crate::failure::failed;
 use crate::proto::admin::contexts_service_server::SERVICE_NAME as CONTEXTS;
 use crate::proto::commands::commands_service_server::SERVICE_NAME as COMMANDS;
@@ -62,12 +63,17 @@ pub(crate) async fn check(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let caller = identified(&authentication, request.headers())
-        .and_then(|claims| permitted(claims, request.uri().path(), request.headers()));
-    match caller {
-        Ok(Some(caller)) => _ = request.extensions_mut().insert(caller),
-        Ok(None) => {}
+    let caller = identified(&authentication, request.headers()).and_then(|claims| {
+        let expiry = Expiry::new(&claims);
+        Ok((expiry, permitted(claims, request.uri().path(), request.headers())?))
+    });
+    let (expiry, caller) = match caller {
+        Ok(caller) => caller,
         Err(refused) => return refused.into_http::<Body>().into_response(),
+    };
+    request.extensions_mut().insert(expiry);
+    if let Some(caller) = caller {
+        request.extensions_mut().insert(caller);
     }
     next.run(request).await
 }

@@ -24,6 +24,7 @@ use tonic::{Code, Status};
 
 use crate::Passed;
 use crate::codec::{decode, is_stream};
+use crate::expiry::{Expired, Expiry, token_expired};
 use crate::failure::{failed, invalid, too_large};
 use crate::proto::common::ErrorReason;
 use crate::request::MAX_MESSAGE_BYTES;
@@ -84,6 +85,8 @@ pub(crate) fn limit(request: Request, receiving: Arc<Receiving>, largest_append:
     let single = !is_stream(request.uri().path());
     let append = request.uri().path() == APPEND;
     let until = single.then(|| Instant::now() + receiving.limits.timeout);
+    // A call with a single message goes on until it is done.
+    let expiry = request.extensions().get::<Expiry>().copied().unwrap_or_default();
     let mut inbound = None;
     let mut request = request.map(|body| {
         let message = Incomplete {
@@ -97,13 +100,13 @@ pub(crate) fn limit(request: Request, receiving: Arc<Receiving>, largest_append:
         let state = Some((body.into_data_stream(), message));
         let body = Body::from_stream(unfold(state, move |state| next(state, single)));
         if append {
-            inbound = Some(Passed::new(Inbound::new(body, largest_append)));
+            inbound = Some(Passed::new(Inbound::new(body, largest_append, Expiry::default())));
             return Body::from(PLACEHOLDER);
         }
         if single {
             return body;
         }
-        inbound = Some(Passed::new(Inbound::new(body, MAX_MESSAGE_BYTES)));
+        inbound = Some(Passed::new(Inbound::new(body, MAX_MESSAGE_BYTES, expiry)));
         Body::empty()
     });
     if let Some(inbound) = inbound {
@@ -138,6 +141,7 @@ pub(crate) struct Inbound {
     body: BodyDataStream,
     /// Bytes that a message can have.
     largest: usize,
+    expired: Expired,
     /// Bytes that belong to no message yet.
     arrived: Bytes,
     /// The bytes of the next message that were taken from `arrived`, with its prefix.
@@ -145,10 +149,11 @@ pub(crate) struct Inbound {
 }
 
 impl Inbound {
-    fn new(body: Body, largest: usize) -> Self {
+    fn new(body: Body, largest: usize, expiry: Expiry) -> Self {
         Self {
             body: body.into_data_stream(),
             largest,
+            expired: expiry.expired(),
             arrived: Bytes::new(),
             message: Vec::new(),
         }
@@ -161,6 +166,8 @@ impl Inbound {
     }
 
     /// Returns the next message, or none at the end. No message is lost if the future is dropped.
+    ///
+    /// Fails with [`token_expired`] once the token has expired, also if more messages have arrived.
     pub(crate) async fn next<T: Message + Name + Default>(&mut self) -> Result<Option<T>, Status> {
         if !self.arrive().await? {
             return Ok(None);
@@ -183,10 +190,17 @@ impl Inbound {
     /// Waits until a message is complete. Returns `false` at the end.
     async fn arrive(&mut self) -> Result<bool, Status> {
         loop {
+            if self.expired.is_over() {
+                return Err(token_expired());
+            }
             if self.complete()? {
                 return Ok(true);
             }
-            match self.body.next().await {
+            let bytes = tokio::select! {
+                bytes = self.body.next() => bytes,
+                () = &mut self.expired => return Err(token_expired()),
+            };
+            match bytes {
                 Some(Ok(bytes)) => self.arrived = bytes,
                 Some(Err(error)) => {
                     let status = Status::from_error(error.into());
@@ -328,11 +342,14 @@ mod tests {
     use std::time::Duration;
 
     use axum::body::{Body, Bytes};
+    use futures_util::StreamExt as _;
+    use futures_util::stream::{iter, pending};
     use prost::Message as _;
-    use tokio::time::Instant;
+    use tokio::time::{Instant, timeout};
     use tonic::{Code, Status};
 
     use super::{Inbound, Incomplete, ReceiveLimits, Receiving};
+    use crate::expiry::Expiry;
     use crate::proto::commands::{HandleRequest, Unsubscribe, handle_request::Kind};
     use crate::request::MAX_MESSAGE_BYTES;
 
@@ -424,7 +441,8 @@ mod tests {
 
     fn inbound(parts: Vec<Vec<u8>>) -> Inbound {
         let parts = parts.into_iter().map(|part| Ok::<_, Status>(Bytes::from(part)));
-        Inbound::new(Body::from_stream(futures_util::stream::iter(parts)), MAX_MESSAGE_BYTES)
+        let body = Body::from_stream(iter(parts));
+        Inbound::new(body, MAX_MESSAGE_BYTES, Expiry::default())
     }
 
     fn unsubscribe(bytes: usize) -> HandleRequest {
@@ -456,6 +474,35 @@ mod tests {
             }
             assert_eq!(inbound.next::<HandleRequest>().await.unwrap(), None);
         }
+    }
+
+    /// The stream stays open, and two messages have arrived.
+    fn open_for_a_minute() -> Inbound {
+        let message = sent(&unsubscribe(1));
+        let arrived = iter([Ok::<_, Status>(Bytes::from(message.repeat(2)))]);
+        let body = Body::from_stream(arrived.chain(pending()));
+        Inbound::new(body, MAX_MESSAGE_BYTES, Expiry::after(Duration::from_secs(60)))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_waits_ends_once_its_token_has_expired() {
+        let (mut inbound, start) = (open_for_a_minute(), Instant::now());
+        for _ in 0..2 {
+            inbound.next::<HandleRequest>().await.unwrap().unwrap();
+        }
+        let end = timeout(Duration::from_secs(120), inbound.next::<HandleRequest>()).await;
+        let end = end.expect("the stream stays open").unwrap_err();
+        assert_eq!(end.code(), Code::Unauthenticated);
+        assert_eq!(start.elapsed().as_secs(), 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_that_arrived_is_not_accepted_after_the_expiry() {
+        let mut inbound = open_for_a_minute();
+        inbound.next::<HandleRequest>().await.unwrap().unwrap();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let end = inbound.next::<HandleRequest>().await.unwrap_err();
+        assert_eq!(end.code(), Code::Unauthenticated);
     }
 
     #[tokio::test]

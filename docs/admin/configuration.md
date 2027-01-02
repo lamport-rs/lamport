@@ -204,6 +204,56 @@ token, restart the server with the new one.
 The port for health checks and metrics requires a token only for changes of the log level. For the roles, see
 [Security](../architecture/security.md#roles).
 
+## Use an identity provider
+
+In production, use the tokens of an identity provider such as Keycloak in place of shared tokens. Each application then
+has its own token, with roles for the contexts that it uses. The server doesn't start with both.
+
+1. In the identity provider, create a client for each application. Add these claims to its access tokens:
+
+   ```json
+   {
+     "aud": "lamport",
+     "permissions": ["orders:write", "billing:read"]
+   }
+   ```
+
+   Each permission is the name of a context and a [role](../architecture/security.md#roles). For administration, use
+   `lamport-system:admin`.
+
+2. Add the address of the signing keys, the issuer and the audience to the configuration:
+
+   ```yaml
+   access:
+     identity_provider:
+       key_sources:
+         - https://idp.example.com/realms/lamport/protocol/openid-connect/certs
+       issuer: https://idp.example.com/realms/lamport
+       audience: lamport
+   ```
+
+   Both addresses are in the discovery document of the identity provider, `/.well-known/openid-configuration` below the
+   issuer, as `jwks_uri` and `issuer`.
+
+3. Start the server. If it can read the keys, it logs `the server uses new keys of the identity provider`.
+
+> [!WARNING]
+> Without `audience`, the server accepts every token of the issuer, also one that was issued for another service.
+
+| Case | Setting |
+| --- | --- |
+| Certificate from a private authority | `ca_file`, which replaces the authorities of the system |
+| Claim with another name | `permissions_claim` |
+| Permissions in another form, such as `lamport-orders-write` | `permissions_regex: lamport-(?<context>.+)-(?<role>[a-z_]+)` |
+| Keys in a file | `key_sources: [file:///etc/lamport/keys.json]` |
+
+With `http://` as the source of keys, whoever controls the network can replace the keys. The server logs a warning. It
+follows no redirects.
+
+Short lifetimes of the tokens limit how long an application keeps access that was taken away. For the checks, the
+outage of an identity provider and the end of streams, see
+[Security](../architecture/security.md#identity-provider-tokens).
+
 ## Start with a file
 
 1. Create a file with every setting and its default or an example, all commented out:
@@ -323,8 +373,8 @@ An environment variable overrides its setting in the file. Nodes can therefore s
 LAMPORT_GRPC_PORT=19791 LAMPORT_METRICS_PORT=19792 lamport --config-file lamport.yaml
 ```
 
-An empty variable has no effect. The exceptions are `LAMPORT_ACCESS_TOKEN` and `LAMPORT_ADMIN_TOKEN`: if one of them is
-empty, the server doesn't start.
+An empty variable has no effect. The exceptions are the variables of `access`, such as `LAMPORT_ACCESS_TOKEN`: if one of
+them is empty, the server doesn't start.
 
 > [!WARNING]
 > The server ignores an unknown variable without a message. After a typo such as `LAMPORT_LIMIT_CONECTIONS`, the
@@ -346,16 +396,19 @@ file must be valid even if a variable overrides it.
 | `connections:` | No value |
 | `prometheus: yes` | Not `true` or `false` |
 | `password: 123456` | Not text. `password: "123456"` is valid |
-| `password:` and `password_command:` | Alternatives, both set |
+| `password:` and `password_command:`, or `token:` and `identity_provider:` | Alternatives, both set |
 | `ca_file:` without `mode: verify-full`, or `cert_file:` without `key_file:` | Setting without the one that it requires |
 | `token: "two words"` | Token with a space, or with a character that isn't visible ASCII |
 | `admin_token:` without `token:` | Setting without the one that it requires |
+| `key_sources:` without `issuer:`, or another setting of `identity_provider:` without `key_sources:` | Setting without the one that it requires |
+| `key_sources: [idp.example.com/keys]` | Not an address with `https://`, `http://` or `file:///` |
+| `permissions_regex: (.+):(.+)` | Not a regular expression with the groups `context` and `role` |
 | `receiving_bytes: 4194304` | Smaller than the [largest append](../architecture/flow-control.md#limits-on-a-request) |
 | `endpoint: otel:4317` with `traces: true` | Not a URL |
 | `limits:` without a setting | Section without settings |
 
-The server also doesn't start if it can't use a file of `listen.grpc_tls`. The error names the setting, the file and the
-reason. With an expired certificate, the server starts and logs a warning.
+The server also doesn't start if it can't use a file of `listen.grpc_tls` or the `ca_file` of the identity provider. The
+error names the setting, the file and the reason. With an expired certificate, the server starts and logs a warning.
 
 `lamport config check` reports the errors in the table. It ignores `LAMPORT_CONFIG_FILE`, and doesn't check whether the
 port is free or the database is reachable. It doesn't run the password command, doesn't read certificates, and doesn't
@@ -389,6 +442,13 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `listen.grpc_tls.refresh_interval_ms`<br>`LAMPORT_GRPC_TLS_REFRESH_INTERVAL_MS` | Time between two checks of the files for renewed certificates. With 0, they are read only at the start | 0 | 0 to 31536000000 |
 | `access.token`<br>`LAMPORT_ACCESS_TOKEN` | Token that clients share, for development and tests. Has the role `write` for the whole system | None | Text |
 | `access.admin_token`<br>`LAMPORT_ADMIN_TOKEN` | Token with the role `admin` for the whole system. Without it, `access.token` has that role | None | Text |
+| `access.identity_provider.key_sources`<br>`LAMPORT_JWT_KEY_SOURCES` | Addresses of the keys of the identity provider (JWKS), with commas between them in the variable. Turns it on | None | List of texts |
+| `access.identity_provider.key_refresh_interval_ms`<br>`LAMPORT_JWT_KEY_REFRESH_INTERVAL_MS` | Time between two reads of the keys. With 0, they are read only at the start | 60000 | 0 to 31536000000 |
+| `access.identity_provider.ca_file`<br>`LAMPORT_JWT_CA_FILE` | Authorities for the certificates of the key sources, as PEM. Without it, those of the system | None | Text |
+| `access.identity_provider.issuer`<br>`LAMPORT_JWT_ISSUER` | Issuer (`iss`) that each token names. Required with key sources | None | Text |
+| `access.identity_provider.audience`<br>`LAMPORT_JWT_AUDIENCE` | Audience (`aud`) that each token names. Without it, the audience is not checked | None | Text |
+| `access.identity_provider.permissions_claim`<br>`LAMPORT_JWT_PERMISSIONS_CLAIM` | Claim with the list of permissions | `permissions` | Text |
+| `access.identity_provider.permissions_regex`<br>`LAMPORT_JWT_PERMISSIONS_REGEX` | Regular expression for a whole permission, with the groups `context` and `role`, instead of `<context>:<role>` | None | Text |
 | `database.address`<br>`LAMPORT_DATABASE_ADDRESS` | Host and port of PostgreSQL, or the folder of its Unix socket. Required, except by `lamport start-dev` | None | Text |
 | `database.name`<br>`LAMPORT_DATABASE_NAME` | Name of the database | `lamport` | Text |
 | `database.user`<br>`LAMPORT_DATABASE_USER` | User that owns the tables | `lamport` | Text |

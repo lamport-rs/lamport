@@ -13,6 +13,7 @@ use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::expiry::Expiry;
 use crate::failure::{failed, invalid, node_stopping};
 use crate::handle::{Connected, Say, Session, handle, left_ms};
 use crate::proto::common::ErrorReason;
@@ -56,6 +57,7 @@ impl QueriesService for Service {
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
         let context = request::context(request.metadata())?;
+        let expiry = Expiry::of(&request);
         let AskRequest { query, timeout_ms } = request.into_inner();
         let timeout = request::timeout(timeout_ms, self.timeout)?;
         let query = request::query(query)?;
@@ -67,11 +69,13 @@ impl QueriesService for Service {
         let asked = asked.inspect_err(|_| sent.end("id_taken")).map_err(rejected)?;
         // The call is running until the client has read the outcome, which is after the last reply is taken.
         let replies = responses(asked, sent, label, ask_response).inspect(move |_reply| _ = &running);
+        let replies = expiry.end(replies);
         Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), replies))
     }
 
     async fn watch(&self, request: Request<WatchRequest>) -> Result<Response<Self::WatchStream>, Status> {
         let context = request::context(request.metadata())?;
+        let expiry = Expiry::of(&request);
         let WatchRequest { query, timeout_ms } = request.into_inner();
         let timeout = request::timeout(timeout_ms, self.timeout)?;
         let query = request::query(query)?;
@@ -81,7 +85,7 @@ impl QueriesService for Service {
         let mut sent = Sent::query(&context, &query.name);
         let asked = self.bus.watch(&context, query, timeout);
         let asked = asked.inspect_err(|_| sent.end("id_taken")).map_err(rejected)?;
-        let replies = responses(asked, sent, label, watch_response);
+        let replies = expiry.end(responses(asked, sent, label, watch_response));
         Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), replies))
     }
 

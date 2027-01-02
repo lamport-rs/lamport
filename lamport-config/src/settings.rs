@@ -125,6 +125,55 @@ pub struct Access {
     /// Token with the role `admin` for the whole system. Without it, `access.token` has that role.
     #[schemars(extend("x-env" = "LAMPORT_ADMIN_TOKEN"), example = &"another-long-random-text")]
     pub admin_token: Option<Secret>,
+    /// Identity provider (OIDC) whose tokens identify clients, in place of shared tokens.
+    pub identity_provider: IdentityProvider,
+}
+
+/// Identity provider (OIDC) whose tokens identify clients, in place of shared tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct IdentityProvider {
+    /// Addresses of the keys of the identity provider (JWKS), with commas between them in the variable. Turns it on.
+    #[schemars(
+        extend("x-env" = "LAMPORT_JWT_KEY_SOURCES"),
+        extend("examples" = [["https://idp.example.com/realms/lamport/protocol/openid-connect/certs"]])
+    )]
+    pub key_sources: Vec<String>,
+    /// Time between two reads of the keys. With 0, they are read only at the start.
+    #[schemars(range(max = LONGEST_MS), extend("x-env" = "LAMPORT_JWT_KEY_REFRESH_INTERVAL_MS"))]
+    pub key_refresh_interval_ms: u64,
+    /// Authorities for the certificates of the key sources, as PEM. Without it, those of the system.
+    #[schemars(extend("x-env" = "LAMPORT_JWT_CA_FILE"), example = "/certs/idp-ca.pem")]
+    pub ca_file: Option<PathBuf>,
+    /// Issuer (`iss`) that each token names. Required with key sources.
+    #[schemars(extend("x-env" = "LAMPORT_JWT_ISSUER"), example = "https://idp.example.com/realms/lamport")]
+    pub issuer: Option<String>,
+    /// Audience (`aud`) that each token names. Without it, the audience is not checked.
+    #[schemars(extend("x-env" = "LAMPORT_JWT_AUDIENCE"), example = &"lamport")]
+    pub audience: Option<String>,
+    /// Claim with the list of permissions.
+    #[schemars(extend("x-env" = "LAMPORT_JWT_PERMISSIONS_CLAIM"))]
+    pub permissions_claim: String,
+    /// Regular expression for a whole permission, with the groups `context` and `role`, instead of `<context>:<role>`.
+    #[schemars(
+        extend("x-env" = "LAMPORT_JWT_PERMISSIONS_REGEX"),
+        example = "lamport-(?<context>.+)-(?<role>[a-z_]+)"
+    )]
+    pub permissions_regex: Option<String>,
+}
+
+impl Default for IdentityProvider {
+    fn default() -> Self {
+        Self {
+            key_sources: Vec::new(),
+            key_refresh_interval_ms: 60_000,
+            ca_file: None,
+            issuer: None,
+            audience: None,
+            permissions_claim: "permissions".to_owned(),
+            permissions_regex: None,
+        }
+    }
 }
 
 /// Database of the server. A development server uses none of it.

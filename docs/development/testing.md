@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Unit tests, in each crate | Logic without I/O: routing, division of segments, limits, settings | None |
 | Store tests | The contract of the store, on each engine | Docker, for PostgreSQL |
-| End-to-end tests, in `lamport-e2e-tests` | All behavior visible to clients, over gRPC and HTTP | Docker, for PostgreSQL. None on a development server |
+| End-to-end tests, in `lamport-e2e-tests` | All behavior visible to clients, over gRPC and HTTP | Docker, for PostgreSQL and Keycloak. None on a development server |
 
 Tests of one crate through its public API are in the `tests` folder of that crate. Tests that need a running server are
 in `lamport-e2e-tests`.
@@ -15,7 +15,7 @@ in `lamport-e2e-tests`.
 that need no Docker:
 
 ```bash
-cargo test --workspace -- --skip postgres --skip a_collector_receives
+cargo test --workspace -- --skip postgres --skip keycloak --skip a_collector_receives
 cargo test -p lamport-persistence --lib
 ```
 
@@ -52,6 +52,12 @@ Write each store test once and run it on PostgreSQL and Turso, with the macro `o
 Start PostgreSQL with `Postgres` and an OpenTelemetry collector with `Collector`, both from `lamport-testing`. Take the
 host port of any other container from `free_port` in the same crate. Docker can assign a port that another program uses
 on 127.0.0.1, and the test then connects to that program.
+
+### Get tokens from a real identity provider
+
+Start `Keycloak` from `lamport-testing`, which creates a client for each `Application` and returns its tokens. It starts
+in about 13 seconds and uses 740 MB of memory, so combine cases in a test. Sign a token in a unit test only if Keycloak
+never issues it, such as one without an expiration time. Start the name of a test with `keycloak_`.
 
 ### Issue certificates in the test
 

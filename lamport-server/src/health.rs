@@ -169,7 +169,7 @@ mod tests {
     async fn silent_clients_delay_a_check_and_do_not_prevent_it() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let authentication = Arc::new(Authentication::new(AccessControl::Open));
+        let authentication = Arc::new(Authentication::new(AccessControl::Open).unwrap());
         let _health = Health::serve(listener, None, authentication);
         let mut silent = Vec::new();
         for _ in 0..CONNECTIONS {

@@ -51,7 +51,7 @@ of the call has passed.
 | --- | --- | --- |
 | `REQUEST_INVALID` | `INVALID_ARGUMENT` | Invalid value, request not decodable, call without a [context](#call-metadata), or call from a [website](./security.md#browsers) |
 | `TOKEN_MISSING` | `UNAUTHENTICATED` | Call without a [token](#call-metadata) on a server that requires one |
-| `TOKEN_INVALID` | `UNAUTHENTICATED` | Token not valid |
+| `TOKEN_INVALID` | `UNAUTHENTICATED` | Token not valid, or [expired during a stream](./security.md#streams-and-expired-tokens) |
 | `ROLE_MISSING` | `PERMISSION_DENIED` | Caller without the [role](./security.md#roles) that the call requires |
 | `REQUEST_TOO_LARGE` | `RESOURCE_EXHAUSTED` | Limit of the server exceeded |
 | `FIELD_UNKNOWN` | `UNIMPLEMENTED` | Field not supported by the server |

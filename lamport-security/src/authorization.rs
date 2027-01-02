@@ -8,6 +8,9 @@
 
 use std::collections::HashMap;
 use std::ops::BitOr;
+use std::time::Duration;
+
+use tokio_rustls::rustls::pki_types::UnixTime;
 
 /// The name that a permission for the whole system has in place of a context.
 pub const SYSTEM: &str = "lamport-system";
@@ -52,6 +55,13 @@ impl Role {
         ("write", Self::WRITER),
         ("admin", Self::ADMIN),
     ];
+
+    /// Returns the role with this `name`, in upper or lower case.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        let known = Self::NAMES.iter().find(|(known, _)| known.eq_ignore_ascii_case(name));
+        known.map(|(_, role)| *role)
+    }
 
     /// Returns the names of the roles in this set.
     pub fn names(self) -> impl Iterator<Item = &'static str> {
@@ -125,6 +135,8 @@ pub struct Claims {
     system: Role,
     /// The roles for single contexts.
     contexts: HashMap<String, Role>,
+    /// Until when the claims are valid, as the time since 1970. Absent if they don't expire.
+    until: Option<Duration>,
 }
 
 impl Claims {
@@ -150,6 +162,19 @@ impl Claims {
         self
     }
 
+    /// Limits the claims to the time before `until`, as the time since 1970.
+    #[must_use]
+    pub fn until(mut self, until: Duration) -> Self {
+        self.until = Some(until);
+        self
+    }
+
+    /// Returns how long the claims are still valid, unless they don't expire.
+    #[must_use]
+    pub fn left(&self) -> Option<Duration> {
+        self.until.map(|until| until.saturating_sub(now()))
+    }
+
     /// Returns the roles that apply to `scope`.
     #[must_use]
     pub fn roles_in(&self, scope: Scope<'_>) -> Role {
@@ -164,6 +189,11 @@ impl Claims {
     pub fn allow(&self, scope: Scope<'_>, access: Access) -> bool {
         self.roles_in(scope).allows(access)
     }
+}
+
+/// Returns the time since 1970, to the second.
+pub(crate) fn now() -> Duration {
+    Duration::from_secs(UnixTime::now().as_secs())
 }
 
 #[cfg(test)]
@@ -217,7 +247,15 @@ mod tests {
             let [name] = names[..] else {
                 panic!("{role:?} has the names {names:?}");
             };
-            assert!(!name.is_empty(), "{role:?}");
+            assert_eq!(Role::named(name), Some(role));
+            assert_eq!(Role::named(&name.to_uppercase()), Some(role));
+        }
+    }
+
+    #[test]
+    fn other_names_are_no_role() {
+        for name in ["", "worker", "read ", "read,write"] {
+            assert_eq!(Role::named(name), None, "{name:?}");
         }
     }
 

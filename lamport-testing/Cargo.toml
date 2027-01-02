@@ -1,6 +1,6 @@
 [package]
 name = "lamport-testing"
-description = "What the tests of several crates share: databases and collectors in containers, a relay to them, certificates, and free ports."
+description = "What the tests of several crates share: databases, collectors and identity providers in containers, a relay to them, certificates, and free ports."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,11 @@ categories = ["development-tools::testing"]
 
 [dependencies]
 rcgen = { workspace = true }
+reqwest = { workspace = true, features = ["form", "json", "rustls-no-provider"] }
+serde_json = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["postgres"] }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 
 [lints]
 workspace = true

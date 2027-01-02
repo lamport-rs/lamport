@@ -20,8 +20,8 @@ use support::snapshots::{self, KEY, Snapshots, state};
 use support::subscriptions::{self, Consumer, Subscriptions, create, placed, remove, subscriptions};
 use support::tls::Files;
 use support::{
-    Handler, InDefault, Node, answer, ask, channel, command, done, in_context, in_default, open, outcome, permits,
-    reason, send, send_for, soon,
+    Caller, Handler, InDefault, Node, answer, ask, channel, command, done, in_context, in_default, open, outcome,
+    permits, reason, send, send_for, soon,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tonic::Request;
@@ -276,9 +276,11 @@ async fn a_call_is_in_progress_until_it_ends() {
 
 /// A connection whose calls name a context that doesn't exist.
 async fn invented(node: &Node) -> InDefault {
-    InterceptedService::new(channel(node.address).await, |request| {
-        Ok(in_context("Invented", request))
-    })
+    let caller = Caller {
+        context: "Invented",
+        credentials: None,
+    };
+    InterceptedService::new(channel(node.address).await, caller)
 }
 
 /// A client can name any context, and each would add series.

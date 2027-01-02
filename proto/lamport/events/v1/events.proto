@@ -64,7 +64,8 @@ service EventsService {
   // In both cases, a new call doesn't fail if the head has reached `from` again. A running call doesn't detect
   // lost commits if the head has reached its position again. The client then misses the new events below it.
   //
-  // The call also fails with `LEFT_UNREAD`, as `Read` does, and with `NODE_STOPPING` at the end of a shutdown.
+  // The call also fails with `LEFT_UNREAD`, as `Read` does, with `NODE_STOPPING` at the end of a shutdown, and
+  // with `TOKEN_INVALID` after its token has expired.
   //
   // The call can be silent for a long time. The client must send a keepalive ping after at most 10 seconds
   // without traffic, because it doesn't detect a lost connection otherwise.

@@ -366,6 +366,69 @@ fn an_incomplete_configuration_of_access_is_refused() {
     }
 }
 
+const IDENTITY_PROVIDER: &str = "access:
+  identity_provider:
+    key_sources: ['https://idp.example/keys', 'file:///keys.json']
+    issuer: https://idp.example
+";
+
+#[test]
+fn an_incomplete_identity_provider_is_refused() {
+    let read = |text: &str, variables: &[_]| {
+        let settings = read_for(Purpose::Server, text, variables);
+        settings.map(|settings| settings.access.identity_provider)
+    };
+    let provider = read(IDENTITY_PROVIDER, &[]).unwrap();
+    assert_eq!(provider.key_sources, ["https://idp.example/keys", "file:///keys.json"]);
+
+    let without_issuer = IDENTITY_PROVIDER.replace("    issuer: https://idp.example\n", "");
+    let requires_issuer = "access.identity_provider.key_sources requires access.identity_provider.issuer";
+    assert_eq!(read(&without_issuer, &[]).unwrap_err(), requires_issuer);
+    for shared in [
+        &[("LAMPORT_ACCESS_TOKEN", "a")][..],
+        &[("LAMPORT_ACCESS_TOKEN", "a"), ("LAMPORT_ADMIN_TOKEN", "b")],
+    ] {
+        assert_eq!(
+            read(IDENTITY_PROVIDER, shared).unwrap_err(),
+            "access.token and access.identity_provider are alternatives. Set one of them"
+        );
+    }
+    // Without the keys, the server would be open.
+    for (variable, value) in [
+        ("LAMPORT_JWT_KEY_REFRESH_INTERVAL_MS", "1000"),
+        ("LAMPORT_JWT_CA_FILE", "/ca.pem"),
+        ("LAMPORT_JWT_ISSUER", "https://idp.example"),
+        ("LAMPORT_JWT_AUDIENCE", "lamport"),
+        ("LAMPORT_JWT_PERMISSIONS_CLAIM", "roles"),
+        ("LAMPORT_JWT_PERMISSIONS_REGEX", "(?<context>.+)/(?<role>.+)"),
+    ] {
+        assert_eq!(
+            read("", &[(variable, value)]).unwrap_err(),
+            "the settings of access.identity_provider require access.identity_provider.key_sources",
+            "{variable}"
+        );
+        let error = read(IDENTITY_PROVIDER, &[(variable, "")]).unwrap_err();
+        assert_eq!(error, format!("{variable} is empty. Remove it, or set a value"));
+    }
+    assert_eq!(
+        read("access:\n  identity_provider:\n    key_sources: []\n", &[]).unwrap_err(),
+        "access.identity_provider.key_sources has no value"
+    );
+    for wrong in [
+        "idp.example/keys",
+        "ftp://idp.example",
+        "file://keys.json",
+        "https://",
+        "https://a/k,",
+        "https://a b",
+    ] {
+        let error = read(IDENTITY_PROVIDER, &[("LAMPORT_JWT_KEY_SOURCES", wrong)]).unwrap_err();
+        let expected = "access.identity_provider.key_sources must begin with `https://`, `http://` or \
+                        `file:///`";
+        assert_eq!(error, expected, "{wrong:?}");
+    }
+}
+
 /// An older server can read a file with settings that it doesn't have.
 #[test]
 fn no_message_contains_a_secret() {

@@ -10,6 +10,7 @@ use tokio_util::task::TaskTracker;
 use tonic::{Request, Response, Status};
 
 use crate::append::{self, EventLimits};
+use crate::expiry::Expiry;
 use crate::failure::{failed, invalid, node_stopping, storage};
 use crate::follow::Follow;
 use crate::proto::common::ErrorReason;
@@ -57,14 +58,14 @@ impl EventsService for Service {
 
     async fn read(&self, request: Request<ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {
         let context = request::context(request.metadata())?;
-        let running = self.running.token();
+        let (running, expiry) = (self.running.token(), Expiry::of(&request));
         let mut read = Read::new(context, request.into_inner(), &self.limits)?;
         let first = read.start(self.events.store()).await?;
         let events = Arc::clone(&self.events);
         let rest = try_unfold(read, move |read| next_page(Arc::clone(&events), read));
         // The call is running until the client has read the last response.
         let pages = iter([Ok(first)]).chain(rest).inspect(move |_page| _ = &running);
-        let pages = Box::pin(pages);
+        let pages = expiry.end(Box::pin(pages));
         Ok(respond_in_batches(
             &self.sending,
             ErrorReason::LeftUnread,
@@ -77,6 +78,7 @@ impl EventsService for Service {
     /// calls.
     async fn follow(&self, request: Request<FollowRequest>) -> Result<Response<Self::FollowStream>, Status> {
         let context = request::context(request.metadata())?;
+        let expiry = Expiry::of(&request);
         let mut follow = Follow::new(context, request.into_inner(), &self.limits, &self.events)?;
         let page = follow.page(&self.events).await.map_err(storage)?;
         let first = follow.responses(page)?;
@@ -91,7 +93,7 @@ impl EventsService for Service {
                 }
             }
         });
-        let pages = Box::pin(iter([Ok(first)]).chain(rest));
+        let pages = expiry.end(Box::pin(iter([Ok(first)]).chain(rest)));
         Ok(respond_in_batches(
             &self.sending,
             ErrorReason::LeftUnread,

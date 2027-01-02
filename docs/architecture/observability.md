@@ -23,7 +23,7 @@ log](../admin/configuration.md#configure-the-log).
 | --- | --- |
 | `error` | Failures, and panics with their thread and place in the code |
 | `warn` | Conditions that an operator must check |
-| `info` | Start, shutdown and recovery of the node, renewed certificates, and removal of deleted contexts. The default |
+| `info` | Start, shutdown and recovery of the node, renewed certificates, new keys of the identity provider, and removal of deleted contexts. The default |
 | `debug` | Each statement on the database, and each frame of a gRPC connection |
 | `trace` | Steps inside the libraries |
 
