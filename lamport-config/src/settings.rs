@@ -414,7 +414,7 @@ impl Default for Otlp {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Log {
-    /// Most detailed level that the server logs after its start. With `off`, it logs only changes of the level.
+    /// Most detailed level that the server logs, until it is changed over HTTP.
     #[schemars(extend("x-env" = "LAMPORT_LOG_LEVEL"))]
     pub level: LogLevel,
     /// Form of a line. With `json`, each line is a JSON object.

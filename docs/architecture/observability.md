@@ -15,7 +15,7 @@ contexts, commands, queries and subscriptions. The [connection limits](./health.
 
 ## Logs
 
-`log.level` (`LAMPORT_LOG_LEVEL`) sets the most detailed level that the node logs at its start, and `log.format`
+`log.level` (`LAMPORT_LOG_LEVEL`) sets the most detailed level that the node logs, and `log.format`
 (`LAMPORT_LOG_FORMAT`) the form of a line. For examples, see [Configure the
 log](../admin/configuration.md#configure-the-log).
 
@@ -34,8 +34,8 @@ log](../admin/configuration.md#configure-the-log).
   `span` and `spans`.
 - **Error in the settings**: logged as text, because the format is not known yet.
 - **Panics**: a line has the backtrace only if `RUST_BACKTRACE` is set, such as to `1`.
-- **Level `off`**: the node still writes changes of the level, panics, and the error that stops it, the last two as plain
-  text.
+- **Level `off`**: the node still writes changes of the level, panics, and the error that stops it. The last two are
+  plain text.
 
 The level can change while the node runs, on port 19782 (`LAMPORT_METRICS_PORT`):
 

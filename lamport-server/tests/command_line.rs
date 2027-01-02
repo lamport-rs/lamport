@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use lamport_frontend::proto::admin::CreateContextRequest;
 use lamport_frontend::proto::admin::contexts_service_client::ContextsServiceClient;
+use lamport_frontend::proto::common::Value;
+use lamport_frontend::proto::common::value::Kind;
 use lamport_frontend::proto::events::events_service_client::EventsServiceClient;
 use lamport_frontend::proto::events::{AppendRequest, Event, Tag};
 use lamport_testing::{Collector, PASSWORD, Postgres, free_port};
@@ -613,8 +615,8 @@ fn the_log_level_changes_while_the_server_runs() {
     assert!(end.contains("the server has shut down"), "{end}");
 }
 
-/// Returns what a server with these arguments and variables logs at the most detailed level while it stores an event that
-/// contains `secret` in every field of its own.
+/// Returns what a server with these arguments and variables logs at the most detailed level while it stores an event
+/// that contains `secret` in its identifier, payload, tag and metadata.
 #[cfg(unix)]
 async fn traced(arguments: &[&str], variables: &[(&str, &str)], secret: &str) -> String {
     let port = free_port();
@@ -639,6 +641,9 @@ async fn traced(arguments: &[&str], variables: &[(&str, &str)], secret: &str) ->
     };
     let mut contexts = ContextsServiceClient::new(channel.clone());
     contexts.create_context(context).await.unwrap();
+    let text = Value {
+        kind: Some(Kind::Text(secret.to_owned())),
+    };
     let event = Event {
         identifier: secret.to_owned(),
         name: "Added".to_owned(),
@@ -648,6 +653,7 @@ async fn traced(arguments: &[&str], variables: &[(&str, &str)], secret: &str) ->
             key: "isbn".into(),
             value: secret.into(),
         }],
+        metadata: [("user".to_owned(), text)].into(),
         ..Event::default()
     };
     let mut append = Request::new(AppendRequest {

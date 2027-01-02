@@ -311,7 +311,7 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `telemetry.otlp.headers`<br>`OTEL_EXPORTER_OTLP_HEADERS` | Headers of each export, such as a token, as `name=value,name=value`. Values are percent-encoded | None | Text |
 | `telemetry.otlp.ca_file`<br>`OTEL_EXPORTER_OTLP_CERTIFICATE` | Certificates of further authorities to trust, as PEM, for `https`. Those of the system are always trusted | None | Text |
 | `telemetry.otlp.service_name`<br>`OTEL_SERVICE_NAME` | Name of the server in the exported metrics and traces | `lamport` | Text |
-| `log.level`<br>`LAMPORT_LOG_LEVEL` | Most detailed level that the server logs after its start. With `off`, it logs only changes of the level | `info` | `trace`, `debug`, `info`, `warn`, `error`, `off` |
+| `log.level`<br>`LAMPORT_LOG_LEVEL` | Most detailed level that the server logs, until it is changed over HTTP | `info` | `trace`, `debug`, `info`, `warn`, `error`, `off` |
 | `log.format`<br>`LAMPORT_LOG_FORMAT` | Form of a line. With `json`, each line is a JSON object | `text` | `text`, `json` |
 
 <!-- Generated from lamport-config: end -->
