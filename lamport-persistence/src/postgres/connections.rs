@@ -236,6 +236,7 @@ impl Connections {
 }
 
 /// Counts a connection in the metrics, until this is dropped.
+#[derive(Debug)]
 struct Used(Gauge);
 
 impl Used {
@@ -243,12 +244,6 @@ impl Used {
         let used = metrics::gauge!(names::DATABASE_CONNECTIONS, "pool" => pool);
         used.increment(1);
         Self(used)
-    }
-}
-
-impl fmt::Debug for Used {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Used")
     }
 }
 

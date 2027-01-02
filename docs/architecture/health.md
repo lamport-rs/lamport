@@ -9,7 +9,8 @@ Lamport has two health checks over HTTP, on port 19782 (`LAMPORT_METRICS_PORT`) 
 
 - **Start**: the port opens before the node connects to its database. The node is ready once it accepts gRPC
   connections.
-- **Access**: [neither TLS nor authentication](./security.md). The responses contain no data of the node.
+- **Access**: [neither TLS nor authentication](./security.md). The responses of the health checks contain no data of the
+  node.
 - **Metrics**: [`GET /metrics`](./observability.md) on the same port.
 - **Limits**: 100 connections at once, for at most 10 seconds each. Further connections wait. A connection ends after
   one response.
@@ -88,7 +89,8 @@ A client without the control channel connects to another node only after its con
 
 - **Reason**: a restart can't fix an unavailable database. If readiness failed, a load balancer would send no
   connections to any node, and clients would receive a refused connection without a cause.
-- **Cost**: a ready node can be unable to store events. Operators must monitor the database or the log.
+- **Cost**: a ready node can be unable to store events. Operators must monitor the database, the log or
+  the metric `lamport_database_reachable`.
 
 ### No delay before the listener closes
 

@@ -8,12 +8,15 @@ use std::time::Duration;
 
 use lamport_frontend::proto::events::ReadRequest;
 use lamport_testing::{Postgres, Relay};
-use support::events::{Follower, append, appending, criterion, event, events, following, postgres_on, read};
+use support::events::{Follower, append, appending, criterion, event, events, following, postgres_on, read, store};
 use support::{Handler, Node, ask, channel, command, open, send, soon};
 use tokio::sync::{Mutex, MutexGuard};
 use tonic::Request;
 use tonic::client::Grpc;
 use tonic_prost::ProstCodec;
+
+/// The number of events that a stream reads at once.
+const PAGE: usize = 256;
 
 /// The servers of a process share their metrics, so one test runs at a time.
 async fn alone() -> MutexGuard<'static, ()> {
@@ -161,6 +164,42 @@ async fn a_call_is_counted_with_the_status_that_it_ends_with() {
 }
 
 #[tokio::test]
+async fn a_call_is_counted_once_and_timed_until_the_end_of_its_response() {
+    let _alone = alone().await;
+    let node = Node::start().await;
+    let follow = ["method=\"Follow\""];
+    let now = async |name: &str| value(&scrape(&node).await, name, &follow).unwrap_or_default();
+    let calls = now("lamport_calls_total").await;
+    let seconds = now("lamport_call_duration_seconds_sum").await;
+
+    let followed = Follower::start(&mut events(&node).await, following(0)).await;
+    let open = Duration::from_millis(300);
+    tokio::time::sleep(open).await;
+    drop(followed);
+
+    becomes(&node, "lamport_calls_total", &follow, |now| now > calls).await;
+    assert!(is(1)(now("lamport_calls_total").await - calls));
+    assert!(now("lamport_call_duration_seconds_sum").await - seconds >= open.as_secs_f64());
+}
+
+/// The first page of a stream always comes from the database.
+#[tokio::test]
+async fn the_first_page_of_a_stream_is_no_miss_of_the_cache() {
+    let _alone = alone().await;
+    let node = Node::start().await;
+    let misses = async || {
+        let labels = ["cache=\"new_events\"", "result=\"miss\""];
+        value(&scrape(&node).await, "lamport_cache_reads_total", &labels).unwrap_or_default()
+    };
+    let before = misses().await;
+    let mut events = events(&node).await;
+    store(&mut events, vec![event("placed", "1")]).await;
+    let mut followed = Follower::start(&mut events, following(0)).await;
+    followed.next().await.unwrap();
+    assert!(is(0)(misses().await - before));
+}
+
+#[tokio::test]
 async fn postgres_a_lost_database_is_visible_until_it_is_back() {
     const REACHABLE: &str = "lamport_database_reachable";
     let _alone = alone().await;
@@ -185,7 +224,12 @@ async fn postgres_the_database_and_the_server_are_measured() {
     let node = Node::with(|config| config.database = postgres_on(postgres.port())).await;
     becomes(&node, "lamport_client_connections", &[], is(0)).await;
     let mut events = events(&node).await;
+    // Nobody follows yet, so the second page of these isn't in memory.
+    store(&mut events, vec![event("placed", "0"); PAGE + 1]).await;
     let mut followed = Follower::start(&mut events, following(0)).await;
+    for page in [PAGE, 1] {
+        assert_eq!(followed.positions().await.0.len(), page);
+    }
     for order in ["1", "2"] {
         append(&mut events, appending(vec![event("placed", order)], None))
             .await

@@ -306,7 +306,10 @@ impl Store {
     /// database fails.
     pub async fn read_next(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
         let page = self.engine.memory().tail.read(context, query);
-        memory::looked_up("new_events", page.is_some());
+        // The first page always comes from the database.
+        if query.context_id.is_some() {
+            memory::looked_up("new_events", page.is_some());
+        }
         if let Some(page) = page {
             return Ok(page);
         }

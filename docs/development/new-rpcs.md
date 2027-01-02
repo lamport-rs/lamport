@@ -34,9 +34,9 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
 7. **Audit log**: write an entry if the RPC changes the configuration of the system, such as a context, a
    subscription or leadership.
 8. **Metrics**: the [count and duration](../architecture/observability.md#calls) of every RPC in the contract are
-   recorded without further code. Give the name of each other metric a constant in `lamport_telemetry::names`, and
-   add it to the page on [observability](../architecture/observability.md). A test compares that page with the
-   metrics of a running server.
+   recorded without further code. Add each other metric as a constant with a description in
+   `lamport_telemetry::names`, and to the page on [observability](../architecture/observability.md). Record it in
+   `lamport-e2e-tests/tests/metrics.rs`, where a test compares that page with the metrics of a running server.
 9. **Tests**: write unit tests for the logic and an end-to-end test for all behavior visible to clients. Test each limit
    at its maximum and just above it.
 10. **JSON API**: add the same operation to the JSON API if it is an administrative operation.

@@ -51,6 +51,7 @@ pub fn whole(number: u64) -> f64 {
 }
 
 /// Records in a histogram how long something takes, once this is dropped.
+#[derive(Debug)]
 pub struct Timer {
     histogram: Histogram,
     began: Instant,
@@ -64,14 +65,6 @@ impl Timer {
             histogram,
             began: Instant::now(),
         }
-    }
-}
-
-impl std::fmt::Debug for Timer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Timer")
-            .field("began", &self.began)
-            .finish_non_exhaustive()
     }
 }
 
