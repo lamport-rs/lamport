@@ -3,6 +3,7 @@
 pub mod proto;
 
 mod append;
+mod calls;
 mod codec;
 mod commands;
 mod consume;
@@ -168,6 +169,8 @@ impl Frontend {
             .layer(axum::middleware::map_request(move |request| {
                 std::future::ready(receive::limit(request, Arc::clone(&receiving), largest_append))
             }))
+            // Around the others, so that it sees the response as the client does.
+            .layer(axum::middleware::from_fn(calls::measure))
             .into()
     }
 

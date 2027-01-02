@@ -13,12 +13,14 @@ categories = ["database"]
 
 [dependencies]
 futures-util = { workspace = true }
+metrics = { workspace = true }
 prost = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 
 lamport-persistence = { workspace = true }
+lamport-telemetry = { workspace = true }
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }

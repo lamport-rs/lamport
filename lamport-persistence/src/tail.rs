@@ -188,6 +188,11 @@ impl Tail {
         state.remove(context);
     }
 
+    /// The number of bytes of all events.
+    pub(crate) fn bytes(&self) -> usize {
+        self.state().bytes
+    }
+
     /// Notes that a subscription to changes was opened, and removes everything.
     pub(crate) fn open(&self) {
         let mut state = self.state();

@@ -22,6 +22,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lamport_telemetry::{Timer, names};
+
 use crate::engine::Engine;
 
 pub use crate::append::AppendListener;
@@ -128,6 +130,11 @@ impl Error {
 /// Result of a storage operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Measures an operation on the database until the result is dropped.
+fn measure(operation: &'static str) -> Timer {
+    Timer::start(metrics::histogram!(names::DATABASE_OPERATION_DURATION, "operation" => operation))
+}
+
 /// Handle to the database. Cloning is cheap and shares the connections.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -168,6 +175,7 @@ impl Store {
     ///
     /// Returns an error if the database fails.
     pub async fn create_context(&self, name: &str) -> Result<bool> {
+        let _timer = measure("create_context");
         self.engine.create_context(name).await
     }
 
@@ -181,6 +189,7 @@ impl Store {
     ///
     /// Returns an error if the database fails.
     pub async fn delete_context(&self, name: &str) -> Result<bool> {
+        let _timer = measure("delete_context");
         let deleted = self.engine.delete_context(name).await;
         self.engine.memory().forget(name);
         deleted
@@ -192,6 +201,7 @@ impl Store {
     ///
     /// Returns an error if the database fails.
     pub async fn has_context(&self, name: &str) -> Result<bool> {
+        let _timer = measure("has_context");
         self.engine.has_context(name).await
     }
 
@@ -201,6 +211,7 @@ impl Store {
     ///
     /// Returns an error if the database fails.
     pub async fn contexts(&self) -> Result<Vec<String>> {
+        let _timer = measure("contexts");
         self.engine.contexts().await
     }
 
@@ -213,7 +224,13 @@ impl Store {
     ///
     /// Returns an error if the database fails.
     pub async fn reclaim(&self, rows: i64) -> Result<Reclaimed> {
+        let _timer = measure("reclaim");
         self.engine.reclaim(rows).await
+    }
+
+    /// Records as metrics how many bytes of events are in memory.
+    pub fn report_memory(&self) {
+        self.engine.memory().report();
     }
 
     /// Calls `listener` whenever events are stored. Only the first listener of a store is called.
@@ -242,6 +259,7 @@ impl Store {
     ///
     /// Returns an error if the database fails.
     pub async fn remove_receipts(&self, age: Duration) -> Result<u64> {
+        let _timer = measure("remove_receipts");
         self.engine.remove_receipts(age).await
     }
 
@@ -254,6 +272,7 @@ impl Store {
     /// Returns an error if the context doesn't exist, was deleted since the page that `query` continues, or the
     /// database fails.
     pub async fn read(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
+        let _timer = measure("read");
         self.engine.read(context, query).await
     }
 
@@ -269,6 +288,7 @@ impl Store {
     /// Returns an error if the context doesn't exist, was deleted since the page that `query` continues, or the
     /// database fails.
     pub async fn read_cached(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
+        let _timer = measure("read_cached");
         self.engine.read_cached(context, query).await
     }
 
@@ -285,10 +305,12 @@ impl Store {
     /// Returns an error if the context doesn't exist, was deleted since the page that `query` continues, or the
     /// database fails.
     pub async fn read_next(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
-        if let Some(page) = self.engine.memory().tail.read(context, query) {
+        let page = self.engine.memory().tail.read(context, query);
+        memory::looked_up("new_events", page.is_some());
+        if let Some(page) = page {
             return Ok(page);
         }
-        let page = self.engine.read(context, query).await?;
+        let page = self.read(context, query).await?;
         if query.context_id.is_some() && page.head < query.from {
             // The page before this one ended above the head, so the database has lost commits.
             self.engine.memory().forget(context);
@@ -302,6 +324,7 @@ impl Store {
     ///
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn head(&self, context: &str) -> Result<i64> {
+        let _timer = measure("head");
         self.engine.head(context).await
     }
 
@@ -314,6 +337,7 @@ impl Store {
     ///
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn position_at(&self, context: &str, timestamp: i64) -> Result<i64> {
+        let _timer = measure("position_at");
         self.engine.position_at(context, timestamp).await
     }
 
@@ -325,6 +349,7 @@ impl Store {
     /// Returns an error, and stores nothing, if the context doesn't exist, the position is beyond its head, or too many
     /// appends and snapshots wait. If the database fails, the snapshot can be stored.
     pub async fn store_snapshot(&self, context: &str, key: &[u8], snapshot: Snapshot) -> Result<bool> {
+        let _timer = measure("store_snapshot");
         self.engine.store_snapshot(context, key, snapshot).await
     }
 
@@ -334,6 +359,7 @@ impl Store {
     ///
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn delete_snapshot(&self, context: &str, key: &[u8]) -> Result<()> {
+        let _timer = measure("delete_snapshot");
         self.engine.delete_snapshot(context, key).await
     }
 
@@ -343,6 +369,7 @@ impl Store {
     ///
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn snapshot(&self, context: &str, key: &[u8], version: &str, last: i64) -> Result<FoundSnapshot> {
+        let _timer = measure("snapshot");
         self.engine.snapshot(context, key, version, last).await
     }
 
@@ -353,6 +380,7 @@ impl Store {
     /// Returns an error, and stores nothing, if the context doesn't exist, or if the name doesn't exist and the
     /// position is beyond the head. If the database fails, the subscription can be stored.
     pub async fn create_subscription(&self, context: &str, new: NewSubscription<'_>) -> Result<(bool, Subscription)> {
+        let _timer = measure("create_subscription");
         self.engine.create_subscription(context, new).await
     }
 
@@ -362,6 +390,7 @@ impl Store {
     ///
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn subscriptions(&self, context: &str) -> Result<Vec<String>> {
+        let _timer = measure("subscriptions");
         self.engine.subscriptions(context).await
     }
 
@@ -371,6 +400,7 @@ impl Store {
     ///
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn subscription(&self, context: &str, name: &str) -> Result<Option<Subscription>> {
+        let _timer = measure("subscription");
         self.engine.subscription(context, name).await
     }
 
@@ -386,6 +416,7 @@ impl Store {
         name: &str,
         change: SubscriptionChange<'_>,
     ) -> Result<Option<(bool, Subscription)>> {
+        let _timer = measure("change_subscription");
         self.engine.change_subscription(context, name, change).await
     }
 
@@ -396,6 +427,7 @@ impl Store {
     ///
     /// Returns an error if the context doesn't exist, the position is beyond its head, or the database fails.
     pub async fn reset_subscription(&self, context: &str, name: &str, position: i64) -> Result<bool> {
+        let _timer = measure("reset_subscription");
         self.engine.reset_subscription(context, name, position).await
     }
 
@@ -405,6 +437,7 @@ impl Store {
     ///
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn pause_subscription(&self, context: &str, name: &str, paused: bool) -> Result<bool> {
+        let _timer = measure("pause_subscription");
         self.engine.pause_subscription(context, name, paused).await
     }
 
@@ -414,6 +447,7 @@ impl Store {
     ///
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn delete_subscription(&self, context: &str, name: &str) -> Result<bool> {
+        let _timer = measure("delete_subscription");
         self.engine.delete_subscription(context, name).await
     }
 
@@ -426,6 +460,7 @@ impl Store {
     ///
     /// Returns an error if the context doesn't exist or the database fails.
     pub async fn progress(&self, context: &str, name: &str) -> Result<Option<Progress>> {
+        let _timer = measure("progress");
         self.engine.progress(context, name).await
     }
 
@@ -447,6 +482,7 @@ impl Store {
         read: i64,
         positions: &[(i32, i64)],
     ) -> Result<bool> {
+        let _timer = measure("confirm");
         let stored = self.engine.confirm(context, name, generation, read, positions).await?;
         if !stored {
             self.engine.memory().forget(context);
@@ -468,6 +504,7 @@ impl Store {
         segment: i32,
         failure: &str,
     ) -> Result<bool> {
+        let _timer = measure("report_failure");
         self.engine
             .report_failure(context, name, generation, segment, failure)
             .await

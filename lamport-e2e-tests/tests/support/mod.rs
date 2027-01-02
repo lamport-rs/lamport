@@ -20,6 +20,8 @@ use lamport_frontend::proto::commands::{
     Subscription, Unsubscribe, answer, invoke_response::Outcome,
 };
 use lamport_server::{Config, Error, Server};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tonic::metadata::MetadataValue;
@@ -100,6 +102,19 @@ impl Node {
     pub async fn client(&self) -> Client {
         Client::new(in_default(channel(self.address).await))
     }
+}
+
+/// Returns the status of the response to `request`, such as `GET /health/live`, and its body.
+pub async fn ask(address: SocketAddr, request: &str) -> (u16, String) {
+    let mut connection = soon(TcpStream::connect(address)).await.unwrap();
+    let request = format!("{request} HTTP/1.1\r\nhost: {address}\r\n\r\n");
+    connection.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    // Until the server closes the connection.
+    soon(connection.read_to_string(&mut response)).await.unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, body.to_owned())
 }
 
 pub async fn channel(address: SocketAddr) -> Channel {

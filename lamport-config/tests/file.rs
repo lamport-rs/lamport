@@ -114,6 +114,18 @@ fn a_wrong_value_is_refused_with_its_key_and_range() {
 }
 
 #[test]
+fn a_switch_is_true_or_false() {
+    let of =
+        |value| read(&format!("telemetry:\n  prometheus: {value}\n")).map(|settings| settings.telemetry.prometheus);
+    assert_eq!(of("true"), Ok(true));
+    assert_eq!(of("false"), Ok(false));
+    for value in ["0", "maybe", "\"true\"", "[true]"] {
+        let expected = "telemetry.prometheus must be true or false";
+        assert!(of(value).unwrap_err().ends_with(expected), "{value}");
+    }
+}
+
+#[test]
 fn a_mistake_in_the_form_is_refused_with_its_place() {
     for (text, expected) in [
         ("limits:\n", "limits has no settings"),
@@ -129,7 +141,7 @@ fn a_mistake_in_the_form_is_refused_with_its_place() {
         (
             "limit:\n  connections: 5\n",
             "`limit` at line 1, column 1 is unknown. Expected: listen, database, commands, queries, events, limits, \
-             reclaim, shutdown",
+             reclaim, shutdown, telemetry",
         ),
         (
             "limits:\n  connections: 5\n  connections: 6\n",

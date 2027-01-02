@@ -15,7 +15,7 @@ pub struct Config {
     pub database: Database,
     /// The address for gRPC. Port 19780 on every IPv4 interface by default.
     pub address: SocketAddr,
-    /// The address for the health checks over HTTP. Port 19782 on every IPv4 interface by default.
+    /// The address for the health checks and the metrics over HTTP. Port 19782 on every IPv4 interface by default.
     pub metrics_address: SocketAddr,
     /// Connections that can be open at once. 1,000 by default.
     pub connections: u32,
@@ -38,6 +38,8 @@ pub struct Config {
     pub drain: Duration,
     /// When the server closes the connection of a client that doesn't respond.
     pub keepalive: Keepalive,
+    /// Whether the server collects metrics, and serves them for Prometheus. True by default.
+    pub prometheus: bool,
 }
 
 impl Default for Config {
@@ -56,6 +58,7 @@ impl Default for Config {
             sending_bytes: 256 * 1024 * 1024,
             drain: Duration::from_secs(10),
             keepalive: Keepalive::default(),
+            prometheus: true,
         }
     }
 }
@@ -153,6 +156,7 @@ impl Config {
         config.receive.bytes = size(settings.limits.receiving_bytes);
         config.sending_bytes = size(settings.limits.sending_bytes);
         config.drain = Duration::from_millis(settings.shutdown.drain_ms);
+        config.prometheus = settings.telemetry.prometheus;
         config
     }
 }
@@ -162,7 +166,7 @@ mod tests {
     use std::time::Duration;
 
     use lamport_config::{
-        AppendDurability, Commands, Events, Limits, Listen, Purpose, Queries, Reclaim, Settings, Shutdown,
+        AppendDurability, Commands, Events, Limits, Listen, Purpose, Queries, Reclaim, Settings, Shutdown, Telemetry,
     };
     use lamport_frontend::{EventLimits, MAX_MESSAGE_BYTES};
     use lamport_persistence::{Database, Durability, Password, PostgresServer, Tls, TlsMode};
@@ -231,6 +235,7 @@ mod tests {
             },
             reclaim: Reclaim { batch_rows: 16 },
             shutdown: Shutdown { drain_ms: 8 },
+            telemetry: Telemetry { prometheus: false },
         };
         let database = postgres(&settings.database).unwrap();
         let config = Config::new(&settings, database);
@@ -285,6 +290,7 @@ mod tests {
         assert_eq!(config.events.segments, 17);
         assert_eq!(config.reclaim_rows, 16);
         assert_eq!(config.drain, Duration::from_millis(8));
+        assert!(!config.prometheus);
     }
 
     /// `lamport-config` can't refer to the protocol, so it repeats the sizes.

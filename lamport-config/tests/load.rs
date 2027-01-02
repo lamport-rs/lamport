@@ -5,7 +5,7 @@ use std::ffi::OsString;
 
 use lamport_config::{
     AppendDurability, Commands, Database, Events, Limits, Listen, PasswordCommand, Purpose, Queries, Reclaim, Settings,
-    Shutdown, Tls, TlsMode, load,
+    Shutdown, Telemetry, Tls, TlsMode, load,
 };
 
 /// The variables that contain a number.
@@ -92,6 +92,7 @@ fn defaults() -> Settings {
         },
         reclaim: Reclaim { batch_rows: 5_000 },
         shutdown: Shutdown { drain_ms: 10_000 },
+        telemetry: Telemetry { prometheus: true },
     }
 }
 
@@ -139,6 +140,7 @@ fn each_variable_sets_one_value() {
         ("LAMPORT_LIMIT_SEGMENTS", "1023"),
         ("LAMPORT_RECLAIM_BATCH_ROWS", "9223372036854775807"),
         ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
+        ("LAMPORT_PROMETHEUS", "false"),
     ]);
     let expected = Settings {
         listen: Listen {
@@ -184,6 +186,7 @@ fn each_variable_sets_one_value() {
         },
         reclaim: Reclaim { batch_rows: i64::MAX },
         shutdown: Shutdown { drain_ms: 1 },
+        telemetry: Telemetry { prometheus: false },
     };
     assert_eq!(settings.unwrap(), expected);
 }
@@ -246,6 +249,17 @@ fn a_variable_with_a_wrong_text_is_refused_without_it() {
         read(&[("LAMPORT_DATABASE_TLS_MODE", "hunter2")]).unwrap_err(),
         "LAMPORT_DATABASE_TLS_MODE must be one of: disable, prefer, require, verify-full"
     );
+}
+
+#[test]
+fn a_switch_is_true_or_false() {
+    let of = |value| read(&[("LAMPORT_PROMETHEUS", value)]).map(|settings| settings.telemetry.prometheus);
+    assert_eq!(of("true"), Ok(true));
+    assert_eq!(of("false"), Ok(false));
+    for value in ["TRUE", "1", "no", " true"] {
+        let expected = "LAMPORT_PROMETHEUS must be true or false".to_owned();
+        assert_eq!(of(value), Err(expected), "{value}");
+    }
 }
 
 /// The largest append could never arrive otherwise.

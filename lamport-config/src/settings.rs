@@ -65,6 +65,8 @@ pub struct Settings {
     pub reclaim: Reclaim,
     /// Shutdown of the server.
     pub shutdown: Shutdown,
+    /// Metrics of the server.
+    pub telemetry: Telemetry,
 }
 
 /// Ports of the server.
@@ -74,7 +76,7 @@ pub struct Listen {
     /// Port for gRPC, on every IPv4 network interface.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_GRPC_PORT"))]
     pub grpc_port: u16,
-    /// Port for the health checks over HTTP, on every IPv4 network interface.
+    /// Port for the health checks and the metrics over HTTP, on every IPv4 network interface.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_METRICS_PORT"))]
     pub metrics_port: u16,
 }
@@ -346,5 +348,20 @@ pub struct Shutdown {
 impl Default for Shutdown {
     fn default() -> Self {
         Self { drain_ms: 10_000 }
+    }
+}
+
+/// Metrics of the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Telemetry {
+    /// Whether the server collects metrics and serves them for Prometheus at `/metrics`.
+    #[schemars(extend("x-env" = "LAMPORT_PROMETHEUS"))]
+    pub prometheus: bool,
+}
+
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self { prometheus: true }
     }
 }

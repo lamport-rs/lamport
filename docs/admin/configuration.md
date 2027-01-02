@@ -201,7 +201,7 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | Setting | Description | Default | Values |
 | --- | --- | ---: | --- |
 | `listen.grpc_port`<br>`LAMPORT_GRPC_PORT` | Port for gRPC, on every IPv4 network interface | 19780 | 1 to 65535 |
-| `listen.metrics_port`<br>`LAMPORT_METRICS_PORT` | Port for the health checks over HTTP, on every IPv4 network interface | 19782 | 1 to 65535 |
+| `listen.metrics_port`<br>`LAMPORT_METRICS_PORT` | Port for the health checks and the metrics over HTTP, on every IPv4 network interface | 19782 | 1 to 65535 |
 | `database.address`<br>`LAMPORT_DATABASE_ADDRESS` | Host and port of PostgreSQL, or the folder of its Unix socket. Required, except by `lamport start-dev` | None | Text |
 | `database.name`<br>`LAMPORT_DATABASE_NAME` | Name of the database | `lamport` | Text |
 | `database.user`<br>`LAMPORT_DATABASE_USER` | User that owns the tables | `lamport` | Text |
@@ -232,6 +232,7 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `limits.segments`<br>`LAMPORT_LIMIT_SEGMENTS` | Segments of one subscription | 1024 | 1 to 1024 |
 | `reclaim.batch_rows`<br>`LAMPORT_RECLAIM_BATCH_ROWS` | Rows of a deleted context that one transaction removes at most | 5000 | 1 to 9223372036854775807 |
 | `shutdown.drain_ms`<br>`LAMPORT_SHUTDOWN_DRAIN_MS` | Longest time for running calls to finish during a shutdown, in milliseconds | 10000 | 1 to 31536000000 |
+| `telemetry.prometheus`<br>`LAMPORT_PROMETHEUS` | Whether the server collects metrics and serves them for Prometheus at `/metrics` | `true` | `true`, `false` |
 
 <!-- Generated from lamport-config: end -->
 

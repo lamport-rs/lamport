@@ -18,6 +18,7 @@ prost = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tonic = { workspace = true, features = ["channel"] }
+tonic-prost = { workspace = true }
 tonic-types = { workspace = true }
 turso = { workspace = true }
 

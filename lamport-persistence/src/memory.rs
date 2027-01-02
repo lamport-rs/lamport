@@ -6,9 +6,17 @@
 
 use std::sync::Arc;
 
+use lamport_telemetry::{names, whole};
+
 use crate::StoreSettings;
 use crate::histories::Histories;
 use crate::tail::Tail;
+
+/// Records as a metric whether a read found events in `cache`.
+pub(crate) fn looked_up(cache: &'static str, found: bool) {
+    let result = if found { "hit" } else { "miss" };
+    metrics::counter!(names::CACHE_READS, "cache" => cache, "result" => result).increment(1);
+}
 
 /// Whether events can be kept, as part of what keeps them.
 #[derive(Debug, Default)]
@@ -72,6 +80,13 @@ impl Memory {
     pub(crate) fn forget(&self, context: &str) {
         self.tail.forget(context);
         self.histories.forget(context);
+    }
+
+    /// Records as metrics how many bytes of events are here.
+    pub(crate) fn report(&self) {
+        for (cache, bytes) in [("new_events", self.tail.bytes()), ("reads", self.histories.bytes())] {
+            metrics::gauge!(names::CACHE_BYTES, "cache" => cache).set(whole(bytes as u64));
+        }
     }
 
     /// Notes that a subscription to changes was opened.
