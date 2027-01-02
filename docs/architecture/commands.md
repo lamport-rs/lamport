@@ -149,4 +149,4 @@ must tolerate duplicates.
 
 - [Queries](./queries.md)
 - [Clustering](./clustering.md): handler registry, calls between nodes
-- [Observability](./observability.md): metrics for queue time and handling time
+- [Observability](./observability.md#commands-and-queries): metrics for queue time, handling time and outcomes

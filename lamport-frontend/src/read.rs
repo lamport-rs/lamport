@@ -6,6 +6,7 @@
 //! A read can start from a snapshot, which comes with the first page.
 
 use lamport_persistence::{self as persistence, Criterion, EventPage, PageQuery, Store, StoredEvent as Stored};
+use lamport_telemetry::names;
 use prost::Message as _;
 use tonic::Status;
 
@@ -123,7 +124,7 @@ impl Read {
     /// Takes the next page, and returns the responses with its events.
     pub(crate) fn responses(&mut self, page: EventPage) -> Result<Vec<ReadResponse>, Status> {
         let next = self.advance(&page);
-        let parts = parts(page.events, self.tags)?.into_iter();
+        let parts = parts("Read", &self.context, page.events, self.tags)?.into_iter();
         let mut responses: Vec<_> = parts
             .map(|events| ReadResponse {
                 events,
@@ -166,8 +167,18 @@ impl Read {
     }
 }
 
-/// Returns the events of a page for the client, divided into responses. `tags` is whether the client asked for them.
-pub(crate) fn parts(page: Vec<Stored>, tags: bool) -> Result<Vec<Vec<StoredEvent>>, Status> {
+/// Returns the events of a page for the client, divided into responses, and counts them as delivered by `method`.
+/// `tags` is whether the client asked for them.
+pub(crate) fn parts(
+    method: &'static str,
+    context: &str,
+    page: Vec<Stored>,
+    tags: bool,
+) -> Result<Vec<Vec<StoredEvent>>, Status> {
+    if !page.is_empty() {
+        let labels = [("context", context.to_owned()), ("method", method.to_owned())];
+        metrics::counter!(names::EVENTS_DELIVERED, &labels).increment(page.len() as u64);
+    }
     let events = page.into_iter().map(|mut event| {
         if !tags {
             event.tags = Vec::new();

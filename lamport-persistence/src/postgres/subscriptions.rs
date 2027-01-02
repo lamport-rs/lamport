@@ -10,7 +10,8 @@ use sqlx::{Executor, Postgres as Pg, Row as _};
 use crate::engine::Subscriptions;
 use crate::postgres::Postgres;
 use crate::postgres::connections::Session;
-use crate::{Error, Generation, NewSubscription, Progress, Result, Segment, Subscription, SubscriptionChange};
+use crate::subscriptions::SELECT_BEHIND;
+use crate::{Behind, Error, Generation, NewSubscription, Progress, Result, Segment, Subscription, SubscriptionChange};
 
 /// A subscription whose row is locked until the transaction ends.
 struct Locked {
@@ -171,6 +172,19 @@ impl Subscriptions for Postgres {
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| Error::ContextMissing(context.to_owned()))
+    }
+
+    async fn subscriptions_behind(&self) -> Result<Vec<Behind>> {
+        let rows = sqlx::query_as(SELECT_BEHIND).fetch_all(&self.pool).await?;
+        let behind = rows
+            .into_iter()
+            .map(|(context, subscription, segment, events): (_, _, i32, _)| Behind {
+                context,
+                subscription,
+                segment: segment.into(),
+                events,
+            });
+        Ok(behind.collect())
     }
 
     async fn subscription(&self, context: &str, name: &str) -> Result<Option<Subscription>> {

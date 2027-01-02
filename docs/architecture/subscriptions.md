@@ -238,3 +238,4 @@ Handlers of a stream that ended, and handlers that exceeded the revocation time,
 
 - [Reading events](./reading-events.md): the source of delivered events
 - [Health](./health.md#shutdown): release of segments during shutdown
+- [Observability](./observability.md#subscriptions): metrics for events behind and consumers

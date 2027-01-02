@@ -72,7 +72,7 @@ async fn serve(listener: TcpListener, is_ready: Arc<AtomicBool>, metrics: Option
 
 fn response(method: &Method, path: &str, is_ready: bool, metrics: Option<&PrometheusHandle>) -> Response<String> {
     if let (&Method::GET | &Method::HEAD, "/metrics", Some(metrics)) = (method, path, metrics) {
-        let mut response = Response::new(metrics.render());
+        let mut response = Response::new(lamport_telemetry::render(metrics));
         let format = HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8");
         response.headers_mut().insert(CONTENT_TYPE, format);
         return response;

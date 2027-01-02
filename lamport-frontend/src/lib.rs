@@ -19,6 +19,7 @@ mod receive;
 mod request;
 mod selection;
 mod send;
+mod sent;
 mod snapshots;
 mod subscriptions;
 
@@ -170,7 +171,10 @@ impl Frontend {
                 std::future::ready(receive::limit(request, Arc::clone(&receiving), largest_append))
             }))
             // Around the others, so that it sees the response as the client does.
-            .layer(axum::middleware::from_fn(calls::measure))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::<calls::Found>::default(),
+                calls::measure,
+            ))
             .into()
     }
 

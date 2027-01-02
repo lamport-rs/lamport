@@ -16,6 +16,7 @@ use std::{fmt, mem};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
+use crate::measured::{COMMANDS, Measured, Subscription};
 use crate::queued::QueuedBytes;
 use crate::routing;
 
@@ -198,7 +199,7 @@ impl<C, R> Commands<C, R> {
             Connected {
                 context: context.to_owned(),
                 name: name.into(),
-                subscriptions: HashSet::new(),
+                subscriptions: HashMap::new(),
                 permits: 0,
                 queue: BTreeMap::new(),
                 waits: false,
@@ -415,6 +416,9 @@ impl<C, R> Handler<C, R> {
             return Err(Error::NeverDelivered(number));
         }
         if let Some(command) = handler.open.get(&number).copied() {
+            if let Some(running) = state.running.get(&command) {
+                running.measured.answered();
+            }
             state.finish(command, Outcome::Answered(answer));
         }
         Ok(())
@@ -493,7 +497,7 @@ struct Connected<C> {
     context: String,
     name: Arc<str>,
     /// The command names that it is subscribed to.
-    subscriptions: HashSet<String>,
+    subscriptions: HashMap<String, Subscription>,
     permits: u32,
     queue: BTreeMap<Turn, Queued<C>>,
     /// Whether the stream has room and waits for a command, as [`Waits`] does.
@@ -519,6 +523,7 @@ struct Running<R> {
     /// The handler that it is queued for or was delivered to.
     connection: u64,
     place: Place,
+    measured: Measured,
     /// When the command is over at the latest.
     until: Instant,
     /// Absent once the sender no longer waits.
@@ -579,9 +584,15 @@ impl<C, R> State<C, R> {
             let _gone = sender.send(Outcome::NotRun(NotRun::Stopping));
             return Ok(number);
         }
-        let chosen = self.choose(context, &command);
-        let Some((connection, handler)) = chosen.and_then(|chosen| Some((chosen, self.handlers.get_mut(&chosen)?)))
-        else {
+        let chosen = self.choose(context, &command).and_then(|chosen| {
+            let handler = self.handlers.get_mut(&chosen)?;
+            let measured = handler
+                .subscriptions
+                .get(&command.name)?
+                .queue(&COMMANDS, context, &command.name);
+            Some((chosen, handler, measured))
+        });
+        let Some((connection, handler, measured)) = chosen else {
             let _gone = sender.send(Outcome::NotRun(NotRun::NoHandler));
             return Ok(number);
         };
@@ -607,6 +618,7 @@ impl<C, R> State<C, R> {
                 identifier,
                 connection,
                 place: Place::Queued(turn),
+                measured,
                 until: now + limits.timeout,
                 sender: Some(sender),
             },
@@ -689,6 +701,7 @@ impl<C, R> State<C, R> {
             handler.open.insert(handler.delivered, number);
             if let Some(running) = self.running.get_mut(&number) {
                 running.place = Place::Delivered(handler.delivered);
+                running.measured.delivered();
             }
             return Some(Delivery {
                 number: handler.delivered,
@@ -755,7 +768,7 @@ impl<C, R> State<C, R> {
         let Some(handler) = self.handlers.get_mut(&connection) else {
             return Ok(());
         };
-        let added = names.keys().filter(|name| !handler.subscriptions.contains(*name));
+        let added = names.keys().filter(|name| !handler.subscriptions.contains_key(*name));
         if handler.subscriptions.len() + added.count() > limit {
             return Err(Error::TooManySubscriptions(limit));
         }
@@ -764,7 +777,8 @@ impl<C, R> State<C, R> {
         let subscribers = self.subscribers.entry(handler.context.clone()).or_default();
         for (name, load) in names {
             let load = if load == 0 { DEFAULT_LOAD } else { load };
-            handler.subscriptions.insert(name.clone());
+            let subscription = handler.subscriptions.entry(name.clone());
+            subscription.or_insert_with(|| Subscription::new(&COMMANDS, &handler.context, &name));
             let handlers = subscribers.entry(name.clone()).or_default();
             let streams = handlers.entry(Arc::clone(&handler.name)).or_default();
             if let Some(last) = streams.last()
@@ -785,10 +799,11 @@ impl<C, R> State<C, R> {
         let Some(handler) = self.handlers.get_mut(&connection) else {
             return;
         };
-        if handler.subscriptions.is_disjoint(names) {
+        let before = handler.subscriptions.len();
+        handler.subscriptions.retain(|name, _| !names.contains(name));
+        if handler.subscriptions.len() == before {
             return;
         }
-        handler.subscriptions.retain(|name| !names.contains(name));
         self.end_subscriptions(connection, names);
     }
 
@@ -823,7 +838,7 @@ impl<C, R> State<C, R> {
         let Some(handler) = self.handlers.get_mut(&connection) else {
             return;
         };
-        let names = mem::take(&mut handler.subscriptions);
+        let names = mem::take(&mut handler.subscriptions).into_keys().collect();
         self.end_subscriptions(connection, &names);
         let Some(handler) = self.handlers.remove(&connection) else {
             return;
@@ -952,7 +967,7 @@ mod tests {
                 Place::Delivered(delivery) => assert_eq!(handler.open[&delivery], *number),
                 Place::Queued(turn) => {
                     let name = &handler.queue[&turn].command.name;
-                    assert!(handler.subscriptions.contains(name));
+                    assert!(handler.subscriptions.contains_key(name));
                     let streams = &state.subscribers[&handler.context][name][&handler.name];
                     assert_eq!(streams.last().unwrap().connection, running.connection);
                 }

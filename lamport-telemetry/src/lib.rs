@@ -7,7 +7,7 @@ pub mod names;
 
 use std::sync::OnceLock;
 
-use metrics::Histogram;
+use metrics::{Gauge, Histogram};
 use metrics_exporter_prometheus::PrometheusBuilder;
 pub use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::time::Instant;
@@ -43,11 +43,42 @@ pub fn prometheus() -> PrometheusHandle {
     collected.clone()
 }
 
+/// The value of a gauge that has none any more, such as one of a deleted subscription. [`render`] leaves it out.
+pub const ABSENT: f64 = f64::NAN;
+
+/// Returns what `collected` has for Prometheus.
+#[must_use]
+pub fn render(collected: &PrometheusHandle) -> String {
+    let rendered = collected.render();
+    // The library can't remove a series, and has no other way to leave one out.
+    let lines = rendered.split_inclusive('\n').filter(|line| !line.ends_with(" NaN\n"));
+    lines.collect()
+}
+
 /// Returns `number` as the value of a gauge.
 #[must_use]
 #[allow(clippy::cast_precision_loss, reason = "bytes, seconds and files stay far below 2^53")]
 pub fn whole(number: u64) -> f64 {
     number as f64
+}
+
+/// One more in a gauge, until this is dropped.
+#[derive(Debug)]
+pub struct Counted(Gauge);
+
+impl Counted {
+    /// Adds one to `gauge`.
+    #[must_use]
+    pub fn new(gauge: Gauge) -> Self {
+        gauge.increment(1);
+        Self(gauge)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.decrement(1);
+    }
 }
 
 /// Records in a histogram how long something takes, once this is dropped.

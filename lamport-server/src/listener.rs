@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures_util::Stream;
 use futures_util::stream::unfold;
-use lamport_telemetry::names;
+use lamport_telemetry::{Counted, names};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -116,18 +116,17 @@ pub(crate) struct Connection {
 
 /// A place within the limit, which counts as an open connection in the metrics.
 #[derive(Debug)]
-struct Place(#[expect(dead_code, reason = "dropping it frees the place")] OwnedSemaphorePermit);
+struct Place {
+    _permit: OwnedSemaphorePermit,
+    _counted: Counted,
+}
 
 impl Place {
     fn take(permit: OwnedSemaphorePermit) -> Self {
-        metrics::gauge!(names::CLIENT_CONNECTIONS).increment(1);
-        Self(permit)
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        metrics::gauge!(names::CLIENT_CONNECTIONS).decrement(1);
+        Self {
+            _permit: permit,
+            _counted: Counted::new(metrics::gauge!(names::CLIENT_CONNECTIONS)),
+        }
     }
 }
 

@@ -63,21 +63,25 @@ pub(crate) async fn consume(
     let (outbox, replies) = delivery::outbox();
     // Not stopped with the responses. Otherwise a confirmation could still be under way to the database when the next
     // consumer gets the segment.
-    let task = running.spawn(serve(Arc::clone(events), context, watched, inbound, outbox, stopping));
-    let responses = unfold((replies, Some(task)), async |(mut replies, mut task)| {
-        if let Some(said) = replies.next().await {
-            let messages: Result<Vec<_>, _> = said.into_iter().map(shown).collect();
-            let messages = messages.map(|messages| messages.into_iter().flatten().collect());
-            return Some((messages, (replies, task)));
-        }
-        let response = match task.take()?.await {
-            Ok(Ok(None)) => return None,
-            Ok(Ok(Some(reason))) => Ok(vec![closed(reason)]),
-            Ok(Err(status)) => Err(status),
-            Err(_panicked) => Err(failed(ErrorReason::Internal, "the server failed")),
-        };
-        Some((response, (replies, task)))
-    });
+    let served = context.clone();
+    let task = running.spawn(serve(Arc::clone(events), served, watched, inbound, outbox, stopping));
+    let responses = unfold(
+        (replies, Some(task), context),
+        async |(mut replies, mut task, context)| {
+            if let Some(said) = replies.next().await {
+                let messages: Result<Vec<_>, _> = said.into_iter().map(|said| shown(&context, said)).collect();
+                let messages = messages.map(|messages| messages.into_iter().flatten().collect());
+                return Some((messages, (replies, task, context)));
+            }
+            let response = match task.take()?.await {
+                Ok(Ok(None)) => return None,
+                Ok(Ok(Some(reason))) => Ok(vec![closed(reason)]),
+                Ok(Err(status)) => Err(status),
+                Err(_panicked) => Err(failed(ErrorReason::Internal, "the server failed")),
+            };
+            Some((response, (replies, task, context)))
+        },
+    );
     let (dropped, responses) = (ErrorReason::LeftUnread, Box::pin(responses));
     Ok(respond_in_batches(sending, dropped, empty(), responses))
 }
@@ -207,7 +211,7 @@ fn kept(failure: &str) -> String {
 }
 
 /// Returns what a consumer is told at once, as it is sent.
-fn shown(said: Said) -> Result<Vec<ConsumeResponse>, Status> {
+fn shown(context: &str, said: Said) -> Result<Vec<ConsumeResponse>, Status> {
     let kind = match said {
         Said::Opened => Kind::Opened(Opened {}),
         Said::Granted {
@@ -222,7 +226,7 @@ fn shown(said: Said) -> Result<Vec<ConsumeResponse>, Status> {
             source: format!("{subscription:016x}-{resets}"),
         }),
         Said::Events { grant, events } => {
-            let deliveries = parts(events, true)?.into_iter();
+            let deliveries = parts("Consume", context, events, true)?.into_iter();
             return Ok(deliveries
                 .map(|events| message(Kind::Delivery(Delivery { grant, events })))
                 .collect());

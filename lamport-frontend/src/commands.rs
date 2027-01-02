@@ -23,6 +23,7 @@ use crate::proto::commands::{
 use crate::proto::common::ErrorReason;
 use crate::request;
 use crate::send::{Sending, respond};
+use crate::sent::Sent;
 
 /// The bus with the types of the protocol.
 pub(crate) type Bus = Commands<Command, answer::Outcome>;
@@ -50,9 +51,11 @@ impl CommandsService for Service {
         let running = self.running.token();
         let timeout = request::timeout(timeout_ms, self.timeout)?;
         let command = request::command(command)?;
-        let label = format!("command {} ({})", command.id, command.name);
+        let named = format!("command {} ({})", command.id, command.name);
+        let mut sent = Sent::command(&context, &command.name);
         let dispatched = self.bus.dispatch(&context, command, timeout).await;
-        let outcome = outcome(&label, dispatched.map_err(request::rejected)?)?;
+        sent.end(dispatched.as_ref().map_or("id_taken", label));
+        let outcome = outcome(&named, dispatched.map_err(request::rejected)?)?;
         let response = InvokeResponse { outcome: Some(outcome) };
         // A sender takes every other reason as proof that the command was not delivered.
         let dropped = ErrorReason::Internal;
@@ -150,6 +153,21 @@ impl Connected for Handler<Command, answer::Outcome> {
             }),
         });
         HandleResponse { kind }
+    }
+}
+
+/// Returns the name of `outcome` in the metrics.
+fn label(outcome: &Outcome<answer::Outcome>) -> &'static str {
+    match outcome {
+        Outcome::Answered(answer::Outcome::Done(_)) => "done",
+        Outcome::Answered(answer::Outcome::Refused(_)) => "refused",
+        Outcome::Answered(answer::Outcome::Failed(_)) => "failed",
+        Outcome::NotRun(NotRun::Stopping) => "stopping",
+        Outcome::NotRun(NotRun::NoHandler) => "no_handler",
+        Outcome::NotRun(NotRun::TooManyWaiting { .. }) => "too_many_waiting",
+        Outcome::NotRun(NotRun::NoPermitInTime { .. }) => "no_permit_in_time",
+        Outcome::Unknown(Unknown::HandlerLost { .. }) => "handler_lost",
+        Outcome::Unknown(Unknown::TimeUp { .. }) => "time_up",
     }
 }
 

@@ -5,6 +5,7 @@
 //! no wire format: the caller chooses the types of what they carry.
 
 mod commands;
+mod measured;
 mod queries;
 mod queued;
 mod routing;

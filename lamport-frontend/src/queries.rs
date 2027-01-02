@@ -27,6 +27,7 @@ use crate::proto::queries::{
 };
 use crate::request;
 use crate::send::{Sending, respond};
+use crate::sent::Sent;
 
 /// The bus with the types of the protocol.
 pub(crate) type Bus = Queries<Query, QueryResult, Completion>;
@@ -59,9 +60,11 @@ impl QueriesService for Service {
         let query = request::query(query)?;
         let label = format!("query {} ({})", query.id, query.name);
         let running = self.running.token();
-        let asked = self.bus.ask(&context, query, timeout).map_err(rejected)?;
+        let mut sent = Sent::query(&context, &query.name);
+        let asked = self.bus.ask(&context, query, timeout);
+        let asked = asked.inspect_err(|_| sent.end("id_taken")).map_err(rejected)?;
         // The call is running until the client has read the outcome, which is after the last reply is taken.
-        let replies = responses(asked, label, ask_response).inspect(move |_reply| _ = &running);
+        let replies = responses(asked, sent, label, ask_response).inspect(move |_reply| _ = &running);
         Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), replies))
     }
 
@@ -72,8 +75,10 @@ impl QueriesService for Service {
         let query = request::query(query)?;
         let label = format!("live query {} ({})", query.id, query.name);
         // Not `running`, because a live query has no end that a stop could wait for.
-        let asked = self.bus.watch(&context, query, timeout).map_err(rejected)?;
-        let replies = responses(asked, label, watch_response);
+        let mut sent = Sent::query(&context, &query.name);
+        let asked = self.bus.watch(&context, query, timeout);
+        let asked = asked.inspect_err(|_| sent.end("id_taken")).map_err(rejected)?;
+        let replies = responses(asked, sent, label, watch_response);
         Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), replies))
     }
 
@@ -204,21 +209,45 @@ fn rejected(error: Error) -> Status {
     }
 }
 
-/// Returns the replies to `asked`, each made with `response`. `query` names the query for people.
+/// Returns the replies to `asked`, which `sent` measures, each made with `response`. `query` names the query for
+/// people.
 ///
 /// A reply is taken only when HTTP asks for the next bytes, which gives the handler room for another result.
 fn responses<T: Send + 'static>(
     asked: Asked<Query, QueryResult, Completion>,
+    mut sent: Sent,
     query: String,
     response: fn(&str, Replied) -> Result<T, Status>,
 ) -> impl Stream<Item = Result<T, Status>> + Send + Unpin + 'static {
+    sent.has_handler = asked.was_queued();
     Box::pin(unfold(
-        (asked, query, response),
-        async |(mut asked, query, response)| {
+        (asked, sent, query, response),
+        async |(mut asked, mut sent, query, response)| {
             let reply = asked.next().await?;
-            Some((response(&query, reply), (asked, query, response)))
+            measure(&mut sent, &reply);
+            Some((response(&query, reply), (asked, sent, query, response)))
         },
     ))
+}
+
+/// Records what `reply` says about a query.
+fn measure(sent: &mut Sent, reply: &Replied) {
+    let outcome = match reply {
+        Reply::Result(_) => return,
+        Reply::Update(_) => return sent.update(),
+        Reply::Current => return sent.is_current(),
+        Reply::Completed(Completion::Done(_)) => "done",
+        Reply::Completed(Completion::Refused(_)) => "refused",
+        Reply::Completed(Completion::Failed(_)) => "failed",
+        Reply::NoHandler => "no_handler",
+        Reply::TooManyWaiting { .. } => "too_many_waiting",
+        Reply::NoPermitInTime { .. } => "no_permit_in_time",
+        Reply::HandlerLost { .. } => "handler_lost",
+        Reply::TimeUp { .. } => "time_up",
+        Reply::LeftUnread => "left_unread",
+        Reply::Stopping => "stopping",
+    };
+    sent.end(outcome);
 }
 
 fn ask_response(query: &str, reply: Replied) -> Result<AskResponse, Status> {
@@ -299,4 +328,43 @@ fn ended(query: &str, end: Replied) -> Result<Ended, Status> {
         Reply::Stopping => return Err(node_stopping()),
     };
     Ok(Ended { outcome: Some(outcome) })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use lamport_gateway::{Commands, Limits, QueryLimits};
+
+    use super::{Bus, Query, Sent, ask_response, responses};
+
+    /// A client can leave before the answer that there is no handler, and use another name each time.
+    #[tokio::test]
+    async fn a_cancelled_query_shows_its_name_only_if_it_has_a_handler() {
+        let metrics = lamport_telemetry::prometheus();
+        let commands = Commands::<(), ()>::new(Limits::default());
+        let bus = Arc::new(Bus::new(QueryLimits::default(), commands.queued_bytes()));
+        let handler = bus.connect("c", "one");
+        handler.subscribe(["Known".to_owned()]).unwrap();
+        for name in ["Known", "Invented"] {
+            let query = lamport_gateway::Query {
+                id: name.to_owned(),
+                name: name.to_owned(),
+                priority: 0,
+                size: 0,
+                body: Query::default(),
+            };
+            let sent = Sent::query("c", name);
+            let asked = bus.ask("c", query, Duration::from_secs(1)).unwrap();
+            drop(responses(asked, sent, String::new(), ask_response));
+        }
+        let metrics = lamport_telemetry::render(&metrics);
+        for (context, name) in [("c", "Known"), ("unknown", "unknown")] {
+            let series =
+                format!("lamport_queries_total{{context=\"{context}\",name=\"{name}\",outcome=\"cancelled\"}} 1");
+            assert!(metrics.contains(&series), "{series}: {metrics}");
+        }
+        assert!(!metrics.contains("Invented"), "{metrics}");
+    }
 }

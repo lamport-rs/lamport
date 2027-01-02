@@ -95,8 +95,8 @@ events that can't arrive.
 
 - **Reason**: a condition that doesn't hold is a normal result, but client libraries usually report a gRPC error status
   as an exception.
-- **Cost**: tools that count gRPC statuses report conflicts as successful calls. Conflicts therefore have a separate
-  metric.
+- **Cost**: tools that count gRPC statuses report conflicts as successful calls. Conflicts therefore have a [separate
+  metric](./observability.md#events).
 
 ### Unknown fields rejected
 

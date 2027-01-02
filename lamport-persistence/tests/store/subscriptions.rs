@@ -20,6 +20,7 @@ on_every_engine!(
     a_deleted_subscription_is_gone,
     subscriptions_are_listed_by_the_bytes_of_their_names,
     the_largest_subscription_is_stored,
+    each_segment_says_how_far_it_is_behind,
     of_subscriptions_created_at_once_one_is_created,
     of_changes_from_the_same_selection_one_is_made,
     calls_at_once_leave_a_complete_subscription,
@@ -226,6 +227,37 @@ async fn the_largest_subscription_is_stored(subject: Subject) {
     assert!(created && subscription == expected);
     let stored = store.subscription("c", &name).await.unwrap();
     assert!(stored.is_some_and(|stored| stored == expected));
+}
+
+async fn each_segment_says_how_far_it_is_behind(subject: Subject) {
+    let store = store(&subject).await;
+    let behind = async || {
+        let behind = store.subscriptions_behind().await.unwrap().into_iter();
+        let mut behind: Vec<_> = behind
+            .map(|one| (one.context, one.subscription, one.segment, one.events))
+            .collect();
+        behind.sort();
+        behind
+    };
+    let of = |context: &str, segment, events| (context.to_owned(), "s".to_owned(), segment, events);
+    assert_eq!(behind().await, []);
+
+    store.create_subscription("c", new(1)).await.unwrap();
+    store.create_context("other").await.unwrap();
+    store.create_subscription("other", new(0)).await.unwrap();
+    let others = [of("other", 0, 0), of("other", 1, 0)];
+    let mut expected = vec![of("c", 0, 4), of("c", 1, 4)];
+    expected.extend(others.clone());
+    assert_eq!(behind().await, expected);
+
+    let generation = store.progress("c", "s").await.unwrap().unwrap().generation;
+    assert!(store.confirm("c", "s", generation, 5, &[(0, 5), (1, 3)]).await.unwrap());
+    expected[..2].clone_from_slice(&[of("c", 0, 0), of("c", 1, 2)]);
+    assert_eq!(behind().await, expected);
+
+    store.delete_context("other").await.unwrap();
+    assert!(store.delete_subscription("c", "s").await.unwrap());
+    assert_eq!(behind().await, []);
 }
 
 async fn of_subscriptions_created_at_once_one_is_created(subject: Subject) {

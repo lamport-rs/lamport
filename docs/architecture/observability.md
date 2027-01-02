@@ -12,7 +12,8 @@ Logs have colors in a terminal, unless `NO_COLOR` is set.
 
 `telemetry.prometheus: false` (`LAMPORT_PROMETHEUS`) turns the metrics for Prometheus off: `/metrics` returns 404, and
 the node doesn't collect them. `/metrics` has [neither TLS nor authentication](./security.md): every client that can
-reach the port can read the metrics. The [connection limits](./health.md) of the health checks also apply.
+reach the port can read the metrics, including the names of contexts, commands, queries and subscriptions. The
+[connection limits](./health.md) of the health checks also apply.
 
 ## Metrics
 
@@ -23,16 +24,92 @@ its first value. A restart of the node resets the counters.
 
 | Metric | Type | Labels | Value |
 | --- | --- | --- | --- |
-| `lamport_calls_total` | Counter | `service`, `method`, `status` | Ended gRPC calls |
-| `lamport_call_duration_seconds` | Histogram | `service`, `method` | Time from the start of a call to the end of its response |
+| `lamport_calls_total` | Counter | `service`, `method`, `context`, `status` | Ended gRPC calls |
+| `lamport_call_duration_seconds` | Histogram | `service`, `method`, `context` | Time from the start of a call to the end of its response |
+| `lamport_calls_in_progress` | Gauge | `service`, `method`, `context` | Calls that have not ended |
 
 - **Status**: name of the gRPC status code at the end of the call, such as `OK` or `UNAVAILABLE`. `CANCELLED` if the
   call ends without a status, for example because the client left.
 - **Expected outcomes**: [counted as `OK`](./protocol.md#expected-outcomes-in-the-response), such as a condition that
   doesn't hold.
-- **Streams**: counted when they end. The duration of `Handle`, `Consume`, `Follow` and `Watch` is the time that the
-  call stays open.
+- **Streams**: added to `lamport_calls_total` and timed when they end. The duration of `Handle`, `Consume`,
+  `Follow` and `Watch` is the time that the call stays open.
 - **Unknown methods**: counted together, with `unknown` as service and method.
+- **Context**: `unknown` until a successful call proves to the node that the context exists. `Handle` and
+  all methods of `EventsService`, `SnapshotsService` and `SubscriptionsService` prove it. The name of a deleted context
+  is kept until the node stops. Empty for `ContextsService`.
+
+### Commands and queries
+
+All metrics have the labels `context` and `name`.
+
+| Metric for commands | Metric for queries | Type | Value |
+| --- | --- | --- | --- |
+| `lamport_commands_total` | `lamport_queries_total` | Counter | Ended commands or queries, with the additional label `outcome` |
+| `lamport_command_duration_seconds` | `lamport_query_duration_seconds` | Histogram | Time from the arrival at the node to the outcome |
+| `lamport_commands_queued` | `lamport_queries_queued` | Gauge | Waiting for delivery to a handler |
+| `lamport_command_queue_duration_seconds` | `lamport_query_queue_duration_seconds` | Histogram | Time from the arrival to the delivery |
+| `lamport_commands_in_progress` | `lamport_queries_in_progress` | Gauge | Delivered to a handler, and not finished |
+| `lamport_command_handling_duration_seconds` | `lamport_query_handling_duration_seconds` | Histogram | Time from the delivery to the handler's answer |
+| `lamport_command_handlers` | `lamport_query_handlers` | Gauge | Open handler streams that are subscribed to the name |
+| None | `lamport_live_queries` | Gauge | Open live queries |
+| None | `lamport_live_query_updates_total` | Counter | Updates sent to the senders of live queries |
+
+The label `outcome` has these values:
+
+| Value | Meaning |
+| --- | --- |
+| `done`, `refused`, `failed` | Answer of the handler |
+| `no_handler` | No handler subscribed to the name |
+| `too_many_waiting` | Queue full |
+| `no_permit_in_time` | Timeout before the delivery |
+| `time_up` | Timeout after the delivery |
+| `handler_lost` | Handler disconnected |
+| `left_unread` | Too many results or updates left unread. Queries only |
+| `id_taken` | Identifier in use |
+| `cancelled` | Sender left before the outcome, or the node dropped a query at the [limit on unread messages](./flow-control.md#limits-on-unread-messages) |
+| `stopping` | Node shutting down |
+
+- **Names without a handler**: counted with `unknown` as context and name. `id_taken` and `stopping` are always counted
+  this way.
+- **Parts of the duration**: the handler's node measures the queue time and the handling time. The remainder of the
+  total duration is internal processing in the server, which has no metric. For a query, it also includes the time until
+  the sender reads the outcome.
+- **Handling time**: includes network latency and queuing in the application, so it overstates the execution time of the
+  handler. For a query, it also includes the time in which the handler has [no room](./queries.md#permit-and-room)
+  because the sender doesn't read.
+- **Commands and queries without an answer**: absent from the handling time.
+- **Commands in progress**: counted until the handler answers or disconnects, also after `time_up` or `cancelled`. At
+  the [time limit](./commands.md#identifier), the gauge drops with the next new command.
+- **Outcome of a query**: counted when the sender reads it. If the sender leaves before that, the query is counted as
+  `cancelled`, also if it has already ended.
+- **Live queries**: the duration, the handling time and the progress end with the current results. The outcome is
+  counted at the end of the live query, as `cancelled` if the sender ends it.
+
+### Events
+
+| Metric | Type | Labels | Value |
+| --- | --- | --- | --- |
+| `lamport_events_appended_total` | Counter | `context` | Stored events. A [repeated append](./event-store.md#append-receipts) adds none |
+| `lamport_append_conflicts_total` | Counter | `context` | Appends whose [condition](./event-store.md#condition) didn't hold |
+| `lamport_append_queue_duration_seconds` | Histogram | `context` | Time from the arrival of an append to the start of its [transaction](./event-store.md#append) |
+| `lamport_events_delivered_total` | Counter | `context`, `method` | Events in the responses of `Read`, `Follow` and `Consume` |
+
+- **Wait of appends**: an append waits while an earlier transaction of its context runs. Recorded for successful appends
+  and for conflicts, and not for other failed appends.
+
+### Subscriptions
+
+| Metric | Type | Labels | Value |
+| --- | --- | --- | --- |
+| `lamport_subscription_events_behind` | Gauge | `context`, `subscription`, `segment` | Number of positions between the segment and the head of the context |
+| `lamport_subscription_consumers` | Gauge | `context`, `subscription` | Connected consumers |
+
+- **Events behind**: includes events of other segments and events that don't match the criteria, until a consumer has
+  [moved past them](./subscriptions.md#consuming). A paused subscription, or one without consumers, falls further
+  behind with each append.
+- **Update**: each node reads the number of events behind from the database every 10 seconds. The series is absent while
+  the database doesn't respond, and after the segment or the subscription is deleted.
 
 ### Database
 
@@ -67,19 +144,22 @@ its first value. A restart of the node resets the counters.
   from the database, and is not counted.
 - **Update**: the size of the caches and the metrics of the process are updated every 5 seconds.
 
-### Command and query duration
-
-The handler's node measures the duration of a command or query in two parts: queue time and handling time. The sum is
-less than the total duration. The remainder is internal processing in the server, which has no metric. Handling time
-includes network latency and queuing in the application, so it overstates the execution time of the handler.
-
 ## Design decisions
 
-### No client-defined label values
+### Only registered names as label values
 
-- **Reason**: a counter is kept until the node stops. If clients could define label values, they could create an
-  unlimited number of series.
-- **Cost**: labels contain only values known to the node, such as existing contexts. All other values share one series.
+- **Reason**: a counter is kept until the node stops. If every name that a client sends were a label value, a client
+  could create an unlimited number of series.
+- **Cost**: labels contain only values known to the node, such as contexts that a call has found and names with a
+  handler. All other values share one series, with the value `unknown`.
+- **No limit for registered names**: each new context, each new subscription and each new name that a handler subscribes
+  to adds series. Applications must not generate such names, for example with an identifier in them.
+
+| In use | Number of series |
+| --- | --- |
+| Command or query name | About 75 |
+| Context | About 25 for each method that is called in it, and about 25 for appends |
+| Subscription | 1 for each segment, and 1 for the consumers |
 
 ### Histograms instead of quantiles
 
@@ -95,3 +175,4 @@ includes network latency and queuing in the application, so it overstates the ex
 
 - [Health](./health.md)
 - [Commands](./commands.md) and [Queries](./queries.md)
+- [Event store](./event-store.md) and [Subscriptions](./subscriptions.md)

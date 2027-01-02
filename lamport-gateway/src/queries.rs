@@ -16,6 +16,7 @@
 mod live;
 
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, LinkedList, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -26,6 +27,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::commands::{Error, LONGEST_TIMEOUT, MAX_PERMITS, MAX_QUEUED, MAX_UNANSWERED};
+use crate::measured::{Measured, QUERIES, Subscription};
 use crate::queries::live::{Names, Watched, Watching};
 use crate::queued::QueuedBytes;
 
@@ -211,7 +213,7 @@ impl<Q, R, E> Queries<Q, R, E> {
             Connected {
                 context: context.to_owned(),
                 name: name.into(),
-                subscriptions: HashSet::new(),
+                subscriptions: HashMap::new(),
                 permits: 0,
                 waiting: BTreeMap::new(),
                 waits: false,
@@ -357,6 +359,12 @@ impl<Q, R, E> fmt::Debug for Asked<Q, R, E> {
 }
 
 impl<Q, R, E> Asked<Q, R, E> {
+    /// Returns whether the query was queued for a handler.
+    #[must_use]
+    pub fn was_queued(&self) -> bool {
+        self.timer.is_some()
+    }
+
     /// Waits for the next reply, and returns none after the end.
     ///
     /// Each result that is taken gives the handler room for another one, so call this only when there is
@@ -680,7 +688,7 @@ struct Connected<Q> {
     context: String,
     name: Arc<str>,
     /// The query names that it is subscribed to.
-    subscriptions: HashSet<String>,
+    subscriptions: HashMap<String, Subscription>,
     permits: u32,
     waiting: BTreeMap<Turn, Waiting<Q>>,
     /// Whether the stream has room and waits for a query, as [`Waits`] does.
@@ -716,6 +724,8 @@ type Results<R> = LinkedList<(usize, R)>;
 struct Open<Q, R, E> {
     identifier: Arc<Identifier>,
     place: Place<R, E>,
+    /// Absent once it is no longer with a handler.
+    measured: Option<Measured>,
     timeout: Duration,
     /// When the time for the next result is up. It counts only while the handler has room.
     until: Instant,
@@ -748,6 +758,15 @@ impl<Q, R, E> Open<Q, R, E> {
     /// Whether the handler can send a result, as far as the sender is concerned.
     fn has_room(&self) -> bool {
         self.results.len() < FIRST_RESULTS as usize
+    }
+
+    /// Measures that it is no longer with a handler, which `completed` it or not.
+    fn leave_handler(&mut self, completed: bool) {
+        if let Some(measured) = self.measured.take()
+            && completed
+        {
+            measured.answered();
+        }
     }
 
     /// Returns what the sender can take next before the end, with its size.
@@ -811,12 +830,19 @@ impl<Q, R, E> State<Q, R, E> {
         };
         let place = self.give(number, context, &query.name, query.priority, live, waiting);
         let live = live && matches!(place, Place::Queued(..));
+        let handler = match place {
+            Place::Queued(connection, _) => self.handlers.get(&connection),
+            _ => None,
+        };
+        let subscription = handler.and_then(|handler| handler.subscriptions.get(&query.name));
+        let measured = subscription.map(|subscription| subscription.queue(&QUERIES, context, &query.name));
         self.identifiers.insert(Arc::clone(&identifier), number);
         self.queries.insert(
             number,
             Open {
                 identifier,
                 place,
+                measured,
                 timeout,
                 until: Instant::now() + timeout,
                 results: Results::new(),
@@ -898,6 +924,9 @@ impl<Q, R, E> State<Q, R, E> {
         handler.open.insert(number, query);
         if let Some(open) = self.queries.get_mut(&query) {
             open.place = Place::Delivered(connection, number);
+            if let Some(measured) = &mut open.measured {
+                measured.delivered();
+            }
         }
         Some(QueryDelivery::Query {
             number,
@@ -1065,6 +1094,7 @@ impl<Q, R, E> State<Q, R, E> {
         };
         let completed = matches!(end, Reply::Completed(_));
         let place = mem::replace(&mut open.place, Place::Over(end));
+        open.leave_handler(completed);
         open.changed.notify_one();
         self.release(&place, completed);
         self.end_watching(query);
@@ -1136,7 +1166,7 @@ impl<Q, R, E> State<Q, R, E> {
         let Some(handler) = self.handlers.get_mut(&connection) else {
             return Ok(());
         };
-        let added = names.difference(&handler.subscriptions);
+        let added = names.iter().filter(|name| !handler.subscriptions.contains_key(*name));
         if handler.subscriptions.len() + added.count() > limit {
             return Err(Error::TooManySubscriptions(limit));
         }
@@ -1144,7 +1174,8 @@ impl<Q, R, E> State<Q, R, E> {
         let subscribers = self.subscribers.entry(context.clone()).or_default();
         let mut added = Vec::new();
         for name in names {
-            if handler.subscriptions.insert(name.clone()) {
+            if let Entry::Vacant(subscription) = handler.subscriptions.entry(name.clone()) {
+                subscription.insert(Subscription::new(&QUERIES, &context, &name));
                 subscribers
                     .entry(name.clone())
                     .or_default()
@@ -1167,7 +1198,7 @@ impl<Q, R, E> State<Q, R, E> {
             return;
         };
         for name in names {
-            if !handler.subscriptions.remove(name) {
+            if handler.subscriptions.remove(name).is_none() {
                 continue;
             }
             if let Some(subscribed) = subscribers.get_mut(name) {
@@ -1186,7 +1217,7 @@ impl<Q, R, E> State<Q, R, E> {
         let Some(handler) = self.handlers.get(&connection) else {
             return;
         };
-        let names = handler.subscriptions.clone();
+        let names = handler.subscriptions.keys().cloned().collect();
         self.unsubscribe(connection, &names);
         let Some(handler) = self.handlers.remove(&connection) else {
             return;
@@ -1341,7 +1372,7 @@ mod tests {
         assert!(held <= LIMITS.unread_total_bytes);
 
         for (connection, handler) in &state.handlers {
-            for name in &handler.subscriptions {
+            for name in handler.subscriptions.keys() {
                 let subscribed = &state.subscribers[&handler.context][name].connections;
                 assert_eq!(subscribed.iter().filter(|other| *other == connection).count(), 1);
             }

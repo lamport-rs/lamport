@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use futures_util::Stream;
 use lamport_persistence::{Criterion, Error, EventPage, PageQuery, StoredEvent};
+use lamport_telemetry::{Counted, names};
 use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -272,6 +273,11 @@ pub async fn consume<E>(
     outbox.say(Said::Opened);
     // Before the first read, so that no append is missed in between.
     let appends = store.watch_appends(&consumer.context);
+    let labels = [
+        ("context", consumer.context.clone()),
+        ("subscription", consumer.subscription.clone()),
+    ];
+    let _counted = Counted::new(metrics::gauge!(names::SUBSCRIPTION_CONSUMERS, &labels));
     let mut service = Service {
         store,
         grants: Grants::new(consumer.window),

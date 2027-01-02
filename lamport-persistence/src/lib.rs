@@ -34,7 +34,9 @@ pub use crate::events::{
     StoredEvent, Tag,
 };
 pub use crate::snapshots::{FoundSnapshot, Snapshot};
-pub use crate::subscriptions::{Generation, NewSubscription, Progress, Segment, Subscription, SubscriptionChange};
+pub use crate::subscriptions::{
+    Behind, Generation, NewSubscription, Progress, Segment, Subscription, SubscriptionChange,
+};
 
 /// A failure inside the database engine, as the engine described it.
 #[derive(Debug)]
@@ -395,6 +397,16 @@ impl Store {
     pub async fn subscriptions(&self, context: &str) -> Result<Vec<String>> {
         let _timer = measure("subscriptions");
         self.engine.subscriptions(context).await
+    }
+
+    /// Returns how far each segment of every subscription is behind.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database fails.
+    pub async fn subscriptions_behind(&self) -> Result<Vec<Behind>> {
+        let _timer = measure("subscriptions_behind");
+        self.engine.subscriptions_behind().await
     }
 
     /// Returns the subscription `name`, if it exists.

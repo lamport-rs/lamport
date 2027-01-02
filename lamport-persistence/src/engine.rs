@@ -12,8 +12,8 @@ use async_trait::async_trait;
 
 use crate::memory::Memory;
 use crate::{
-    Append, AppendListener, Appended, Changes, EventPage, FoundSnapshot, Generation, NewSubscription, PageQuery,
-    Progress, Reclaimed, Result, Snapshot, Subscription, SubscriptionChange,
+    Append, AppendListener, Appended, Behind, Changes, EventPage, FoundSnapshot, Generation, NewSubscription,
+    PageQuery, Progress, Reclaimed, Result, Snapshot, Subscription, SubscriptionChange,
 };
 
 /// A database engine: every concern of the store.
@@ -69,6 +69,7 @@ pub(crate) trait Snapshots {
 pub(crate) trait Subscriptions {
     async fn create_subscription(&self, context: &str, new: NewSubscription<'_>) -> Result<(bool, Subscription)>;
     async fn subscriptions(&self, context: &str) -> Result<Vec<String>>;
+    async fn subscriptions_behind(&self) -> Result<Vec<Behind>>;
     async fn subscription(&self, context: &str, name: &str) -> Result<Option<Subscription>>;
     async fn change_subscription(
         &self,
