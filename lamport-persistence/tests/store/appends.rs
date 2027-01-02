@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use lamport_persistence::{
-    Append, AppendSettings, Appended, Database, Durability, Error, PageQuery, PostgresServer, Store,
+    Append, Appended, Database, Durability, Error, PageQuery, PostgresServer, Store, StoreSettings,
 };
 use sqlx::Executor as _;
 use tokio::task::JoinSet;
@@ -267,7 +267,7 @@ async fn postgres_an_append_does_not_wait_for_other_statements() {
         connections: 1,
         ..server_on(subject.server().port())
     };
-    let store = Store::open(&Database::Postgres(server), AppendSettings::default())
+    let store = Store::open(&Database::Postgres(server), StoreSettings::default())
         .await
         .unwrap();
     for context in ["c", "locked"] {
@@ -308,9 +308,9 @@ async fn postgres_an_event_with_many_tags_is_stored_in_time() {
 }
 
 async fn a_store_with_deferred_durability_stores_and_reads(subject: Subject) {
-    let settings = AppendSettings {
+    let settings = StoreSettings {
         durability: Durability::Deferred,
-        ..AppendSettings::default()
+        ..StoreSettings::default()
     };
     let store = subject.open_with(settings).await;
     store.create_context("c").await.unwrap();
@@ -427,9 +427,9 @@ async fn postgres_each_append_commits_with_its_durability() {
         .await
         .unwrap();
     for durability in [Durability::Deferred, Durability::Flushed] {
-        let settings = AppendSettings {
+        let settings = StoreSettings {
             durability,
-            ..AppendSettings::default()
+            ..StoreSettings::default()
         };
         append(&subject.open_with(settings).await, vec![event("a", &[])]).await;
     }

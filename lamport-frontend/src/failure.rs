@@ -102,7 +102,7 @@ pub(crate) fn with_reason(status: Status) -> Status {
 
 #[cfg(test)]
 mod tests {
-    use lamport_persistence::{AppendSettings, Database, Store};
+    use lamport_persistence::{Database, Store, StoreSettings};
     use tonic::Code;
 
     use super::{ErrorReason, code, storage};
@@ -110,7 +110,7 @@ mod tests {
     #[tokio::test]
     async fn a_database_that_fails_is_not_reported_as_away() {
         let path = Some("/missing/lamport.db".into());
-        let error = Store::open(&Database::Embedded { path }, AppendSettings::default())
+        let error = Store::open(&Database::Embedded { path }, StoreSettings::default())
             .await
             .unwrap_err();
         assert_eq!(storage(error).code(), Code::Internal);

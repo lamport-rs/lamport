@@ -121,7 +121,7 @@ fn a_mistake_in_the_form_is_refused_with_its_place() {
             "limits:\n  conections: 5\n",
             "`conections` at line 2, column 3 is unknown. Expected: connections, receiving_bytes, sending_bytes, \
              unread_bytes, unread_total_bytes, waiting_call_bytes, waiting_append_bytes, new_events_cache_bytes, \
-             subscriptions, append_events, append_bytes, criteria_terms, segments",
+             read_cache_bytes, subscriptions, append_events, append_bytes, criteria_terms, segments",
         ),
         (
             "limit:\n  connections: 5\n",

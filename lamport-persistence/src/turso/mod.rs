@@ -21,7 +21,7 @@ use crate::append::Appends;
 use crate::changes::ChangeFeed;
 use crate::engine::{Contexts, Notifications, Ownership};
 use crate::turso::sql::Sql;
-use crate::{AppendSettings, Change, Changes, DatabaseError, Durability, Error, Reclaimed, Result};
+use crate::{Change, Changes, DatabaseError, Durability, Error, Reclaimed, Result, StoreSettings};
 
 impl From<::turso::Error> for Error {
     fn from(error: ::turso::Error) -> Self {
@@ -72,7 +72,7 @@ pub(crate) struct Turso {
 
 impl Turso {
     /// Opens the database in the file at `path`, or in memory, and brings its schema up to date.
-    pub(crate) async fn open(path: Option<&Path>, appends: AppendSettings) -> Result<Self> {
+    pub(crate) async fn open(path: Option<&Path>, appends: StoreSettings) -> Result<Self> {
         let location = match path {
             Some(path) => path
                 .to_str()
@@ -230,11 +230,11 @@ impl Notifications for Turso {
 mod tests {
     use super::{SCHEMA_VERSION, Turso};
     use crate::turso::sql::{self, Sql};
-    use crate::{AppendSettings, Error};
+    use crate::{Error, StoreSettings};
 
     #[tokio::test]
     async fn a_database_with_the_schema_of_another_version_is_refused() {
-        let turso = Turso::open(None, AppendSettings::default()).await.unwrap();
+        let turso = Turso::open(None, StoreSettings::default()).await.unwrap();
         let connection = turso.db.connection.lock().await;
         super::migrate(&connection).await.unwrap();
         for other in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {

@@ -9,10 +9,11 @@ use lamport_frontend::proto::events::find_request::Of;
 use lamport_frontend::proto::events::{Criterion, Event, FindRequest, Head, ReadRequest};
 use lamport_server::EventLimits;
 use prost::Message as _;
+use sqlx::Executor as _;
 use support::contexts::Contexts;
 use support::events::{
-    Events, Storage, append, appending, criterion, event, events, find, identified, on_both_databases, positions, read,
-    rest, store, tag, unchanged,
+    Events, Storage, append, appending, connection, criterion, event, events, find, identified, on_both_databases,
+    positions, read, rest, store, tag, unchanged,
 };
 use support::{Node, in_context, in_default, reason, slow_channel, soon};
 use tonic::{Code, Request};
@@ -424,4 +425,25 @@ async fn a_backward_read_misses_no_event_while_others_are_stored() {
     };
     let both = async { tokio::join!(storing, reading) };
     tokio::time::timeout(Duration::from_secs(30), both).await.unwrap();
+}
+
+/// Without its rows in the database, an event can only come from memory.
+#[tokio::test]
+async fn postgres_a_repeated_read_returns_known_events_from_memory() {
+    const HIDE: &str = "DELETE FROM event_tags WHERE position = 0; DELETE FROM events WHERE position = 0";
+
+    for (cache, expected) in [(1 << 20, vec![0, 1, 2]), (0, vec![1, 2])] {
+        let storage = Storage::postgres().await;
+        let node = storage.node_with(|config| config.store.read_cache_bytes = cache).await;
+        let client = &mut events(&node).await;
+        let of_order = ReadRequest {
+            criteria: vec![criterion(&[], Some("1"))],
+            ..ReadRequest::default()
+        };
+        store(client, vec![event("Placed", "1"), event("Paid", "1")]).await;
+        assert_eq!(positions(client, of_order.clone()).await, (vec![0, 1], 2));
+        connection(storage.port().unwrap()).await.execute(HIDE).await.unwrap();
+        store(client, vec![event("Shipped", "1")]).await;
+        assert_eq!(positions(client, of_order).await, (expected, 3));
+    }
 }

@@ -298,12 +298,12 @@ mod tests {
     use crate::engine::{Contexts as _, Subscriptions as _};
     use crate::turso::Turso;
     use crate::turso::sql;
-    use crate::{AppendSettings, NewSubscription, Segment, Subscription, SubscriptionChange};
+    use crate::{NewSubscription, Segment, StoreSettings, Subscription, SubscriptionChange};
 
     /// Consumers have confirmed events of some segments, and failed at others.
     #[tokio::test]
     async fn another_number_of_segments_and_a_reset_remove_the_failures() {
-        let turso = Turso::open(None, AppendSettings::default()).await.unwrap();
+        let turso = Turso::open(None, StoreSettings::default()).await.unwrap();
         turso.create_context("c").await.unwrap();
         let new = NewSubscription {
             name: "s",

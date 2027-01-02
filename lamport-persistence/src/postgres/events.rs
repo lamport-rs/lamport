@@ -9,10 +9,11 @@ use sqlx::{Postgres as Pg, QueryBuilder, Row as _};
 
 use crate::engine::Events;
 use crate::events::selects_everything;
+use crate::histories::{Proof, Reading};
+use crate::memory::Memory;
 use crate::page::{Body, Draft, Found, SENT_ALONG};
 use crate::postgres::Postgres;
 use crate::postgres::connections::{Connections, Session};
-use crate::tail::Tail;
 use crate::{Append, AppendListener, Appended, Condition, Criterion, Error, EventPage, PageQuery, Result, Tag};
 
 /// The positions that a search covers.
@@ -61,9 +62,20 @@ fn push_bounds(query: &mut QueryBuilder<'_, Pg>, alias: &str, range: Range) {
 /// Otherwise it would read every event in the range, however few match. With several names and no tag, PostgreSQL
 /// chooses between reading the range and sorting the matches. Each other term is looked up per match, in a subquery that returns a
 /// value. PostgreSQL can turn `EXISTS` into a join, see [`push_read`].
-fn push_matches<'a>(query: &mut QueryBuilder<'a, Pg>, context: ContextRef, criterion: &'a Criterion, range: Range) {
+///
+/// With a `number`, each row has it before the position.
+fn push_matches<'a>(
+    query: &mut QueryBuilder<'a, Pg>,
+    context: ContextRef,
+    number: Option<usize>,
+    criterion: &'a Criterion,
+    range: Range,
+) {
+    let number = number.map_or_default(|number| format!("{number} AS criterion, "));
     let alias = if let Some((first, others)) = criterion.tags.split_first() {
-        query.push("(SELECT t.position FROM event_tags t WHERE t.context_id = ");
+        query.push(format!(
+            "(SELECT {number}t.position FROM event_tags t WHERE t.context_id = "
+        ));
         push_context(query, context);
         query
             .push(" AND t.key = ")
@@ -93,7 +105,9 @@ fn push_matches<'a>(query: &mut QueryBuilder<'a, Pg>, context: ContextRef, crite
         }
         "t"
     } else {
-        query.push("(SELECT n.position FROM events n WHERE n.context_id = ");
+        query.push(format!(
+            "(SELECT {number}n.position FROM events n WHERE n.context_id = "
+        ));
         push_context(query, context);
         if let [name] = criterion.names.as_slice() {
             query.push(" AND n.name = ").push_bind(name);
@@ -132,7 +146,7 @@ pub(super) fn push_violated<'a>(query: &mut QueryBuilder<'a, Pg>, context: Conte
     query.push("(");
     for (index, criterion) in condition.criteria.iter().enumerate() {
         query.push(if index == 0 { "EXISTS " } else { " OR EXISTS " });
-        push_matches(query, context, criterion, range);
+        push_matches(query, context, None, criterion, range);
     }
     query.push(")");
 }
@@ -155,12 +169,17 @@ pub(super) async fn violated(tx: &mut Session, context: i64, conditions: &[&Cond
     query.build_query_scalar().fetch_one(tx).await
 }
 
+/// The columns of an event `e`, which [`found`] reads.
+fn columns() -> String {
+    format!(
+        "e.position, CASE WHEN octet_length(e.body) <= {SENT_ALONG} THEN e.body END AS body, \
+         octet_length(e.body)::bigint AS size, e.tag_keys, e.tag_values"
+    )
+}
+
 /// Appends the query for the events of the context in `head` that `page` selects, in order.
 fn push_read<'a>(query: &mut QueryBuilder<'a, Pg>, page: PageQuery<'a>) {
-    let columns = format!(
-        "e.position, CASE WHEN octet_length(e.body) <= {SENT_ALONG} THEN e.body END, octet_length(e.body)::bigint, \
-         e.tag_keys, e.tag_values"
-    );
+    let columns = columns();
     let range = Range {
         from: page.from,
         before: page.before,
@@ -185,7 +204,7 @@ fn push_read<'a>(query: &mut QueryBuilder<'a, Pg>, page: PageQuery<'a>) {
         if index > 0 {
             query.push(" UNION ");
         }
-        push_matches(query, ContextRef::Head, criterion, range);
+        push_matches(query, ContextRef::Head, None, criterion, range);
     }
     query
         .push(format!(") u ORDER BY u.position{order} LIMIT "))
@@ -199,19 +218,96 @@ fn push_read<'a>(query: &mut QueryBuilder<'a, Pg>, page: PageQuery<'a>) {
     ));
 }
 
-/// Reads the event in the columns of [`push_read`], which start at the third one of `row`. A context without a match
-/// returns one row without an event.
-fn found(row: &PgRow) -> sqlx::Result<Option<Found>> {
-    let Some(position) = row.try_get(2)? else {
+/// Appends the query for what `reading` needs of the context in `head`: a page of matches that are not in memory, and
+/// the events that prove the others.
+///
+/// A match has the numbers of its criteria before its [`columns`]. An event that is a proof has none, and a checksum in
+/// place of its body. The text is the same whatever is in memory, so that PostgreSQL can keep its plan.
+fn push_read_cached<'a>(query: &mut QueryBuilder<'a, Pg>, page: PageQuery<'a>, reading: &Reading<'_>) {
+    query.push("WITH matches AS MATERIALIZED (SELECT array_agg(u.criterion) AS criteria, u.position FROM (");
+    for (number, (criterion, from)) in page.criteria.iter().zip(reading.starts()).enumerate() {
+        if number > 0 {
+            query.push(" UNION ALL ");
+        }
+        let range = Range {
+            from,
+            before: Some(reading.before),
+            limit: Some(page.limit),
+            newest_first: false,
+        };
+        push_matches(query, ContextRef::Head, Some(number), criterion, range);
+    }
+    query
+        .push(") u GROUP BY u.position ORDER BY u.position LIMIT ")
+        .push_bind(page.limit)
+        .push(format!(
+            ") SELECT m.criteria, e.* FROM matches m CROSS JOIN LATERAL (SELECT {} FROM events e WHERE e.context_id = ",
+            columns()
+        ));
+    push_context(query, ContextRef::Head);
+    query.push(" AND e.position = m.position LIMIT 1) e UNION ALL SELECT NULL, e.* FROM UNNEST(");
+    query.push_bind(reading.to_prove()).push(
+        "::bigint[]) p (position) CROSS JOIN LATERAL ( \
+             SELECT e.position, sha256(e.body), 0::bigint, e.tag_keys, e.tag_values FROM events e WHERE e.context_id = ",
+    );
+    push_context(query, ContextRef::Head);
+    query.push(" AND e.position = p.position LIMIT 1) e");
+}
+
+/// Reads the event in the [`columns`] from the one with the index `first` on. A context without a match returns one row
+/// without an event.
+fn found(row: &PgRow, first: usize) -> sqlx::Result<Option<Found>> {
+    let Some(position) = row.try_get(first)? else {
         return Ok(None);
     };
-    let (keys, values): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (row.try_get(5)?, row.try_get(6)?);
-    let tags = keys.into_iter().zip(values).map(|(key, value)| Tag { key, value });
     Ok(Some(Found {
         position,
-        body: Body::sent(row.try_get(3)?, row.try_get(4)?),
-        tags: tags.collect(),
+        body: Body::sent(row.try_get(first + 1)?, row.try_get(first + 2)?),
+        tags: tags(row, first + 3)?,
     }))
+}
+
+/// Reads the tags in the two columns from `first` on.
+fn tags(row: &PgRow, first: usize) -> sqlx::Result<Vec<Tag>> {
+    let (keys, values): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (row.try_get(first)?, row.try_get(first + 1)?);
+    let tags = keys.into_iter().zip(values).map(|(key, value)| Tag { key, value });
+    Ok(tags.collect())
+}
+
+/// Starts a statement with the `head` of the context that `query` reads, which comes before what follows.
+fn with_head<'a>(context: &'a str, query: PageQuery<'_>) -> QueryBuilder<'a, Pg> {
+    let mut sql = QueryBuilder::new("WITH head AS (SELECT id, next_position FROM contexts WHERE name = ");
+    sql.push_bind(context);
+    if let Some(id) = query.context_id {
+        sql.push(" AND id = ").push_bind(id);
+    }
+    sql.push(") SELECT head.id, head.next_position, r.* FROM head LEFT JOIN LATERAL (");
+    sql
+}
+
+fn missing(context: &str) -> Error {
+    Error::ContextMissing(context.to_owned())
+}
+
+impl Postgres {
+    /// The page of `found`, whose large bodies a second statement reads.
+    async fn page(
+        &self,
+        context: &str,
+        (context_id, head): (i64, i64),
+        found: Vec<Found>,
+        limit: i64,
+    ) -> Result<EventPage> {
+        let draft = Draft::of(found, limit);
+        let more = draft.more;
+        let bodies = bodies(&self.pool, context, context_id, &draft.left_out()).await?;
+        Ok(EventPage {
+            context_id,
+            head,
+            events: draft.with_bodies(bodies).ok_or_else(|| missing(context))?,
+            more,
+        })
+    }
 }
 
 /// Reads the bodies of the events at `positions`, each by its key.
@@ -242,8 +338,8 @@ impl Events for Postgres {
         self.appends.listen(listener);
     }
 
-    fn tail(&self) -> &Arc<Tail> {
-        self.appends.tail()
+    fn memory(&self) -> &Arc<Memory> {
+        self.appends.memory()
     }
 
     async fn append(&self, context: &str, append: Append) -> Result<Appended> {
@@ -261,32 +357,69 @@ impl Events for Postgres {
     /// One statement reads the head and the events, so the events are all those below the head: both become visible at
     /// once.
     async fn read(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
-        let missing = || Error::ContextMissing(context.to_owned());
-        let mut sql = QueryBuilder::new("WITH head AS (SELECT id, next_position FROM contexts WHERE name = ");
-        sql.push_bind(context);
-        if let Some(id) = query.context_id {
-            sql.push(" AND id = ").push_bind(id);
-        }
-        sql.push(") SELECT head.id, head.next_position, r.* FROM head LEFT JOIN LATERAL (");
+        let mut sql = with_head(context, query);
         push_read(&mut sql, query);
         sql.push(format!(
             ") r ON true ORDER BY r.position{}",
             if query.newest_first { " DESC" } else { "" }
         ));
         let rows = sql.build().fetch_all(&self.pool).await?;
-        let first = rows.first().ok_or_else(missing)?;
-        let (context_id, head) = (first.try_get(0)?, first.try_get(1)?);
-        let events = rows.iter().filter_map(|row| found(row).transpose());
-        let draft = Draft::of(events.collect::<sqlx::Result<_>>()?, query.limit);
+        let first = rows.first().ok_or_else(|| missing(context))?;
+        let at = (first.try_get(0)?, first.try_get(1)?);
+        let events = rows.iter().filter_map(|row| found(row, 2).transpose());
+        let events = events.collect::<sqlx::Result<_>>()?;
         drop(rows);
-        let more = draft.more;
-        let bodies = bodies(&self.pool, context, context_id, &draft.left_out()).await?;
-        Ok(EventPage {
-            context_id,
-            head,
-            events: draft.with_bodies(bodies).ok_or_else(missing)?,
-            more,
-        })
+        self.page(context, at, events, query.limit).await
+    }
+
+    /// One statement returns the new matches and proves the events in memory, so both are of the same moment.
+    async fn read_cached(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
+        let memory = self.memory();
+        let Some(reading) = memory.histories.begin(context, query) else {
+            return self.read(context, query).await;
+        };
+        if query.criteria.len() == 1 && reading.to_prove().is_empty() {
+            // Everything is new and matches the one criterion, which takes the database less work to find.
+            let page = self.read(context, query).await?;
+            let matched: Vec<_> = page.events.iter().map(|event| (event.position, vec![0])).collect();
+            let _without_memory = reading.finish(&page, &matched);
+            return Ok(page);
+        }
+        let mut sql = with_head(context, query);
+        push_read_cached(&mut sql, query, &reading);
+        sql.push(") r ON true");
+        let rows = sql.build().fetch_all(&self.pool).await?;
+        let first = rows.first().ok_or_else(|| missing(context))?;
+        let (context_id, head) = (first.try_get(0)?, first.try_get(1)?);
+        let (mut matched, mut events, mut proofs) = (Vec::new(), Vec::new(), Vec::new());
+        for row in &rows {
+            if let Some(criteria) = row.try_get::<Option<Vec<i32>>, _>(2)? {
+                let event = found(row, 3)?;
+                matched.extend(event.as_ref().map(|event| (event.position, criteria)));
+                events.extend(event);
+            } else if let Some(position) = row.try_get(3)? {
+                proofs.push(Proof {
+                    position,
+                    checksum: row.try_get(4)?,
+                    tags: tags(row, 6)?,
+                });
+            }
+        }
+        drop(rows);
+        // `UNION ALL` promises no order.
+        matched.sort_unstable_by_key(|(position, _)| *position);
+        if !reading.is_proven_by(context_id, &proofs) {
+            // The database has lost commits, or the context was deleted and created again.
+            memory.forget(context);
+            return self.read(context, query).await;
+        }
+        let events = reading.merged(events);
+        let page = self.page(context, (context_id, head), events, query.limit).await?;
+        if reading.finish(&page, &matched) {
+            Ok(page)
+        } else {
+            self.read(context, query).await
+        }
     }
 
     async fn head(&self, context: &str) -> Result<i64> {

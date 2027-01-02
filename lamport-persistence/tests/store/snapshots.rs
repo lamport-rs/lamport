@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lamport_persistence::{AppendSettings, Error, Snapshot, Store};
+use lamport_persistence::{Error, Snapshot, Store, StoreSettings};
 use sqlx::Executor as _;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -206,9 +206,9 @@ async fn postgres_a_snapshot_does_not_wait_for_an_append() {
 async fn postgres_snapshots_and_appends_that_wait_share_a_limit() {
     let subject = Subject::postgres().await;
     let store = subject
-        .open_with(AppendSettings {
+        .open_with(StoreSettings {
             waiting_bytes: 3000,
-            ..AppendSettings::default()
+            ..StoreSettings::default()
         })
         .await;
     store.create_context("c").await.unwrap();

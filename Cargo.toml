@@ -25,6 +25,7 @@ schemars = { version = "1", default-features = false }
 serde = "1"
 serde_json = "1"
 serde-saphyr = { version = "3", default-features = false }
+sha2 = { version = "0.10", default-features = false }
 socket2 = "0.6"
 sqlx = { version = "0.8", default-features = false }
 testcontainers-modules = "0.15"

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lamport_persistence::{AppendSettings, Error};
+use lamport_persistence::{Error, StoreSettings};
 use sqlx::{Executor as _, PgConnection};
 use tokio::time::{sleep, timeout};
 
@@ -38,7 +38,7 @@ async fn postgres_a_second_server_is_refused() {
     let limits = "ALTER ROLE lamport SET statement_timeout = '2s'; ALTER ROLE lamport SET transaction_timeout = '2s'";
     subject.connection().await.execute(limits).await.unwrap();
     let store = subject.store().await;
-    let refused = timeout(WAITED, subject.try_open(AppendSettings::default())).await;
+    let refused = timeout(WAITED, subject.try_open(StoreSettings::default())).await;
     let refused = refused.expect("it stops waiting").expect_err("the database is taken");
     assert!(matches!(refused, Error::DatabaseTaken), "{refused}");
     assert!(!refused.is_database_away());
@@ -80,7 +80,7 @@ async fn postgres_a_server_does_not_take_the_lock_of_a_standby() {
     // Longer than the server takes to detect that it lost the lock, and to try again.
     sleep(Duration::from_secs(8)).await;
     assert_eq!(owners(&mut standby).await, 0);
-    let refused = subject.try_open(AppendSettings::default()).await.unwrap_err();
+    let refused = subject.try_open(StoreSettings::default()).await.unwrap_err();
     assert!(refused.to_string().contains("standby"), "{refused}");
 
     standby.execute("SELECT pg_promote()").await.unwrap();

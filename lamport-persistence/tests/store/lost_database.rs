@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use lamport_persistence::{AppendSettings, Change, Database, PostgresServer, Store};
+use lamport_persistence::{Change, Database, PostgresServer, Store, StoreSettings};
 use lamport_testing::Relay;
 use sqlx::Executor as _;
 use tokio::task::{JoinHandle, JoinSet};
@@ -19,7 +19,7 @@ const CHECKED: Duration = Duration::from_millis(1500);
 /// Opens a store that reaches the database of `subject` through a relay.
 async fn relayed(subject: &Subject) -> (Relay, Store) {
     let relay = Relay::start(subject.server().port()).await;
-    let store = Store::open(&Database::Postgres(server_on(relay.port())), AppendSettings::default())
+    let store = Store::open(&Database::Postgres(server_on(relay.port())), StoreSettings::default())
         .await
         .expect("the store opens");
     (relay, store)
@@ -102,7 +102,7 @@ async fn postgres_an_idle_connection_to_a_vanished_host_is_replaced() {
         connections: 1,
         ..server_on(relay.port())
     });
-    let store = Store::open(&database, AppendSettings::default()).await.unwrap();
+    let store = Store::open(&database, StoreSettings::default()).await.unwrap();
     sleep(CHECKED).await;
 
     relay.replace_host().await;

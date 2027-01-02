@@ -14,9 +14,11 @@
 //! follower, or as a refused confirmation. Without a subscription, nothing is kept.
 
 use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::events::selects_everything;
+use crate::memory::{Began, Gate};
 use crate::{EventPage, NewEvent, PageQuery, StoredEvent};
 
 /// Number of events of one context at most. The oldest are removed first.
@@ -81,10 +83,7 @@ struct State {
     bytes: usize,
     /// Number of appends so far.
     appends: u64,
-    /// Number of open subscriptions to changes.
-    listening: usize,
-    /// How often something other than an append emptied the memory.
-    emptied: u64,
+    gate: Gate,
 }
 
 impl State {
@@ -94,10 +93,10 @@ impl State {
         Some(ring)
     }
 
-    fn empty(&mut self) {
-        self.emptied += 1;
-        self.rings.clear();
+    /// Removes everything, and returns it. Freeing it takes too long for the lock.
+    fn empty(&mut self) -> HashMap<String, Ring> {
         self.bytes = 0;
+        mem::take(&mut self.rings)
     }
 }
 
@@ -109,10 +108,6 @@ pub(crate) struct Tail {
     state: Mutex<State>,
 }
 
-/// The moment before a transaction of appends, if its events can be kept.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Began(Option<u64>);
-
 /// The events of an append that a transaction stored.
 #[derive(Debug)]
 pub(crate) struct Stored {
@@ -121,25 +116,6 @@ pub(crate) struct Stored {
     /// Position of the first event.
     pub(crate) first: i64,
     pub(crate) events: Vec<NewEvent>,
-}
-
-/// An open subscription to changes. Dropping it empties the memory.
-#[derive(Debug)]
-pub(crate) struct Listening(Arc<Tail>);
-
-impl Listening {
-    /// Removes the events of a deleted context, as [`Tail::forget`] does.
-    pub(crate) fn deleted(&self, context: &str) {
-        self.0.forget(context);
-    }
-}
-
-impl Drop for Listening {
-    fn drop(&mut self) {
-        let mut state = self.0.state();
-        state.listening -= 1;
-        state.empty();
-    }
 }
 
 impl Tail {
@@ -158,8 +134,7 @@ impl Tail {
 
     /// Notes that a transaction of appends begins.
     pub(crate) fn begin(&self) -> Began {
-        let state = self.state();
-        Began((self.limit > 0 && state.listening > 0).then_some(state.emptied))
+        self.state().gate.begin()
     }
 
     /// Adds the events of `appends`, in order, which were stored in `context` after `began`.
@@ -174,7 +149,7 @@ impl Tail {
         }
         let mut state = self.state();
         let mut kept = state.remove(context);
-        if began.0 != Some(state.emptied) {
+        if self.limit == 0 || !state.gate.allows(began) {
             return;
         }
         for (context_id, first, events) in appends {
@@ -209,16 +184,26 @@ impl Tail {
     /// Removes the events of `context`, which was deleted or has lost some. Appends under way are not added either.
     pub(crate) fn forget(&self, context: &str) {
         let mut state = self.state();
-        state.emptied += 1;
+        state.gate.emptied();
         state.remove(context);
     }
 
-    /// Notes that a subscription to changes was opened. What happened before it is unknown.
-    pub(crate) fn listen(self: &Arc<Self>) -> Listening {
+    /// Notes that a subscription to changes was opened, and removes everything.
+    pub(crate) fn open(&self) {
         let mut state = self.state();
-        state.listening += 1;
-        state.empty();
-        Listening(Arc::clone(self))
+        state.gate.open();
+        let removed = state.empty();
+        drop(state);
+        drop(removed);
+    }
+
+    /// Notes that a subscription to changes ended, and removes everything.
+    pub(crate) fn close(&self) {
+        let mut state = self.state();
+        state.gate.close();
+        let removed = state.empty();
+        drop(state);
+        drop(removed);
     }
 
     /// Returns the page that the database would return for `query`, if its events are here.
@@ -266,9 +251,8 @@ impl Tail {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use super::{Began, Listening, MAX_BYTES, MAX_EVENTS, Stored, Tail};
+    use super::{MAX_BYTES, MAX_EVENTS, Stored, Tail};
+    use crate::memory::Began;
     use crate::{Criterion, EventPage, NewEvent, PageQuery, Tag};
 
     const LIMIT: usize = 64 << 20;
@@ -297,10 +281,10 @@ mod tests {
     }
 
     /// A memory with an open subscription.
-    fn listening(limit: usize) -> (Arc<Tail>, Listening) {
-        let tail = Arc::new(Tail::new(limit));
-        let listening = tail.listen();
-        (tail, listening)
+    fn listening(limit: usize) -> Tail {
+        let tail = Tail::new(limit);
+        tail.open();
+        tail
     }
 
     fn extend(tail: &Tail, began: Began, context: &str, context_id: i64, first: i64, events: Vec<NewEvent>) {
@@ -346,7 +330,7 @@ mod tests {
 
     #[test]
     fn appended_events_are_read_from_the_first_one_to_the_head() {
-        let (tail, _open) = listening(LIMIT);
+        let tail = listening(LIMIT);
         append(&tail, 10, &["a", "b"]);
         append(&tail, 12, &["c"]);
         assert_eq!(read(&tail, from(10)), Some((vec![10, 11, 12], 13, false)));
@@ -365,7 +349,7 @@ mod tests {
 
     #[test]
     fn a_page_that_does_not_continue_another_one_is_left_to_the_database() {
-        let (tail, _open) = listening(LIMIT);
+        let tail = listening(LIMIT);
         append(&tail, 0, &["a", "b"]);
         for query in [
             PageQuery {
@@ -393,7 +377,7 @@ mod tests {
 
     #[test]
     fn criteria_and_the_limit_select_as_in_the_database() {
-        let (tail, _open) = listening(LIMIT);
+        let tail = listening(LIMIT);
         append(&tail, 0, &["a", "b", "a", "c"]);
         let by_name = |name: &str| Criterion {
             names: vec![name.to_owned()],
@@ -427,7 +411,7 @@ mod tests {
     /// The database lost its latest commits, and other events get their positions.
     #[test]
     fn an_append_that_does_not_begin_at_the_end_replaces_what_is_there() {
-        let (tail, _open) = listening(LIMIT);
+        let tail = listening(LIMIT);
         append(&tail, 0, &["a", "lost", "lost"]);
         append(&tail, 1, &["new"]);
         assert_eq!(read(&tail, from(0)), None);
@@ -437,7 +421,7 @@ mod tests {
 
     #[test]
     fn a_new_context_of_the_same_name_has_nothing_of_the_old_one() {
-        let (tail, _open) = listening(LIMIT);
+        let tail = listening(LIMIT);
         append(&tail, 0, &["a"]);
         extend(&tail, tail.begin(), "c", 2, 1, vec![event("b")]);
         assert_eq!(read(&tail, from(0)), None);
@@ -455,18 +439,19 @@ mod tests {
 
     #[test]
     fn nothing_is_kept_without_a_subscription() {
-        let tail = Arc::new(Tail::new(LIMIT));
+        let tail = Tail::new(LIMIT);
         append(&tail, 0, &["a"]);
         assert_eq!(read(&tail, from(0)), None);
-        let (first, second) = (tail.listen(), tail.listen());
+        tail.open();
+        tail.open();
         append(&tail, 1, &["b"]);
         assert_eq!(read(&tail, from(1)), Some((vec![1], 2, false)));
         // Either of them can have missed something.
-        drop(first);
+        tail.close();
         assert_eq!(read(&tail, from(1)), None);
         append(&tail, 2, &["c"]);
         assert_eq!(read(&tail, from(2)), Some((vec![2], 3, false)));
-        drop(second);
+        tail.close();
         append(&tail, 3, &["d"]);
         assert_eq!(read(&tail, from(3)), None);
     }
@@ -474,7 +459,7 @@ mod tests {
     /// Otherwise a follower could find a deleted context here after it was woken, and never learn of the deletion.
     #[test]
     fn an_append_under_way_while_the_memory_is_emptied_is_not_kept() {
-        let (tail, open) = listening(LIMIT);
+        let tail = listening(LIMIT);
         let late = || vec![event("late")];
         append(&tail, 0, &["a"]);
         let began = tail.begin();
@@ -485,8 +470,8 @@ mod tests {
 
         append(&tail, 2, &["b"]);
         let began = tail.begin();
-        drop(open);
-        let _again = tail.listen();
+        tail.close();
+        tail.open();
         extend(&tail, began, "c", 1, 3, late());
         assert_eq!(read(&tail, from(3)), None);
 
@@ -502,7 +487,7 @@ mod tests {
 
     #[test]
     fn an_append_that_is_not_added_leaves_nothing() {
-        let (tail, _open) = listening(LIMIT);
+        let tail = listening(LIMIT);
         append(&tail, 0, &["a"]);
         let other = tail.begin();
         tail.remove("c");
@@ -514,7 +499,7 @@ mod tests {
 
     #[test]
     fn a_context_has_a_limit_of_events_and_bytes() {
-        let (tail, _open) = listening(LIMIT);
+        let tail = listening(LIMIT);
         extend(&tail, tail.begin(), "c", 1, 0, vec![event("a"); MAX_EVENTS + 1]);
         assert_eq!(read(&tail, from(0)), None);
         let many = PageQuery {
@@ -539,7 +524,7 @@ mod tests {
 
     #[test]
     fn at_the_limit_for_all_the_context_whose_last_append_is_the_oldest_goes() {
-        let (tail, _open) = listening(3 << 20);
+        let tail = listening(3 << 20);
         let append = |context: &str, first: i64, bytes: usize| {
             extend(&tail, tail.begin(), context, 1, first, vec![of_size(bytes)]);
         };
@@ -562,7 +547,7 @@ mod tests {
 
     #[test]
     fn a_limit_of_zero_keeps_nothing() {
-        let (tail, _open) = listening(0);
+        let tail = listening(0);
         append(&tail, 0, &["a"]);
         assert_eq!(read(&tail, from(0)), None);
         assert_eq!(read(&tail, from(1)), None);

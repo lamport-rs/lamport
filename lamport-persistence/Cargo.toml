@@ -15,6 +15,7 @@ categories = ["database"]
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
+sha2 = { workspace = true }
 sqlx = { workspace = true, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-native-roots"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "macros", "process", "rt", "sync", "time"] }

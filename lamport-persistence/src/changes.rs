@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use crate::tail::Listening;
+use crate::memory::Listening;
 
 /// A change made through any connection to the database, possibly by another node.
 #[derive(Debug, Clone, PartialEq, Eq)]

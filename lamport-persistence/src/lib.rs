@@ -9,6 +9,8 @@ mod changes;
 mod database;
 mod engine;
 mod events;
+mod histories;
+mod memory;
 mod page;
 mod postgres;
 mod snapshots;
@@ -26,7 +28,7 @@ pub use crate::append::AppendListener;
 pub use crate::changes::{Change, Changes};
 pub use crate::database::{Database, Password, PostgresServer, Tls, TlsMode};
 pub use crate::events::{
-    Append, AppendSettings, Appended, Condition, Criterion, Durability, EventPage, NewEvent, PageQuery, Reclaimed,
+    Append, Appended, Condition, Criterion, Durability, EventPage, NewEvent, PageQuery, Reclaimed, StoreSettings,
     StoredEvent, Tag,
 };
 pub use crate::snapshots::{FoundSnapshot, Snapshot};
@@ -133,7 +135,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens the store, which appends with `appends`, and brings its schema up to date.
+    /// Opens the store, which works with `settings`, and brings its schema up to date.
     ///
     /// A new database has no context. Only one server can use a database at a time. On PostgreSQL, this waits up to 20
     /// seconds for another one to end.
@@ -143,12 +145,12 @@ impl Store {
     /// Returns [`Error::DatabaseTaken`] if another server uses the PostgreSQL database. Also returns an error if the
     /// database is unreachable or refuses the user, its password command fails, its file can't be opened or is open in
     /// another process, or its schema is not the one of this version.
-    pub async fn open(database: &Database, appends: AppendSettings) -> Result<Self> {
+    pub async fn open(database: &Database, settings: StoreSettings) -> Result<Self> {
         let engine: Arc<dyn Engine> = match database {
             Database::Postgres(server) => {
-                Arc::new(postgres::Postgres::connect(server, appends, postgres::sign_in::RENEWAL).await?)
+                Arc::new(postgres::Postgres::connect(server, settings, postgres::sign_in::RENEWAL).await?)
             }
-            Database::Embedded { path } => Arc::new(turso::Turso::open(path.as_deref(), appends).await?),
+            Database::Embedded { path } => Arc::new(turso::Turso::open(path.as_deref(), settings).await?),
         };
         Ok(Self { engine })
     }
@@ -180,7 +182,7 @@ impl Store {
     /// Returns an error if the database fails.
     pub async fn delete_context(&self, name: &str) -> Result<bool> {
         let deleted = self.engine.delete_context(name).await;
-        self.engine.tail().forget(name);
+        self.engine.memory().forget(name);
         deleted
     }
 
@@ -255,6 +257,21 @@ impl Store {
         self.engine.read(context, query).await
     }
 
+    /// Reads a page as [`Self::read`] does, for someone who can read the same criteria again.
+    ///
+    /// On PostgreSQL, events that an earlier call returned for one of the criteria can come from memory. The database
+    /// then returns only later events, and a checksum that shows that it has not lost the others. Events are kept while
+    /// a subscription to the [changes](Self::changes) is open, if each criterion has a tag, for pages with the oldest
+    /// event first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist, was deleted since the page that `query` continues, or the
+    /// database fails.
+    pub async fn read_cached(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
+        self.engine.read_cached(context, query).await
+    }
+
     /// Reads a page as [`Self::read`] does, for someone who follows the context and continues from another page.
     ///
     /// New events can come from memory. They are there while the listener of this store says that the context is
@@ -268,13 +285,13 @@ impl Store {
     /// Returns an error if the context doesn't exist, was deleted since the page that `query` continues, or the
     /// database fails.
     pub async fn read_next(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
-        if let Some(page) = self.engine.tail().read(context, query) {
+        if let Some(page) = self.engine.memory().tail.read(context, query) {
             return Ok(page);
         }
         let page = self.engine.read(context, query).await?;
         if query.context_id.is_some() && page.head < query.from {
             // The page before this one ended above the head, so the database has lost commits.
-            self.engine.tail().forget(context);
+            self.engine.memory().forget(context);
         }
         Ok(page)
     }
@@ -432,7 +449,7 @@ impl Store {
     ) -> Result<bool> {
         let stored = self.engine.confirm(context, name, generation, read, positions).await?;
         if !stored {
-            self.engine.tail().forget(context);
+            self.engine.memory().forget(context);
         }
         Ok(stored)
     }
@@ -468,6 +485,6 @@ impl Store {
     /// refuses the password and the password command runs.
     pub async fn changes(&self) -> Result<Changes> {
         let changes = self.engine.changes().await?;
-        Ok(changes.with(self.engine.tail().listen()))
+        Ok(changes.with(self.engine.memory().listen()))
     }
 }
