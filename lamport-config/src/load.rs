@@ -8,7 +8,7 @@ use http::Uri;
 use serde_json::{Map, Value, json};
 
 use crate::schema::{Kind, Setting, settings};
-use crate::{Database, GrpcTls, Settings, TlsMode};
+use crate::{Access, Database, GrpcTls, Secret, Settings, TlsMode};
 
 /// What the settings are read for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub enum Error {
 /// Reads the settings from `file`, and from the environment variables that `variable` returns.
 ///
 /// A variable overrides the file, and the file overrides the default. A variable that is missing or empty has
-/// no effect.
+/// no effect, except that an empty one about access is an error.
 ///
 /// # Errors
 ///
@@ -71,7 +71,12 @@ pub fn load(
         if purpose == Purpose::Development && setting.path[0] == "database" {
             continue;
         }
-        if let Some(value) = from_variable(name, &setting.kind, variable(name))? {
+        let value = variable(name);
+        // As from a secret that is missing. Without the error, the server would be open.
+        if setting.path[0] == "access" && value.as_ref().is_ok_and(String::is_empty) {
+            return Err(Error::Setting(format!("{name} is empty. Remove it, or set a value")));
+        }
+        if let Some(value) = from_variable(name, &setting.kind, value)? {
             let place = setting
                 .path
                 .iter()
@@ -96,11 +101,33 @@ pub fn load(
             "telemetry.otlp.endpoint must be a URL, such as `http://localhost:4317`".to_owned(),
         ));
     }
+    check_access(&settings.access).map_err(Error::Setting)?;
     check_tls(&settings.listen.grpc_tls).map_err(|reason| Error::Setting(reason.to_owned()))?;
     if purpose == Purpose::Server {
         check(&settings.database).map_err(|reason| Error::Setting(reason.to_owned()))?;
     }
     Ok(settings)
+}
+
+/// Checks the tokens.
+fn check_access(access: &Access) -> Result<(), String> {
+    let tokens = [
+        ("access.token", &access.token),
+        ("access.admin_token", &access.admin_token),
+    ];
+    for (key, token) in tokens {
+        // Clients send it after a space, in the metadata of a call.
+        let can_be_sent = |token: &Secret| token.reveal().bytes().all(|byte| byte.is_ascii_graphic());
+        if !token.as_ref().is_none_or(can_be_sent) {
+            return Err(format!(
+                "{key} must consist of visible ASCII characters, without spaces"
+            ));
+        }
+    }
+    if access.admin_token.is_some() && access.token.is_none() {
+        return Err("access.admin_token requires access.token".to_owned());
+    }
+    Ok(())
 }
 
 /// Checks the settings of TLS that depend on each other.

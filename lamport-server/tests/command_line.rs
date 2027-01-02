@@ -6,12 +6,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
-use lamport_frontend::proto::admin::CreateContextRequest;
 use lamport_frontend::proto::admin::contexts_service_client::ContextsServiceClient;
+use lamport_frontend::proto::admin::{CreateContextRequest, DeleteContextRequest};
 use lamport_frontend::proto::common::Value;
 use lamport_frontend::proto::common::value::Kind;
 use lamport_frontend::proto::events::events_service_client::EventsServiceClient;
 use lamport_frontend::proto::events::{AppendRequest, Event, Tag};
+use lamport_frontend::proto::subscriptions::order::By;
+use lamport_frontend::proto::subscriptions::subscriptions_service_client::SubscriptionsServiceClient;
+use lamport_frontend::proto::subscriptions::{
+    ChangeRequest, CreateRequest, DeleteRequest, ListRequest, Order, PauseRequest, ResetRequest, ResumeRequest,
+};
 use lamport_testing::{Authority, Collector, Folder, PASSWORD, Postgres, free_port};
 use tokio::time::Instant;
 use tonic::Request;
@@ -593,7 +598,8 @@ fn the_log_level_changes_while_the_server_runs() {
 
     assert_eq!(asked(port, "PUT /log/level/debug"), (ok.clone(), "debug\n".to_owned()));
     let first = server.logs("the log level changed");
-    assert_eq!(first.lines().count(), 1, "{first}");
+    assert_eq!(first.lines().count(), 2, "{first}");
+    assert!(first.contains("lamport::audit"), "{first}");
     assert!(first.contains("from=error to=debug"), "{first}");
     assert_eq!(asked(port, "GET /log/level"), (ok.clone(), "debug\n".to_owned()));
 
@@ -623,8 +629,127 @@ fn the_log_level_changes_while_the_server_runs() {
     assert!(end.contains("the server has shut down"), "{end}");
 }
 
+/// Presents `token` in the metadata of a call in the context `books`.
+#[cfg(unix)]
+fn with_token<T>(token: &str, message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    let metadata = request.metadata_mut();
+    metadata.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    metadata.insert("lamport-context", "books".parse().unwrap());
+    request
+}
+
+/// Returns the entries of the audit log in `log`, which has no line about the end of the server.
+#[cfg(unix)]
+fn audited(log: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    for line in log.lines() {
+        let line: serde_json::Value = serde_json::from_str(line).expect(line);
+        assert!(!line.to_string().contains("shut down"), "the log is off: {line}");
+        if line["target"] == "lamport::audit" {
+            let field = |name: &str| line[name].as_str().unwrap_or("-").to_owned();
+            let action = field("action").replace("/lamport.", "");
+            let rest = ["context", "subscription", "subject", "outcome"].map(field);
+            entries.push(format!("{action} {}", rest.join(" ")));
+        }
+    }
+    entries
+}
+
+/// Otherwise someone who can turn the log off also hides what they change.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn each_change_is_in_the_audit_log_at_every_level() {
+    let (port, metrics_port) = (free_port(), free_port());
+    let mut server = Process::start(
+        lamport(&["start-dev"])
+            .env("LAMPORT_GRPC_PORT", port.to_string())
+            .env("LAMPORT_METRICS_PORT", metrics_port.to_string())
+            .env("LAMPORT_LOG_FORMAT", "json")
+            .env("LAMPORT_ACCESS_TOKEN", "app")
+            .env("LAMPORT_ADMIN_TOKEN", "admin"),
+    );
+    let start = server.logs("sent unencrypted");
+    assert!(!start.contains("access is open"), "{start}");
+
+    let change = |level: &str, token: &str| {
+        let request = format!("PUT /log/level/{level} HTTP/1.1\r\nauthorization: {token}\r\nx:");
+        asked(metrics_port, &request)
+    };
+    assert_eq!(asked(metrics_port, "PUT /log/level/off").0, "HTTP/1.1 401 Unauthorized");
+    assert_eq!(change("off", "Bearer other").0, "HTTP/1.1 401 Unauthorized");
+    assert_eq!(change("off", "Bearer app").0, "HTTP/1.1 403 Forbidden");
+    let ok = ("HTTP/1.1 200 OK".to_owned(), "info\n".to_owned());
+    assert_eq!(asked(metrics_port, "GET /log/level"), ok);
+    assert_eq!(change("off", "Bearer admin").0, ok.0);
+
+    let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+    let channel = channel.connect().await.unwrap();
+    let mut contexts = ContextsServiceClient::new(channel.clone());
+    let name = || "books".to_owned();
+    let create = CreateContextRequest { name: name() };
+    let refused = contexts.create_context(with_token("app", create.clone())).await;
+    refused.unwrap_err();
+    contexts.create_context(with_token("admin", create)).await.unwrap();
+    let mut subscriptions = SubscriptionsServiceClient::new(channel);
+    let order = Order {
+        by: Some(By::Tag("isbn".into())),
+    };
+    let new = CreateRequest {
+        name: "titles".to_owned(),
+        segments: 1,
+        order: Some(order),
+        next: Some(0),
+        ..CreateRequest::default()
+    };
+    let name = || "titles".to_owned();
+    let created = subscriptions.create(with_token("app", new)).await.unwrap().into_inner();
+    let change = ChangeRequest {
+        name: name(),
+        version: created.subscription.unwrap().version,
+        segments: Some(2),
+        ..ChangeRequest::default()
+    };
+    subscriptions.change(with_token("app", change)).await.unwrap();
+    let pause = PauseRequest { name: name() };
+    subscriptions.pause(with_token("app", pause)).await.unwrap();
+    let resume = ResumeRequest { name: name() };
+    subscriptions.resume(with_token("app", resume)).await.unwrap();
+    let reset = ResetRequest {
+        name: name(),
+        next: Some(0),
+    };
+    subscriptions.reset(with_token("app", reset)).await.unwrap();
+    let list = subscriptions.list(with_token("app", ListRequest {})).await;
+    list.unwrap().into_inner().message().await.unwrap();
+    let delete = DeleteRequest { name: name() };
+    subscriptions.delete(with_token("app", delete)).await.unwrap();
+    let delete = DeleteContextRequest {
+        name: "books".to_owned(),
+    };
+    contexts.delete_context(with_token("admin", delete)).await.unwrap();
+
+    let entries = audited(&server.stop("TERM"));
+    let on_titles =
+        |method: &str| format!("subscriptions.v1.SubscriptionsService/{method} books titles application token allowed");
+    let expected = [
+        "PUT /log/level/off - - application token denied".to_owned(),
+        "PUT /log/level/off - - admin token allowed".to_owned(),
+        "admin.v1.ContextsService/CreateContext books - application token denied".to_owned(),
+        "admin.v1.ContextsService/CreateContext books - admin token allowed".to_owned(),
+        on_titles("Create"),
+        on_titles("Change"),
+        on_titles("Pause"),
+        on_titles("Resume"),
+        on_titles("Reset"),
+        on_titles("Delete"),
+        "admin.v1.ContextsService/DeleteContext books - admin token allowed".to_owned(),
+    ];
+    assert_eq!(entries, expected);
+}
+
 /// Returns what a server with these arguments and variables logs at the most detailed level while it stores an event
-/// that contains `secret` in its identifier, payload, tag and metadata.
+/// that contains `secret` in its identifier, payload, tag and metadata. `secret` is also the token of the client.
 #[cfg(unix)]
 async fn traced(arguments: &[&str], variables: &[(&str, &str)], secret: &str) -> String {
     let port = free_port();
@@ -634,11 +759,12 @@ async fn traced(arguments: &[&str], variables: &[(&str, &str)], secret: &str) ->
     command
         .env("LAMPORT_LOG_LEVEL", "trace")
         .env("LAMPORT_GRPC_PORT", port.to_string())
+        .env("LAMPORT_ACCESS_TOKEN", secret)
         .envs(variables.iter().copied());
     let server = Process::start_with_log_in(&mut command, &path);
     let log = || std::fs::read_to_string(&path).unwrap();
     let began = Instant::now();
-    while !log().contains("access is open") {
+    while !log().contains("sent unencrypted") {
         assert!(began.elapsed() < Duration::from_secs(20), "{}", log());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -648,7 +774,7 @@ async fn traced(arguments: &[&str], variables: &[(&str, &str)], secret: &str) ->
         name: "books".to_owned(),
     };
     let mut contexts = ContextsServiceClient::new(channel.clone());
-    contexts.create_context(context).await.unwrap();
+    contexts.create_context(with_token(secret, context)).await.unwrap();
     let text = Value {
         kind: Some(Kind::Text(secret.to_owned())),
     };
@@ -664,13 +790,11 @@ async fn traced(arguments: &[&str], variables: &[(&str, &str)], secret: &str) ->
         metadata: [("user".to_owned(), text)].into(),
         ..Event::default()
     };
-    let mut append = Request::new(AppendRequest {
+    let append = AppendRequest {
         events: vec![event],
         ..AppendRequest::default()
-    });
-    append
-        .metadata_mut()
-        .insert("lamport-context", "books".parse().unwrap());
+    };
+    let append = with_token(secret, append);
     EventsServiceClient::new(channel).append(append).await.unwrap();
     server.stop("TERM");
     let log = log();

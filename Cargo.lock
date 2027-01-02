@@ -2020,6 +2020,7 @@ dependencies = [
  "lamport-eventstore",
  "lamport-gateway",
  "lamport-persistence",
+ "lamport-security",
  "lamport-telemetry",
  "metrics",
  "prost",
@@ -2032,6 +2033,7 @@ dependencies = [
  "tonic-prost-build",
  "tonic-types",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2065,6 +2067,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lamport-security"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "lamport-telemetry",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "lamport-server"
 version = "0.1.0"
 dependencies = [
@@ -2077,6 +2089,7 @@ dependencies = [
  "lamport-frontend",
  "lamport-gateway",
  "lamport-persistence",
+ "lamport-security",
  "lamport-telemetry",
  "lamport-testing",
  "metrics",

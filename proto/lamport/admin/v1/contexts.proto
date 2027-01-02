@@ -23,7 +23,7 @@ service ContextsService {
   // Creates a context. An existing context stays as it is, so the call is safe to repeat.
   rpc CreateContext(CreateContextRequest) returns (CreateContextResponse);
 
-  // Lists all contexts.
+  // Lists the contexts in which the caller has a role. An open server lists all contexts.
   rpc ListContexts(ListContextsRequest) returns (ListContextsResponse);
 
   // Deletes a context with all its events, which can't be restored. Its name can be used for a new context at
@@ -62,10 +62,10 @@ message CreateContextResponse {
   Outcome outcome = 1;
 }
 
-// Asks for all contexts.
+// Asks for the contexts in which the caller has a role.
 message ListContextsRequest {}
 
-// All contexts.
+// The contexts in which the caller has a role.
 message ListContextsResponse {
   // In the order of the bytes of their names.
   repeated Context contexts = 1;

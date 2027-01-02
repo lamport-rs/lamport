@@ -20,7 +20,7 @@ Clients manage contexts with `lamport.admin.v1.ContextsService`:
 | Call | Effect | Repeated call |
 | --- | --- | --- |
 | `CreateContext` | Creates a context | Safe |
-| `ListContexts` | Returns all contexts, sorted by name | Safe |
+| `ListContexts` | Returns the contexts in which the caller has a [role](./security.md#roles), sorted by name | Safe |
 | `DeleteContext` | Deletes a context, and returns whether it existed | Deletes a new context with the same name |
 
 If the database is unreachable or refuses the sign-in, these calls fail with `DATABASE_AWAY` after up to 30 seconds. The

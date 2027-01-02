@@ -9,7 +9,7 @@ Lamport has two health checks over HTTP, on port 19782 (`LAMPORT_METRICS_PORT`) 
 
 - **Start**: the port opens before the node connects to its database. The node is ready once it accepts gRPC
   connections.
-- **Access**: [neither TLS nor authentication](./security.md). The responses of the health checks contain no data of the
+- **Access**: neither TLS nor a [token](./security.md#roles). The responses of the health checks contain no data of the
   node.
 - **Metrics and log level**: [`GET /metrics`](./observability.md) and [`/log/level`](./observability.md#logs) on the
   same port.

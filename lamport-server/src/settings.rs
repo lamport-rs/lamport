@@ -8,6 +8,7 @@ use lamport_config::{AppendDurability, Settings};
 use lamport_frontend::{EventLimits, ReceiveLimits};
 use lamport_gateway::{Limits, QueryLimits};
 use lamport_persistence::{Database, Durability, Password, PostgresServer, StoreSettings, Tls, TlsMode};
+use lamport_security::AccessControl;
 use lamport_telemetry::{Headers, Otlp};
 
 /// What a server needs to start.
@@ -21,6 +22,8 @@ pub struct Config {
     pub metrics_address: SocketAddr,
     /// TLS on the address for gRPC. Without it by default.
     pub tls: Option<GrpcTls>,
+    /// Who can call the server. Everyone by default.
+    pub access: AccessControl,
     /// Connections that can be open at once. 1,000 by default.
     pub connections: u32,
     /// The limits of the command bus.
@@ -56,6 +59,7 @@ impl Default for Config {
             address: SocketAddr::from(([0, 0, 0, 0], 19780)),
             metrics_address: SocketAddr::from(([0, 0, 0, 0], 19782)),
             tls: None,
+            access: AccessControl::Open,
             connections: 1_000,
             limits: Limits::default(),
             queries: QueryLimits::default(),
@@ -150,6 +154,18 @@ fn grpc_tls(settings: &lamport_config::GrpcTls) -> Option<GrpcTls> {
     })
 }
 
+/// Returns who can call the server by `settings`.
+fn access(settings: &lamport_config::Access) -> AccessControl {
+    let text = |token: &lamport_config::Secret| token.reveal().to_owned();
+    match &settings.token {
+        None => AccessControl::Open,
+        Some(application) => AccessControl::SharedTokens {
+            application: text(application),
+            admin: settings.admin_token.as_ref().map(text),
+        },
+    }
+}
+
 impl Config {
     /// Returns what a server with these `settings` needs, and with its data in `database`.
     #[must_use]
@@ -163,6 +179,7 @@ impl Config {
         config.address.set_port(settings.listen.grpc_port);
         config.metrics_address.set_port(settings.listen.metrics_port);
         config.tls = grpc_tls(&settings.listen.grpc_tls);
+        config.access = access(&settings.access);
         config.connections = settings.limits.connections;
         config.limits.timeout = Duration::from_millis(settings.commands.timeout_ms);
         config.limits.queued_bytes = size(settings.limits.waiting_call_bytes);
@@ -215,6 +232,7 @@ mod tests {
     };
     use lamport_frontend::{EventLimits, MAX_MESSAGE_BYTES};
     use lamport_persistence::{Database, Durability, Password, PostgresServer, Tls, TlsMode};
+    use lamport_security::AccessControl;
     use lamport_telemetry::{Headers, Otlp};
 
     use super::{Config, postgres};
@@ -270,6 +288,7 @@ mod tests {
                     refresh_interval_ms: 22,
                 },
             },
+            access: lamport_config::Access::default(),
             database: lamport_config::Database {
                 address: Some("db:12".to_owned()),
                 name: "events".to_owned(),
@@ -357,6 +376,20 @@ mod tests {
         assert_eq!(config.reclaim_rows, 16);
         assert_eq!(config.drain, Duration::from_millis(8));
         assert!(!config.prometheus);
+    }
+
+    #[test]
+    fn the_shared_tokens_reach_the_server() {
+        let mut settings = Settings::default();
+        settings.access.token = Some("app".to_owned().into());
+        let access = |settings: &Settings| Config::new(settings, Database::Embedded { path: None }).access;
+        let tokens = |admin: Option<&str>| AccessControl::SharedTokens {
+            application: "app".to_owned(),
+            admin: admin.map(str::to_owned),
+        };
+        assert_eq!(access(&settings), tokens(None));
+        settings.access.admin_token = Some("admin".to_owned().into());
+        assert_eq!(access(&settings), tokens(Some("admin")));
     }
 
     #[test]

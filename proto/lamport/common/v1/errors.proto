@@ -82,4 +82,14 @@ enum ErrorReason {
   // follows or stores a snapshot discards what it has received and the state that it computed, and follows or
   // reads from the start.
   POSITION_BEYOND_HEAD = 15;
+
+  // UNAUTHENTICATED: the server requires a token, and the call has none. The client sends it in the call metadata
+  // `authorization`, as `Bearer <token>`.
+  TOKEN_MISSING = 16;
+
+  // UNAUTHENTICATED: the token of the call isn't valid. The server logs the reason.
+  TOKEN_INVALID = 17;
+
+  // PERMISSION_DENIED: the caller doesn't have the role that the call requires. The message names the role.
+  ROLE_MISSING = 18;
 }

@@ -1,0 +1,25 @@
+[package]
+name = "lamport-security"
+description = "Who may call a Lamport server, and what each caller may do."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
+keywords = ["authorization", "roles"]
+categories = ["authentication"]
+
+[dependencies]
+http = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+
+lamport-telemetry = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

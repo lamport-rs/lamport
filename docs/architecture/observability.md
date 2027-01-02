@@ -27,24 +27,22 @@ log](../admin/configuration.md#configure-the-log).
 | `debug` | Each statement on the database, and each frame of a gRPC connection |
 | `trace` | Steps inside the libraries |
 
-- **Contents**: no level shows payloads, tags, passwords or the headers for the collector.
+- **Contents**: no level shows payloads, tags, passwords, tokens or the headers for the collector.
 - **Load**: `debug` and `trace` write several lines for each call, which slows the node down.
 - **Format**: with `text`, lines have colors in a terminal, unless `NO_COLOR` is set. With `json`, the fields of a line
   are members of one JSON object, next to `timestamp`, `level`, `target` and `message`. Lines of libraries can also have
   `span` and `spans`.
 - **Error in the settings**: logged as text, because the format is not known yet.
 - **Panics**: a line has the backtrace only if `RUST_BACKTRACE` is set, such as to `1`.
-- **Level `off`**: the node still writes changes of the level, panics, and the error that stops it. The last two are
-  plain text.
+- **Level `off`**: the node still writes the [audit log](./security.md#audit-log), changes of the level, panics, and the
+  error that stops it. The last two are plain text.
 
 The level can change while the node runs, on port 19782 (`LAMPORT_METRICS_PORT`):
 
 | Request | Result |
 | --- | --- |
 | `GET /log/level` | Returns the level |
-| `PUT /log/level/<level>` | Changes the level until the node stops. 400 for an unknown level, 403 for a browser |
-
-For access to the endpoint, see [Security](./security.md#roles).
+| `PUT /log/level/<level>` | Changes the level until the node stops. 400 for an unknown level, 401 without a valid token on a server that requires one, 403 for a browser or without the [role](./security.md#roles) `admin` for the whole system |
 
 ## Export over OpenTelemetry
 

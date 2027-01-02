@@ -51,6 +51,8 @@ impl fmt::Debug for Secret {
 pub struct Settings {
     /// Ports of the server.
     pub listen: Listen,
+    /// Who can call the server. Without these settings, every client can do everything.
+    pub access: Access,
     /// Database of the server.
     pub database: Database,
     /// Commands and their handlers.
@@ -111,6 +113,18 @@ pub struct GrpcTls {
     /// Time between two checks of the files for renewed certificates. With 0, they are read only at the start.
     #[schemars(range(max = LONGEST_MS), extend("x-env" = "LAMPORT_GRPC_TLS_REFRESH_INTERVAL_MS"))]
     pub refresh_interval_ms: u64,
+}
+
+/// Who can call the server. Without these settings, every client can do everything.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Access {
+    /// Token that clients share, for development and tests. Has the role `write` for the whole system.
+    #[schemars(extend("x-env" = "LAMPORT_ACCESS_TOKEN"), example = &"a-long-random-text")]
+    pub token: Option<Secret>,
+    /// Token with the role `admin` for the whole system. Without it, `access.token` has that role.
+    #[schemars(extend("x-env" = "LAMPORT_ADMIN_TOKEN"), example = &"another-long-random-text")]
+    pub admin_token: Option<Secret>,
 }
 
 /// Database of the server. A development server uses none of it.

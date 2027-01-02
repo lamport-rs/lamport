@@ -5,6 +5,7 @@
 pub mod contexts;
 pub mod events;
 pub mod queries;
+pub mod raw;
 pub mod snapshots;
 pub mod subscriptions;
 pub mod tls;

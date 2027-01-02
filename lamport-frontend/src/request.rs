@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use axum::http::HeaderMap;
 use lamport_gateway::{Command, Error, Query};
+use lamport_security::SYSTEM;
 use prost::Message;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
@@ -37,12 +39,14 @@ const ENTRY_BYTES: usize = 2 * size_of::<(String, Value)>();
 /// The metadata that names the context of a call.
 pub(crate) const CONTEXT: &str = "lamport-context";
 
-/// The name that permissions for the whole system have in place of a context.
-const RESERVED_CONTEXT: &str = "lamport-system";
-
 /// Returns the context of a call.
 pub(crate) fn context(metadata: &MetadataMap) -> Result<String, Status> {
-    let mut contexts = metadata.get_all(CONTEXT).iter();
+    context_in(metadata.as_ref())
+}
+
+/// Returns the context of the call with these `headers`, which are its metadata.
+pub(crate) fn context_in(headers: &HeaderMap) -> Result<String, Status> {
+    let mut contexts = headers.get_all(CONTEXT).iter();
     let Some(context) = contexts.next() else {
         return Err(invalid(format!(
             "the metadata `{CONTEXT}`, which names the context, is missing"
@@ -62,10 +66,10 @@ pub(crate) fn context(metadata: &MetadataMap) -> Result<String, Status> {
 /// A [`context`] of a call can have more characters. No context with them exists.
 pub(crate) fn context_name(name: &str) -> Result<(), Status> {
     let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.@".contains(&byte);
-    if name == RESERVED_CONTEXT || !(1..=MAX_CONTEXT_CHARACTERS).contains(&name.len()) || !name.bytes().all(allowed) {
+    if name == SYSTEM || !(1..=MAX_CONTEXT_CHARACTERS).contains(&name.len()) || !name.bytes().all(allowed) {
         return Err(invalid(format!(
             "`name` must have 1 to {MAX_CONTEXT_CHARACTERS} ASCII letters, digits, `-`, `_`, `.` and `@`, and can't be \
-             `{RESERVED_CONTEXT}`"
+             `{SYSTEM}`"
         )));
     }
     Ok(())

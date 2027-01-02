@@ -1,5 +1,5 @@
 [workspace]
-members = ["lamport-config", "lamport-e2e-tests", "lamport-eventstore", "lamport-frontend", "lamport-gateway", "lamport-persistence", "lamport-server", "lamport-telemetry", "lamport-testing"]
+members = ["lamport-config", "lamport-e2e-tests", "lamport-eventstore", "lamport-frontend", "lamport-gateway", "lamport-persistence", "lamport-security", "lamport-server", "lamport-telemetry", "lamport-testing"]
 resolver = "3"
 
 [workspace.package]
@@ -61,6 +61,7 @@ lamport-eventstore = { path = "lamport-eventstore" }
 lamport-frontend = { path = "lamport-frontend" }
 lamport-gateway = { path = "lamport-gateway" }
 lamport-persistence = { path = "lamport-persistence" }
+lamport-security = { path = "lamport-security" }
 lamport-server = { path = "lamport-server" }
 lamport-telemetry = { path = "lamport-telemetry" }
 lamport-testing = { path = "lamport-testing" }

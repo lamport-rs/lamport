@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 pub use lamport_frontend::EventLimits;
 pub use lamport_persistence::{Database, Durability, Password, PostgresServer, StoreSettings, Tls, TlsMode};
+pub use lamport_security::AccessControl;
+use lamport_security::Authentication;
 
 use crate::health::Health;
 pub use crate::settings::{Config, GrpcTls, Keepalive, postgres};
@@ -76,6 +78,7 @@ pub enum Error {
 #[derive(Debug)]
 pub struct Server {
     config: Config,
+    authentication: Arc<Authentication>,
     store: Store,
     listener: TcpListener,
     address: SocketAddr,
@@ -98,9 +101,10 @@ impl Server {
     /// Returns [`Error::Tls`] if a certificate or a key can't be used, [`Error::Database`] if the database can't be
     /// opened, and [`Error::Listen`] if an address can't be used.
     pub async fn bind(config: Config) -> Result<Self, Error> {
+        let authentication = Arc::new(Authentication::new(config.access.clone()));
         let (metrics_listener, metrics_address) = listen(config.metrics_address).await?;
         let metrics = config.prometheus.then(lamport_telemetry::prometheus);
-        let health = Health::serve(metrics_listener, metrics.clone());
+        let health = Health::serve(metrics_listener, metrics.clone(), Arc::clone(&authentication));
         // Before the database, which can take long.
         let certificates = match config.tls.clone() {
             Some(files) => Some(Certificates::read(files).await?),
@@ -110,6 +114,7 @@ impl Server {
         let (listener, address) = listen(config.address).await?;
         Ok(Self {
             config,
+            authentication,
             store,
             listener,
             address,
@@ -157,6 +162,7 @@ impl Server {
         } = self.config;
         let events = Arc::new(EventStore::new(self.store));
         let frontend = Frontend::new(
+            self.authentication,
             Arc::clone(&events),
             limits,
             queries,

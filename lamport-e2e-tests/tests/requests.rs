@@ -2,8 +2,6 @@
 
 mod support;
 
-use std::marker::PhantomData;
-
 use lamport_frontend::proto::commands::handle_request::Kind as Said;
 use lamport_frontend::proto::commands::handle_response::Kind as Told;
 use lamport_frontend::proto::commands::invoke_response::Outcome;
@@ -13,53 +11,14 @@ use lamport_frontend::proto::commands::{
 use lamport_frontend::proto::events::AppendRequest;
 use lamport_server::EventLimits;
 use prost::Message as _;
-use prost::bytes::{Buf as _, BufMut as _};
+use support::raw::Raw;
 use support::{Handler, Node, answer, channel, command, done, open, outcome, permits, reason, send, soon};
 use tonic::client::Grpc;
-use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
 
 /// Size of a command or an answer.
 const MAX_CONTENT_BYTES: usize = 4 * 1024 * 1024 - 64 * 1024;
-
-/// Sends and receives messages as bytes, as a client with another contract does.
-#[derive(Default)]
-struct Raw(PhantomData<()>);
-
-impl Codec for Raw {
-    type Encode = Vec<u8>;
-    type Decode = Vec<u8>;
-    type Encoder = Self;
-    type Decoder = Self;
-
-    fn encoder(&mut self) -> Self {
-        Self::default()
-    }
-
-    fn decoder(&mut self) -> Self {
-        Self::default()
-    }
-}
-
-impl Encoder for Raw {
-    type Item = Vec<u8>;
-    type Error = Status;
-
-    fn encode(&mut self, item: Vec<u8>, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
-        dst.put_slice(&item);
-        Ok(())
-    }
-}
-
-impl Decoder for Raw {
-    type Item = Vec<u8>;
-    type Error = Status;
-
-    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Vec<u8>>, Status> {
-        Ok(Some(src.copy_to_bytes(src.remaining()).to_vec()))
-    }
-}
 
 /// Calls `method` with `messages`, and returns how the call fails.
 async fn failure(channel: &Channel, method: &'static str, messages: Request<Vec<Vec<u8>>>) -> (Code, String) {

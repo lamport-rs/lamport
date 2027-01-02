@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_TYPE, HeaderValue, ORIGIN};
+use hyper::header::{CONTENT_TYPE, HeaderValue, ORIGIN, WWW_AUTHENTICATE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use lamport_security::audit::Entry;
+use lamport_security::{Access, Authentication, Scope};
 use lamport_telemetry::{PrometheusHandle, log};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -35,9 +37,15 @@ pub(crate) struct Health {
 
 impl Health {
     /// Answers the requests to `listener`, also for `metrics` if they are collected. The server isn't ready at first.
-    pub(crate) fn serve(listener: TcpListener, metrics: Option<PrometheusHandle>) -> Self {
+    ///
+    /// Only callers that `authentication` identifies as administrators of the system can change the log level.
+    pub(crate) fn serve(
+        listener: TcpListener,
+        metrics: Option<PrometheusHandle>,
+        authentication: Arc<Authentication>,
+    ) -> Self {
         let is_ready = Arc::new(AtomicBool::new(false));
-        let serving = tokio::spawn(serve(listener, Arc::clone(&is_ready), metrics));
+        let serving = tokio::spawn(serve(listener, Arc::clone(&is_ready), metrics, authentication));
         Self {
             is_ready,
             _serving: AbortOnDropHandle::new(serving),
@@ -50,14 +58,20 @@ impl Health {
     }
 }
 
-async fn serve(listener: TcpListener, is_ready: Arc<AtomicBool>, metrics: Option<PrometheusHandle>) {
+async fn serve(
+    listener: TcpListener,
+    is_ready: Arc<AtomicBool>,
+    metrics: Option<PrometheusHandle>,
+    authentication: Arc<Authentication>,
+) {
     let places = Arc::new(Semaphore::new(CONNECTIONS));
     while let Ok(place) = Arc::clone(&places).acquire_owned().await {
         let stream = accept(&listener).await;
         let (is_ready, metrics) = (Arc::clone(&is_ready), metrics.clone());
+        let authentication = Arc::clone(&authentication);
         let service = service_fn(move |request: Request<Incoming>| {
             let is_ready = is_ready.load(Ordering::Relaxed);
-            let response = log_level(&request)
+            let response = log_level(&request, &authentication)
                 .unwrap_or_else(|| response(request.method(), request.uri().path(), is_ready, metrics.as_ref()));
             ready(Ok::<_, Infallible>(response))
         });
@@ -91,7 +105,7 @@ fn response(method: &Method, path: &str, is_ready: bool, metrics: Option<&Promet
 }
 
 /// Returns the level of the log, or changes it. Absent for other requests, and if the process logs in its own way.
-fn log_level<B>(request: &Request<B>) -> Option<Response<String>> {
+fn log_level<B>(request: &Request<B>, authentication: &Authentication) -> Option<Response<String>> {
     let path = request.uri().path().strip_prefix("/log/level")?;
     // After the path, because a change that waits for the error stream would hold up the health checks otherwise.
     let level = log::level()?;
@@ -101,26 +115,50 @@ fn log_level<B>(request: &Request<B>) -> Option<Response<String>> {
         (&Method::PUT, Some(_)) if request.headers().contains_key(ORIGIN) => {
             (StatusCode::FORBIDDEN, "websites cannot change the level".to_owned())
         }
-        (&Method::PUT, Some(name)) if !name.contains('/') => {
-            if let Some(level) = log::LEVELS.into_iter().find(|level| level.to_string() == name) {
-                log::change(level);
-                (StatusCode::OK, name.to_owned())
-            } else {
-                let levels = log::LEVELS.map(|level| level.to_string()).join(", ");
-                (StatusCode::BAD_REQUEST, format!("the level must be one of: {levels}"))
-            }
-        }
+        (&Method::PUT, Some(name)) if !name.contains('/') => change_level(request, name, authentication),
         _ => return None,
     };
     let mut response = Response::new(text + "\n");
     *response.status_mut() = status;
+    if status == StatusCode::UNAUTHORIZED {
+        let scheme = HeaderValue::from_static("Bearer");
+        response.headers_mut().insert(WWW_AUTHENTICATE, scheme);
+    }
     Some(response)
+}
+
+/// Changes the log level to the one with this `name`, if the caller administers the system.
+fn change_level<B>(request: &Request<B>, name: &str, authentication: &Authentication) -> (StatusCode, String) {
+    let Ok(caller) = authentication.identify(request.headers()) else {
+        let text = "the request requires a valid token in `authorization`, as `Bearer <token>`";
+        return (StatusCode::UNAUTHORIZED, text.to_owned());
+    };
+    let Some(level) = log::LEVELS.into_iter().find(|level| level.to_string() == name) else {
+        let levels = log::LEVELS.map(|level| level.to_string()).join(", ");
+        return (StatusCode::BAD_REQUEST, format!("the level must be one of: {levels}"));
+    };
+    let entry = Entry {
+        caller: &caller,
+        action: &format!("PUT {}", request.uri().path()),
+        scope: Scope::System,
+        subscription: None,
+    };
+    if !caller.allow(Scope::System, Access::Admin) {
+        entry.denied();
+        let text = "the request requires the role admin for the whole system";
+        return (StatusCode::FORBIDDEN, text.to_owned());
+    }
+    entry.allowed();
+    log::change(level);
+    (StatusCode::OK, name.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use lamport_security::{AccessControl, Authentication};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
@@ -131,7 +169,8 @@ mod tests {
     async fn silent_clients_delay_a_check_and_do_not_prevent_it() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let _health = Health::serve(listener, None);
+        let authentication = Arc::new(Authentication::new(AccessControl::Open));
+        let _health = Health::serve(listener, None, authentication);
         let mut silent = Vec::new();
         for _ in 0..CONNECTIONS {
             silent.push(TcpStream::connect(address).await.unwrap());
