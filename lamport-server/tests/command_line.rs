@@ -64,7 +64,6 @@ fn allocates_memory_with_mimalloc() {
 fn refuses_to_run_with_an_unknown_argument() {
     for arguments in [
         &["start"][..],
-        &["--version", "more"],
         &["--config-file"],
         &["--config-file="],
         &["--config-file", ""],
@@ -82,7 +81,23 @@ fn refuses_to_run_with_an_unknown_argument() {
     ] {
         let (output, errors) = output(&mut lamport(arguments));
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
-        assert!(errors.starts_with("usage: lamport"), "{errors}");
+        assert!(errors.contains("--help"), "{arguments:?}: {errors}");
+    }
+}
+
+#[test]
+fn describes_each_command() {
+    for (command, described) in [
+        (&[][..], "--config-file <FILE>"),
+        (&["start-dev"], "--db-file <FILE>"),
+        (&["config"], "template"),
+        (&["config", "check"], "<FILE>"),
+        (&["config", "template"], "every setting"),
+    ] {
+        let (output, errors) = output(&mut lamport(&[command, &["--help"]].concat()));
+        assert!(output.status.success(), "{command:?}: {errors}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains(described), "{command:?}: {help}");
     }
 }
 

@@ -16,6 +16,7 @@ name = "lamport"
 path = "src/main.rs"
 
 [dependencies]
+clap = { workspace = true, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
 der = { workspace = true }
 futures-util = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
