@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use lamport_eventstore::EventStore;
-use lamport_persistence::{Append, Database, NewEvent, Password, PostgresServer, Store, StoreSettings, Tag};
+use lamport_persistence::{Append, Database, NewEvent, Password, PostgresServer, Schema, Store, StoreSettings, Tag};
 use lamport_testing::{PASSWORD, Postgres};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection as _, Executor as _, PgConnection};
@@ -31,6 +31,7 @@ async fn postgres_a_node_removes_what_deleted_contexts_stored_and_old_receipts()
         password: Password::Fixed(PASSWORD.to_owned()),
         ..PostgresServer::default()
     };
+    Schema::update(&server).await.unwrap();
     let store = Store::open(&Database::Postgres(server), StoreSettings::default())
         .await
         .unwrap();

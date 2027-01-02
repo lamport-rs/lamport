@@ -34,6 +34,7 @@ pub use crate::events::{
     Append, Appended, Condition, Criterion, Durability, EventPage, NewEvent, PageQuery, Reclaimed, StoreSettings,
     StoredEvent, Tag,
 };
+pub use crate::postgres::schema::Schema;
 pub use crate::snapshots::{FoundSnapshot, Snapshot};
 pub use crate::subscriptions::{
     Behind, Generation, NewSubscription, Progress, Segment, Subscription, SubscriptionChange,
@@ -73,9 +74,9 @@ pub enum Error {
     /// The database rejected or failed the operation.
     #[error(transparent)]
     Database(DatabaseError),
-    /// The schema could not be brought up to date.
+    /// The schema is missing, too old or a different one, or could not be updated.
     #[error(transparent)]
-    Migration(DatabaseError),
+    Schema(DatabaseError),
     /// Another server uses the database.
     #[error("another Lamport server uses the database")]
     DatabaseTaken,
@@ -119,7 +120,7 @@ impl Error {
         match self {
             Self::Database(error) => error.0.downcast_ref().is_some_and(postgres::is_away),
             Self::SharedTransaction(error) => error.is_database_away(),
-            Self::Migration(_)
+            Self::Schema(_)
             | Self::DatabaseTaken
             | Self::ContextMissing(_)
             | Self::ConditionNotMet
@@ -152,16 +153,16 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens the store, which works with `settings`, and brings its schema up to date.
+    /// Opens the store, which works with `settings`.
     ///
-    /// A new database has no context. Only one server can use a database at a time. On PostgreSQL, this waits up to 20
-    /// seconds for another one to end.
+    /// A new database has no context. On PostgreSQL, [`Schema::update`] has to create its schema first. Only one server
+    /// can use a database at a time. On PostgreSQL, this waits up to 20 seconds for another one to end.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::DatabaseTaken`] if another server uses the PostgreSQL database. Also returns an error if the
-    /// database is unreachable or refuses the user, its password command fails, its file can't be opened or is open in
-    /// another process, or its schema is not the one of this version.
+    /// Returns [`Error::DatabaseTaken`] if another server uses the PostgreSQL database, and [`Error::Schema`] if this
+    /// version can't use the schema. Also returns an error if the database is unreachable or refuses the user, its
+    /// password command fails, or its file can't be opened or is open in another process.
     pub async fn open(database: &Database, settings: StoreSettings) -> Result<Self> {
         let engine: Arc<dyn Engine> = match database {
             Database::Postgres(server) => {

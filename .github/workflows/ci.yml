@@ -256,9 +256,10 @@ jobs:
           docker network create try
           docker run -d --name database --network try -e POSTGRES_PASSWORD=try postgres:18.7
           docker run -d --name development lamport-server start-dev --db-file /data/lamport.db
-          docker run -d --name server --network try \
-            -e LAMPORT_DATABASE_ADDRESS=database:5432 -e LAMPORT_DATABASE_NAME=postgres \
-            -e LAMPORT_DATABASE_USER=postgres -e LAMPORT_DATABASE_PASSWORD=try lamport-server
+          settings=(-e LAMPORT_DATABASE_ADDRESS=database:5432 -e LAMPORT_DATABASE_NAME=postgres
+            -e LAMPORT_DATABASE_USER=postgres -e LAMPORT_DATABASE_PASSWORD=try)
+          docker run --rm --network try "${settings[@]}" lamport-server schema update
+          docker run -d --name server --network try "${settings[@]}" lamport-server
           for name in development server; do
             timeout 60 bash -c "until docker logs $name 2>&1 | grep 'the server accepts connections'; do sleep 1; done"
           done

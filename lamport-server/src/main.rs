@@ -36,6 +36,7 @@ fn main() -> ExitCode {
         None => return start(Data::Postgres, file),
         Some(Command::StartDev { db_file, file }) => return start(Data::Development(db_file), file),
         Some(Command::Config(command)) => command.run(),
+        Some(Command::Schema(command)) => command.run(),
     };
     let printed = printed.and_then(|text| Ok(io::stdout().write_all(text.as_bytes())?));
     match printed {
@@ -85,10 +86,10 @@ fn with_causes(error: &(dyn Error + 'static)) -> String {
 /// Returns what the server needs to start.
 fn config(data: Data, settings: &Settings) -> Result<Config, Box<dyn Error>> {
     let database = match data {
-        Data::Postgres => postgres(&settings.database).ok_or(
+        Data::Postgres => Database::Postgres(postgres(&settings.database).ok_or(
             "database.address or LAMPORT_DATABASE_ADDRESS is required. `lamport start-dev` starts a development server \
              without PostgreSQL",
-        )?,
+        )?),
         Data::Development(path) => Database::Embedded { path },
     };
     Ok(Config::new(settings, database))

@@ -9,9 +9,9 @@ use lamport_server::{AccessControl, access};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Validate a configuration file
+    /// Validate a configuration file and the environment variables
     Check {
-        /// The file. The variable `LAMPORT_CONFIG_FILE` is ignored
+        /// File to validate. The variable `LAMPORT_CONFIG_FILE` is ignored
         file: PathBuf,
     },
     /// Print a configuration file with every setting

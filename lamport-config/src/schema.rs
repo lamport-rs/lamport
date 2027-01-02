@@ -13,6 +13,7 @@ const TEMPLATE_START: &str = "\
 ## before its section. An environment variable overrides the setting in this file.
 ##
 ## Validate this file: lamport config check lamport.yaml
+## Create the schema:  lamport schema update --config-file lamport.yaml
 ## Start a server:     lamport --config-file lamport.yaml
 ";
 

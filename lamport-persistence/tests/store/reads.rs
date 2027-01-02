@@ -1,7 +1,7 @@
 //! Reads: criteria, pages in both directions, and the position at a time.
 
 use lamport_persistence::{
-    Criterion, Database, Error, EventPage, NewEvent, PageQuery, PostgresServer, Store, StoreSettings,
+    Criterion, Database, Error, EventPage, NewEvent, PageQuery, PostgresServer, Schema, Store, StoreSettings,
 };
 use sqlx::Executor as _;
 
@@ -260,6 +260,7 @@ async fn rows_read_under_a_plan_for_empty_tables(
         connections: 1,
         ..server_on(subject.server().port())
     };
+    Schema::update(&server).await.unwrap();
     let store = Store::open(&Database::Postgres(server), StoreSettings::default())
         .await
         .unwrap();

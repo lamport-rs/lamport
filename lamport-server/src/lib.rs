@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub use lamport_frontend::EventLimits;
-pub use lamport_persistence::{Database, Durability, Password, PostgresServer, StoreSettings, Tls, TlsMode};
+pub use lamport_persistence::{Database, Durability, Password, PostgresServer, Schema, StoreSettings, Tls, TlsMode};
 use lamport_security::Authentication;
 pub use lamport_security::{AccessControl, IdentityProvider};
 

@@ -12,6 +12,7 @@ mod one_server;
 mod reads;
 mod reclaim;
 mod repeated;
+mod schema;
 mod snapshots;
 mod subject;
 mod subscriptions;

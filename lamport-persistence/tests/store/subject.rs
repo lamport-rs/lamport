@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use lamport_persistence::{
     Append, Appended, Change, Changes, Condition, Criterion, Database, EventPage, NewEvent, PageQuery, Password,
-    PostgresServer, Store, StoreSettings, Tag,
+    PostgresServer, Schema, Store, StoreSettings, Tag,
 };
 use lamport_testing::{PASSWORD, Postgres};
 use sqlx::postgres::PgConnectOptions;
@@ -52,10 +52,33 @@ impl Subject {
 
     /// A PostgreSQL database in a container of its own.
     pub(crate) async fn postgres() -> Self {
+        let subject = Self::without_schema().await;
+        Schema::update(subject.postgres_server()).await.unwrap();
+        subject
+    }
+
+    /// Like [`Self::postgres`], without a schema.
+    pub(crate) async fn without_schema() -> Self {
         let postgres = Postgres::start().await;
         Self {
             database: Database::Postgres(server_on(postgres.port())),
             postgres: Some(postgres),
+        }
+    }
+
+    /// The same database, for stores that sign in as `user` with the same password.
+    pub(crate) fn signed_in_as(mut self, user: &str) -> Self {
+        if let Database::Postgres(server) = &mut self.database {
+            user.clone_into(&mut server.user);
+        }
+        self
+    }
+
+    /// How stores connect to PostgreSQL.
+    pub(crate) fn postgres_server(&self) -> &PostgresServer {
+        match &self.database {
+            Database::Postgres(server) => server,
+            Database::Embedded { .. } => panic!("a PostgreSQL database"),
         }
     }
 

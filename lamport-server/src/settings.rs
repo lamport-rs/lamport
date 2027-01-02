@@ -110,7 +110,7 @@ impl Default for Keepalive {
 
 /// Returns the PostgreSQL database that `settings` name, if they name one.
 #[must_use]
-pub fn postgres(settings: &lamport_config::Database) -> Option<Database> {
+pub fn postgres(settings: &lamport_config::Database) -> Option<PostgresServer> {
     let (host, port) = settings.endpoint()?;
     let command = &settings.password_command;
     let password = match (&settings.password, &command.command) {
@@ -122,7 +122,7 @@ pub fn postgres(settings: &lamport_config::Database) -> Option<Database> {
         (None, None) => Password::None,
     };
     let tls = &settings.tls;
-    Some(Database::Postgres(PostgresServer {
+    Some(PostgresServer {
         host: host.to_owned(),
         port,
         name: settings.name.clone(),
@@ -140,7 +140,7 @@ pub fn postgres(settings: &lamport_config::Database) -> Option<Database> {
             key_file: tls.key_file.clone(),
         },
         connections: settings.max_connections,
-    }))
+    })
 }
 
 /// Returns the files for TLS that `settings` name, if they name a certificate and its key.
@@ -259,7 +259,7 @@ mod tests {
             address: Some("localhost".to_owned()),
             ..settings.database.clone()
         };
-        assert_eq!(postgres(&database), Some(Database::Postgres(PostgresServer::default())));
+        assert_eq!(postgres(&database), Some(PostgresServer::default()));
         let config = Config::new(&settings, Database::Embedded { path: None });
         assert_eq!(config, Config::default());
         assert_eq!(config.address.to_string(), "0.0.0.0:19780");
@@ -279,9 +279,7 @@ mod tests {
             },
             ..lamport_config::Database::default()
         };
-        let Some(Database::Postgres(server)) = postgres(&settings) else {
-            panic!("the settings have an address");
-        };
+        let server = postgres(&settings).unwrap();
         let expected = Password::Command {
             program: "print".to_owned(),
             args: vec!["a".to_owned()],
@@ -347,7 +345,7 @@ mod tests {
             log: Log::default(),
         };
         let database = postgres(&settings.database).unwrap();
-        let config = Config::new(&settings, database);
+        let config = Config::new(&settings, Database::Postgres(database));
         let expected = PostgresServer {
             host: "db".to_owned(),
             port: 12,

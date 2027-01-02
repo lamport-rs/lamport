@@ -437,6 +437,7 @@ mod tests {
     };
     use crate::append::{Batch as _, Failure, Link, Written};
     use crate::engine::{Contexts as _, Events as _};
+    use crate::postgres::schema::Schema;
     use crate::postgres::{Postgres, sign_in};
     use crate::{
         Append, Condition, Criterion, Durability, NewEvent, PageQuery, Password, PostgresServer, StoreSettings, Tag,
@@ -451,6 +452,7 @@ mod tests {
             password: Password::Fixed(lamport_testing::PASSWORD.to_owned()),
             ..PostgresServer::default()
         };
+        Schema::update(&server).await.unwrap();
         let engine = Postgres::connect(&server, StoreSettings::default(), sign_in::RENEWAL);
         let engine = engine.await.unwrap();
         for context in ["once", "locked"] {

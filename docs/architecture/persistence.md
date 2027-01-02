@@ -67,11 +67,19 @@ no connections, a statement waits up to 30 seconds for one. For a database that 
 - **Cost**: contexts share tables, so deleting a context deletes rows instead of dropping a table. See
   [Contexts](./contexts.md#deletion).
 
+### Schema updated by a command
+
+- **Reason**: with several nodes, the first one of a new version would change the schema under the others.
+- **Benefit**: the operator decides when the schema changes. The user of a server needs no right to change tables, and a
+  long change doesn't delay a start.
+- **Cost**: each deployment has one more step. From the first beta on, the previous version of the server must work with
+  each new schema. See [Schema](../admin/postgresql.md#schema).
+
 ### One migration until the first beta
 
 - **Reason**: no deployment has data to preserve, so upgrade migrations would be unused.
-- **Cost**: a schema change requires an empty database. A node doesn't start on a database with the schema of another
-  version. This decision will be reviewed before the first beta.
+- **Cost**: a schema change requires an empty database, also for the development server. This decision will be reviewed
+  before the first beta.
 
 ### Few connections
 

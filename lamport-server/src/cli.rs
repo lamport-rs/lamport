@@ -1,6 +1,7 @@
 //! The arguments of the `lamport` command.
 
 pub(crate) mod config;
+pub(crate) mod schema;
 
 use std::path::PathBuf;
 
@@ -34,6 +35,9 @@ pub(crate) enum Command {
     /// Validate a configuration file, or print a template
     #[command(subcommand)]
     Config(config::Command),
+    /// Create, update or check the schema of the PostgreSQL database
+    #[command(subcommand)]
+    Schema(schema::Command),
 }
 
 /// The option for the configuration file.

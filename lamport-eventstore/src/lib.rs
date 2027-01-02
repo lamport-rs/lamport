@@ -258,7 +258,7 @@ impl EventStore {
 mod tests {
     use std::time::Duration;
 
-    use lamport_persistence::{Append, Database, NewEvent, Password, PostgresServer, Store, StoreSettings};
+    use lamport_persistence::{Append, Database, NewEvent, Password, PostgresServer, Schema, Store, StoreSettings};
     use lamport_testing::{PASSWORD, Postgres, Relay};
     use tokio::time::timeout;
 
@@ -325,12 +325,14 @@ mod tests {
     async fn postgres_followers_look_again_after_the_database_was_away() {
         let postgres = Postgres::start().await;
         let mut relay = Relay::start(postgres.port()).await;
-        let database = Database::Postgres(PostgresServer {
+        let server = PostgresServer {
             host: "127.0.0.1".to_owned(),
             port: relay.port(),
             password: Password::Fixed(PASSWORD.to_owned()),
             ..PostgresServer::default()
-        });
+        };
+        Schema::update(&server).await.unwrap();
+        let database = Database::Postgres(server);
         let store = Store::open(&database, StoreSettings::default()).await.unwrap();
         let events = EventStore::new(store);
         let mut orders = events.watch_appends("orders");
