@@ -181,7 +181,8 @@ mod tests {
     use std::time::Duration;
 
     use lamport_config::{
-        AppendDurability, Commands, Events, Limits, Listen, Purpose, Queries, Reclaim, Settings, Shutdown, Telemetry,
+        AppendDurability, Commands, Events, Limits, Listen, Log, Purpose, Queries, Reclaim, Settings, Shutdown,
+        Telemetry,
     };
     use lamport_frontend::{EventLimits, MAX_MESSAGE_BYTES};
     use lamport_persistence::{Database, Durability, Password, PostgresServer, Tls, TlsMode};
@@ -255,6 +256,8 @@ mod tests {
                 prometheus: false,
                 ..Telemetry::default()
             },
+            // Of the process, and not of the server.
+            log: Log::default(),
         };
         let database = postgres(&settings.database).unwrap();
         let config = Config::new(&settings, database);

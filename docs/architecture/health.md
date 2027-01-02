@@ -11,7 +11,8 @@ Lamport has two health checks over HTTP, on port 19782 (`LAMPORT_METRICS_PORT`) 
   connections.
 - **Access**: [neither TLS nor authentication](./security.md). The responses of the health checks contain no data of the
   node.
-- **Metrics**: [`GET /metrics`](./observability.md) on the same port.
+- **Metrics and log level**: [`GET /metrics`](./observability.md) and [`/log/level`](./observability.md#logs) on the
+  same port.
 - **Limits**: 100 connections at once, for at most 10 seconds each. Further connections wait. A connection ends after
   one response.
 

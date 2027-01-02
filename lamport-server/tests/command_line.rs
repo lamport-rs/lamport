@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use lamport_frontend::proto::admin::CreateContextRequest;
 use lamport_frontend::proto::admin::contexts_service_client::ContextsServiceClient;
+use lamport_frontend::proto::events::events_service_client::EventsServiceClient;
+use lamport_frontend::proto::events::{AppendRequest, Event, Tag};
 use lamport_testing::{Collector, PASSWORD, Postgres, free_port};
 use tokio::time::Instant;
 use tonic::Request;
@@ -490,6 +492,177 @@ fn a_collector_that_does_not_answer_delays_the_end_for_a_second_at_most() {
     let asked = Instant::now();
     server.stop("TERM");
     assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+}
+
+#[test]
+fn does_not_start_with_a_wrong_setting_for_the_log() {
+    for (name, values) in [
+        ("LAMPORT_LOG_LEVEL", "trace, debug, info, warn, error, off"),
+        ("LAMPORT_LOG_FORMAT", "text, json"),
+    ] {
+        let (output, errors) = output(lamport(&["start-dev"]).env(name, "verbose"));
+        assert_eq!(output.status.code(), Some(1));
+        assert!(errors.contains(&format!("{name} must be one of: {values}")), "{errors}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_the_lines_of_the_level_in_the_settings() {
+    let mut server = Process::start(
+        lamport(&["start-dev"])
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_LOG_LEVEL", "warn"),
+    );
+    let start = server.logs("access is open");
+    assert_eq!(start.lines().count(), 1, "{start}");
+    assert_eq!(server.stop("TERM"), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_lines_as_json() {
+    let mut server = Process::start(
+        lamport(&["start-dev"])
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_LOG_FORMAT", "json"),
+    );
+    let start = server.logs("access is open");
+    let lines: Vec<serde_json::Value> = start
+        .lines()
+        .map(|line| serde_json::from_str(line).expect(line))
+        .collect();
+    let (first, last) = (&lines[0], &lines[lines.len() - 1]);
+    assert_eq!(first["level"], "INFO", "{start}");
+    assert!(first["timestamp"].is_string(), "{start}");
+    let message = first["message"].as_str().expect(&start);
+    assert!(message.starts_with("this is a development server"), "{start}");
+    assert_eq!(last["level"], "WARN", "{start}");
+    let listening = &lines[lines.len() - 2];
+    assert!(listening["address"].as_str().expect(&start).starts_with("0.0.0.0:"));
+}
+
+/// Sends a request to a server on this computer, and returns the status line and the body of the response.
+#[cfg(unix)]
+fn asked(port: u16, request: &str) -> (String, String) {
+    let mut connection = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let request = format!("{request} HTTP/1.1\r\nhost: a\r\n\r\n");
+    connection.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    connection.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").expect(&response);
+    (head.lines().next().unwrap_or_default().to_owned(), body.to_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_log_level_changes_while_the_server_runs() {
+    let port = free_port();
+    let mut server = Process::start(
+        lamport(&["start-dev"])
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_METRICS_PORT", port.to_string())
+            .env("LAMPORT_LOG_LEVEL", "error"),
+    );
+    // It logs nothing to wait for.
+    let began = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(began.elapsed() < Duration::from_secs(20), "the server does not listen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ok = "HTTP/1.1 200 OK".to_owned();
+    assert_eq!(asked(port, "GET /log/level"), (ok.clone(), "error\n".to_owned()));
+
+    assert_eq!(asked(port, "PUT /log/level/debug"), (ok.clone(), "debug\n".to_owned()));
+    let first = server.logs("the log level changed");
+    assert_eq!(first.lines().count(), 1, "{first}");
+    assert!(first.contains("from=error to=debug"), "{first}");
+    assert_eq!(asked(port, "GET /log/level"), (ok.clone(), "debug\n".to_owned()));
+
+    // The line is written before the log gets quieter.
+    assert_eq!(asked(port, "PUT /log/level/off"), (ok.clone(), "off\n".to_owned()));
+    let quieter = server.logs("the log level changed");
+    assert!(quieter.contains("from=debug to=off"), "{quieter}");
+
+    let (status, body) = asked(port, "PUT /log/level/verbose");
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert_eq!(body, "the level must be one of: trace, debug, info, warn, error, off\n");
+    for other in [
+        "POST /log/level/info",
+        "PUT /log/level",
+        "PUT /log/level/info/more",
+        "GET /log/level/info",
+    ] {
+        assert_eq!(asked(port, other).0, "HTTP/1.1 404 Not Found", "{other}");
+    }
+    assert_eq!(asked(port, "GET /log/level"), (ok.clone(), "off\n".to_owned()));
+
+    assert_eq!(asked(port, "PUT /log/level/info"), (ok, "info\n".to_owned()));
+    let end = server.stop("TERM");
+    assert!(end.contains("the server has shut down"), "{end}");
+}
+
+/// The libraries have lines of their own at the detailed levels.
+#[cfg(unix)]
+#[tokio::test]
+async fn no_level_of_the_log_shows_contents_or_credentials() {
+    const SECRET: &str = "hunter2";
+    let (postgres, collector) = tokio::join!(Postgres::start(), Collector::start());
+    let port = free_port();
+    // Not a pipe, which would fill while nobody reads it.
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("trace-{port}.log"));
+    let mut server = lamport(&[])
+        .stderr(std::fs::File::create(&path).unwrap())
+        .env("LAMPORT_LOG_LEVEL", "trace")
+        .env("LAMPORT_DATABASE_PASSWORD", PASSWORD)
+        .env("LAMPORT_DATABASE_ADDRESS", format!("127.0.0.1:{}", postgres.port()))
+        .env("LAMPORT_GRPC_PORT", port.to_string())
+        .env("LAMPORT_OTLP_TRACES", "true")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url())
+        .env("OTEL_EXPORTER_OTLP_HEADERS", format!("authorization={SECRET}"))
+        .spawn()
+        .unwrap();
+    let log = || std::fs::read_to_string(&path).unwrap();
+    let began = Instant::now();
+    while !log().contains("access is open") {
+        assert!(began.elapsed() < Duration::from_secs(20), "{}", log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+    let channel = channel.connect().await.unwrap();
+    let context = CreateContextRequest {
+        name: "books".to_owned(),
+    };
+    ContextsServiceClient::new(channel.clone()).create_context(context).await.unwrap();
+    let event = Event {
+        identifier: format!("{SECRET}-identifier"),
+        name: "Added".to_owned(),
+        version: "1".to_owned(),
+        payload: format!("{SECRET}-payload").into(),
+        tags: vec![Tag {
+            key: "isbn".into(),
+            value: format!("{SECRET}-tag").into(),
+        }],
+        ..Event::default()
+    };
+    let mut append = Request::new(AppendRequest {
+        events: vec![event],
+        ..AppendRequest::default()
+    });
+    append.metadata_mut().insert("lamport-context", "books".parse().unwrap());
+    EventsServiceClient::new(channel).append(append).await.unwrap();
+    let id = server.id().to_string();
+    Command::new("kill").args(["-s", "TERM", &id]).status().unwrap();
+    assert!(server.wait().unwrap().success());
+
+    let log = log();
+    std::fs::remove_file(&path).unwrap();
+    assert!(log.contains("TRACE"), "{log}");
+    let bytes = SECRET.bytes().map(|byte| byte.to_string()).collect::<Vec<_>>().join(", ");
+    for secret in [SECRET, PASSWORD, &bytes] {
+        let shown: Vec<_> = log.lines().filter(|line| line.contains(secret)).collect();
+        assert!(shown.is_empty(), "{shown:#?}");
+    }
 }
 
 #[test]

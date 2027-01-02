@@ -186,6 +186,33 @@ exports, and replace headers with the same name.
 
 For the spans and the metrics, see [Observability](../architecture/observability.md).
 
+## Configure the log
+
+The server logs to the standard error stream. For a log collector, turn on JSON:
+
+```yaml
+log:
+  level: warn
+  format: json
+```
+
+To change the level of a running server, without a restart:
+
+```bash
+curl -X PUT http://localhost:19782/log/level/debug
+```
+
+The change applies until the server stops. To show the level:
+
+```bash
+curl http://localhost:19782/log/level
+```
+
+> [!WARNING]
+> Every client that can reach the port for health checks and metrics can change the level, and can turn the log off.
+
+For the levels, see [Logs](../architecture/observability.md#logs).
+
 ## Override a setting
 
 An environment variable overrides its setting in the file. Nodes can therefore share a file, also on one host:
@@ -214,6 +241,7 @@ file must be valid even if a variable overrides it.
 | `connections: 2_000` or `connections: "2000"` | Not a whole number |
 | `conections: 2000` | Unknown setting |
 | `connections:` | No value |
+| `prometheus: yes` | Not `true` or `false` |
 | `password: 123456` | Not text. `password: "123456"` is valid |
 | `password:` and `password_command:` | Alternatives, both set |
 | `ca_file:` without `mode: verify-full` | Setting without the one that it requires |
@@ -284,6 +312,8 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `telemetry.otlp.headers`<br>`OTEL_EXPORTER_OTLP_HEADERS` | Headers of each export, such as a token, as `name=value,name=value`. Values are percent-encoded | None | Text |
 | `telemetry.otlp.ca_file`<br>`OTEL_EXPORTER_OTLP_CERTIFICATE` | Certificates of further authorities to trust, as PEM, for `https`. Those of the system are always trusted | None | Text |
 | `telemetry.otlp.service_name`<br>`OTEL_SERVICE_NAME` | Name of the server in the exported metrics and traces | `lamport` | Text |
+| `log.level`<br>`LAMPORT_LOG_LEVEL` | Most detailed level that the server logs at its start. With `off`, it logs nothing | `info` | `trace`, `debug`, `info`, `warn`, `error`, `off` |
+| `log.format`<br>`LAMPORT_LOG_FORMAT` | Form of a line. With `json`, each line is a JSON object | `text` | `text`, `json` |
 
 <!-- Generated from lamport-config: end -->
 

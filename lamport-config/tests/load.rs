@@ -4,8 +4,8 @@ use std::env::VarError;
 use std::ffi::OsString;
 
 use lamport_config::{
-    AppendDurability, Commands, Database, Events, Limits, Listen, Otlp, PasswordCommand, Purpose, Queries, Reclaim,
-    Settings, Shutdown, Telemetry, Tls, TlsMode, load,
+    AppendDurability, Commands, Database, Events, Limits, Listen, Log, LogFormat, LogLevel, Otlp, PasswordCommand,
+    Purpose, Queries, Reclaim, Settings, Shutdown, Telemetry, Tls, TlsMode, load,
 };
 
 /// The variables that contain a number.
@@ -103,6 +103,10 @@ fn defaults() -> Settings {
                 service_name: "lamport".to_owned(),
             },
         },
+        log: Log {
+            level: LogLevel::Info,
+            format: LogFormat::Text,
+        },
     }
 }
 
@@ -157,6 +161,8 @@ fn each_variable_sets_one_value() {
         ("OTEL_EXPORTER_OTLP_HEADERS", "a=b"),
         ("OTEL_EXPORTER_OTLP_CERTIFICATE", "/otlp-ca"),
         ("OTEL_SERVICE_NAME", "orders"),
+        ("LAMPORT_LOG_LEVEL", "trace"),
+        ("LAMPORT_LOG_FORMAT", "json"),
     ]);
     let expected = Settings {
         listen: Listen {
@@ -212,6 +218,10 @@ fn each_variable_sets_one_value() {
                 ca_file: Some("/otlp-ca".into()),
                 service_name: "orders".to_owned(),
             },
+        },
+        log: Log {
+            level: LogLevel::Trace,
+            format: LogFormat::Json,
         },
     };
     assert_eq!(settings.unwrap(), expected);

@@ -1,4 +1,4 @@
-//! Answers over HTTP whether the server is alive, whether it is ready, and with its metrics.
+//! Answers over HTTP whether the server is alive, whether it is ready, and with its metrics, and changes the log level.
 
 use std::convert::Infallible;
 use std::future::ready;
@@ -12,7 +12,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use lamport_telemetry::PrometheusHandle;
+use lamport_telemetry::{PrometheusHandle, log};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_util::task::AbortOnDropHandle;
@@ -77,6 +77,11 @@ fn response(method: &Method, path: &str, is_ready: bool, metrics: Option<&Promet
         response.headers_mut().insert(CONTENT_TYPE, format);
         return response;
     }
+    if let Some((status, text)) = log_level(method, path) {
+        let mut response = Response::new(text);
+        *response.status_mut() = status;
+        return response;
+    }
     let (status, text) = match (method, path) {
         (&Method::GET | &Method::HEAD, "/health/live") => (StatusCode::OK, "alive\n"),
         (&Method::GET | &Method::HEAD, "/health/ready") if is_ready => (StatusCode::OK, "ready\n"),
@@ -86,6 +91,25 @@ fn response(method: &Method, path: &str, is_ready: bool, metrics: Option<&Promet
     let mut response = Response::new(text.to_owned());
     *response.status_mut() = status;
     response
+}
+
+/// Returns the level of the log, or changes it. Absent for other requests, and if the process logs in its own way.
+fn log_level(method: &Method, path: &str) -> Option<(StatusCode, String)> {
+    let level = log::level()?;
+    let path = path.strip_prefix("/log/level")?;
+    match (method, path.strip_prefix('/')) {
+        (&Method::GET | &Method::HEAD, None) if path.is_empty() => Some((StatusCode::OK, format!("{level}\n"))),
+        (&Method::PUT, Some(name)) if !name.contains('/') => {
+            let Some(level) = log::LEVELS.into_iter().find(|level| level.to_string() == name) else {
+                let levels = log::LEVELS.map(|level| level.to_string()).join(", ");
+                let text = format!("the level must be one of: {levels}\n");
+                return Some((StatusCode::BAD_REQUEST, text));
+            };
+            log::change(level);
+            Some((StatusCode::OK, format!("{level}\n")))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

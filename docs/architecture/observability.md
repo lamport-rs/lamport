@@ -1,19 +1,49 @@
 # Observability
 
 Lamport exports metrics and traces, and writes logs to the standard error stream. The `lamport-telemetry` crate
-configures the exporters.
+configures the exporters and the log.
 
 | Signal | Prometheus | OpenTelemetry (OTLP over gRPC) |
 | --- | --- | --- |
 | Metrics | `GET /metrics` on port 19782 (`LAMPORT_METRICS_PORT`), on by default | Optional, off by default |
 | Traces | Not available | Optional, off by default |
 
-Logs have colors in a terminal, unless `NO_COLOR` is set.
-
 `telemetry.prometheus: false` (`LAMPORT_PROMETHEUS`) turns the metrics for Prometheus off: `/metrics` returns 404. The
 node collects metrics only if at least one of the two outputs for them is on. `/metrics` has [neither TLS nor
 authentication](./security.md): every client that can reach the port can read the metrics, including the names of
 contexts, commands, queries and subscriptions. The [connection limits](./health.md) of the health checks also apply.
+
+## Logs
+
+`log.level` (`LAMPORT_LOG_LEVEL`) sets the most detailed level that the node logs at its start, and `log.format`
+(`LAMPORT_LOG_FORMAT`) the form of a line. For examples, see [Configure the
+log](../admin/configuration.md#configure-the-log).
+
+| Level | Lines |
+| --- | --- |
+| `error` | Failures, and panics with their thread and place in the code |
+| `warn` | Conditions that an operator must check |
+| `info` | Start, shutdown and recovery of the node. The default |
+| `debug` | Each statement on the database, and details of connections |
+| `trace` | Each frame of a gRPC connection |
+
+- **Contents**: no level shows payloads, tags, passwords or the headers for the collector.
+- **Load**: `debug` and `trace` write several lines for each call, which slows the node down.
+- **Format**: with `text`, lines have colors in a terminal, unless `NO_COLOR` is set. With `json`, the fields of a line
+  are members of one JSON object, next to `timestamp`, `level`, `target` and `message`.
+- **Error in the settings**: logged as text, because the format is not known yet.
+- **Panics**: a line has the backtrace only if `RUST_BACKTRACE` is set. With the level `off`, the node writes a panic to
+  the standard error stream in the form of the Rust runtime.
+
+The level can change while the node runs, on port 19782 (`LAMPORT_METRICS_PORT`):
+
+| Request | Result |
+| --- | --- |
+| `GET /log/level` | Returns the level |
+| `PUT /log/level/<level>` | Changes the level until the node stops. 400 for an unknown level |
+
+The node logs each change at any level, also from and to `off`. The endpoint has [neither TLS nor
+authentication](./security.md): every client that can reach the port can change the level.
 
 ## Export over OpenTelemetry
 

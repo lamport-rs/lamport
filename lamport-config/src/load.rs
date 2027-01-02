@@ -139,8 +139,9 @@ fn read(path: &Path, settings: &[Setting]) -> Result<Value, Error> {
 
 fn parse(text: &str, settings: &[Setting]) -> Result<Value, String> {
     // The lines around a mistake can contain a secret, and so can a number that is too large. Without
-    // underscores, a number has the same form as in a variable.
+    // underscores, a number has the same form as in a variable. So has a switch, and `off` stays a level of the log.
     let options = serde_saphyr::options! {
+        strict_booleans: true,
         with_snippet: false,
         non_finite_float_policy: serde_saphyr::options::NonFiniteFloatPolicy::AsString,
         allow_numeric_underscores: false,

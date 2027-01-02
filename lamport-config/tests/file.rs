@@ -4,7 +4,9 @@ use std::env::VarError;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use lamport_config::{Database, Limits, Listen, PasswordCommand, Purpose, Settings, Tls, TlsMode, load};
+use lamport_config::{
+    Database, Limits, Listen, Log, LogFormat, LogLevel, PasswordCommand, Purpose, Settings, Tls, TlsMode, load,
+};
 
 /// A configuration file that is deleted at the end of the test.
 struct File(PathBuf);
@@ -119,7 +121,7 @@ fn a_switch_is_true_or_false() {
         |value| read(&format!("telemetry:\n  prometheus: {value}\n")).map(|settings| settings.telemetry.prometheus);
     assert_eq!(of("true"), Ok(true));
     assert_eq!(of("false"), Ok(false));
-    for value in ["0", "maybe", "\"true\"", "[true]"] {
+    for value in ["0", "maybe", "\"true\"", "[true]", "yes", "on", "off"] {
         let expected = "telemetry.prometheus must be true or false";
         assert!(of(value).unwrap_err().ends_with(expected), "{value}");
     }
@@ -141,7 +143,7 @@ fn a_mistake_in_the_form_is_refused_with_its_place() {
         (
             "limit:\n  connections: 5\n",
             "`limit` at line 1, column 1 is unknown. Expected: listen, database, commands, queries, events, limits, \
-             reclaim, shutdown, telemetry",
+             reclaim, shutdown, telemetry, log",
         ),
         (
             "limits:\n  connections: 5\n  connections: 6\n",
@@ -336,6 +338,32 @@ fn no_message_contains_a_secret() {
             "{text:?}: {error}"
         );
     }
+}
+
+#[test]
+fn the_log_has_a_level_and_a_format() {
+    let info = Log {
+        level: LogLevel::Info,
+        format: LogFormat::Text,
+    };
+    assert_eq!(Settings::default().log, info);
+    let other = Log {
+        level: LogLevel::Off,
+        format: LogFormat::Json,
+    };
+    assert_eq!(read("log:\n  level: off\n  format: json\n").unwrap().log, other);
+    // A variable without a value is one that stands for another variable that is not set.
+    let variables = [("LAMPORT_LOG_LEVEL", ""), ("LAMPORT_LOG_FORMAT", "json")];
+    let mixed = Log {
+        format: LogFormat::Json,
+        ..info
+    };
+    assert_eq!(read_with("", &variables).unwrap().log, mixed);
+
+    let error = read("log:\n  level: verbose\n").unwrap_err();
+    assert_eq!(error, "log.level must be one of: trace, debug, info, warn, error, off");
+    let error = read_with("", &[("LAMPORT_LOG_FORMAT", "JSON")]).unwrap_err();
+    assert_eq!(error, "LAMPORT_LOG_FORMAT must be one of: text, json");
 }
 
 #[test]

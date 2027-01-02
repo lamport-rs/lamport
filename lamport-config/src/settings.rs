@@ -67,6 +67,8 @@ pub struct Settings {
     pub shutdown: Shutdown,
     /// Metrics and traces of the server.
     pub telemetry: Telemetry,
+    /// Log of the server.
+    pub log: Log,
 }
 
 /// Ports of the server.
@@ -406,4 +408,46 @@ impl Default for Otlp {
             service_name: "lamport".to_owned(),
         }
     }
+}
+
+/// Log of the server, on the standard error stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Log {
+    /// Most detailed level that the server logs at its start. With `off`, it logs nothing.
+    #[schemars(extend("x-env" = "LAMPORT_LOG_LEVEL"))]
+    pub level: LogLevel,
+    /// Form of a line. With `json`, each line is a JSON object.
+    #[schemars(extend("x-env" = "LAMPORT_LOG_FORMAT"))]
+    pub format: LogFormat,
+}
+
+/// How detailed a log is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogLevel {
+    /// Everything.
+    Trace,
+    /// What a developer follows the server with.
+    Debug,
+    /// What the server does.
+    #[default]
+    Info,
+    /// What an operator should look at.
+    Warn,
+    /// What has failed.
+    Error,
+    /// Nothing.
+    Off,
+}
+
+/// Form of a line of the log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogFormat {
+    /// For people, with colors in a terminal.
+    #[default]
+    Text,
+    /// One JSON object for each line.
+    Json,
 }

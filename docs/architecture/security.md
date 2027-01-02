@@ -44,7 +44,8 @@ Lamport also accepts the role `worker`, as Temporal does. `worker` alone grants 
 required access. A gRPC method without a declaration is rejected. An HTTP endpoint without a declaration
 requires `admin` for the whole system.
 
-The endpoints for health and metrics require no authentication in any mode.
+The endpoints for health, metrics and the [log level](./observability.md#logs) require no authentication in any mode.
+Restrict access to their port: a client that can reach it can turn the log off.
 
 A forwarded call includes the caller's token, and the receiving node authorizes it again.
 
