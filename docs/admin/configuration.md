@@ -170,18 +170,19 @@ The OpenTelemetry library reads further variables that have no setting in the fi
 
 | Variable | Use | Default |
 | --- | --- | ---: |
-| `OTEL_RESOURCE_ATTRIBUTES` | Further attributes of the server, as `name=value,name=value`. `service.name` and `service.version` have no effect | None |
+| `OTEL_RESOURCE_ATTRIBUTES` | Further attributes of the server, as `name=value,name=value`. `service.name` and `service.version` have no effect: set the name with `telemetry.otlp.service_name` | None |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | Compression of the exports. `gzip` is supported | None |
-| `OTEL_METRIC_EXPORT_INTERVAL` | Time between two exports of metrics, in milliseconds. At least 1 | 60000 |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Time between two exports of metrics, in milliseconds. With 0, the server exports without pause | 60000 |
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Traces that the server records | `parentbased_always_on` |
 | `OTEL_BSP_MAX_QUEUE_SIZE` | Spans that wait for the export. The server drops further spans | 2048 |
 
 The attribute `service.instance.id` distinguishes servers with the same name. By default, it is random and changes with
-each start. Set it in `OTEL_RESOURCE_ATTRIBUTES` to keep the series of a server after a restart.
+each start. To keep the series of a server after a restart, set a value in `OTEL_RESOURCE_ATTRIBUTES` that no other
+server has.
 
 Both exports use the same endpoint: `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` have
-no effect. `OTEL_EXPORTER_OTLP_METRICS_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` override the headers for one of
-the exports.
+no effect. `OTEL_EXPORTER_OTLP_METRICS_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` add headers to one of the
+exports, and replace headers with the same name.
 
 For the spans and the metrics, see [Observability](../architecture/observability.md).
 

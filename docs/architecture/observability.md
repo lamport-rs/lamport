@@ -25,11 +25,11 @@ traces](../admin/configuration.md#export-metrics-and-traces).
 - **Interval**: metrics every 60 seconds, spans after 5 seconds or 512 spans.
 - **Unavailable collector**: the node continues to serve calls, and logs each failed export. The spans of a failed
   export are lost.
-- **Queue**: up to 2,048 spans wait for the export. The node drops further spans and logs the first loss.
+- **Queue**: by default, up to 2,048 spans wait for the export. The node drops further spans and logs the first loss.
 - **Shutdown**: the last export is part of the [shutdown](./health.md#shutdown).
 - **Limit**: 10,000 series for each metric. Further series share one series with the attribute `otel.metric.overflow`.
-  For a histogram, it contains the sum of their values. For a counter or a gauge, it contains the value of only one of
-  them.
+  For a histogram, it combines the observations of all of them. For a counter or a gauge, it contains the value of only
+  one of them.
 
 ## Traces
 
@@ -56,8 +56,9 @@ Context](https://www.w3.org/TR/trace-context/)). A call without this metadata st
 - **Errors**: a span has the status `Error` for the codes `UNKNOWN`, `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`,
   `UNAVAILABLE` and `DATA_LOSS`.
 - **Streams**: the span of `Handle`, `Consume`, `Follow` and `Watch` ends with the first response. Later work of the
-  stream has no spans, and a later failure isn't visible in the trace. The span has no `rpc.grpc.status_code` unless the
-  call failed before the first message. `Consume` has only the span `database.has_context`, which checks the context.
+  stream has no spans, and a later failure isn't visible in the trace. The span has `rpc.grpc.status_code` only if the
+  call ends before the first message. Within the span of a `Consume` call, the only span is `database.has_context`,
+  which checks the context.
 - **Appends in one transaction**: the span `database.append` belongs to the trace of one append, and has a link to the
   call of each other append. The queue spans of the other appends have a link to `database.append`.
 - **Work without a call**: has no spans, such as the removal of a deleted context.

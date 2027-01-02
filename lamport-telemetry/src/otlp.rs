@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::{fmt, io};
 
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::uri::Scheme;
+use http::{HeaderMap, HeaderName, HeaderValue, Uri};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry::trace::TracerProvider as _;
@@ -14,7 +15,7 @@ use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig as _, Wi
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{Instrument, MeterProviderBuilder, SdkMeterProvider, Stream};
 use opentelemetry_sdk::resource::EnvResourceDetector;
-use opentelemetry_sdk::trace::{IdGenerator as _, RandomIdGenerator, SdkTracerProvider};
+use opentelemetry_sdk::trace::{IdGenerator as _, RandomIdGenerator, SdkTracerProvider, TracerProviderBuilder};
 use percent_encoding::percent_decode_str;
 
 use crate::{collect_for, trace};
@@ -25,6 +26,9 @@ const MAX_SERIES: usize = 10_000;
 
 /// Number of links that a span can have: one for each append in a transaction. The SDK drops further ones.
 const MAX_LINKS: u32 = 256;
+
+/// The first line of a certificate in a file.
+const PEM: &[u8] = b"-----BEGIN CERTIFICATE-----";
 
 /// Time for the last export when the process ends.
 const LAST_EXPORT: Duration = Duration::from_secs(1);
@@ -139,9 +143,8 @@ pub fn export(otlp: &Otlp, for_prometheus: bool) -> Result<Exporters, Error> {
     if otlp.traces {
         let exporter = SpanExporter::builder().with_tonic().with_endpoint(&otlp.endpoint);
         let exporter = reach(exporter, &metadata, tls.as_ref()).build()?;
-        let provider = SdkTracerProvider::builder()
+        let provider = tracers()
             .with_batch_exporter(exporter)
-            .with_max_links_per_span(MAX_LINKS)
             .with_resource(resource.clone())
             .build();
         trace::start(provider.tracer(SCOPE));
@@ -170,18 +173,19 @@ fn reach<B: WithTonicConfig>(exporter: B, metadata: &MetadataMap, tls: Option<&C
 
 /// Returns how a collector at an endpoint with `https` is verified.
 fn tls(otlp: &Otlp) -> Result<Option<ClientTlsConfig>, Error> {
-    if !otlp.endpoint.starts_with("https://") {
+    let endpoint = otlp.endpoint.parse::<Uri>();
+    if !endpoint.is_ok_and(|url| url.scheme() == Some(&Scheme::HTTPS)) {
         return Ok(None);
     }
     let tls = ClientTlsConfig::new().with_native_roots();
     let Some(path) = &otlp.ca_file else {
         return Ok(Some(tls));
     };
-    let certificates = std::fs::read_to_string(path).and_then(|text| {
+    let certificates = std::fs::read(path).and_then(|content| {
         // The library ignores any other content.
-        let has_one = text.contains("-----BEGIN CERTIFICATE-----");
+        let has_one = content.windows(PEM.len()).any(|part| part == PEM);
         has_one
-            .then_some(text)
+            .then_some(content)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it has no certificate in the format PEM"))
     });
     let certificates = certificates.map_err(|source| Error::Certificates {
@@ -189,6 +193,11 @@ fn tls(otlp: &Otlp) -> Result<Option<ClientTlsConfig>, Error> {
         source,
     })?;
     Ok(Some(tls.ca_certificate(Certificate::from_pem(certificates))))
+}
+
+/// Begins a provider of tracers whose spans can have [`MAX_LINKS`].
+fn tracers() -> TracerProviderBuilder {
+    SdkTracerProvider::builder().with_max_links_per_span(MAX_LINKS)
 }
 
 /// Begins a provider of meters whose metrics can have [`MAX_SERIES`].
@@ -217,7 +226,24 @@ impl Exporters {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, Headers, Otlp, export};
+    use opentelemetry::trace::{Link, Span as _, Tracer as _, TracerProvider as _};
+    use opentelemetry_sdk::trace::InMemorySpanExporter;
+
+    use super::{Error, Headers, MAX_LINKS, Otlp, export, tracers};
+
+    #[test]
+    fn a_span_keeps_the_links_of_a_full_transaction() {
+        let exporter = InMemorySpanExporter::default();
+        let provider = tracers().with_simple_exporter(exporter.clone()).build();
+        let tracer = provider.tracer("test");
+        let other = tracer.start("other").span_context().clone();
+        let links = (0..MAX_LINKS).map(|_| Link::new(other.clone(), Vec::new(), 0));
+        let span = tracer.span_builder("full").with_links(links.collect());
+        drop(span.start(&tracer));
+        let spans = exporter.get_finished_spans().unwrap();
+        let full = spans.iter().find(|span| span.name == "full").unwrap();
+        assert_eq!(full.links.len(), usize::try_from(MAX_LINKS).unwrap());
+    }
 
     #[test]
     fn headers_are_pairs_and_can_contain_encoded_characters() {
@@ -249,6 +275,8 @@ mod tests {
         };
         let error = export(&missing(true, "https://localhost:1"), false).unwrap_err();
         assert!(error.to_string().starts_with("cannot read /missing/ca.pem"), "{error}");
+        let error = export(&missing(true, "HTTPS://localhost:1"), false).unwrap_err();
+        assert!(matches!(error, Error::Certificates { .. }), "{error}");
         export(&missing(false, "https://localhost:1"), false).unwrap();
     }
 
@@ -256,7 +284,8 @@ mod tests {
     #[test]
     fn a_file_without_a_certificate_is_an_error() {
         let path = std::env::temp_dir().join(format!("lamport-no-certificate-{}", std::process::id()));
-        std::fs::write(&path, "hunter2").unwrap();
+        // Files with certificates can have comments in any encoding.
+        std::fs::write(&path, b"hunter2 \xe9").unwrap();
         let otlp = Otlp {
             traces: true,
             endpoint: "https://localhost:1".to_owned(),
