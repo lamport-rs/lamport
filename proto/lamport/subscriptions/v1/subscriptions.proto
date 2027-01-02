@@ -446,6 +446,8 @@ message Ended {
 
 // The server ends the stream with `OK`. The client reports it to the application and doesn't open the subscription
 // again by itself.
+//
+// After `REASON_CHANGED`, the client can open it once the stored version is its own again.
 message Closed {
   // Why the stream ends.
   enum Reason {

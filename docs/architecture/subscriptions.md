@@ -153,7 +153,8 @@ A client library must:
 - Repeat a failed event, and hold back the later events of its segment that must wait for it. A confirmation of a later
   event also confirms the failed one.
 - Open the subscription again after a stream that ended without `Closed`, with a pause between attempts.
-- Report `Closed` to the application, and not open the subscription again.
+- Report `Closed` to the application, and not open the subscription again. After `CHANGED`, the library can open it once the
+  stored version is its own again.
 
 ## Delivery
 
