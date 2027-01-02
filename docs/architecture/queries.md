@@ -190,3 +190,4 @@ calls](./flow-control.md#limits-on-connections) apply to a live query until it e
 - [Contexts](./contexts.md#handlers-of-a-context): handlers of a missing or deleted context
 - [Commands](./commands.md)
 - [Flow control](./flow-control.md): limits for unread results and updates
+- [Observability](./observability.md#commands-and-queries): metrics for queue time, handling time and outcomes

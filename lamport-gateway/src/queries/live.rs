@@ -10,6 +10,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::mem;
 use std::sync::Arc;
 
+use lamport_telemetry::{Counted, names};
+
 use super::{Open, Place, QueryDelivery, QueryLimits, Reply, Results, State};
 use crate::commands::Error;
 
@@ -44,6 +46,7 @@ struct Told<Q> {
     body: Arc<Q>,
     /// The handlers that can send updates, each with its number for the live query once it received it.
     handlers: HashMap<u64, Option<u64>>,
+    _open: Counted,
 }
 
 /// What a connected handler has of live queries.
@@ -89,12 +92,14 @@ impl<Q, R, E> State<Q, R, E> {
         names.entry(name.clone()).or_default().insert(number);
         let subscribers = self.subscribers.get(context).and_then(|names| names.get(&name));
         let connections = subscribers.map_or_else(Vec::new, |subscribers| subscribers.connections.clone());
+        let labels = [("context", context.to_owned()), ("name", name.clone())];
         open.live = Some(Box::new(Watching {
             told: Some(Told {
                 context: context.to_owned(),
                 name,
                 body,
                 handlers: HashMap::new(),
+                _open: Counted::new(metrics::gauge!(names::LIVE_QUERIES, &labels)),
             }),
             size,
             stage: Stage::Results,
@@ -210,6 +215,7 @@ impl<Q, R, E> State<Q, R, E> {
         let next = end.map_or(Place::Watching, |end| Place::Over(Reply::Completed(end)));
         let before = mem::replace(&mut open.place, next);
         let over = matches!(open.place, Place::Over(_));
+        open.leave_handler(true);
         open.changed.notify_one();
         self.release(&before, true);
         if over {

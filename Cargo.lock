@@ -1927,6 +1927,8 @@ dependencies = [
 name = "lamport-gateway"
 version = "0.1.0"
 dependencies = [
+ "lamport-telemetry",
+ "metrics",
  "proptest",
  "thiserror",
  "tokio",

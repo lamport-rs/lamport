@@ -20,6 +20,7 @@ on_every_engine!(
     a_deleted_subscription_is_gone,
     subscriptions_are_listed_by_the_bytes_of_their_names,
     the_largest_subscription_is_stored,
+    the_slowest_segment_says_how_far_a_subscription_is_behind,
     of_subscriptions_created_at_once_one_is_created,
     of_changes_from_the_same_selection_one_is_made,
     calls_at_once_leave_a_complete_subscription,
@@ -226,6 +227,33 @@ async fn the_largest_subscription_is_stored(subject: Subject) {
     assert!(created && subscription == expected);
     let stored = store.subscription("c", &name).await.unwrap();
     assert!(stored.is_some_and(|stored| stored == expected));
+}
+
+async fn the_slowest_segment_says_how_far_a_subscription_is_behind(subject: Subject) {
+    let store = store(&subject).await;
+    let behind = async || {
+        let behind = store.subscriptions_behind().await.unwrap().into_iter();
+        let mut behind: Vec<_> = behind.map(|one| (one.context, one.subscription, one.events)).collect();
+        behind.sort();
+        behind
+    };
+    let of = |context: &str, name: &str, events| (context.to_owned(), name.to_owned(), events);
+    assert_eq!(behind().await, []);
+
+    store.create_subscription("c", new(1)).await.unwrap();
+    store.create_context("other").await.unwrap();
+    store.create_subscription("other", new(0)).await.unwrap();
+    assert_eq!(behind().await, [of("c", "s", 4), of("other", "s", 0)]);
+
+    let generation = store.progress("c", "s").await.unwrap().unwrap().generation;
+    for (positions, left) in [(&[(0, 5)][..], 4), (&[(1, 3)], 2), (&[(1, 5)], 0)] {
+        assert!(store.confirm("c", "s", generation, 5, positions).await.unwrap());
+        assert_eq!(behind().await, [of("c", "s", left), of("other", "s", 0)]);
+    }
+
+    store.delete_context("other").await.unwrap();
+    assert!(store.delete_subscription("c", "s").await.unwrap());
+    assert_eq!(behind().await, []);
 }
 
 async fn of_subscriptions_created_at_once_one_is_created(subject: Subject) {

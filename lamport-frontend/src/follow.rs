@@ -95,7 +95,7 @@ impl Follow {
         if std::mem::replace(&mut self.from, next) == next && !first {
             return Ok(Vec::new());
         }
-        let parts = parts(page.events, self.tags)?.into_iter();
+        let parts = parts("Follow", &self.context, page.events, self.tags)?.into_iter();
         let mut responses: Vec<_> = parts
             .map(|events| FollowResponse {
                 next: events.last().map_or(next, |last| last.position + 1),

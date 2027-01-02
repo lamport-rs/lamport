@@ -12,8 +12,11 @@ keywords = ["cqrs", "messaging"]
 categories = ["network-programming"]
 
 [dependencies]
+metrics = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+lamport-telemetry = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

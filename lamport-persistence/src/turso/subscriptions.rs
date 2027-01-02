@@ -4,11 +4,13 @@ use ::turso::Connection;
 use async_trait::async_trait;
 
 use crate::engine::Subscriptions;
+use crate::subscriptions::SELECT_BEHIND;
 use crate::turso::Turso;
 use crate::turso::events::find_context;
 use crate::turso::sql::{self, Sql};
 use crate::{
-    DatabaseError, Error, Generation, NewSubscription, Progress, Result, Segment, Subscription, SubscriptionChange,
+    Behind, DatabaseError, Error, Generation, NewSubscription, Progress, Result, Segment, Subscription,
+    SubscriptionChange,
 };
 
 /// A subscription, and what its rows are found by.
@@ -138,6 +140,19 @@ impl Subscriptions for Turso {
         let mut select = Sql::new("SELECT name FROM subscriptions WHERE context_id = ");
         let rows = sql::query(&connection, select.bind(context_id).push(" ORDER BY name")).await?;
         rows.iter().map(|row| row.text(0)).collect()
+    }
+
+    async fn subscriptions_behind(&self) -> Result<Vec<Behind>> {
+        let connection = self.db.connection().await?;
+        let rows = sql::query(&connection, &Sql::new(SELECT_BEHIND)).await?;
+        let behind = rows.iter().map(|row| {
+            Ok(Behind {
+                context: row.text(0)?,
+                subscription: row.text(1)?,
+                events: row.int(2)?,
+            })
+        });
+        behind.collect()
     }
 
     async fn subscription(&self, context: &str, name: &str) -> Result<Option<Subscription>> {

@@ -19,6 +19,7 @@ mod receive;
 mod request;
 mod selection;
 mod send;
+mod sent;
 mod snapshots;
 mod subscriptions;
 

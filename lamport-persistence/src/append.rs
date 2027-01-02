@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
+use lamport_telemetry::names;
 use tokio::sync::oneshot;
 
 use crate::memory::{Began, Memory};
@@ -312,6 +313,7 @@ impl<B: Batch> Drain<B> {
                 unreachable,
             } = write_each_or_together(&*self.appends.batch, &self.context, &appends).await;
             drop((appends, timer));
+            count(&self.context, &outcomes);
             let stored = |written: &Written| written.outcome.as_ref().is_ok_and(|at| at.first < at.next);
             if let Some(listener) = self.appends.listener.get()
                 && (unknown || outcomes.iter().any(stored))
@@ -386,6 +388,28 @@ impl<B: Batch> Drain<B> {
             return None;
         }
         Some(jobs)
+    }
+}
+
+/// Counts the events that a transaction stored, and the appends whose condition didn't hold.
+fn count(context: &str, outcomes: &[Written]) {
+    // A repeated append has an outcome too, and stored nothing now.
+    let stored = outcomes.iter().filter(|written| written.stored_in.is_some());
+    let events = stored
+        .filter_map(|written| written.outcome.as_ref().ok())
+        .map(|at| at.next.abs_diff(at.first))
+        .sum();
+    let refused = outcomes
+        .iter()
+        .filter(|written| matches!(written.outcome, Err(Error::ConditionNotMet)))
+        .count();
+    for (name, number) in [
+        (names::EVENTS_APPENDED, events),
+        (names::APPEND_CONFLICTS, refused as u64),
+    ] {
+        if number > 0 {
+            metrics::counter!(name, "context" => context.to_owned()).increment(number);
+        }
     }
 }
 

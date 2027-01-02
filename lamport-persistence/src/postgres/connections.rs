@@ -21,8 +21,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt as _};
-use lamport_telemetry::{Timer, names};
-use metrics::Gauge;
+use lamport_telemetry::{Counted, Timer, names};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo};
 use sqlx::{Describe, Either, Execute, Executor, Postgres, Transaction};
@@ -203,7 +202,7 @@ impl Connections {
     }
 
     /// Waits for a connection, for at most the timeout of the pool, however often the wait starts again.
-    async fn connection(&self) -> sqlx::Result<(PoolConnection<Postgres>, Host, Used)> {
+    async fn connection(&self) -> sqlx::Result<(PoolConnection<Postgres>, Host, Counted)> {
         let _timer = Timer::start(metrics::histogram!(names::DATABASE_CONNECTION_WAIT, "pool" => self.name));
         let patience = self.current().1.options().get_acquire_timeout();
         let taken = tokio::time::timeout(patience, async {
@@ -224,7 +223,8 @@ impl Connections {
         });
         let (connection, host) = taken.await.unwrap_or(Err(sqlx::Error::PoolTimedOut))?;
         self.shared.used.store(true, Ordering::Relaxed);
-        Ok((connection, host, Used::of(self.name)))
+        let used = metrics::gauge!(names::DATABASE_CONNECTIONS, "pool" => self.name);
+        Ok((connection, host, Counted::new(used)))
     }
 
     /// Returns the pool and what tells that it was given up, both as of one moment.
@@ -232,24 +232,6 @@ impl Connections {
         let mut host = self.shared.pools.subscribe();
         let pool = (self.pool)(&host.borrow_and_update()).clone();
         (Host(host), pool)
-    }
-}
-
-/// Counts a connection in the metrics, until this is dropped.
-#[derive(Debug)]
-struct Used(Gauge);
-
-impl Used {
-    fn of(pool: &'static str) -> Self {
-        let used = metrics::gauge!(names::DATABASE_CONNECTIONS, "pool" => pool);
-        used.increment(1);
-        Self(used)
-    }
-}
-
-impl Drop for Used {
-    fn drop(&mut self) {
-        self.0.decrement(1);
     }
 }
 
@@ -353,7 +335,7 @@ impl<'c> Executor<'c> for &'c Connections {
 pub(super) struct Session {
     on: On,
     host: Host,
-    _used: Used,
+    _used: Counted,
 }
 
 #[derive(Debug)]
