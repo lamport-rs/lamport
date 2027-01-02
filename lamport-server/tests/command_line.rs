@@ -1,20 +1,25 @@
-//! What the `lamport` command prints and how it exits.
+//! What the `lamport` command prints and exports, and how it exits.
 
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::time::Duration;
 
-use lamport_testing::{PASSWORD, Postgres, free_port};
+use lamport_frontend::proto::admin::CreateContextRequest;
+use lamport_frontend::proto::admin::contexts_service_client::ContextsServiceClient;
+use lamport_testing::{Collector, PASSWORD, Postgres, free_port};
 use tokio::time::Instant;
+use tonic::Request;
+use tonic::transport::Endpoint;
 
 fn lamport(arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lamport"));
     command.args(arguments);
     // A free port or a file from the shell would start a server that never ends.
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("LAMPORT_") {
+        let name_of = name.to_string_lossy();
+        if name_of.starts_with("LAMPORT_") || name_of.starts_with("OTEL_") {
             command.env_remove(name);
         }
     }
@@ -359,4 +364,143 @@ async fn postgres_accepts_the_password_of_the_settings_and_of_a_command() {
     assert_eq!(output.status.code(), Some(1));
     assert!(errors.contains("password authentication failed"), "{errors}");
     assert!(!errors.contains("hunter2"), "{errors}");
+}
+
+/// Each part of the metrics or the spans that `collector` received from `service`.
+#[cfg(unix)]
+fn exported<'r>(received: &'r str, kind: &str, service: &str) -> Vec<&'r str> {
+    let marker = format!("{kind} #0\n");
+    let parts = received.split(&marker).skip(1);
+    // Each part is followed by a line of the log of the collector.
+    let parts = parts.map(|part| part.split("\tinfo\t").next().unwrap_or_default());
+    let service = format!("service.name: Str({service})");
+    parts.filter(|part| part.contains(&service)).collect()
+}
+
+/// The collector receives everything when the server ends, long before the next export would be due.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_collector_receives_the_metrics_and_traces_that_are_turned_on() {
+    const SPANS: &str = "ResourceSpans";
+    const METRICS: &str = "ResourceMetrics";
+    const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+    let collector = Collector::start().await;
+    let (url, tls_url) = (collector.url(), collector.tls_url());
+    let authority = collector.authority().to_str().unwrap();
+    for (service, variables) in [
+        (
+            "both",
+            &[("LAMPORT_OTLP_METRICS", "true"), ("LAMPORT_OTLP_TRACES", "true")][..],
+        ),
+        (
+            "metrics",
+            &[
+                ("LAMPORT_OTLP_METRICS", "true"),
+                ("LAMPORT_PROMETHEUS", "false"),
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", &tls_url),
+                ("OTEL_EXPORTER_OTLP_CERTIFICATE", authority),
+            ],
+        ),
+        ("neither", &[]),
+    ] {
+        let (port, metrics_port) = (free_port(), free_port());
+        let mut server = Process::start(
+            lamport(&["start-dev"])
+                .env("LAMPORT_GRPC_PORT", port.to_string())
+                .env("LAMPORT_METRICS_PORT", metrics_port.to_string())
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT", &url)
+                .env("OTEL_SERVICE_NAME", service)
+                .envs(variables.iter().copied()),
+        );
+        server.logs("access is open");
+        let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+        let mut contexts = ContextsServiceClient::new(channel.connect().await.unwrap());
+        let mut request = Request::new(CreateContextRequest {
+            name: "books".to_owned(),
+        });
+        let parent = format!("00-{TRACE}-00f067aa0ba902b7-01");
+        request.metadata_mut().insert("traceparent", parent.parse().unwrap());
+        contexts.create_context(request).await.unwrap();
+        if service == "both" {
+            let mut connection = std::net::TcpStream::connect(("127.0.0.1", metrics_port)).unwrap();
+            connection
+                .write_all(b"GET /metrics HTTP/1.1\r\nhost: a\r\n\r\n")
+                .unwrap();
+            let mut shown = String::new();
+            connection.read_to_string(&mut shown).unwrap();
+            assert!(shown.contains("\nlamport_calls_total{"), "{shown}");
+        }
+        let end = server.stop("TERM");
+        assert!(!end.contains("opentelemetry"), "no export fails: {end}");
+    }
+
+    let received = collector.received().await;
+    let spans = exported(&received, SPANS, "both").concat();
+    assert!(spans.contains(TRACE), "{received}");
+    assert!(
+        spans.contains(": lamport.admin.v1.ContextsService/CreateContext\n"),
+        "{spans}"
+    );
+    assert!(spans.contains(": database.create_context\n"), "{spans}");
+    for service in ["both", "metrics"] {
+        let metrics = exported(&received, METRICS, service).concat();
+        for expected in [
+            // Read every few seconds, also without Prometheus.
+            "-> Name: lamport_process_cpu_seconds_total\n",
+            "-> Name: lamport_call_duration_seconds\n",
+            "-> Unit: s\n",
+            "ExplicitBounds #0: 0.000100\n",
+        ] {
+            assert!(metrics.contains(expected), "{expected} from {service}: {metrics}");
+        }
+    }
+    assert_eq!(exported(&received, SPANS, "metrics"), [""; 0]);
+    assert!(!received.contains("Str(neither)"), "{received}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_collector_that_does_not_answer_delays_the_end_for_a_second_at_most() {
+    // Accepts connections, and never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut server = Process::start(
+        lamport(&["start-dev"])
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_OTLP_METRICS", "true")
+            .env("LAMPORT_OTLP_TRACES", "true")
+            .env(
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                format!("http://{}", silent.local_addr().unwrap()),
+            ),
+    );
+    server.logs("access is open");
+    let asked = Instant::now();
+    server.stop("TERM");
+    assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+}
+
+#[test]
+fn does_not_start_with_a_wrong_setting_for_the_collector() {
+    for (name, value, expected) in [
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "hunter2",
+            "telemetry.otlp.endpoint must be a URL",
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "hunter2",
+            "the headers for the OpenTelemetry collector",
+        ),
+    ] {
+        let (output, errors) = output(
+            lamport(&["start-dev"])
+                .env("LAMPORT_OTLP_TRACES", "true")
+                .env(name, value),
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(errors.contains(expected), "{errors}");
+        assert!(!errors.contains("hunter2"), "{errors}");
+    }
 }

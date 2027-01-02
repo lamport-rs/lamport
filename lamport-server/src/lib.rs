@@ -137,6 +137,7 @@ impl Server {
             sending_bytes,
             events: event_limits,
             reclaim_rows,
+            otlp,
             ..
         } = self.config;
         let events = Arc::new(EventStore::new(self.store));
@@ -165,13 +166,15 @@ impl Server {
                 listener::connections(self.listener, accept, close.clone()),
                 leave.clone().cancelled_owned(),
             );
+        // Nobody would see them otherwise.
+        let collected = self.metrics.is_some() || otlp.metrics;
         // Until the last connection ends, because handlers stay connected while the server shuts down.
         let mut serving = pin!(async {
             tokio::select! {
                 ended = serving => ended.map_err(Error::Serve),
                 () = events.follow(reclaim_rows) => Ok(()),
                 () = events.store().replaced() => Err(Error::Replaced),
-                () = metrics::read(events.store(), self.metrics.as_ref()) => Ok(()),
+                () = metrics::read(events.store(), self.metrics.as_ref()), if collected => Ok(()),
             }
         });
         self.health.set_ready(true);

@@ -11,11 +11,11 @@
 Tests of one crate through its public API are in the `tests` folder of that crate. Tests that need a running server are
 in `lamport-e2e-tests`.
 
-`cargo test --workspace` runs all tests. The tests start and remove their own PostgreSQL containers. To run the tests
+`cargo test --workspace` runs all tests. The tests start and remove their own containers. To run the tests
 that need no Docker:
 
 ```bash
-cargo test --workspace -- --skip postgres
+cargo test --workspace -- --skip postgres --skip a_collector_receives
 cargo test -p lamport-persistence --lib
 ```
 
@@ -49,9 +49,9 @@ Write each store test once and run it on PostgreSQL and Turso, with the macro `o
 
 ### Publish containers on fixed ports
 
-Start PostgreSQL with `Postgres` from `lamport-testing`. Take the host port of any other container from `free_port` in
-the same crate. Docker can assign a port that another program uses on 127.0.0.1, and the test then connects to that
-program.
+Start PostgreSQL with `Postgres` and an OpenTelemetry collector with `Collector`, both from `lamport-testing`. Take the
+host port of any other container from `free_port` in the same crate. Docker can assign a port that another program uses
+on 127.0.0.1, and the test then connects to that program.
 
 ### Keep tests independent of their process
 

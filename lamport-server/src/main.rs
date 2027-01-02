@@ -180,6 +180,13 @@ fn serve(data: Data, file: Option<&Path>) -> Result<(), Box<dyn Error>> {
 }
 
 async fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    let exporters = lamport_telemetry::export(&config.otlp, config.prometheus)?;
+    let ended = Box::pin(run_server(config)).await;
+    exporters.shutdown().await;
+    ended
+}
+
+async fn run_server(config: Config) -> Result<(), Box<dyn Error>> {
     // Before the server opens its database and listens, so that no signal is missed.
     let mut stop = pin!(stop_signal()?);
     match &config.database {

@@ -56,7 +56,7 @@ before the call runs. It records whether the call was allowed, but not its resul
 ## TLS
 
 TLS is disabled by default, except for connections to the database. Without TLS, tokens and events are sent in plain
-text.
+text. The same applies to exported metrics, traces and headers with an `http` endpoint.
 
 | Connection | Certificates |
 | --- | --- |
@@ -64,6 +64,7 @@ text.
 | Node to node | Certificate of each node, verified against the certificate authority of the nodes |
 | Node to database | See [TLS](../admin/configuration.md#tls) in the configuration |
 | Metrics port | None. TLS not supported |
+| Node to OpenTelemetry collector | With an `https` [endpoint](../admin/configuration.md#export-metrics-and-traces), certificate of the collector, verified |
 
 Certificates are read at startup, so a new certificate requires a restart, except for connections to the database. The
 expiration date is logged and exported as a metric.

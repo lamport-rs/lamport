@@ -7,6 +7,7 @@ use futures_util::stream::{Empty, empty, unfold};
 use futures_util::{Stream, StreamExt as _};
 use lamport_eventstore::EventStore;
 use lamport_gateway::{Asked, Error, Queries, QueryDelivery, QueryHandler, Reply};
+use lamport_telemetry::trace;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
@@ -58,6 +59,7 @@ impl QueriesService for Service {
         let AskRequest { query, timeout_ms } = request.into_inner();
         let timeout = request::timeout(timeout_ms, self.timeout)?;
         let query = request::query(query)?;
+        trace::note("lamport.query", &query.name);
         let label = format!("query {} ({})", query.id, query.name);
         let running = self.running.token();
         let mut sent = Sent::query(&context, &query.name);
@@ -73,6 +75,7 @@ impl QueriesService for Service {
         let WatchRequest { query, timeout_ms } = request.into_inner();
         let timeout = request::timeout(timeout_ms, self.timeout)?;
         let query = request::query(query)?;
+        trace::note("lamport.query", &query.name);
         let label = format!("live query {} ({})", query.id, query.name);
         // Not `running`, because a live query has no end that a stop could wait for.
         let mut sent = Sent::query(&context, &query.name);

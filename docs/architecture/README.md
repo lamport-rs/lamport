@@ -84,10 +84,10 @@ Crates are located at the root of the repository.
 | `lamport-persistence` | Storage in PostgreSQL and Turso |
 | `lamport-security` | Roles, tokens, TLS, audit log |
 | `lamport-config` | Settings from a file and environment variables |
-| `lamport-telemetry` | Metrics and traces |
+| `lamport-telemetry` | Metrics and traces, and their export |
 | `lamport-ui` | Web UI |
 | `lamport-e2e-tests` | Tests of the whole server through its clients. Not part of the product |
-| `lamport-testing` | PostgreSQL containers, interrupted database connections and free ports for the tests. Not part of the product |
+| `lamport-testing` | Containers for PostgreSQL and an OpenTelemetry collector, interrupted database connections and free ports for the tests. Not part of the product |
 
 ### Append sequence
 

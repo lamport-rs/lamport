@@ -2,12 +2,15 @@
 
 use std::sync::{Arc, OnceLock};
 
+use lamport_telemetry::trace::Span;
 use lamport_telemetry::{Counted, names};
 use metrics::{Gauge, Histogram, gauge, histogram};
 use tokio::time::Instant;
 
 /// The names of the metrics of a bus.
 pub(crate) struct Names {
+    /// What a span calls a message.
+    message: &'static str,
     handlers: &'static str,
     queued: &'static str,
     queue_duration: &'static str,
@@ -16,6 +19,7 @@ pub(crate) struct Names {
 }
 
 pub(crate) const COMMANDS: Names = Names {
+    message: "command",
     handlers: names::COMMAND_HANDLERS,
     queued: names::COMMANDS_QUEUED,
     queue_duration: names::COMMAND_QUEUE_DURATION,
@@ -24,6 +28,7 @@ pub(crate) const COMMANDS: Names = Names {
 };
 
 pub(crate) const QUERIES: Names = Names {
+    message: "query",
     handlers: names::QUERY_HANDLERS,
     queued: names::QUERIES_QUEUED,
     queue_duration: names::QUERY_QUEUE_DURATION,
@@ -52,6 +57,8 @@ pub(crate) struct Measured {
     stage: Counted,
     /// When the stage began.
     since: Instant,
+    /// The span in the queue, as a part of the sender's call.
+    waiting: Option<Span>,
 }
 
 impl Subscription {
@@ -78,6 +85,7 @@ impl Subscription {
             stage: Counted::new(stages.queued.clone()),
             stages: Arc::clone(stages),
             since: Instant::now(),
+            waiting: Span::begin("queue", names.message),
         }
     }
 }
@@ -88,6 +96,7 @@ impl Measured {
         self.stages.queue_duration.record(self.since.elapsed());
         self.stage = Counted::new(self.stages.in_progress.clone());
         self.since = Instant::now();
+        self.waiting = None;
     }
 
     /// Records that the handler has answered the message that it received.

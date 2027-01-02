@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use futures_util::stream::{Empty, StreamExt as _, empty, iter, try_unfold};
 use lamport_eventstore::EventStore;
+use lamport_telemetry::trace;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tonic::{Request, Response, Status};
@@ -138,6 +139,6 @@ async fn next_events(events: Arc<EventStore>, mut follow: Follow) -> Result<(Vec
 /// Reads what the next response returns, in a task of its own. The stream of a response is polled only while the client
 /// has room, and would keep a connection to the database otherwise.
 pub(crate) async fn apart<T: Send + 'static>(page: impl Future<Output = T> + Send + 'static) -> Result<T, Status> {
-    let read = tokio::spawn(page).await;
+    let read = tokio::spawn(trace::carry(page)).await;
     read.map_err(|_panicked| failed(ErrorReason::Internal, "the server failed"))
 }

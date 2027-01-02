@@ -345,3 +345,31 @@ fn a_file_that_cannot_be_read_is_refused() {
     assert_eq!(error.to_string(), format!("cannot read {}", missing.display()));
     assert!(std::error::Error::source(&error).is_some(), "the cause is missing");
 }
+
+#[test]
+fn the_headers_for_a_collector_are_not_shown() {
+    let settings = read("telemetry:\n  otlp:\n    headers: a=hunter2\n").unwrap();
+    assert_eq!(settings.telemetry.otlp.headers.as_ref().unwrap().reveal(), "a=hunter2");
+    assert!(!format!("{settings:?}").contains("hunter2"), "{settings:?}");
+}
+
+/// The variable can be there for other programs.
+#[test]
+fn the_endpoint_of_a_collector_must_be_a_url_if_something_is_exported() {
+    let with = |switch: &str, endpoint: &str| {
+        let text = format!("telemetry:\n  otlp:\n    endpoint: {endpoint}\n{switch}");
+        read(&text).map(|_settings| ())
+    };
+    let (metrics, traces) = ("    metrics: true\n", "    traces: true\n");
+    for right in ["http://a:4317", "https://a:4317"] {
+        with(metrics, right).unwrap();
+    }
+    for wrong in ["hunter2:4317", "grpc://hunter2:4317"] {
+        with("", wrong).unwrap();
+        for switch in [metrics, traces] {
+            let error = with(switch, wrong).unwrap_err();
+            assert!(error.contains("telemetry.otlp.endpoint must be a URL"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+    }
+}

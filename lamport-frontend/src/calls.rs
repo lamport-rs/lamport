@@ -1,4 +1,4 @@
-//! Counts and times every call.
+//! Counts and times every call, and begins its span.
 //!
 //! A client can send any name for a context, and each would add series. So a name is shown from the first call on that
 //! proves that the context exists, and `unknown` before.
@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use http_body::{Frame, SizeHint};
+use lamport_telemetry::trace::CallSpan;
 use lamport_telemetry::{Counted, names};
 use metrics::SharedString;
 use tokio::time::Instant;
@@ -26,6 +27,12 @@ use crate::{codec, request};
 
 /// The label for everything that a client may have invented.
 const UNKNOWN: &str = "unknown";
+
+/// The RPCs whose calls can stay open for days. Their spans end with the first response.
+const LONG: [&str; 4] = ["Handle", "Consume", "Follow", "Watch"];
+
+/// The gRPC code of a call whose client has left before the end.
+const CANCELLED: u8 = 1;
 
 /// The names of the gRPC codes, in order.
 const STATUS_NAMES: [&str; 17] = [
@@ -71,8 +78,12 @@ pub(crate) async fn measure(State(found): State<Arc<Found>>, request: Request, n
     let context = request.headers().get(request::CONTEXT);
     let context = context.and_then(|context| context.to_str().ok()).unwrap_or_default();
     let mut call = Call::begin(request.uri().path(), found.get(context));
+    call.span = CallSpan::begin(call.service, call.method, context, request.headers());
     let to_find = (call.context.as_ref() == UNKNOWN && call.fails_without_context()).then(|| context.to_owned());
-    let response = next.run(request).await;
+    let response = match &call.span {
+        Some(span) => span.run(next.run(request)).await,
+        None => next.run(request).await,
+    };
     // Only a response without a message has its status here.
     call.status = status(response.headers());
     if let Some(context) = to_find
@@ -84,10 +95,9 @@ pub(crate) async fn measure(State(found): State<Arc<Found>>, request: Request, n
     response.map(|body| Body::new(Measured { body, call }))
 }
 
-/// Returns the name of the status in `headers`, which can also be trailers.
-fn status(headers: &HeaderMap) -> Option<&'static str> {
-    let code = headers.get("grpc-status")?.to_str().ok()?.parse::<usize>().ok()?;
-    STATUS_NAMES.get(code).copied()
+/// Returns the gRPC code in `headers`, which can also be trailers.
+fn status(headers: &HeaderMap) -> Option<u8> {
+    headers.get("grpc-status")?.to_str().ok()?.parse().ok()
 }
 
 /// A call, which is recorded when this is dropped.
@@ -96,9 +106,11 @@ struct Call {
     method: &'static str,
     context: SharedString,
     /// Absent until the end of the response.
-    status: Option<&'static str>,
+    status: Option<u8>,
     began: Instant,
     in_progress: Counted,
+    /// Absent if the call is not traced.
+    span: Option<CallSpan>,
 }
 
 impl Call {
@@ -120,6 +132,7 @@ impl Call {
             began: Instant::now(),
             in_progress: in_progress(service, method, &context),
             context,
+            span: None,
         }
     }
 
@@ -151,8 +164,12 @@ fn labels(service: &'static str, method: &'static str, context: &SharedString) -
 impl Drop for Call {
     fn drop(&mut self) {
         let [service, method, context] = labels(self.service, self.method, &self.context);
-        // Without a status, the client has left before the end.
-        let status = ("status", self.status.unwrap_or("CANCELLED").into());
+        let code = self.status.unwrap_or(CANCELLED);
+        if let Some(span) = &self.span {
+            span.end(Some(code));
+        }
+        let status = STATUS_NAMES.get(usize::from(code)).copied().unwrap_or("UNKNOWN");
+        let status = ("status", status.into());
         let duration = [service.clone(), method.clone(), context.clone()];
         metrics::histogram!(names::CALL_DURATION, &duration).record(self.began.elapsed());
         metrics::counter!(names::CALLS, &[service, method, context, status]).increment(1);
@@ -170,11 +187,18 @@ impl HttpBody for Measured {
     type Error = axum::Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let within = self.call.span.as_ref().map(CallSpan::enter);
         let frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
+        drop(within);
         if let Some(Ok(frame)) = &frame
             && let Some(trailers) = frame.trailers_ref()
         {
             self.call.status = status(trailers);
+        }
+        if LONG.contains(&self.call.method)
+            && let Some(span) = self.call.span.take()
+        {
+            span.end(self.call.status);
         }
         Poll::Ready(frame)
     }

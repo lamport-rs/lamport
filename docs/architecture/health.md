@@ -76,10 +76,13 @@ a-->>client: close remaining connections
    consumers. It forwards writes to the new leaders, so that running handlers can store their events.
 5. The node ends the remaining streams, sends the last outcomes for at most 1 second, and closes the remaining
    connections.
+6. With an [export over OpenTelemetry](./observability.md#export-over-opentelemetry), the node exports the remaining
+   metrics and spans for at most 1 second.
 
-With the default settings, a shutdown takes at most 11 seconds. The container runtime must allow at least this time
-before it kills the process. [`docker stop`](https://docs.docker.com/reference/cli/docker/container/stop/) allows only
-10 seconds by default, so its timeout must be increased.
+With the default settings, a shutdown takes at most 11 seconds, or 12 seconds with an export over OpenTelemetry. The
+container runtime must allow at least this time before it kills the process. [`docker
+stop`](https://docs.docker.com/reference/cli/docker/container/stop/) allows only 10 seconds by default, so its timeout
+must be increased.
 
 A client without the control channel connects to another node only after its connection is closed.
 

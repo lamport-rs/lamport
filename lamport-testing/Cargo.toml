@@ -1,6 +1,6 @@
 [package]
 name = "lamport-testing"
-description = "What the tests of several crates share: databases in containers, a relay to them, and free ports."
+description = "What the tests of several crates share: databases and collectors in containers, a relay to them, and free ports."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ keywords = ["postgresql", "testing"]
 categories = ["development-tools::testing"]
 
 [dependencies]
+rcgen = { workspace = true }
 testcontainers-modules = { workspace = true, features = ["postgres"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"] }
 

@@ -87,6 +87,15 @@ pub fn load(
              limits.append_bytes and limits.append_events allow"
         )));
     }
+    let otlp = &settings.telemetry.otlp;
+    let is_url = ["http://", "https://"]
+        .iter()
+        .any(|scheme| otlp.endpoint.starts_with(scheme));
+    if (otlp.metrics || otlp.traces) && !is_url {
+        return Err(Error::Setting(
+            "telemetry.otlp.endpoint must be a URL, such as `http://localhost:4317`".to_owned(),
+        ));
+    }
     if purpose == Purpose::Server {
         check(&settings.database).map_err(|reason| Error::Setting(reason.to_owned()))?;
     }

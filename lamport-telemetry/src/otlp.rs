@@ -1,0 +1,238 @@
+//! Export of metrics and traces over OpenTelemetry, with OTLP over gRPC.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use http::{HeaderMap, HeaderName, HeaderValue};
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::MeterProvider as _;
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_otlp::tonic_types::metadata::MetadataMap;
+use opentelemetry_otlp::tonic_types::transport::{Certificate, ClientTlsConfig};
+use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig as _, WithTonicConfig};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::metrics::{Instrument, MeterProviderBuilder, SdkMeterProvider, Stream};
+use opentelemetry_sdk::trace::SdkTracerProvider;
+use percent_encoding::percent_decode_str;
+
+use crate::{collect_for, trace};
+
+/// Number of series that a metric can have. The SDK adds the values of further ones together. It reserves address space
+/// for this many, in each metric.
+const MAX_SERIES: usize = 10_000;
+
+/// Time for the last export when the process ends.
+const LAST_EXPORT: Duration = Duration::from_secs(1);
+
+/// The name of this program, for the collector.
+const SCOPE: &str = "lamport";
+
+/// What is exported over OpenTelemetry, and where to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Otlp {
+    /// Whether metrics are exported. False by default.
+    pub metrics: bool,
+    /// Whether traces are exported. False by default.
+    pub traces: bool,
+    /// The URL of the collector. With `https`, the connection uses TLS. `http://localhost:4317` by default.
+    pub endpoint: String,
+    /// What each request to the collector contains, such as a token. Empty by default.
+    pub headers: Headers,
+    /// A file with certificates of authorities to trust, beside those of the system.
+    pub ca_file: Option<PathBuf>,
+    /// The name of this server at the collector. `lamport` by default.
+    pub service_name: String,
+}
+
+impl Default for Otlp {
+    fn default() -> Self {
+        Self {
+            metrics: false,
+            traces: false,
+            endpoint: "http://localhost:4317".to_owned(),
+            headers: Headers::default(),
+            ca_file: None,
+            service_name: "lamport".to_owned(),
+        }
+    }
+}
+
+/// Headers in the form `name=value,name=value`, with values that are percent-encoded. They can contain a secret.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Headers(pub String);
+
+impl fmt::Debug for Headers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Headers(...)")
+    }
+}
+
+impl Headers {
+    fn parse(&self) -> Result<HeaderMap, Error> {
+        let header = |text: &str| {
+            let (name, value) = text.split_once('=')?;
+            let value = percent_decode_str(value.trim()).decode_utf8().ok()?;
+            let mut value = HeaderValue::from_str(&value).ok()?;
+            value.set_sensitive(true);
+            Some((name.trim().parse::<HeaderName>().ok()?, value))
+        };
+        let texts = self.0.split(',').filter(|text| !text.trim().is_empty());
+        texts.map(header).collect::<Option<_>>().ok_or(Error::Headers)
+    }
+}
+
+/// Why metrics or traces can't be exported.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The headers have another form.
+    #[error("the headers for the OpenTelemetry collector must have the form `name=value,name=value`")]
+    Headers,
+    /// The file with the certificates can't be read.
+    #[error("cannot read {}, the certificates for the OpenTelemetry collector", path.display())]
+    Certificates {
+        /// The path of the file.
+        path: PathBuf,
+        /// The error of the operating system.
+        source: std::io::Error,
+    },
+    /// The library refuses the endpoint or the environment.
+    #[error("cannot export to the OpenTelemetry collector")]
+    Exporter(#[from] opentelemetry_otlp::ExporterBuildError),
+}
+
+/// What exports in the background. [`Exporters::shutdown`] exports what is left.
+#[derive(Debug, Default)]
+pub struct Exporters {
+    metrics: Option<SdkMeterProvider>,
+    traces: Option<SdkTracerProvider>,
+}
+
+/// Exports from now on what `otlp` says, and collects metrics `for_prometheus` as well.
+///
+/// Call this at most once in a process, in the runtime of Tokio that the exporters use, and before
+/// [`prometheus`](crate::prometheus). The library reads further variables from the environment, such as
+/// `OTEL_TRACES_SAMPLER` and `OTEL_METRIC_EXPORT_INTERVAL`.
+///
+/// # Errors
+///
+/// Returns an error if a setting is wrong. A collector that is unreachable is no error.
+pub fn export(otlp: &Otlp, for_prometheus: bool) -> Result<Exporters, Error> {
+    if !otlp.metrics && !otlp.traces {
+        return Ok(Exporters::default());
+    }
+    let metadata = MetadataMap::from_headers(otlp.headers.parse()?);
+    let tls = tls(otlp)?;
+    let resource = Resource::builder()
+        .with_service_name(otlp.service_name.clone())
+        .with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
+        .build();
+    let mut exporters = Exporters::default();
+    if otlp.traces {
+        let exporter = SpanExporter::builder().with_tonic().with_endpoint(&otlp.endpoint);
+        let exporter = reach(exporter, &metadata, tls.as_ref()).build()?;
+        let provider = SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            .with_resource(resource.clone())
+            .build();
+        trace::start(provider.tracer(SCOPE));
+        exporters.traces = Some(provider);
+    }
+    if otlp.metrics {
+        let exporter = MetricExporter::builder().with_tonic().with_endpoint(&otlp.endpoint);
+        let exporter = reach(exporter, &metadata, tls.as_ref()).build()?;
+        let provider = meters()
+            .with_periodic_exporter(exporter)
+            .with_resource(resource)
+            .build();
+        collect_for(provider.meter(SCOPE), for_prometheus);
+        exporters.metrics = Some(provider);
+    }
+    Ok(exporters)
+}
+
+fn reach<B: WithTonicConfig>(exporter: B, metadata: &MetadataMap, tls: Option<&ClientTlsConfig>) -> B {
+    let exporter = exporter.with_metadata(metadata.clone());
+    match tls {
+        Some(tls) => exporter.with_tls_config(tls.clone()),
+        None => exporter,
+    }
+}
+
+/// Returns how a collector at an endpoint with `https` is verified.
+fn tls(otlp: &Otlp) -> Result<Option<ClientTlsConfig>, Error> {
+    if !otlp.endpoint.starts_with("https://") {
+        return Ok(None);
+    }
+    let tls = ClientTlsConfig::new().with_native_roots();
+    let Some(path) = &otlp.ca_file else {
+        return Ok(Some(tls));
+    };
+    let certificates = std::fs::read(path).map_err(|source| Error::Certificates {
+        path: path.clone(),
+        source,
+    })?;
+    Ok(Some(tls.ca_certificate(Certificate::from_pem(certificates))))
+}
+
+/// Begins a provider of meters whose metrics can have [`MAX_SERIES`].
+pub(crate) fn meters() -> MeterProviderBuilder {
+    let more_series = |_: &Instrument| Stream::builder().with_cardinality_limit(MAX_SERIES).build().ok();
+    SdkMeterProvider::builder().with_view(more_series)
+}
+
+impl Exporters {
+    /// Exports what was recorded until now, and blocks the thread until that is done.
+    pub fn flush(&self) {
+        // The library logs why an export fails.
+        let _traces = self.traces.as_ref().map(SdkTracerProvider::force_flush);
+        let _metrics = self.metrics.as_ref().map(SdkMeterProvider::force_flush);
+    }
+
+    /// Exports what is left, for at most one second, and ends the exports.
+    pub async fn shutdown(self) {
+        let Self { metrics, traces } = self;
+        // Each blocks a thread, and waits longer by itself. An error is in the log already.
+        let traces = tokio::task::spawn_blocking(move || traces.map(|traces| traces.shutdown()));
+        let metrics = tokio::task::spawn_blocking(move || metrics.map(|metrics| metrics.shutdown()));
+        let _in_time = tokio::time::timeout(LAST_EXPORT, async { tokio::join!(traces, metrics) }).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Headers, Otlp, export};
+
+    #[test]
+    fn headers_are_pairs_and_can_contain_encoded_characters() {
+        let headers = |text: &str| Headers(text.to_owned()).parse();
+        let parsed = headers(" authorization=Bearer%20a=b, x-tenant = one ,").unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["authorization"], "Bearer a=b");
+        assert_eq!(parsed["x-tenant"], "one");
+        assert!(headers("").unwrap().is_empty(), "no headers");
+        for wrong in ["hunter2", "=hunter2", "a b=hunter2", "a=hunter2%0A"] {
+            let error = headers(wrong).unwrap_err();
+            assert!(matches!(error, Error::Headers), "{wrong}");
+            assert!(!error.to_string().contains("hunter2"), "{error}");
+        }
+        let otlp = Otlp {
+            headers: Headers("a=hunter2".to_owned()),
+            ..Otlp::default()
+        };
+        assert!(!format!("{otlp:?}").contains("hunter2"), "{otlp:?}");
+    }
+
+    #[test]
+    fn certificates_that_are_missing_are_an_error_only_if_something_is_exported_with_tls() {
+        let missing = |traces, endpoint: &str| Otlp {
+            traces,
+            endpoint: endpoint.to_owned(),
+            ca_file: Some("/missing/ca.pem".into()),
+            ..Otlp::default()
+        };
+        let error = export(&missing(true, "https://localhost:1"), false).unwrap_err();
+        assert!(error.to_string().starts_with("cannot read /missing/ca.pem"), "{error}");
+        export(&missing(false, "https://localhost:1"), false).unwrap();
+    }
+}

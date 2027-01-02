@@ -10,10 +10,58 @@ configures the exporters.
 
 Logs have colors in a terminal, unless `NO_COLOR` is set.
 
-`telemetry.prometheus: false` (`LAMPORT_PROMETHEUS`) turns the metrics for Prometheus off: `/metrics` returns 404, and
-the node doesn't collect them. `/metrics` has [neither TLS nor authentication](./security.md): every client that can
-reach the port can read the metrics, including the names of contexts, commands, queries and subscriptions. The
-[connection limits](./health.md) of the health checks also apply.
+`telemetry.prometheus: false` (`LAMPORT_PROMETHEUS`) turns the metrics for Prometheus off: `/metrics` returns 404. The
+node collects metrics only if at least one of the two outputs for them is on. `/metrics` has [neither TLS nor
+authentication](./security.md): every client that can reach the port can read the metrics, including the names of
+contexts, commands, queries and subscriptions. The [connection limits](./health.md) of the health checks also apply.
+
+## Export over OpenTelemetry
+
+`telemetry.otlp.metrics` (`LAMPORT_OTLP_METRICS`) and `telemetry.otlp.traces` (`LAMPORT_OTLP_TRACES`) each turn one
+export on. The node sends both to the collector at `telemetry.otlp.endpoint`. For an example, see [Export metrics and
+traces](../admin/configuration.md#export-metrics-and-traces).
+
+- **Names**: the exported metrics have the names and labels of the [metrics](#metrics) for Prometheus.
+- **Interval**: metrics every 60 seconds, spans after 5 seconds or 512 spans.
+- **Unavailable collector**: the node logs each failed export and continues to serve calls. Up to 2,048 spans wait for
+  the export. The node drops further spans and logs the first loss.
+- **Shutdown**: the node exports the remaining metrics and spans for at most 1 second.
+- **Limit**: 10,000 series for each metric. The values of further series are added together, in one series with the
+  attribute `otel.metric.overflow`.
+
+## Traces
+
+The node continues the trace of the caller, which it reads from the metadata `traceparent` and `tracestate` ([W3C Trace
+Context](https://www.w3.org/TR/trace-context/)). A call without this metadata starts a new trace.
+
+| Span | Example | Time |
+| --- | --- | --- |
+| Call | `lamport.events.v1.EventsService/Append` | From the start of the call to the end of its response |
+| Queue | `queue.append`, `queue.command`, `queue.query` | Wait of an append for its transaction, or of a command or query for the delivery to a handler |
+| Database operation | `database.append`, `database.read_cached` | Duration of the [operation](#database), including the wait for a connection |
+
+| Attribute of a call | Value |
+| --- | --- |
+| `rpc.system` | `grpc` |
+| `rpc.service`, `rpc.method` | Name of the service and the method. `unknown` for a method that doesn't exist |
+| `rpc.grpc.status_code` | Number of the gRPC status code |
+| `lamport.context` | Context that the call names |
+| `lamport.command`, `lamport.query` | Name of the command or query |
+
+- **Contents of messages**: in no span. This includes payloads, the metadata of messages, tags and identifiers.
+- **Metadata of messages**: unchanged. To continue a trace in a handler, the sender adds the trace context to the
+  metadata of the command or query.
+- **Errors**: a span has the status `Error` for the codes `UNKNOWN`, `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`,
+  `UNAVAILABLE` and `DATA_LOSS`.
+- **Streams**: the span of `Handle`, `Consume`, `Follow` and `Watch` ends with the first response. Later work of the
+  stream has no spans. `Consume` has no spans of database operations.
+- **Appends in one transaction**: the span `database.append` belongs to the trace of one append, and has a link to the
+  call of each other append. The queue spans of the other appends have a link to `database.append`.
+- **Work without a call**: has no spans, such as the removal of a deleted context.
+
+The caller decides whether its calls are traced, with the sampling flag in `traceparent`. By default, the node also
+records every trace that it starts. `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` change this. For example,
+`parentbased_traceidratio` with `0.01` records 1% of the traces that the node starts.
 
 ## Metrics
 
@@ -161,6 +209,12 @@ The label `outcome` has these values:
 | Context | About 25 for each method that is called in it, and about 25 for appends |
 | Subscription | 1 for each segment, and 1 for the consumers |
 
+### Long-lived streams end their span early
+
+- **Reason**: a collector receives a span only when it ends. The span of a handler stream that stays open for days
+  would be missing until then.
+- **Cost**: the span doesn't show how long the stream stays open. `lamport_call_duration_seconds` does.
+
 ### Histograms instead of quantiles
 
 - **Reason**: quantiles from several nodes can't be aggregated, but histogram buckets can.
@@ -173,6 +227,7 @@ The label `outcome` has these values:
 
 ## Related reading
 
+- [Configure a server](../admin/configuration.md#export-metrics-and-traces)
 - [Health](./health.md)
 - [Commands](./commands.md) and [Queries](./queries.md)
 - [Event store](./event-store.md) and [Subscriptions](./subscriptions.md)

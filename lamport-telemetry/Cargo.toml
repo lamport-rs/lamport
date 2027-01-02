@@ -1,6 +1,6 @@
 [package]
 name = "lamport-telemetry"
-description = "The metrics of a Lamport server: their names, and where they are collected."
+description = "The metrics and traces of a Lamport server, and their export."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,13 +8,23 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../README.md"
-keywords = ["metrics", "prometheus"]
+keywords = ["metrics", "opentelemetry", "prometheus"]
 categories = ["development-tools::profiling"]
 
 [dependencies]
+http = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+metrics-util = { workspace = true, features = ["layers", "registry"] }
+opentelemetry = { workspace = true, features = ["futures", "internal-logs", "metrics", "trace"] }
+opentelemetry-otlp = { workspace = true, features = ["grpc-tonic", "gzip-tonic", "internal-logs", "metrics", "tls-ring", "tls-roots", "trace"] }
+opentelemetry_sdk = { workspace = true, features = ["internal-logs", "metrics", "trace"] }
+percent-encoding = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

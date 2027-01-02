@@ -4,8 +4,8 @@ use std::env::VarError;
 use std::ffi::OsString;
 
 use lamport_config::{
-    AppendDurability, Commands, Database, Events, Limits, Listen, PasswordCommand, Purpose, Queries, Reclaim, Settings,
-    Shutdown, Telemetry, Tls, TlsMode, load,
+    AppendDurability, Commands, Database, Events, Limits, Listen, Otlp, PasswordCommand, Purpose, Queries, Reclaim,
+    Settings, Shutdown, Telemetry, Tls, TlsMode, load,
 };
 
 /// The variables that contain a number.
@@ -92,7 +92,17 @@ fn defaults() -> Settings {
         },
         reclaim: Reclaim { batch_rows: 5_000 },
         shutdown: Shutdown { drain_ms: 10_000 },
-        telemetry: Telemetry { prometheus: true },
+        telemetry: Telemetry {
+            prometheus: true,
+            otlp: Otlp {
+                metrics: false,
+                traces: false,
+                endpoint: "http://localhost:4317".to_owned(),
+                headers: None,
+                ca_file: None,
+                service_name: "lamport".to_owned(),
+            },
+        },
     }
 }
 
@@ -141,6 +151,12 @@ fn each_variable_sets_one_value() {
         ("LAMPORT_RECLAIM_BATCH_ROWS", "9223372036854775807"),
         ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
         ("LAMPORT_PROMETHEUS", "false"),
+        ("LAMPORT_OTLP_METRICS", "true"),
+        ("LAMPORT_OTLP_TRACES", "true"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector:4317"),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "a=b"),
+        ("OTEL_EXPORTER_OTLP_CERTIFICATE", "/otlp-ca"),
+        ("OTEL_SERVICE_NAME", "orders"),
     ]);
     let expected = Settings {
         listen: Listen {
@@ -186,7 +202,17 @@ fn each_variable_sets_one_value() {
         },
         reclaim: Reclaim { batch_rows: i64::MAX },
         shutdown: Shutdown { drain_ms: 1 },
-        telemetry: Telemetry { prometheus: false },
+        telemetry: Telemetry {
+            prometheus: false,
+            otlp: Otlp {
+                metrics: true,
+                traces: true,
+                endpoint: "https://collector:4317".to_owned(),
+                headers: Some("a=b".to_owned().into()),
+                ca_file: Some("/otlp-ca".into()),
+                service_name: "orders".to_owned(),
+            },
+        },
     };
     assert_eq!(settings.unwrap(), expected);
 }
