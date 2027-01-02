@@ -134,7 +134,7 @@ async fn migrate(connection: &Connection) -> Result<()> {
         if version == SCHEMA_VERSION {
             return Ok(());
         }
-        return Err(Error::Migration(DatabaseError::message(format!(
+        return Err(Error::Schema(DatabaseError::message(format!(
             "the database has the schema version {version}, and this version of Lamport requires {SCHEMA_VERSION}. \
              Use a new database file"
         ))));
@@ -245,7 +245,7 @@ mod tests {
             .await
             .unwrap();
             let refused = super::migrate(&connection).await.unwrap_err();
-            assert!(matches!(refused, Error::Migration(_)), "{refused}");
+            assert!(matches!(refused, Error::Schema(_)), "{refused}");
             assert!(refused.to_string().contains(&format!("version {other},")), "{refused}");
         }
     }

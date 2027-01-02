@@ -78,7 +78,8 @@ context.
 ### Start the server in the test process
 
 `Node` in `lamport-e2e-tests/tests/support` starts a server on a free port, with settings that the test can change, and
-creates the context `default`. `Node::without_contexts` creates no context. `Node::client` names `default` in its calls.
+creates the context `default`. Before the start, it creates the schema in PostgreSQL, because a server only checks it.
+`Node::without_contexts` creates no context. `Node::client` names `default` in its calls.
 Wrap any other connection in `in_default`. Only the tests of the command line, in `lamport-server/tests`, start the
 `lamport` binary.
 

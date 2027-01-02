@@ -7,6 +7,7 @@ mod connections;
 mod events;
 mod notifications;
 mod ownership;
+pub(crate) mod schema;
 pub(crate) mod sign_in;
 mod snapshots;
 mod subscriptions;
@@ -15,7 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::Executor as _;
-use sqlx::postgres::{PgConnection, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -23,18 +24,13 @@ use crate::append::Appends;
 use crate::engine::Contexts;
 use crate::postgres::connections::{Connections, Pools};
 use crate::postgres::ownership::Owner;
+use crate::postgres::schema::Schema;
 use crate::postgres::sign_in::PasswordCommand;
 use crate::{DatabaseError, Error, PostgresServer, Reclaimed, Result, StoreSettings};
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
         Self::Database(DatabaseError::new(error))
-    }
-}
-
-impl From<sqlx::migrate::MigrateError> for Error {
-    fn from(error: sqlx::migrate::MigrateError) -> Self {
-        Self::Migration(DatabaseError::new(error))
     }
 }
 
@@ -144,6 +140,29 @@ fn pool_options(connections: u32, settings: &'static str) -> PgPoolOptions {
         })
 }
 
+/// Opens a pool like [`pool_options`], with the sign-in of `options`, and waits for a database that is starting.
+async fn open(
+    server: &PostgresServer,
+    options: &PgConnectOptions,
+    connections: u32,
+    settings: &'static str,
+) -> Result<PgPool> {
+    tracing::info!(
+        name: "store.database.opening",
+        host = server.host,
+        port = server.port,
+        "opening the database",
+    );
+    match pool_options(connections, settings).connect_with(options.clone()).await {
+        // The pool retried until its timeout, and doesn't report why it got no connection.
+        Err(sqlx::Error::PoolTimedOut) => {
+            answered_within(ALIVE_TIMEOUT, notifications::admitted(options)).await?;
+            Err(sqlx::Error::PoolTimedOut.into())
+        }
+        pool => Ok(pool?),
+    }
+}
+
 /// The PostgreSQL engine.
 #[derive(Debug)]
 pub(crate) struct Postgres {
@@ -156,26 +175,13 @@ pub(crate) struct Postgres {
 }
 
 impl Postgres {
-    /// Connects to the database of `server`, takes the lock on it, and brings its schema up to date. A password command
-    /// runs again every `renewal`.
+    /// Connects to the database of `server`, checks its schema, and takes the lock on it. A password command runs again
+    /// every `renewal`.
     pub(crate) async fn connect(server: &PostgresServer, appends: StoreSettings, renewal: Duration) -> Result<Self> {
         let options = sign_in::options(server).await?;
-        tracing::info!(
-            name: "store.database.opening",
-            host = server.host,
-            port = server.port,
-            "opening the database",
-        );
-        let pool = match pool_options(server.connections, "").connect_with(options.clone()).await {
-            // The pool retried until its timeout, and doesn't report why it got no connection.
-            Err(sqlx::Error::PoolTimedOut) => {
-                answered_within(ALIVE_TIMEOUT, notifications::admitted(&options)).await?;
-                return Err(sqlx::Error::PoolTimedOut.into());
-            }
-            pool => pool?,
-        };
+        let pool = open(server, &options, server.connections, "").await?;
+        Schema::of(&mut *pool.acquire().await?).await?.check()?;
         let owner = Owner::take(&options).await?.ok_or(Error::DatabaseTaken)?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
         let pools = Pools {
             main: pool,
             appends: pool_options(APPEND_CONNECTIONS, APPEND_SETTINGS).connect_lazy_with(options),
@@ -306,7 +312,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
-    use super::{Postgres, is_away, is_leaving, sign_in};
+    use super::{Postgres, Schema, is_away, is_leaving, sign_in};
     use crate::engine::Notifications as _;
     use crate::{Password, PostgresServer, StoreSettings};
 
@@ -349,6 +355,7 @@ mod tests {
             ..PostgresServer::default()
         };
         let runs = || std::fs::read_to_string(&file).unwrap().lines().count();
+        Schema::update(&server).await.unwrap();
         let store = Postgres::connect(&server, StoreSettings::default(), Duration::from_millis(50))
             .await
             .unwrap();
@@ -385,6 +392,7 @@ mod tests {
             },
             ..PostgresServer::default()
         };
+        Schema::update(&server).await.unwrap();
         let store = Postgres::connect(&server, StoreSettings::default(), sign_in::RENEWAL)
             .await
             .unwrap();

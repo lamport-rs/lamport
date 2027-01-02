@@ -17,14 +17,16 @@ database:
 Without a port, the server uses port 5432. An IPv6 address needs brackets and quotes, such as `"[::1]:5432"`. For a Unix
 socket, `address` is the absolute path of its folder, such as `/run/postgresql`.
 
+Before the first start, create the tables with [`lamport schema update`](./postgresql.md#schema).
+
 Set the password with an environment variable, or with `database.password` in the file:
 
 ```bash
 LAMPORT_DATABASE_PASSWORD=secret lamport --config-file lamport.yaml
 ```
 
-The server creates its tables in an empty database. While the port refuses connections or the database is starting, the
-server retries for 30 seconds and then exits. The server also exits if [another server uses the
+While the port refuses connections or the database is starting, the server and the command retry for 30 seconds and then
+exit. The server also exits if it [can't use the schema](./postgresql.md#schema), or if [another server uses the
 database](./postgresql.md#one-server-per-database). After any other error, such as an unknown host name, it exits at
 once. A database container that is starting can also cause such an error. Configure the container runtime to restart the
 server.
@@ -93,8 +95,8 @@ Remove these variables from the environment of the server if they are meant for 
 
 ### Development server
 
-`lamport start-dev` starts a server without PostgreSQL. Its data is in memory and is lost when the server stops. To keep
-the data, specify a file:
+`lamport start-dev` starts a server without PostgreSQL. It creates its schema by itself. Its data is in memory and is
+lost when the server stops. To keep the data, specify a file:
 
 ```bash
 lamport start-dev --db-file lamport.db
@@ -278,14 +280,21 @@ the end of streams, see [Security](../architecture/security.md#identity-provider
    lamport config check lamport.yaml
    ```
 
-4. Start the server with the password of the database:
+4. Create the [schema](./postgresql.md#schema) in the database:
+
+   ```bash
+   LAMPORT_DATABASE_PASSWORD=secret lamport schema update --config-file lamport.yaml
+   ```
+
+5. Start the server with the password of the database:
 
    ```bash
    LAMPORT_DATABASE_PASSWORD=secret lamport --config-file lamport.yaml
    ```
 
-`LAMPORT_CONFIG_FILE` can contain the path in place of `--config-file`. If both are present, the server reads the file
-of `--config-file`. Changes to the file or to a variable take effect after a restart.
+`LAMPORT_CONFIG_FILE` can contain the path in place of `--config-file`. If both are present, the file of `--config-file`
+is read. Changes to the file or to a variable take effect after a restart. `lamport --help` lists the commands, and
+`lamport <command> --help` the options of one.
 
 ## Export metrics and traces
 
@@ -449,7 +458,7 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `access.identity_provider.permissions_regex`<br>`LAMPORT_JWT_PERMISSIONS_REGEX` | Regular expression for a whole permission, with the groups `context` and `role`, instead of `<context>:<role>` | None | Text |
 | `database.address`<br>`LAMPORT_DATABASE_ADDRESS` | Host and port of PostgreSQL, or the folder of its Unix socket. Required, except by `lamport start-dev` | None | Text |
 | `database.name`<br>`LAMPORT_DATABASE_NAME` | Name of the database | `lamport` | Text |
-| `database.user`<br>`LAMPORT_DATABASE_USER` | User that owns the tables | `lamport` | Text |
+| `database.user`<br>`LAMPORT_DATABASE_USER` | User that signs in. `lamport schema update` needs one that can create tables | `lamport` | Text |
 | `database.password`<br>`LAMPORT_DATABASE_PASSWORD` | Password of the user | None | Text |
 | `database.password_command.command` | Program that prints the password, in place of `database.password`. It runs again when the password is refused | None | Text |
 | `database.password_command.args` | Arguments of the program | None | List of texts |

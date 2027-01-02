@@ -1,29 +1,19 @@
 //! The `lamport` command.
 
+mod cli;
+
 use std::error::Error;
-use std::ffi::{OsStr, OsString};
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::pin;
 use std::process::ExitCode;
 
+use clap::Parser as _;
 use lamport_config::{LogFormat, LogLevel, Purpose, Settings};
-use lamport_server::{AccessControl, Config, Database, Server, VERSION, access, postgres};
+use lamport_server::{AccessControl, Config, Database, Server, postgres};
 use lamport_telemetry::log::{self, LevelFilter};
 
-const USAGE: &str = "usage: lamport [--config-file FILE]
-           start a server on the PostgreSQL database at LAMPORT_DATABASE_ADDRESS
-       lamport start-dev [--db-file FILE] [--config-file FILE]
-           start a development server, with its data in memory or in the file of --db-file
-       lamport config check FILE
-           validate a configuration file
-       lamport config template
-           print a configuration file with every setting
-       lamport --version
-           print the version
-
-LAMPORT_CONFIG_FILE has the path of the file if --config-file is missing. An environment variable overrides
-its setting in the file.";
+use crate::cli::{Arguments, Command, ConfigFile};
 
 /// The allocator of the whole process.
 ///
@@ -31,15 +21,6 @@ its setting in the file.";
 /// wait for each other.
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
-/// What the command line asks for.
-enum Mode {
-    /// Start a server, with this configuration file.
-    Serve(Data, Option<PathBuf>),
-    Check(PathBuf),
-    Template,
-    Version,
-}
 
 /// Where a server keeps its data.
 enum Data {
@@ -49,57 +30,13 @@ enum Data {
     Development(Option<PathBuf>),
 }
 
-/// Returns nothing if the arguments are wrong.
-fn mode(arguments: &[OsString]) -> Option<Mode> {
-    let path = |path: &OsStr| (!path.is_empty()).then(|| PathBuf::from(path));
-    let texts: Vec<_> = arguments.iter().map(|argument| argument.to_str()).collect();
-    match texts.as_slice() {
-        [Some("config"), Some("check"), _] => Some(Mode::Check(path(&arguments[2])?)),
-        [Some("config"), Some("template")] => Some(Mode::Template),
-        [Some("--version")] => Some(Mode::Version),
-        [Some("start-dev"), ..] => serve_mode(&arguments[1..], true),
-        _ => serve_mode(arguments, false),
-    }
-}
-
-/// Reads the options of a server, each as `--option value` or `--option=value`.
-fn serve_mode(options: &[OsString], development: bool) -> Option<Mode> {
-    let (mut data, mut config) = (None, None);
-    let mut options = options.iter();
-    while let Some(option) = options.next() {
-        let (name, value) = match option.to_str()?.split_once('=') {
-            Some((name, value)) => (name, OsStr::new(value)),
-            None => (option.to_str()?, options.next()?.as_os_str()),
-        };
-        let chosen = match name {
-            "--config-file" => &mut config,
-            "--db-file" if development => &mut data,
-            _ => return None,
-        };
-        if value.is_empty() || chosen.replace(PathBuf::from(value)).is_some() {
-            return None;
-        }
-    }
-    let data = if development {
-        Data::Development(data)
-    } else {
-        Data::Postgres
-    };
-    let named = || std::env::var_os("LAMPORT_CONFIG_FILE").filter(|file| !file.is_empty());
-    Some(Mode::Serve(data, config.or_else(|| named().map(PathBuf::from))))
-}
-
 fn main() -> ExitCode {
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let Some(mode) = mode(&arguments) else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
-    let printed = match mode {
-        Mode::Serve(data, file) => return start(data, file.as_deref()),
-        Mode::Check(file) => check(&file),
-        Mode::Template => Ok(lamport_config::template()),
-        Mode::Version => Ok(format!("lamport {VERSION}\n")),
+    let Arguments { command, file } = Arguments::parse();
+    let printed = match command {
+        None => return start(Data::Postgres, file),
+        Some(Command::StartDev { db_file, file }) => return start(Data::Development(db_file), file),
+        Some(Command::Config(command)) => command.run(),
+        Some(Command::Schema(command)) => command.run(),
     };
     let printed = printed.and_then(|text| Ok(io::stdout().write_all(text.as_bytes())?));
     match printed {
@@ -111,31 +48,13 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reads the settings from `file` and the environment.
-fn settings(file: Option<&Path>, purpose: Purpose) -> Result<Settings, lamport_config::Error> {
-    lamport_config::load(file, |name| std::env::var(name), purpose)
-}
-
-/// Checks the settings in `file`, and describes them if they are valid.
-fn check(file: &Path) -> Result<String, Box<dyn Error>> {
-    let settings = settings(Some(file), Purpose::Server)?;
-    if let AccessControl::IdentityProvider(provider) = access(&settings.access) {
-        provider.check()?;
-    }
-    let mut text = "the settings are valid\n".to_owned();
-    if settings.database.address.is_none() {
-        text.push_str("only `lamport start-dev` can use them, because database.address is missing\n");
-    }
-    Ok(text)
-}
-
 /// Runs a server, and logs why it ends if nothing asked it to.
-fn start(data: Data, file: Option<&Path>) -> ExitCode {
+fn start(data: Data, file: ConfigFile) -> ExitCode {
     let purpose = match data {
         Data::Postgres => Purpose::Server,
         Data::Development(_) => Purpose::Development,
     };
-    let settings = settings(file, purpose);
+    let settings = file.settings(purpose);
     // Also if the settings are wrong, for the error.
     let log = settings.as_ref().map_or_default(|settings| settings.log);
     log::start(level(log.level), log.format == LogFormat::Json);
@@ -167,10 +86,10 @@ fn with_causes(error: &(dyn Error + 'static)) -> String {
 /// Returns what the server needs to start.
 fn config(data: Data, settings: &Settings) -> Result<Config, Box<dyn Error>> {
     let database = match data {
-        Data::Postgres => postgres(&settings.database).ok_or(
+        Data::Postgres => Database::Postgres(postgres(&settings.database).ok_or(
             "database.address or LAMPORT_DATABASE_ADDRESS is required. `lamport start-dev` starts a development server \
              without PostgreSQL",
-        )?,
+        )?),
         Data::Development(path) => Database::Embedded { path },
     };
     Ok(Config::new(settings, database))

@@ -186,7 +186,7 @@ pub struct Database {
     /// Name of the database.
     #[schemars(extend("x-env" = "LAMPORT_DATABASE_NAME"))]
     pub name: String,
-    /// User that owns the tables.
+    /// User that signs in. `lamport schema update` needs one that can create tables.
     #[schemars(extend("x-env" = "LAMPORT_DATABASE_USER"))]
     pub user: String,
     /// Password of the user.

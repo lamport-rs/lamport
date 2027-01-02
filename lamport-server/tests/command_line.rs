@@ -64,7 +64,6 @@ fn allocates_memory_with_mimalloc() {
 fn refuses_to_run_with_an_unknown_argument() {
     for arguments in [
         &["start"][..],
-        &["--version", "more"],
         &["--config-file"],
         &["--config-file="],
         &["--config-file", ""],
@@ -73,6 +72,8 @@ fn refuses_to_run_with_an_unknown_argument() {
         &["config", "check"],
         &["config", "check", "a.yaml", "b.yaml"],
         &["config", "template", "a.yaml"],
+        &["schema"],
+        &["schema", "update", "a.yaml"],
         &["--db-file", "dev.db"],
         &["--config-file", "a.yaml", "start-dev"],
         &["start-dev", "--db-file"],
@@ -82,7 +83,26 @@ fn refuses_to_run_with_an_unknown_argument() {
     ] {
         let (output, errors) = output(&mut lamport(arguments));
         assert_eq!(output.status.code(), Some(2), "{arguments:?}");
-        assert!(errors.starts_with("usage: lamport"), "{errors}");
+        assert!(errors.contains("--help"), "{arguments:?}: {errors}");
+    }
+}
+
+#[test]
+fn describes_each_command() {
+    for (command, described) in [
+        (&[][..], "--config-file <FILE>"),
+        (&["start-dev"], "--db-file <FILE>"),
+        (&["config"], "template"),
+        (&["config", "check"], "<FILE>"),
+        (&["config", "template"], "every setting"),
+        (&["schema"], "update"),
+        (&["schema", "update"], "--config-file <FILE>"),
+        (&["schema", "version"], "--config-file <FILE>"),
+    ] {
+        let (output, errors) = output(&mut lamport(&[command, &["--help"]].concat()));
+        assert!(output.status.success(), "{command:?}: {errors}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains(described), "{command:?}: {help}");
     }
 }
 
@@ -233,6 +253,60 @@ fn does_not_start_if_the_password_command_fails() {
     assert!(!errors.contains("hunter2"), "{errors}");
 }
 
+/// Runs the command with the settings of `postgres`.
+fn on(postgres: &Postgres, arguments: &[&str]) -> Command {
+    let mut command = lamport(arguments);
+    command
+        .env("LAMPORT_DATABASE_ADDRESS", format!("127.0.0.1:{}", postgres.port()))
+        .env("LAMPORT_DATABASE_PASSWORD", PASSWORD);
+    command
+}
+
+fn create_schema(postgres: &Postgres) {
+    let (output, errors) = output(&mut on(postgres, &["schema", "update"]));
+    assert!(output.status.success(), "{errors}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn postgres_a_server_starts_once_a_command_has_created_the_schema() {
+    let postgres = Postgres::start().await;
+    for arguments in [&["schema", "version"][..], &[]] {
+        let (output, errors) = output(&mut on(&postgres, arguments));
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        assert!(errors.contains("has no schema"), "{errors}");
+        assert!(errors.contains("`lamport schema update`"), "{errors}");
+    }
+
+    for arguments in [["schema", "update"], ["schema", "update"], ["schema", "version"]] {
+        let (output, errors) = output(&mut on(&postgres, &arguments));
+        assert_eq!(output.status.code(), Some(0), "{errors}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "the schema has version 1, and version 1 is required\n"
+        );
+    }
+    let mut server = Process::start(on(&postgres, &[]).env("LAMPORT_GRPC_PORT", free_port().to_string()));
+    server.logs("the server accepts connections");
+    server.stop("TERM");
+}
+
+#[test]
+fn a_schema_command_needs_a_database() {
+    for command in ["update", "version"] {
+        let (output_without, errors) = output(&mut lamport(&["schema", command]));
+        assert_eq!(output_without.status.code(), Some(1));
+        assert!(errors.contains("LAMPORT_DATABASE_ADDRESS is required"), "{errors}");
+
+        // The folder of a Unix socket.
+        let missing = file("no_database", "database:\n  address: /missing\n");
+        let (output_of_missing, errors) = output(&mut lamport(&["schema", command, "--config-file", &missing]));
+        assert_eq!(output_of_missing.status.code(), Some(1));
+        assert!(errors.contains("(os error"), "{errors}");
+    }
+}
+
 /// A process with a server, which is killed at the end of the test.
 #[cfg(unix)]
 struct Process {
@@ -362,6 +436,7 @@ fn stops_while_its_start_blocks_a_thread() {
 #[tokio::test]
 async fn postgres_accepts_the_password_of_the_settings_and_of_a_command() {
     let postgres = Postgres::start().await;
+    create_schema(&postgres);
     let printed = file("password", &format!("{PASSWORD}\n"));
     let command = format!("database:\n  password_command:\n    command: cat\n    args: ['{printed}']\n");
     let command = file("with_command", &command);
@@ -809,6 +884,7 @@ async fn traced(arguments: &[&str], variables: &[(&str, &str)], secret: &str) ->
 async fn no_level_of_the_log_shows_contents_or_credentials() {
     const SECRET: &str = "hunter2";
     let (postgres, collector) = tokio::join!(Postgres::start(), Collector::start());
+    create_schema(&postgres);
     let (address, url) = (format!("127.0.0.1:{}", postgres.port()), collector.url());
     let on_postgres = [
         ("LAMPORT_DATABASE_ADDRESS", address.as_str()),

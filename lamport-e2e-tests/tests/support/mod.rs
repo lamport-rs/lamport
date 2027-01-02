@@ -23,7 +23,7 @@ use lamport_frontend::proto::commands::{
     Answer, Command, CommandResult, Done, HandleRequest, HandleResponse, InvokeRequest, Open, Permits, Subscribe,
     Subscription, Unsubscribe, answer, invoke_response::Outcome,
 };
-use lamport_server::{Config, Error, Server};
+use lamport_server::{Config, Database, Error, Schema, Server};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -98,6 +98,9 @@ impl Node {
             ..Config::default()
         };
         change(&mut config);
+        if let Database::Postgres(server) = &config.database {
+            Schema::update(server).await.unwrap();
+        }
         let server = Server::bind(config).await.unwrap();
         let (address, metrics_address) = (server.address(), server.metrics_address());
         let (stop, stopped) = oneshot::channel::<()>();
