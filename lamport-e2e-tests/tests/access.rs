@@ -2,15 +2,12 @@
 
 mod support;
 
-use std::fs;
-use std::path::Path;
-
 use futures_util::stream;
 use lamport_frontend::proto::admin::contexts_service_client::ContextsServiceClient;
 use lamport_frontend::proto::admin::{CreateContextRequest, DeleteContextRequest, ListContextsRequest};
 use lamport_server::AccessControl;
 use support::raw::Raw;
-use support::{Node, channel, in_context, reason, soon};
+use support::{Node, channel, in_context, methods, reason, soon};
 use tonic::client::Grpc;
 use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
@@ -51,36 +48,6 @@ fn with<T>(credentials: Option<&'static str>, message: T) -> Request<T> {
     request
 }
 
-/// The path of every method in the proto files.
-fn methods() -> Vec<String> {
-    fn files(folder: &Path, found: &mut Vec<String>) {
-        for entry in fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                files(&path, found);
-            } else {
-                found.push(fs::read_to_string(path).unwrap());
-            }
-        }
-    }
-    let mut texts = Vec::new();
-    files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../proto"), &mut texts);
-    let mut methods = Vec::new();
-    for text in texts {
-        let (mut package, mut service) = ("", "");
-        for line in text.lines() {
-            let mut words = line.trim().split([' ', '(', ';']);
-            match (words.next(), words.next()) {
-                (Some("package"), Some(name)) => package = name,
-                (Some("service"), Some(name)) => service = name,
-                (Some("rpc"), Some(name)) => methods.push(format!("/{package}.{service}/{name}")),
-                _ => {}
-            }
-        }
-    }
-    methods
-}
-
 /// Begins a call of `method` in the context `orders`, and returns the code and the reason if it fails at once.
 async fn begin(channel: &Channel, method: &str, credentials: Option<&'static str>) -> Option<(Code, String)> {
     let mut client = Grpc::new(channel.clone());
@@ -106,7 +73,7 @@ async fn every_call_needs_a_token_and_its_role() {
     let channel = channel(node.address).await;
     let methods = methods();
     assert!(methods.len() > 20, "{methods:?}");
-    for method in &methods {
+    for method in methods.iter().map(|method| &method.path) {
         let missing = begin(&channel, method, None).await;
         assert_eq!(
             missing,

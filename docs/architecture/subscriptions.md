@@ -133,6 +133,7 @@ subscription was changed or reset.
 | Subscription deleted | `Closed` with `DELETED` |
 | Subscription missing, or of another version, when opened | `Closed` with `MISSING` or `CHANGED` |
 | Context missing or deleted | `CONTEXT_MISSING` |
+| Token [expired](./security.md#streams-and-expired-tokens) | `TOKEN_INVALID` |
 | Messages left unread for 30 seconds | `LEFT_UNREAD` |
 | Node shutting down | `Revoking` and `Ended` with `MOVED`, then `NODE_STOPPING` |
 | Database unreachable while the node reads or stores for the stream | `DATABASE_AWAY`. A stream with nothing to read or store stays open |

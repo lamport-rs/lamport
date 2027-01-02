@@ -67,8 +67,8 @@ service QueriesService {
   // The live query also stays open when the context is deleted. Handlers of a new context with the same name
   // receive it and can send updates.
   //
-  // The live query ends when one handler completes its updates, or when the sender cancels the call. It has
-  // no timeout after `Current`.
+  // The live query ends when one handler completes its updates, when the sender cancels the call, or with
+  // `TOKEN_INVALID` after its token has expired. It has no timeout after `Current`.
   //
   // `QUERY_ID_TAKEN` and `LEFT_UNREAD` apply as for `Ask`. Queries and live queries share the identifiers,
   // and updates count like results.
@@ -123,8 +123,8 @@ service QueriesService {
   //
   // It ends the stream with `LEFT_UNREAD` if more than 100 confirmations are unread, or if the client
   // doesn't read a large query or live query and the node needs its memory. It ends the stream with
-  // `NODE_STOPPING` when the node shuts down. `REQUEST_TOO_SLOW`, `NODE_BUSY`, `FIELD_UNKNOWN`,
-  // `COMPRESSION_UNKNOWN` and `INTERNAL` can end it as well.
+  // `NODE_STOPPING` when the node shuts down, and with `TOKEN_INVALID` after its token has expired.
+  // `REQUEST_TOO_SLOW`, `NODE_BUSY`, `FIELD_UNKNOWN`, `COMPRESSION_UNKNOWN` and `INTERNAL` can end it as well.
   //
   // A client must read the stream continuously, also while its handlers run. It must send a keepalive
   // ping after at most 10 seconds without traffic, because it doesn't detect a lost connection

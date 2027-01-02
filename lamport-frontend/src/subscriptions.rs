@@ -18,6 +18,7 @@ use crate::access::Caller;
 use crate::append::EventLimits;
 use crate::consume;
 use crate::events::apart;
+use crate::expiry::Expiry;
 use crate::failure::{invalid, storage, too_large};
 use crate::proto::common::ErrorReason;
 use crate::proto::subscriptions::subscriptions_service_server::SubscriptionsService;
@@ -163,14 +164,14 @@ impl SubscriptionsService for Service {
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<Self::ListStream>, Status> {
         let context = request::context(request.metadata())?;
-        let running = self.running.token();
+        let (running, expiry) = (self.running.token(), Expiry::of(&request));
         let names = self.events.store().subscriptions(&context).await.map_err(storage)?;
         let events = Arc::clone(&self.events);
         let listed = try_unfold(names.into_iter(), move |names| {
             next_subscription(Arc::clone(&events), context.clone(), names)
         });
         // The call is running until the client has read the last response.
-        let listed = Box::pin(listed.inspect(move |_response| _ = &running));
+        let listed = expiry.end(Box::pin(listed.inspect(move |_response| _ = &running)));
         Ok(respond(&self.sending, ErrorReason::LeftUnread, empty(), listed))
     }
 

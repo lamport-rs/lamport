@@ -970,3 +970,64 @@ fn does_not_start_with_files_for_tls_that_it_cannot_use() {
     );
     assert!(errors.contains(&expected), "{errors}");
 }
+
+/// The variables of an identity provider whose keys are in `source`.
+fn identity_provider(source: &str) -> [(&'static str, String); 3] {
+    [
+        ("LAMPORT_JWT_KEY_SOURCES", source.to_owned()),
+        ("LAMPORT_JWT_ISSUER", "https://idp.example".to_owned()),
+        ("LAMPORT_GRPC_PORT", free_port().to_string()),
+    ]
+}
+
+#[test]
+fn does_not_start_with_an_identity_provider_that_it_cannot_use() {
+    let missing = Folder::new().path("missing.pem").display().to_string();
+    let groups = "access.identity_provider.permissions_regex needs the groups";
+    let provider = identity_provider("file:///keys.json");
+    for (variable, value, expected, is_in_check) in [
+        (
+            "LAMPORT_JWT_PERMISSIONS_REGEX",
+            "(",
+            "is not a regular expression",
+            true,
+        ),
+        ("LAMPORT_JWT_PERMISSIONS_REGEX", "(?<role>.+)", groups, true),
+        // The file can be on another computer than the one that checks the settings.
+        (
+            "LAMPORT_JWT_CA_FILE",
+            &missing,
+            "cannot use access.identity_provider.ca_file: ",
+            false,
+        ),
+    ] {
+        let (started, errors) = output(lamport(&["start-dev"]).envs(provider.clone()).env(variable, value));
+        assert_eq!(started.status.code(), Some(1), "{value}");
+        assert!(errors.contains(expected), "{errors}");
+
+        let empty = file("identity-provider", "");
+        let check = &mut lamport(&["config", "check", &empty]);
+        let (checked, errors) = output(check.envs(provider.clone()).env(variable, value));
+        assert_eq!(checked.status.success(), !is_in_check, "{errors}");
+        assert_eq!(errors.contains(expected), is_in_check, "{errors}");
+    }
+}
+
+/// Otherwise nobody would know why every token is refused, or that somebody else can replace the keys.
+#[test]
+fn says_that_keys_are_unreadable_or_read_without_tls() {
+    let source = format!("http://127.0.0.1:{}/keys", free_port());
+    let mut server = Process::start(lamport(&["start-dev"]).envs(identity_provider(&source)));
+    let unencrypted = server.logs("read without TLS");
+    assert!(
+        unencrypted.contains("WARN") && unencrypted.contains(&source),
+        "{unencrypted}"
+    );
+    let unreadable = server.logs("the keys of the identity provider");
+    assert!(
+        unreadable.contains("ERROR") && unreadable.contains(&source),
+        "{unreadable}"
+    );
+    let log = server.stop("TERM");
+    assert!(!log.contains("access is open"), "{log}");
+}

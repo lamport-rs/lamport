@@ -8,7 +8,7 @@ use lamport_config::{AppendDurability, Settings};
 use lamport_frontend::{EventLimits, ReceiveLimits};
 use lamport_gateway::{Limits, QueryLimits};
 use lamport_persistence::{Database, Durability, Password, PostgresServer, StoreSettings, Tls, TlsMode};
-use lamport_security::AccessControl;
+use lamport_security::{AccessControl, IdentityProvider};
 use lamport_telemetry::{Headers, Otlp};
 
 /// What a server needs to start.
@@ -155,15 +155,29 @@ fn grpc_tls(settings: &lamport_config::GrpcTls) -> Option<GrpcTls> {
 }
 
 /// Returns who can call the server by `settings`.
-fn access(settings: &lamport_config::Access) -> AccessControl {
+#[must_use]
+pub fn access(settings: &lamport_config::Access) -> AccessControl {
     let text = |token: &lamport_config::Secret| token.reveal().to_owned();
-    match &settings.token {
-        None => AccessControl::Open,
-        Some(application) => AccessControl::SharedTokens {
+    if let Some(application) = &settings.token {
+        return AccessControl::SharedTokens {
             application: text(application),
             admin: settings.admin_token.as_ref().map(text),
-        },
+        };
     }
+    let provider = &settings.identity_provider;
+    let Some(issuer) = &provider.issuer else {
+        return AccessControl::Open;
+    };
+    let refresh = provider.key_refresh_interval_ms;
+    AccessControl::IdentityProvider(IdentityProvider {
+        key_sources: provider.key_sources.clone(),
+        key_refresh_interval: (refresh > 0).then(|| Duration::from_millis(refresh)),
+        ca_file: provider.ca_file.clone(),
+        issuer: issuer.clone(),
+        audience: provider.audience.clone(),
+        permissions_claim: provider.permissions_claim.clone(),
+        permissions_regex: provider.permissions_regex.clone(),
+    })
 }
 
 impl Config {
@@ -232,7 +246,7 @@ mod tests {
     };
     use lamport_frontend::{EventLimits, MAX_MESSAGE_BYTES};
     use lamport_persistence::{Database, Durability, Password, PostgresServer, Tls, TlsMode};
-    use lamport_security::AccessControl;
+    use lamport_security::{AccessControl, IdentityProvider};
     use lamport_telemetry::{Headers, Otlp};
 
     use super::{Config, postgres};
@@ -390,6 +404,34 @@ mod tests {
         assert_eq!(access(&settings), tokens(None));
         settings.access.admin_token = Some("admin".to_owned().into());
         assert_eq!(access(&settings), tokens(Some("admin")));
+    }
+
+    #[test]
+    fn the_identity_provider_reaches_the_server() {
+        let mut settings = Settings::default();
+        settings.access.identity_provider = lamport_config::IdentityProvider {
+            key_sources: vec!["https://idp/keys".to_owned()],
+            key_refresh_interval_ms: 1,
+            ca_file: Some("/idp-ca".into()),
+            issuer: Some("https://idp".to_owned()),
+            audience: Some("lamport".to_owned()),
+            permissions_claim: "roles".to_owned(),
+            permissions_regex: Some("a".to_owned()),
+        };
+        let mut expected = IdentityProvider {
+            key_sources: vec!["https://idp/keys".to_owned()],
+            key_refresh_interval: Some(Duration::from_millis(1)),
+            ca_file: Some("/idp-ca".into()),
+            issuer: "https://idp".to_owned(),
+            audience: Some("lamport".to_owned()),
+            permissions_claim: "roles".to_owned(),
+            permissions_regex: Some("a".to_owned()),
+        };
+        let access = |settings: &Settings| Config::new(settings, Database::Embedded { path: None }).access;
+        assert_eq!(access(&settings), AccessControl::IdentityProvider(expected.clone()));
+        settings.access.identity_provider.key_refresh_interval_ms = 0;
+        expected.key_refresh_interval = None;
+        assert_eq!(access(&settings), AccessControl::IdentityProvider(expected));
     }
 
     #[test]

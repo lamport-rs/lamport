@@ -84,6 +84,13 @@ pub fn load(
             *place = value;
         }
     }
+    // Seen only here, because a setting can have the value of its default. Without the error, the server would be open.
+    let provider = &values["access"]["identity_provider"];
+    if !provider.is_null() && provider["key_sources"].is_null() {
+        return Err(Error::Setting(
+            "the settings of access.identity_provider require access.identity_provider.key_sources".to_owned(),
+        ));
+    }
     // The values have been checked.
     let settings: Settings = serde_json::from_value(values).map_err(|error| Error::Setting(error.to_string()))?;
     let largest = settings.limits.largest_append();
@@ -127,7 +134,33 @@ fn check_access(access: &Access) -> Result<(), String> {
     if access.admin_token.is_some() && access.token.is_none() {
         return Err("access.admin_token requires access.token".to_owned());
     }
+    check_identity_provider(access).map_err(str::to_owned)
+}
+
+/// Checks the identity provider, if there is one.
+fn check_identity_provider(access: &Access) -> Result<(), &'static str> {
+    let provider = &access.identity_provider;
+    if provider.key_sources.is_empty() {
+        return Ok(());
+    }
+    if access.token.is_some() {
+        return Err("access.token and access.identity_provider are alternatives. Set one of them");
+    }
+    if provider.issuer.is_none() {
+        return Err("access.identity_provider.key_sources requires access.identity_provider.issuer");
+    }
+    if !provider.key_sources.iter().all(|source| is_key_source(source)) {
+        return Err("access.identity_provider.key_sources must begin with `https://`, `http://` or `file:///`");
+    }
     Ok(())
+}
+
+fn is_key_source(source: &str) -> bool {
+    if source.starts_with("file:///") {
+        return true;
+    }
+    let address = source.parse::<Uri>();
+    address.is_ok_and(|url| matches!(url.scheme_str(), Some("http" | "https")) && url.host().is_some())
 }
 
 /// Checks the settings of TLS that depend on each other.
@@ -198,7 +231,9 @@ fn parse(text: &str, settings: &[Setting]) -> Result<Value, String> {
         let Some(value) = find(sections, &setting.path)? else {
             continue;
         };
-        if value.is_null() || value == "" {
+        // Without keys of an identity provider, the server would be open.
+        let is_empty_access = setting.path[0] == "access" && *value == json!([]);
+        if value.is_null() || value == "" || is_empty_access {
             return Err(format!("{} has no value", setting.key()));
         }
         let right = match &setting.kind {
@@ -287,8 +322,7 @@ fn from_variable(name: &str, kind: &Kind, value: Result<String, VarError>) -> Re
             number.map(Value::from)
         }
         Kind::Switch { .. } => value.parse::<bool>().ok().map(Value::from),
-        // No list has a variable.
-        Kind::List { .. } => None,
+        Kind::List { .. } => Some(value.split(',').map(str::trim).collect()),
     });
     right.map(Some).ok_or_else(|| Error::Setting(wrong(name, kind)))
 }

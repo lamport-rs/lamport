@@ -194,20 +194,20 @@ mod tests {
     #[test]
     fn every_setting_is_declared_completely() {
         let settings = settings();
-        assert_eq!(settings.len(), 47);
+        assert_eq!(settings.len(), 54);
         for setting in settings {
             let key = setting.key();
             match setting.variable {
                 // OpenTelemetry has names of its own.
                 Some(variable) if key.starts_with("telemetry.otlp.") && variable.starts_with("OTEL_") => {}
                 Some(variable) => assert!(variable.starts_with("LAMPORT_"), "{key}"),
-                // A variable can't contain a list.
+                // The arguments of the program can contain every character that could separate them.
                 None => assert!(key.starts_with("database.password_command."), "{key}"),
             }
             match setting.kind {
                 Kind::Number { default, range } => {
                     // A range is missing, or 0 disables what the setting limits.
-                    let can_be_off = key.ends_with("_cache_bytes") || key.ends_with(".refresh_interval_ms");
+                    let can_be_off = key.ends_with("_cache_bytes") || key.ends_with("refresh_interval_ms");
                     assert!(range.least > 0 || can_be_off, "{key}");
                     assert!(range.contains(default), "{key}");
                 }
@@ -258,11 +258,17 @@ mod tests {
         }
         // A section without settings is a mistake.
         let defaults = defaults.replace("\n  password_command:\n", "\n");
-        let defaults = defaults.replace("\naccess:\n", "\n");
+        // The settings of an identity provider need its keys.
+        let (before, provider) = defaults.split_once("\naccess:\n").unwrap();
+        let (_, after) = provider.split_once("\ndatabase:\n").unwrap();
+        let defaults = format!("{before}\ndatabase:\n{after}");
         assert_eq!(read(&defaults), Settings::default(), "{defaults}");
 
-        // A certificate authority needs a check of the certificate, and only one setting has the password.
+        // A certificate authority needs a check of the certificate, only one setting has the password, and shared
+        // tokens are an alternative to an identity provider.
         let examples = text.replace("mode: prefer", "mode: verify-full");
+        let examples = examples.replace("\n  token: a-long-random-text\n", "\n");
+        let examples = examples.replace("\n  admin_token: another-long-random-text\n", "\n");
         let examples = read(&examples.replace("\n  password: secret\n", "\n")).database;
         assert_eq!(examples.endpoint(), Some(("localhost", 5432)));
         assert_ne!(examples.password_command, PasswordCommand::default());

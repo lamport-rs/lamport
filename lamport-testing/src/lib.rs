@@ -2,6 +2,7 @@
 
 mod certificates;
 mod collector;
+mod keycloak;
 mod relay;
 
 use std::net::{Ipv4Addr, TcpListener};
@@ -14,6 +15,7 @@ use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt as _};
 
 pub use crate::certificates::{Authority, Folder, Identity};
 pub use crate::collector::Collector;
+pub use crate::keycloak::{Application, Keycloak};
 pub use crate::relay::Relay;
 
 /// The password of the user `lamport` in a [`Postgres`].

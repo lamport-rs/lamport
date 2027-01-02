@@ -22,11 +22,11 @@ use tokio_util::sync::CancellationToken;
 
 pub use lamport_frontend::EventLimits;
 pub use lamport_persistence::{Database, Durability, Password, PostgresServer, StoreSettings, Tls, TlsMode};
-pub use lamport_security::AccessControl;
 use lamport_security::Authentication;
+pub use lamport_security::{AccessControl, IdentityProvider};
 
 use crate::health::Health;
-pub use crate::settings::{Config, GrpcTls, Keepalive, postgres};
+pub use crate::settings::{Config, GrpcTls, Keepalive, access, postgres};
 use crate::tls::Certificates;
 pub use crate::tls::FileError;
 
@@ -49,6 +49,9 @@ const LAST_RESPONSES: Duration = Duration::from_secs(1);
 /// Why a server did not start, or ended without being asked to.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The settings of an identity provider can't be used.
+    #[error(transparent)]
+    Access(#[from] lamport_security::SettingsError),
     /// The database is unreachable, or can't be used.
     #[error("cannot open the database")]
     Database(#[from] lamport_persistence::Error),
@@ -98,10 +101,11 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Tls`] if a certificate or a key can't be used, [`Error::Database`] if the database can't be
-    /// opened, and [`Error::Listen`] if an address can't be used.
+    /// Returns [`Error::Access`] if the identity provider can't be used, [`Error::Tls`] if a certificate or a key
+    /// can't be used, [`Error::Database`] if the database can't be opened, and [`Error::Listen`] if an address can't
+    /// be used.
     pub async fn bind(config: Config) -> Result<Self, Error> {
-        let authentication = Arc::new(Authentication::new(config.access.clone()));
+        let authentication = Arc::new(Authentication::new(config.access.clone())?);
         let (metrics_listener, metrics_address) = listen(config.metrics_address).await?;
         let metrics = config.prometheus.then(lamport_telemetry::prometheus);
         let health = Health::serve(metrics_listener, metrics.clone(), Arc::clone(&authentication));
@@ -110,6 +114,7 @@ impl Server {
             Some(files) => Some(Certificates::read(files).await?),
             None => None,
         };
+        authentication.read_keys().await;
         let store = Store::open(&config.database, config.store).await?;
         let (listener, address) = listen(config.address).await?;
         Ok(Self {
@@ -162,7 +167,7 @@ impl Server {
         } = self.config;
         let events = Arc::new(EventStore::new(self.store));
         let frontend = Frontend::new(
-            self.authentication,
+            Arc::clone(&self.authentication),
             Arc::clone(&events),
             limits,
             queries,
@@ -203,6 +208,7 @@ impl Server {
                 () = events.follow(reclaim_rows) => Ok(()),
                 () = events.store().replaced() => Err(Error::Replaced),
                 () = renewal => Ok(()),
+                () = self.authentication.renew_keys() => Ok(()),
                 () = metrics::read(events.store(), self.metrics.as_ref()), if collected => Ok(()),
             }
         });

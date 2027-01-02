@@ -24,13 +24,61 @@ token and with at most one line per second.
 Shared tokens apply to every context. The application token has the role `write`. Without an admin token, it also grants
 administration.
 
-Identity provider tokens are JSON Web Tokens signed with `RS256` or `ES256`. The node reads the signing keys from JWKS
-documents at startup and at every refresh interval. Tokens must have an expiration time.
+### Identity provider tokens
 
-When a token expires, the node ends all streams that were opened with this token. These include event streams, live
-queries, subscriptions, handler connections and the [control channel](./node-roles.md#control-channel). To avoid an
-interruption, the client library opens each stream again with a new token before the old token expires, and then
-[closes](./commands.md#closing-a-handler-stream) the old stream.
+To configure an identity provider, see [Use an identity
+provider](../admin/configuration.md#use-an-identity-provider). Its tokens are JSON Web Tokens with these properties:
+
+| Part | Requirement |
+| --- | --- |
+| Signature | `RS256` or `ES256`, by the published key that the header names (`kid`) |
+| `exp` | In the future. Required |
+| `nbf`, `iat` | In the past, if present |
+| `iss` | The configured issuer. Required |
+| `aud` | Contains the configured audience. Not checked without one |
+| `sub` | Not empty. Identifies the caller in the [audit log](#audit-log) |
+| `permissions`, or the configured claim | List of permissions, `<context>:<role>` by default |
+
+Times can be off by 5 seconds, because the clocks of two computers differ. The context `lamport-system` in a permission
+stands for the whole system. Roles are not case-sensitive. The node ignores a claim that isn't a list, and a permission
+in another form or with an unknown role. In each case, it logs a warning.
+
+The node reads the keys from JWKS documents at startup and at every refresh interval:
+
+- **New key**: the node rejects tokens with this key until it reads the document again. Identity providers usually
+  publish a key before they sign with it.
+- **Removed key**: the node rejects new calls with its tokens from the next interval on.
+- **Unreadable document**: the node logs an error, and continues with the keys that it read last from this source. It
+  tries again every 5 seconds if it has never read the document, and otherwise at the next interval.
+- **Startup**: waits for the first read of each document, for at most 10 seconds, also if it fails. Without keys, the
+  node rejects every token. The health checks don't show this state.
+
+The node remembers accepted tokens by their SHA-256 hash, until they expire or the keys change. At 10,000 tokens, it
+clears this memory. A call with a remembered token takes about 3 µs longer than one on an open server. The first check
+takes about 250 µs with `ES256`.
+
+### Streams and expired tokens
+
+A call with a stream of responses ends with `TOKEN_INVALID` 5 seconds after its token expires. These calls include the
+[control channel](./node-roles.md#control-channel). From then on, the node starts no delivery and accepts no messages on
+the stream. The positions that a consumer confirmed before are stored. A call with a single response continues until it
+is done.
+
+To avoid an interruption, the client library replaces each stream before its token expires:
+
+| Stream | Replacement | Without a replacement |
+| --- | --- | --- |
+| Command handler | Open the new stream and subscribe, then [close](./commands.md#closing-a-handler-stream) the old one | Delivered commands have an unknown outcome |
+| Query handler | Open the new stream and subscribe, then close the old one | Delivered queries end as unanswered |
+| Consumer | Confirm the events that are being handled, close the old stream, then open the new one | Unconfirmed events are delivered again |
+| Event stream or read | Open a new call from the next position | No further events until a new call |
+| Live query | Open a new live query with a new identifier, then cancel the old one | No updates until the client opens a new one |
+
+A consumer closes its old stream first, because the segments are [divided](./subscriptions.md#dividing-segments) between
+open streams.
+
+A role that the identity provider removes, or a removed key, doesn't end an open stream. The lifetime of the tokens
+therefore limits how long a caller who has lost access keeps a stream.
 
 ## Roles
 
@@ -65,8 +113,8 @@ The audit log records changes of contexts, subscriptions, leadership and the log
 
 | Field | Value |
 | --- | --- |
-| `subject` | Caller, such as `application token`. Empty on an open server |
-| `authentication` | How the caller was identified: `shared token`, or `none` on an open server |
+| `subject` | Caller: `application token`, `admin token`, or the `sub` of an identity provider token. Empty on an open server |
+| `authentication` | How the caller was identified: `shared token`, `identity provider`, or `none` on an open server |
 | `action` | gRPC method, or HTTP method and path |
 | `context` | Context of the change, if it applies to one |
 | `subscription` | Subscription of an allowed change |
@@ -87,6 +135,7 @@ text. The same applies to exported metrics, traces and headers with an `http` en
 | Node to node | Certificate of each node, verified against the certificate authority of the nodes |
 | Node to database | See [TLS](../admin/configuration.md#tls) in the configuration |
 | Metrics port | None. TLS not supported |
+| Node to identity provider | With an `https` key source, certificate of the identity provider, verified. `ca_file` is read only at startup |
 | Node to OpenTelemetry collector | With an `https` [endpoint](../admin/configuration.md#export-metrics-and-traces), certificate of the collector, verified. `ca_file` is read only at startup |
 
 For connections of clients, TLS has these properties:
@@ -122,8 +171,8 @@ header `Origin`, which browsers always send with it.
 ### Temporal's model
 
 - **Benefit**: operators of both systems use one authorization model, with tokens of any OIDC identity provider.
-- **Cost**: Lamport differs from Temporal in two ways: tokens must expire, and events, commands and queries have
-  separate roles.
+- **Cost**: Lamport differs from Temporal in three ways: tokens must expire, they must name the configured issuer, and
+  events, commands and queries have separate roles.
 
 ### Consuming a subscription requires `write`
 

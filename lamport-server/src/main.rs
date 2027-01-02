@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::process::ExitCode;
 
 use lamport_config::{LogFormat, LogLevel, Purpose, Settings};
-use lamport_server::{AccessControl, Config, Database, Server, VERSION, postgres};
+use lamport_server::{AccessControl, Config, Database, Server, VERSION, access, postgres};
 use lamport_telemetry::log::{self, LevelFilter};
 
 const USAGE: &str = "usage: lamport [--config-file FILE]
@@ -97,13 +97,11 @@ fn main() -> ExitCode {
     };
     let printed = match mode {
         Mode::Serve(data, file) => return start(data, file.as_deref()),
-        Mode::Check(file) => settings(Some(&file), Purpose::Server).map(|valid| checked(&valid)),
+        Mode::Check(file) => check(&file),
         Mode::Template => Ok(lamport_config::template()),
         Mode::Version => Ok(format!("lamport {VERSION}\n")),
     };
-    let printed = printed
-        .map_err(Box::<dyn Error>::from)
-        .and_then(|text| Ok(io::stdout().write_all(text.as_bytes())?));
+    let printed = printed.and_then(|text| Ok(io::stdout().write_all(text.as_bytes())?));
     match printed {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -118,13 +116,17 @@ fn settings(file: Option<&Path>, purpose: Purpose) -> Result<Settings, lamport_c
     lamport_config::load(file, |name| std::env::var(name), purpose)
 }
 
-/// Describes settings that are valid.
-fn checked(settings: &Settings) -> String {
+/// Checks the settings in `file`, and describes them if they are valid.
+fn check(file: &Path) -> Result<String, Box<dyn Error>> {
+    let settings = settings(Some(file), Purpose::Server)?;
+    if let AccessControl::IdentityProvider(provider) = access(&settings.access) {
+        provider.check()?;
+    }
     let mut text = "the settings are valid\n".to_owned();
     if settings.database.address.is_none() {
         text.push_str("only `lamport start-dev` can use them, because database.address is missing\n");
     }
-    text
+    Ok(text)
 }
 
 /// Runs a server, and logs why it ends if nothing asked it to.
@@ -218,6 +220,19 @@ async fn run_server(config: Config) -> Result<(), Box<dyn Error>> {
         ),
     }
     let (is_open, is_encrypted) = (config.access == AccessControl::Open, config.tls.is_some());
+    if let AccessControl::IdentityProvider(provider) = &config.access {
+        for source in provider
+            .key_sources
+            .iter()
+            .filter(|source| source.starts_with("http://"))
+        {
+            tracing::warn!(
+                name: "access.keys.unencrypted",
+                source,
+                "the keys of the identity provider are read without TLS: whoever controls the network can replace them",
+            );
+        }
+    }
     let (tls, clients) = match &config.tls {
         None => ("off", "every client that can reach the server"),
         Some(tls) if tls.client_ca_file.is_none() => ("on", "every client that can reach the server"),

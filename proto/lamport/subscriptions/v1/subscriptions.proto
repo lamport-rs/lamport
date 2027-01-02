@@ -90,7 +90,8 @@ service SubscriptionsService {
   // If messages wait for 30 seconds without being read, the stream ends with `LEFT_UNREAD`.
   //
   // After the end of the client's side, the server stores and answers the confirmations that it has received, and
-  // ends the stream with `OK`. After a failure, the client can open the subscription again.
+  // ends the stream with `OK`. After the token of the call has expired, the stream ends with
+  // `TOKEN_INVALID`. After a failure, the client can open the subscription again.
   rpc Consume(stream ConsumeRequest) returns (stream ConsumeResponse);
 }
 

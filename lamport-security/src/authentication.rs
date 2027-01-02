@@ -9,6 +9,7 @@ use http::header::AUTHORIZATION;
 use tokio::time::Instant;
 
 use crate::authorization::{Claims, Role, SYSTEM};
+use crate::tokens::{IdentityProvider, SettingsError, Tokens};
 
 /// Time between two lines of the log about refused tokens at least.
 const BETWEEN_LINES: Duration = Duration::from_secs(1);
@@ -26,15 +27,18 @@ pub enum AccessControl {
         /// The token with the role `admin` for the whole system. Without it, `application` has that role.
         admin: Option<String>,
     },
+    /// By the tokens of an identity provider.
+    IdentityProvider(IdentityProvider),
 }
 
 impl fmt::Debug for AccessControl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Without the tokens.
-        f.write_str(match self {
-            Self::Open => "Open",
-            Self::SharedTokens { .. } => "SharedTokens(...)",
-        })
+        match self {
+            Self::Open => f.write_str("Open"),
+            // Without the tokens.
+            Self::SharedTokens { .. } => f.write_str("SharedTokens(...)"),
+            Self::IdentityProvider(provider) => provider.fmt(f),
+        }
     }
 }
 
@@ -49,6 +53,7 @@ enum Mode {
     Open(Arc<Claims>),
     /// Each token with the claims of its callers.
     SharedTokens(Vec<(String, Arc<Claims>)>),
+    IdentityProvider(Box<Tokens>),
 }
 
 impl fmt::Debug for Authentication {
@@ -56,6 +61,7 @@ impl fmt::Debug for Authentication {
         let mode = match self.mode {
             Mode::Open(_) => "open",
             Mode::SharedTokens(_) => "shared tokens",
+            Mode::IdentityProvider(_) => "identity provider",
         };
         f.debug_struct("Authentication")
             .field("mode", &mode)
@@ -73,9 +79,12 @@ pub enum Unknown {
 }
 
 impl Authentication {
-    /// Identifies callers as `access` says.
-    #[must_use]
-    pub fn new(access: AccessControl) -> Self {
+    /// Identifies callers as `access` says. Tokens of an identity provider are refused until [`Self::read_keys`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the settings of an identity provider can't be used.
+    pub fn new(access: AccessControl) -> Result<Self, SettingsError> {
         let caller = |subject, authentication, role| Arc::new(Claims::new(subject, authentication).with(SYSTEM, role));
         let mode = match access {
             AccessControl::Open => Mode::Open(caller("", "none", Role::ADMIN)),
@@ -86,10 +95,26 @@ impl Authentication {
                 // The first match counts, and the same text can be both tokens.
                 Mode::SharedTokens(admin.into_iter().chain([application]).collect())
             }
+            AccessControl::IdentityProvider(provider) => Mode::IdentityProvider(Box::new(Tokens::new(provider)?)),
         };
-        Self {
+        Ok(Self {
             mode,
             logged: Mutex::new(None),
+        })
+    }
+
+    /// Reads the keys of the identity provider, if there is one. The log has each source that can't be read.
+    pub async fn read_keys(&self) {
+        if let Mode::IdentityProvider(tokens) = &self.mode {
+            tokens.keys().read().await;
+        }
+    }
+
+    /// Reads the keys of the identity provider again at their interval. Never returns.
+    pub async fn renew_keys(&self) {
+        match &self.mode {
+            Mode::IdentityProvider(tokens) => tokens.keys().renew().await,
+            Mode::Open(_) | Mode::SharedTokens(_) => std::future::pending().await,
         }
     }
 
@@ -99,27 +124,34 @@ impl Authentication {
     ///
     /// Fails if the token is missing or not valid, unless the server is open.
     pub fn identify(&self, headers: &HeaderMap) -> Result<Arc<Claims>, Unknown> {
-        let tokens = match &self.mode {
-            Mode::Open(everyone) => return Ok(Arc::clone(everyone)),
-            Mode::SharedTokens(tokens) => tokens,
-        };
+        if let Mode::Open(everyone) = &self.mode {
+            return Ok(Arc::clone(everyone));
+        }
         let credentials = headers.get(AUTHORIZATION).ok_or(Unknown::TokenMissing)?;
         let Some(token) = bearer(credentials.as_bytes()) else {
-            self.log_refused("the metadata `authorization` is not `Bearer` and a token");
+            self.log_refused(&"the metadata `authorization` is not `Bearer` and a token");
             return Err(Unknown::TokenInvalid);
         };
-        let known = tokens.iter().find(|(known, _)| is_same(known.as_bytes(), token));
-        let Some((_, claims)) = known else {
-            self.log_refused("it is not a token of the server");
-            return Err(Unknown::TokenInvalid);
+        let caller = match &self.mode {
+            Mode::Open(everyone) => Ok(Arc::clone(everyone)),
+            Mode::SharedTokens(tokens) => {
+                let known = tokens.iter().find(|(known, _)| is_same(known.as_bytes(), token));
+                let known = known.map(|(_, claims)| Arc::clone(claims));
+                known.ok_or_else(|| self.log_refused(&"it is not a token of the server"))
+            }
+            // A text that isn't UTF-8 has no valid form in any case.
+            Mode::IdentityProvider(tokens) => {
+                let caller = tokens.caller(&String::from_utf8_lossy(token));
+                caller.map_err(|refusal| self.log_refused(&refusal))
+            }
         };
-        Ok(Arc::clone(claims))
+        caller.map_err(|()| Unknown::TokenInvalid)
     }
 
     /// Logs why a token was refused, without the token.
     ///
     /// Writes one line per second at most, because anyone can send wrong tokens.
-    fn log_refused(&self, reason: &str) {
+    fn log_refused(&self, reason: &dyn fmt::Display) {
         let now = Instant::now();
         let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
         if logged.is_some_and(|logged| now.duration_since(logged) < BETWEEN_LINES) {
@@ -129,7 +161,8 @@ impl Authentication {
         drop(logged);
         tracing::warn!(
             name: "access.token.refused",
-            reason,
+            // As text, so that the log escapes what the token contains.
+            reason = reason.to_string(),
             "a token was refused. Further ones within a second are not logged",
         );
     }
@@ -180,7 +213,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_open_server_lets_everyone_do_everything() {
-        let open = Authentication::new(AccessControl::Open);
+        let open = Authentication::new(AccessControl::Open).unwrap();
         for credentials in [None, Some("Bearer anything"), Some("Basic anything")] {
             assert_eq!(roles(&open, credentials), Ok(Role::ADMIN), "{credentials:?}");
         }
@@ -188,7 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_shared_token_has_its_role() {
-        let shared = Authentication::new(shared(Some("admin-secret")));
+        let shared = Authentication::new(shared(Some("admin-secret"))).unwrap();
         assert_eq!(roles(&shared, Some("Bearer app-secret")), Ok(Role::WRITER));
         assert_eq!(roles(&shared, Some("bearer admin-secret")), Ok(Role::ADMIN));
         assert_eq!(roles(&shared, None), Err(Unknown::TokenMissing));
@@ -208,14 +241,14 @@ mod tests {
 
     #[tokio::test]
     async fn without_an_admin_token_the_application_token_administers() {
-        let shared = Authentication::new(shared(None));
+        let shared = Authentication::new(shared(None)).unwrap();
         assert_eq!(roles(&shared, Some("Bearer app-secret")), Ok(Role::ADMIN));
     }
 
     #[test]
     fn debug_output_has_no_token() {
         let access = shared(Some("admin-secret"));
-        let shown = format!("{access:?} {:?}", Authentication::new(access.clone()));
+        let shown = format!("{access:?} {:?}", Authentication::new(access.clone()).unwrap());
         assert!(!shown.contains("secret"), "{shown}");
     }
 
@@ -229,7 +262,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn refused_tokens_are_logged_once_a_second() {
-        let shared = Authentication::new(shared(None));
+        let shared = Authentication::new(shared(None)).unwrap();
         let logged = || *shared.logged.lock().unwrap();
         let _first = roles(&shared, Some("Bearer other"));
         let first = logged().unwrap();

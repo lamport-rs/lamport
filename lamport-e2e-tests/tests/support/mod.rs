@@ -10,7 +10,9 @@ pub mod snapshots;
 pub mod subscriptions;
 pub mod tls;
 
+use std::fs;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use futures_util::stream;
@@ -26,7 +28,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tonic::metadata::MetadataValue;
+use tonic::metadata::{Ascii, MetadataValue};
+use tonic::service::Interceptor;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, IntoStreamingRequest as _, Request, Status, Streaming};
@@ -35,7 +38,27 @@ use tonic_types::StatusExt as _;
 use self::contexts::Contexts;
 
 /// A connection whose calls are in the context `default`, unless a test names another one.
-pub type InDefault = InterceptedService<Channel, fn(Request<()>) -> Result<Request<()>, Status>>;
+pub type InDefault = InterceptedService<Channel, Caller>;
+
+/// Adds the context and the token to each call.
+#[derive(Clone)]
+pub struct Caller {
+    /// The context of a call that names none.
+    pub context: &'static str,
+    pub credentials: Option<MetadataValue<Ascii>>,
+}
+
+impl Interceptor for Caller {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        if !request.metadata().contains_key("lamport-context") {
+            request = in_context(self.context, request);
+        }
+        if let Some(credentials) = &self.credentials {
+            request.metadata_mut().insert("authorization", credentials.clone());
+        }
+        Ok(request)
+    }
+}
 
 pub type Client = CommandsServiceClient<InDefault>;
 
@@ -133,12 +156,20 @@ pub async fn slow_channel(node: &Node) -> Channel {
 }
 
 pub fn in_default(channel: Channel) -> InDefault {
-    InterceptedService::new(channel, |mut request| {
-        if !request.metadata().contains_key("lamport-context") {
-            request = in_context("default", request);
-        }
-        Ok(request)
-    })
+    let caller = Caller {
+        context: "default",
+        credentials: None,
+    };
+    InterceptedService::new(channel, caller)
+}
+
+/// Like [`in_default`], and presents `token`.
+pub fn with_token(channel: Channel, token: &str) -> InDefault {
+    let caller = Caller {
+        context: "default",
+        credentials: Some(format!("Bearer {token}").parse().unwrap()),
+    };
+    InterceptedService::new(channel, caller)
 }
 
 /// Names the context of a call.
@@ -146,6 +177,51 @@ pub fn in_context<T>(context: &'static str, mut request: Request<T>) -> Request<
     let context = MetadataValue::from_static(context);
     request.metadata_mut().insert("lamport-context", context);
     request
+}
+
+/// A method in the proto files.
+#[derive(Debug)]
+pub struct Method {
+    /// The path of its calls, such as `/lamport.events.v1.EventsService/Read`.
+    pub path: String,
+    /// Whether a client sends several messages.
+    pub has_requests: bool,
+    /// Whether the server sends several messages.
+    pub has_responses: bool,
+}
+
+/// Every method in the proto files.
+pub fn methods() -> Vec<Method> {
+    fn files(folder: &Path, found: &mut Vec<String>) {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(fs::read_to_string(path).unwrap());
+            }
+        }
+    }
+    let mut texts = Vec::new();
+    files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../proto"), &mut texts);
+    let mut methods = Vec::new();
+    for text in texts {
+        let (mut package, mut service) = ("", "");
+        for line in text.lines() {
+            let mut words = line.trim().split([' ', '(', ';']);
+            match (words.next(), words.next()) {
+                (Some("package"), Some(name)) => package = name,
+                (Some("service"), Some(name)) => service = name,
+                (Some("rpc"), Some(name)) => methods.push(Method {
+                    path: format!("/{package}.{service}/{name}"),
+                    has_requests: line.contains(&format!("{name}(stream ")),
+                    has_responses: line.contains("returns (stream "),
+                }),
+                _ => {}
+            }
+        }
+    }
+    methods
 }
 
 /// The code and the reason of a failed call.

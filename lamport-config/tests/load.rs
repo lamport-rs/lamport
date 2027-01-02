@@ -4,8 +4,8 @@ use std::env::VarError;
 use std::ffi::OsString;
 
 use lamport_config::{
-    Access, AppendDurability, Commands, Database, Events, GrpcTls, Limits, Listen, Log, LogFormat, LogLevel, Otlp,
-    PasswordCommand, Purpose, Queries, Reclaim, Settings, Shutdown, Telemetry, Tls, TlsMode, load,
+    Access, AppendDurability, Commands, Database, Events, GrpcTls, IdentityProvider, Limits, Listen, Log, LogFormat,
+    LogLevel, Otlp, PasswordCommand, Purpose, Queries, Reclaim, Settings, Shutdown, Telemetry, Tls, TlsMode, load,
 };
 
 /// The variables that contain a number.
@@ -61,6 +61,15 @@ fn defaults() -> Settings {
         access: Access {
             token: None,
             admin_token: None,
+            identity_provider: IdentityProvider {
+                key_sources: Vec::new(),
+                key_refresh_interval_ms: 60_000,
+                ca_file: None,
+                issuer: None,
+                audience: None,
+                permissions_claim: "permissions".to_owned(),
+                permissions_regex: None,
+            },
         },
         database: Database {
             address: None,
@@ -196,6 +205,7 @@ fn each_variable_sets_one_value() {
         access: Access {
             token: Some("app-secret".to_owned().into()),
             admin_token: Some("admin-secret".to_owned().into()),
+            identity_provider: IdentityProvider::default(),
         },
         database: Database {
             address: Some("db".to_owned()),
@@ -253,6 +263,34 @@ fn each_variable_sets_one_value() {
         },
     };
     assert_eq!(read(&OTHERS).unwrap(), expected);
+}
+
+/// They can't be used together with the shared tokens.
+#[test]
+fn each_variable_of_the_identity_provider_sets_one_value() {
+    let read = read(&[
+        (
+            "LAMPORT_JWT_KEY_SOURCES",
+            "https://idp/keys, http://idp:8080/keys,file:///keys",
+        ),
+        ("LAMPORT_JWT_KEY_REFRESH_INTERVAL_MS", "0"),
+        ("LAMPORT_JWT_CA_FILE", "/idp-ca"),
+        ("LAMPORT_JWT_ISSUER", "https://idp"),
+        ("LAMPORT_JWT_AUDIENCE", "lamport"),
+        ("LAMPORT_JWT_PERMISSIONS_CLAIM", "roles"),
+        ("LAMPORT_JWT_PERMISSIONS_REGEX", "(?<context>.+)/(?<role>.+)"),
+    ]);
+    let sources = ["https://idp/keys", "http://idp:8080/keys", "file:///keys"];
+    let expected = IdentityProvider {
+        key_sources: sources.map(str::to_owned).to_vec(),
+        key_refresh_interval_ms: 0,
+        ca_file: Some("/idp-ca".into()),
+        issuer: Some("https://idp".to_owned()),
+        audience: Some("lamport".to_owned()),
+        permissions_claim: "roles".to_owned(),
+        permissions_regex: Some("(?<context>.+)/(?<role>.+)".to_owned()),
+    };
+    assert_eq!(read.unwrap().access.identity_provider, expected);
 }
 
 #[test]
