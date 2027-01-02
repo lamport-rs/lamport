@@ -8,7 +8,7 @@ use http::Uri;
 use serde_json::{Map, Value, json};
 
 use crate::schema::{Kind, Setting, settings};
-use crate::{Access, Database, GrpcTls, IdentityProvider, Secret, Settings, TlsMode};
+use crate::{Access, Database, GrpcTls, Secret, Settings, TlsMode};
 
 /// What the settings are read for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +84,13 @@ pub fn load(
             *place = value;
         }
     }
+    // Seen only here, because a setting can have the value of its default. Without the error, the server would be open.
+    let provider = &values["access"]["identity_provider"];
+    if !provider.is_null() && provider["key_sources"].is_null() {
+        return Err(Error::Setting(
+            "the settings of access.identity_provider require access.identity_provider.key_sources".to_owned(),
+        ));
+    }
     // The values have been checked.
     let settings: Settings = serde_json::from_value(values).map_err(|error| Error::Setting(error.to_string()))?;
     let largest = settings.limits.largest_append();
@@ -130,14 +137,11 @@ fn check_access(access: &Access) -> Result<(), String> {
     check_identity_provider(access).map_err(str::to_owned)
 }
 
-/// Checks the identity provider. Without its keys, or next to shared tokens, settings would have no effect.
+/// Checks the identity provider, if there is one.
 fn check_identity_provider(access: &Access) -> Result<(), &'static str> {
     let provider = &access.identity_provider;
-    if *provider == IdentityProvider::default() {
-        return Ok(());
-    }
     if provider.key_sources.is_empty() {
-        return Err("the settings of access.identity_provider require access.identity_provider.key_sources");
+        return Ok(());
     }
     if access.token.is_some() {
         return Err("access.token and access.identity_provider are alternatives. Set one of them");

@@ -258,10 +258,14 @@ mod tests {
         }
         // A section without settings is a mistake.
         let defaults = defaults.replace("\n  password_command:\n", "\n");
+        // The settings of an identity provider need its keys.
+        let (before, provider) = defaults.split_once("\naccess:\n").unwrap();
+        let (_, after) = provider.split_once("\ndatabase:\n").unwrap();
+        let defaults = format!("{before}\ndatabase:\n{after}");
         assert_eq!(read(&defaults), Settings::default(), "{defaults}");
 
-        // A certificate authority needs a check of the certificate, only one setting has the password, and shared tokens
-        // are an alternative to an identity provider.
+        // A certificate authority needs a check of the certificate, only one setting has the password, and shared
+        // tokens are an alternative to an identity provider.
         let examples = text.replace("mode: prefer", "mode: verify-full");
         let examples = examples.replace("\n  token: a-long-random-text\n", "\n");
         let examples = examples.replace("\n  admin_token: another-long-random-text\n", "\n");

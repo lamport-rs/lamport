@@ -132,6 +132,7 @@ A stream never ends without a failure. These failures end it:
 | `POSITION_BEYOND_HEAD` | Position beyond the head, because the context was deleted and created again before the call, or the database [lost commits](../admin/postgresql.md#durability) | From the start, without the events received before |
 | `LEFT_UNREAD` | [Large response](./flow-control.md#limits-on-unread-messages) left unread by the client | From the next position |
 | `DATABASE_AWAY` | Database unreachable while the node reads new events | From the next position |
+| `TOKEN_INVALID` | Token [expired](./security.md#streams-and-expired-tokens) | From the next position, with a new token |
 | `NODE_STOPPING` | Node [shutting down](./health.md#shutdown) | From the next position |
 | `INTERNAL` | Fault in the node or the database | From the next position |
 

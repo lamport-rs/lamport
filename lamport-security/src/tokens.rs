@@ -199,13 +199,9 @@ impl Permissions {
 
     /// Adds the roles in `claims` to `caller`.
     fn add(&self, claims: &Map<String, Value>, mut caller: Claims) -> Claims {
-        let permissions = claims.get(&self.claim).and_then(Value::as_array);
-        let mut ignored = Vec::new();
-        for permission in permissions.into_iter().flatten() {
-            match permission.as_str().and_then(|permission| self.read(permission)) {
-                Some((scope, role)) => caller = caller.with(scope, role),
-                None => ignored.push(permission),
-            }
+        let (roles, ignored) = self.roles(claims);
+        for (scope, role) in roles {
+            caller = caller.with(scope, role);
         }
         if let Some(first) = ignored.first() {
             tracing::warn!(
@@ -213,10 +209,27 @@ impl Permissions {
                 subject = caller.subject,
                 ignored = ignored.len(),
                 first = %first,
-                "a token has permissions that don't name a context and a role",
+                "a token has permissions that are not a list of texts with a context and a role",
             );
         }
         caller
+    }
+
+    /// Returns the scopes and roles in `claims`, and what is ignored.
+    fn roles<'c>(&self, claims: &'c Map<String, Value>) -> (Vec<(&'c str, Role)>, Vec<&'c Value>) {
+        let permissions = match claims.get(&self.claim) {
+            None | Some(Value::Null) => return Default::default(),
+            Some(Value::Array(permissions)) => permissions,
+            Some(other) => return (Vec::new(), vec![other]),
+        };
+        let (mut roles, mut ignored) = (Vec::new(), Vec::new());
+        for permission in permissions {
+            match permission.as_str().and_then(|permission| self.read(permission)) {
+                Some(role) => roles.push(role),
+                None => ignored.push(permission),
+            }
+        }
+        (roles, ignored)
     }
 
     /// Returns the scope and the role that `permission` names.
@@ -351,12 +364,16 @@ pub(crate) mod tests {
     async fn a_token_without_permissions_has_no_role() {
         let signer = Signer::new("k1");
         let tokens = tokens(&signer, |_| {}).await;
-        for permissions in [
-            json!(null),
-            json!("orders:admin"),
-            json!({ "orders": "admin" }),
-            json!([]),
+        for (permissions, ignored) in [
+            (json!(null), 0),
+            (json!([]), 0),
+            // Mistakes in the configuration of an identity provider, which the log shows.
+            (json!("orders:admin"), 1),
+            (json!({ "orders": "admin" }), 1),
         ] {
+            let claims = json!({ "permissions": permissions });
+            let (roles, unread) = tokens.permissions.roles(claims.as_object().unwrap());
+            assert_eq!((roles.len(), unread.len()), (0, ignored), "{permissions}");
             let token = signer.sign(&json!({ "permissions": permissions }));
             let caller = tokens.caller(&token).unwrap();
             assert_eq!(caller.roles_in(Scope::Context("orders")), Role::NONE, "{permissions}");

@@ -133,13 +133,13 @@ pub struct Access {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct IdentityProvider {
-    /// Addresses of the keys of the identity provider (JWKS), with commas between them in the variable. Turns it on.
+    /// Addresses of the keys of the identity provider (JWKS), separated by commas in the variable. Turns on its tokens.
     #[schemars(
         extend("x-env" = "LAMPORT_JWT_KEY_SOURCES"),
         extend("examples" = [["https://idp.example.com/realms/lamport/protocol/openid-connect/certs"]])
     )]
     pub key_sources: Vec<String>,
-    /// Time between two reads of the keys. With 0, they are read only at the start.
+    /// Time between two reads of the keys. With 0, they aren't read again after the first successful read.
     #[schemars(range(max = LONGEST_MS), extend("x-env" = "LAMPORT_JWT_KEY_REFRESH_INTERVAL_MS"))]
     pub key_refresh_interval_ms: u64,
     /// Authorities for the certificates of the key sources, as PEM. Without it, those of the system.

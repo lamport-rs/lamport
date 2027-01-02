@@ -110,17 +110,20 @@ impl Keys {
 
     /// Returns who sends `token`, if it was accepted before and has not expired since.
     pub(crate) fn recall(&self, token: &str) -> Option<Arc<Claims>> {
-        let caller = self.callers().get(&hash(token)).cloned()?;
+        // Before the lock, which all calls share.
+        let hash = hash(token);
+        let caller = self.callers().get(&hash).cloned()?;
         (caller.left() != Some(Duration::ZERO)).then_some(caller)
     }
 
     /// Remembers that `caller` sends `token`.
     pub(crate) fn remember(&self, token: &str, caller: Arc<Claims>) {
+        let hash = hash(token);
         let mut callers = self.callers();
         if callers.len() >= REMEMBERED {
             callers.clear();
         }
-        callers.insert(hash(token), caller);
+        callers.insert(hash, caller);
     }
 
     fn callers(&self) -> MutexGuard<'_, HashMap<[u8; 32], Arc<Claims>>> {
@@ -348,7 +351,7 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
-    use tokio::time::timeout;
+    use tokio::time::{Instant, timeout};
 
     use super::{AuthorityError, KeyReader, keys_in};
     use crate::tokens::Tokens;
@@ -415,6 +418,19 @@ mod tests {
         publish(&folder, "second.json", &[renewed.published()]);
         tokens.keys().read().await;
         assert_eq!(accepted(), [true, false, true]);
+    }
+
+    /// The start of the server waits for the first read.
+    #[tokio::test(start_paused = true)]
+    async fn a_source_that_never_answers_delays_a_read_for_ten_seconds() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = format!("http://{}/keys", silent.local_addr().unwrap());
+        let (signer, folder) = (Signer::new("k1"), Folder::new());
+        let source = publish(&folder, "keys.json", &[signer.published()]);
+        let start = Instant::now();
+        let read = timeout(Duration::from_secs(60), tokens(&[&silent, &source], None)).await;
+        assert_eq!(start.elapsed().as_secs(), 10);
+        read.unwrap().caller(&signer.sign(&json!({}))).unwrap();
     }
 
     #[tokio::test]

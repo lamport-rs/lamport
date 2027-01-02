@@ -209,6 +209,10 @@ The port for health checks and metrics requires a token only for changes of the 
 In production, use the tokens of an identity provider such as Keycloak in place of shared tokens. Each application then
 has its own token, with roles for the contexts that it uses. The server doesn't start with both.
 
+> [!WARNING]
+> Without `audience`, the server accepts tokens that the issuer issued for other services. With an `http://` address as
+> the source of keys, whoever controls the network can replace the keys.
+
 1. In the identity provider, create a client for each application. Add these claims to its access tokens:
 
    ```json
@@ -237,9 +241,6 @@ has its own token, with roles for the contexts that it uses. The server doesn't 
 
 3. Start the server. If it can read the keys, it logs `the server uses new keys of the identity provider`.
 
-> [!WARNING]
-> Without `audience`, the server accepts every token of the issuer, also one that was issued for another service.
-
 | Case | Setting |
 | --- | --- |
 | Certificate from a private authority | `ca_file`, which replaces the authorities of the system |
@@ -247,12 +248,8 @@ has its own token, with roles for the contexts that it uses. The server doesn't 
 | Permissions in another form, such as `lamport-orders-write` | `permissions_regex: lamport-(?<context>.+)-(?<role>[a-z_]+)` |
 | Keys in a file | `key_sources: [file:///etc/lamport/keys.json]` |
 
-With `http://` as the source of keys, whoever controls the network can replace the keys. The server logs a warning. It
-follows no redirects.
-
-Short lifetimes of the tokens limit how long an application keeps access that was taken away. For the checks, the
-outage of an identity provider and the end of streams, see
-[Security](../architecture/security.md#identity-provider-tokens).
+The server follows no redirects from a source of keys. For the checks of a token, the outage of an identity provider and
+the end of streams, see [Security](../architecture/security.md#identity-provider-tokens).
 
 ## Start with a file
 
@@ -373,8 +370,8 @@ An environment variable overrides its setting in the file. Nodes can therefore s
 LAMPORT_GRPC_PORT=19791 LAMPORT_METRICS_PORT=19792 lamport --config-file lamport.yaml
 ```
 
-An empty variable has no effect. The exceptions are the variables of `access`, such as `LAMPORT_ACCESS_TOKEN`: if one of
-them is empty, the server doesn't start.
+An empty variable has no effect. The exceptions are `LAMPORT_ACCESS_TOKEN`, `LAMPORT_ADMIN_TOKEN` and the variables that
+begin with `LAMPORT_JWT_`: if one of them is empty, the server doesn't start.
 
 > [!WARNING]
 > The server ignores an unknown variable without a message. After a typo such as `LAMPORT_LIMIT_CONECTIONS`, the
@@ -408,12 +405,13 @@ file must be valid even if a variable overrides it.
 | `limits:` without a setting | Section without settings |
 
 The server also doesn't start if it can't use a file of `listen.grpc_tls` or the `ca_file` of the identity provider. The
-error names the setting, the file and the reason. With an expired certificate, the server starts and logs a warning.
+error names the setting, the file and the reason. With an expired certificate in `listen.grpc_tls`, the server
+starts and logs a warning.
 
 `lamport config check` reports the errors in the table. It ignores `LAMPORT_CONFIG_FILE`, and doesn't check whether the
-port is free or the database is reachable. It doesn't run the password command, doesn't read certificates, and doesn't
-check the headers for the collector. Without an address of the database, the settings are valid for a development server
-only, and the command says so.
+port is free or the database is reachable. It doesn't run the password command, doesn't read certificates or the keys
+of the identity provider, and doesn't check the headers for the collector. Without an address of the
+database, the settings are valid for a development server only, and the command says so.
 
 | Exit code | Meaning |
 | ---: | --- |
@@ -442,8 +440,8 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `listen.grpc_tls.refresh_interval_ms`<br>`LAMPORT_GRPC_TLS_REFRESH_INTERVAL_MS` | Time between two checks of the files for renewed certificates. With 0, they are read only at the start | 0 | 0 to 31536000000 |
 | `access.token`<br>`LAMPORT_ACCESS_TOKEN` | Token that clients share, for development and tests. Has the role `write` for the whole system | None | Text |
 | `access.admin_token`<br>`LAMPORT_ADMIN_TOKEN` | Token with the role `admin` for the whole system. Without it, `access.token` has that role | None | Text |
-| `access.identity_provider.key_sources`<br>`LAMPORT_JWT_KEY_SOURCES` | Addresses of the keys of the identity provider (JWKS), with commas between them in the variable. Turns it on | None | List of texts |
-| `access.identity_provider.key_refresh_interval_ms`<br>`LAMPORT_JWT_KEY_REFRESH_INTERVAL_MS` | Time between two reads of the keys. With 0, they are read only at the start | 60000 | 0 to 31536000000 |
+| `access.identity_provider.key_sources`<br>`LAMPORT_JWT_KEY_SOURCES` | Addresses of the keys of the identity provider (JWKS), separated by commas in the variable. Turns on its tokens | None | List of texts |
+| `access.identity_provider.key_refresh_interval_ms`<br>`LAMPORT_JWT_KEY_REFRESH_INTERVAL_MS` | Time between two reads of the keys. With 0, they aren't read again after the first successful read | 60000 | 0 to 31536000000 |
 | `access.identity_provider.ca_file`<br>`LAMPORT_JWT_CA_FILE` | Authorities for the certificates of the key sources, as PEM. Without it, those of the system | None | Text |
 | `access.identity_provider.issuer`<br>`LAMPORT_JWT_ISSUER` | Issuer (`iss`) that each token names. Required with key sources | None | Text |
 | `access.identity_provider.audience`<br>`LAMPORT_JWT_AUDIENCE` | Audience (`aud`) that each token names. Without it, the audience is not checked | None | Text |

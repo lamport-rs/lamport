@@ -26,8 +26,8 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
      event stream, a live query or a call that manages contexts. End an event stream with `NODE_STOPPING` when
      `Frontend::ended` is cancelled.
    - **Expired token**: pass a stream of responses through `Expiry::end`. A call that takes its messages with
-     `Inbound::of` ends by itself. Hold the call open in `keycloak_tokens_end_each_call_with_a_stream_of_responses`,
-     which fails for a method that it doesn't know.
+     `Inbound::of` ends by itself. Add the call to `first_message` in `lamport-e2e-tests/tests/identity_provider.rs`.
+     A test fails for a method that isn't there.
    - **Context**: read it with `request::context`, which rejects a call without the metadata. Calls that manage contexts
      take it from the message.
    - **Deleted context**: watch the context of a stream of a handler or a consumer with `EventStore::watch`, and end the

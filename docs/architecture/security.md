@@ -40,8 +40,8 @@ provider](../admin/configuration.md#use-an-identity-provider). Its tokens are JS
 | `permissions`, or the configured claim | List of permissions, `<context>:<role>` by default |
 
 Times can be off by 5 seconds, because the clocks of two computers differ. The context `lamport-system` in a permission
-stands for the whole system. Roles are not case-sensitive. The node ignores a permission in another form or with an
-unknown role, and logs a warning.
+stands for the whole system. Roles are not case-sensitive. The node ignores a claim that isn't a list, and a permission
+in another form or with an unknown role. In each case, it logs a warning.
 
 The node reads the keys from JWKS documents at startup and at every refresh interval:
 
@@ -50,30 +50,32 @@ The node reads the keys from JWKS documents at startup and at every refresh inte
 - **Removed key**: the node rejects new calls with its tokens from the next interval on.
 - **Unreadable document**: the node logs an error, and continues with the keys that it read last from this source. It
   tries again every 5 seconds if it has never read the document, and otherwise at the next interval.
-- **Startup**: doesn't wait for a successful read. Without keys, the node rejects every token. The health checks don't
-  show this state.
+- **Startup**: waits for the first read of each document, for at most 10 seconds, also if it fails. Without keys, the
+  node rejects every token. The health checks don't show this state.
 
-The node remembers up to 10,000 accepted tokens, by their SHA-256 hash, until they expire or the keys change. A call
-with a remembered token takes 3 µs longer than one on an open server. The first check takes about 250 µs with `ES256`.
+The node remembers accepted tokens by their SHA-256 hash, until they expire or the keys change. At 10,000 tokens, it
+clears this memory. A call with a remembered token takes about 3 µs longer than one on an open server. The first check
+takes about 250 µs with `ES256`.
 
 ### Streams and expired tokens
 
-A call with a stream of responses ends with `TOKEN_INVALID` 5 seconds after its token expires. From then on, the node
-starts no delivery and accepts no messages on the stream. A consumer keeps the positions that it confirmed before. A
-call with a single response continues until it is done. This also applies to the [control
-channel](./node-roles.md#control-channel) between nodes.
+A call with a stream of responses ends with `TOKEN_INVALID` 5 seconds after its token expires. These calls include the
+[control channel](./node-roles.md#control-channel). From then on, the node starts no delivery and accepts no messages on
+the stream. The positions that a consumer confirmed before are stored. A call with a single response continues until it
+is done.
 
 To avoid an interruption, the client library replaces each stream before its token expires:
 
 | Stream | Replacement | Without a replacement |
 | --- | --- | --- |
 | Command handler | Open the new stream and subscribe, then [close](./commands.md#closing-a-handler-stream) the old one | Delivered commands have an unknown outcome |
-| Query handler | The same | Delivered queries end as unanswered |
+| Query handler | Open the new stream and subscribe, then close the old one | Delivered queries end as unanswered |
 | Consumer | Confirm the events that are being handled, close the old stream, then open the new one | Unconfirmed events are delivered again |
-| Event stream or read | Open a new call from the next position | The same, after the end |
+| Event stream or read | Open a new call from the next position | No further events until a new call |
 | Live query | Open a new live query with a new identifier, then cancel the old one | No updates until the client opens a new one |
 
-A consumer closes its old stream first, because the old stream would keep its segments.
+A consumer closes its old stream first, because the segments are [divided](./subscriptions.md#dividing-segments) between
+open streams.
 
 A role that the identity provider removes, or a removed key, doesn't end an open stream. The lifetime of the tokens
 therefore limits how long a caller who has lost access keeps a stream.

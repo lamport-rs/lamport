@@ -145,6 +145,7 @@ opens a new stream receives the open live queries again when it subscribes to th
 | Handler completed the updates | Remaining results and updates, then the outcome of the handler |
 | Query for the current results ended with another outcome than "done" | That outcome, without updates |
 | Sender cancelled the call | Nothing |
+| Token of the sender [expired](./security.md#streams-and-expired-tokens) | `TOKEN_INVALID` |
 | [Limit on unread results](./flow-control.md#limits-on-unread-query-results) or [on unread messages](./flow-control.md#limits-on-unread-messages) exceeded | `LEFT_UNREAD` |
 | Node shut down before the end of the current results | `NODE_STOPPING` immediately |
 | Node shut down after the end of the current results | `NODE_STOPPING`, after the node has finished its other calls or after `LAMPORT_SHUTDOWN_DRAIN_MS` |

@@ -393,8 +393,10 @@ fn an_incomplete_identity_provider_is_refused() {
             "access.token and access.identity_provider are alternatives. Set one of them"
         );
     }
-    // Without the keys, the server would be open.
+    // Without the keys, the server would be open. A setting with its default value shows the intention as well.
     for (variable, value) in [
+        ("LAMPORT_JWT_KEY_REFRESH_INTERVAL_MS", "60000"),
+        ("LAMPORT_JWT_PERMISSIONS_CLAIM", "permissions"),
         ("LAMPORT_JWT_KEY_REFRESH_INTERVAL_MS", "1000"),
         ("LAMPORT_JWT_CA_FILE", "/ca.pem"),
         ("LAMPORT_JWT_ISSUER", "https://idp.example"),
