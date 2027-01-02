@@ -43,6 +43,10 @@ pub(crate) enum Kind {
         default: String,
         values: Vec<String>,
     },
+    /// Either `true` or `false`.
+    Switch {
+        default: bool,
+    },
     /// Texts, none by default.
     List {
         example: String,
@@ -120,6 +124,9 @@ fn kind(declared: &Value) -> Kind {
             },
         };
     }
+    if let Some(default) = default.as_bool() {
+        return Kind::Switch { default };
+    }
     if let Some(values) = declared["oneOf"].as_array() {
         let values = values.iter().filter_map(|value| value["const"].as_str());
         return Kind::Choice {
@@ -156,6 +163,7 @@ pub fn template() -> String {
         let (values, value) = match setting.kind {
             Kind::Number { default, range } => (format!("A whole number {range}."), default.to_string()),
             Kind::Choice { default, values } => (format!("One of: {}.", values.join(", ")), default),
+            Kind::Switch { default } => ("Either true or false.".to_owned(), default.to_string()),
             Kind::Text {
                 default: Some(default), ..
             } => ("A text.".to_owned(), default),
@@ -186,7 +194,7 @@ mod tests {
     #[test]
     fn every_setting_is_declared_completely() {
         let settings = settings();
-        assert_eq!(settings.len(), 32);
+        assert_eq!(settings.len(), 33);
         for setting in settings {
             let key = setting.key();
             match setting.variable {
@@ -202,6 +210,7 @@ mod tests {
                 }
                 Kind::Text { default, example } => assert!(default.is_some() == example.is_empty(), "{key}"),
                 Kind::Choice { default, values } => assert!(values.contains(&default), "{key}"),
+                Kind::Switch { .. } => {}
                 Kind::List { example } => assert!(example.starts_with('['), "{key}"),
             }
             assert!(setting.meaning.ends_with('.'), "{key}");
@@ -231,6 +240,7 @@ mod tests {
             let (key, name) = (setting.key(), setting.path.last().unwrap());
             let (value, is_example) = match setting.kind {
                 Kind::Number { default, .. } => (default.to_string(), false),
+                Kind::Switch { default } => (default.to_string(), false),
                 Kind::Choice { default, .. }
                 | Kind::Text {
                     default: Some(default), ..
@@ -274,6 +284,7 @@ mod tests {
                     (default, "Text".to_owned())
                 }
                 Kind::Choice { default, values } => (format!("`{default}`"), format!("`{}`", values.join("`, `"))),
+                Kind::Switch { default } => (format!("`{default}`"), "`true`, `false`".to_owned()),
                 Kind::List { .. } => ("None".to_owned(), "List of texts".to_owned()),
                 Kind::Number { default, range } => {
                     let values = match range.most {

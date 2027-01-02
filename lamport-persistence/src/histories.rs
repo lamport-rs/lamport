@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::memory::{Began, Gate};
+use crate::memory::{Began, Gate, looked_up};
 use crate::page::{Body, Found, PAGE_BYTES};
 use crate::{Criterion, EventPage, PageQuery, StoredEvent, Tag};
 
@@ -153,6 +153,11 @@ impl Histories {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The number of bytes of all events.
+    pub(crate) fn bytes(&self) -> usize {
+        self.state().bytes
+    }
+
     /// Notes that a subscription to changes was opened, and removes everything.
     pub(crate) fn open(&self) {
         let mut state = self.state();
@@ -231,8 +236,9 @@ impl Histories {
             }
             known
         });
-        let known = known.collect();
+        let known: Vec<Known> = known.collect();
         drop(state);
+        looked_up("reads", known.iter().any(|known| known.last.is_some()));
         // Without this, each page of a long history would also get a page of later events, which it has no room for.
         let end = end_of_page(&events, limit);
         if let Some(end) = end {

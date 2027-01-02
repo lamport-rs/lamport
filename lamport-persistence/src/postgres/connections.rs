@@ -21,6 +21,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt as _};
+use lamport_telemetry::{Timer, names};
+use metrics::Gauge;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgQueryResult, PgRow, PgStatement, PgTypeInfo};
 use sqlx::{Describe, Either, Execute, Executor, Postgres, Transaction};
@@ -40,6 +42,8 @@ pub(super) struct Connections {
     shared: Arc<Shared>,
     /// The pool that statements run on.
     pool: fn(&Pools) -> &PgPool,
+    /// Its name in the metrics.
+    name: &'static str,
 }
 
 /// The pools of a node. All connect to the same host in the same way.
@@ -97,6 +101,7 @@ impl Connections {
                 password: password.map(Arc::new),
             }),
             pool: |pools| &pools.main,
+            name: "main",
         }
     }
 
@@ -104,6 +109,7 @@ impl Connections {
     pub(super) fn for_appends(&self) -> Self {
         Self {
             pool: |pools| &pools.appends,
+            name: "appends",
             ..self.clone()
         }
     }
@@ -171,7 +177,7 @@ impl Connections {
 
     /// Starts a transaction.
     pub(super) async fn begin(&self) -> sqlx::Result<Session> {
-        let (connection, mut host) = self.connection().await?;
+        let (connection, mut host, used) = self.connection().await?;
         // In a task of its own, which continues if the caller leaves. The driver knows of a transaction only after
         // the answer. Before that, it would return the connection to the pool with the transaction open, and the
         // next statements on it would never be committed.
@@ -180,6 +186,7 @@ impl Connections {
             Ok(Session {
                 on: On::Transaction(on),
                 host,
+                _used: used,
             })
         });
         begun.await.unwrap_or(Err(sqlx::Error::WorkerCrashed))
@@ -187,15 +194,17 @@ impl Connections {
 
     /// Takes a connection, for statements that each commit by themselves.
     pub(super) async fn acquire(&self) -> sqlx::Result<Session> {
-        let (connection, host) = self.connection().await?;
+        let (connection, host, used) = self.connection().await?;
         Ok(Session {
             on: On::Connection(connection),
             host,
+            _used: used,
         })
     }
 
     /// Waits for a connection, for at most the timeout of the pool, however often the wait starts again.
-    async fn connection(&self) -> sqlx::Result<(PoolConnection<Postgres>, Host)> {
+    async fn connection(&self) -> sqlx::Result<(PoolConnection<Postgres>, Host, Used)> {
+        let _timer = Timer::start(metrics::histogram!(names::DATABASE_CONNECTION_WAIT, "pool" => self.name));
         let patience = self.current().1.options().get_acquire_timeout();
         let taken = tokio::time::timeout(patience, async {
             loop {
@@ -213,9 +222,9 @@ impl Connections {
                 }
             }
         });
-        let taken = taken.await.unwrap_or(Err(sqlx::Error::PoolTimedOut))?;
+        let (connection, host) = taken.await.unwrap_or(Err(sqlx::Error::PoolTimedOut))?;
         self.shared.used.store(true, Ordering::Relaxed);
-        Ok(taken)
+        Ok((connection, host, Used::of(self.name)))
     }
 
     /// Returns the pool and what tells that it was given up, both as of one moment.
@@ -223,6 +232,24 @@ impl Connections {
         let mut host = self.shared.pools.subscribe();
         let pool = (self.pool)(&host.borrow_and_update()).clone();
         (Host(host), pool)
+    }
+}
+
+/// Counts a connection in the metrics, until this is dropped.
+#[derive(Debug)]
+struct Used(Gauge);
+
+impl Used {
+    fn of(pool: &'static str) -> Self {
+        let used = metrics::gauge!(names::DATABASE_CONNECTIONS, "pool" => pool);
+        used.increment(1);
+        Self(used)
+    }
+}
+
+impl Drop for Used {
+    fn drop(&mut self) {
+        self.0.decrement(1);
     }
 }
 
@@ -326,6 +353,7 @@ impl<'c> Executor<'c> for &'c Connections {
 pub(super) struct Session {
     on: On,
     host: Host,
+    _used: Used,
 }
 
 #[derive(Debug)]
@@ -371,7 +399,7 @@ impl<'c> Executor<'c> for &'c mut Session {
         'c: 'e,
         E: 'q + Execute<'q, Postgres>,
     {
-        let Session { on, host } = self;
+        let Session { on, host, .. } = self;
         Box::pin(RowsUnlessLost {
             lost: Box::pin(host.lost()),
             rows: Some(on.connection().fetch_many(query)),
@@ -383,7 +411,7 @@ impl<'c> Executor<'c> for &'c mut Session {
         'c: 'e,
         E: 'q + Execute<'q, Postgres>,
     {
-        let Session { on, host } = self;
+        let Session { on, host, .. } = self;
         Box::pin(unless_lost(host, on.connection().fetch_optional(query)))
     }
 
@@ -391,7 +419,7 @@ impl<'c> Executor<'c> for &'c mut Session {
     where
         'c: 'e,
     {
-        let Session { on, host } = self;
+        let Session { on, host, .. } = self;
         Box::pin(unless_lost(host, on.connection().prepare_with(sql, parameters)))
     }
 
@@ -399,7 +427,7 @@ impl<'c> Executor<'c> for &'c mut Session {
     where
         'c: 'e,
     {
-        let Session { on, host } = self;
+        let Session { on, host, .. } = self;
         Box::pin(unless_lost(host, on.connection().describe(sql)))
     }
 }

@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 
 use crate::memory::{Began, Memory};
 use crate::tail::Stored;
-use crate::{Append, Appended, Condition, Criterion, DatabaseError, Error, NewEvent, Result, StoreSettings};
+use crate::{Append, Appended, Condition, Criterion, DatabaseError, Error, NewEvent, Result, StoreSettings, measure};
 
 /// Number of appends in one transaction at most.
 const MAX_APPENDS: usize = 256;
@@ -305,12 +305,13 @@ impl<B: Batch> Drain<B> {
         while let Some(mut jobs) = self.take() {
             let began = self.appends.memory.tail.begin();
             let appends: Vec<&Append> = jobs.iter().map(|job| &job.append).collect();
+            let timer = measure("append");
             let Together {
                 outcomes,
                 unknown,
                 unreachable,
             } = write_each_or_together(&*self.appends.batch, &self.context, &appends).await;
-            drop(appends);
+            drop((appends, timer));
             let stored = |written: &Written| written.outcome.as_ref().is_ok_and(|at| at.first < at.next);
             if let Some(listener) = self.appends.listener.get()
                 && (unknown || outcomes.iter().any(stored))

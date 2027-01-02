@@ -1,0 +1,20 @@
+[package]
+name = "lamport-telemetry"
+description = "The metrics of a Lamport server: their names, and where they are collected."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
+keywords = ["metrics", "prometheus"]
+categories = ["development-tools::profiling"]
+
+[dependencies]
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true

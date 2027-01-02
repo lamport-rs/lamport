@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use futures_util::Stream;
 use futures_util::stream::unfold;
+use lamport_telemetry::names;
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -82,7 +83,7 @@ impl Acceptor {
                     starting: Some((PREFACE_BYTES, Box::pin(tokio::time::sleep(self.limits.timeout)))),
                     timeout: self.limits.timeout,
                     blocked: None,
-                    _place: place,
+                    _place: Place::take(place),
                 };
             }
             // Closed and not left waiting, so that the client can try another node.
@@ -110,7 +111,24 @@ pub(crate) struct Connection {
     timeout: Duration,
     /// Until when the client has to accept more data. Present while it accepts none.
     blocked: Option<Pin<Box<Sleep>>>,
-    _place: OwnedSemaphorePermit,
+    _place: Place,
+}
+
+/// A place within the limit, which counts as an open connection in the metrics.
+#[derive(Debug)]
+struct Place(#[expect(dead_code, reason = "dropping it frees the place")] OwnedSemaphorePermit);
+
+impl Place {
+    fn take(permit: OwnedSemaphorePermit) -> Self {
+        metrics::gauge!(names::CLIENT_CONNECTIONS).increment(1);
+        Self(permit)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        metrics::gauge!(names::CLIENT_CONNECTIONS).decrement(1);
+    }
 }
 
 impl Connection {
@@ -235,7 +253,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Semaphore;
 
-    use super::Connection;
+    use super::{Connection, Place};
 
     #[tokio::test]
     async fn an_accepted_connection_has_no_delay() {
@@ -256,7 +274,7 @@ mod tests {
             starting: None,
             timeout: Duration::from_secs(10),
             blocked: None,
-            _place: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            _place: Place::take(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
         };
         let full = |_: SockRef<'_>| Err(ErrorKind::WouldBlock.into());
         tokio::time::pause();
@@ -289,7 +307,7 @@ mod tests {
             starting: None,
             timeout: Duration::from_secs(10),
             blocked: None,
-            _place: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            _place: Place::take(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
         };
         let mut cx = Context::from_waker(Waker::noop());
         let bytes = vec![0; 64 * 1024];

@@ -15,6 +15,7 @@ categories = ["network-programming"]
 axum = { workspace = true }
 futures-util = { workspace = true }
 http-body = { workspace = true }
+metrics = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
@@ -27,6 +28,7 @@ tracing = { workspace = true }
 lamport-eventstore = { workspace = true }
 lamport-gateway = { workspace = true }
 lamport-persistence = { workspace = true }
+lamport-telemetry = { workspace = true }
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }

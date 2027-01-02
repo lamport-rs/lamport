@@ -7,7 +7,7 @@
 //!
 //! Responses are not checked: clients ignore what they don't support.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::LazyLock;
 
@@ -99,7 +99,12 @@ fn decode_as<U: Message + Default>(request: Option<usize>, encoded: &[u8], field
 
 /// Whether the client of the method at `path` sends more than one message.
 pub(crate) fn is_stream(path: &str) -> bool {
-    CONTRACT.streams.contains(path)
+    method(path).is_some_and(|method| method.is_stream)
+}
+
+/// Returns the method at `path`, if the contract has one.
+pub(crate) fn method(path: &str) -> Option<&'static Method> {
+    CONTRACT.methods.get(path)
 }
 
 fn undecodable() -> Status {
@@ -111,8 +116,18 @@ struct Contract {
     messages: Vec<Fields>,
     /// The index of each message that is a request, by its full name.
     requests: HashMap<String, usize>,
-    /// The path of each method whose client sends more than one message.
-    streams: HashSet<String>,
+    /// Each method by its path.
+    methods: HashMap<String, Method>,
+}
+
+/// What the contract says about a method.
+#[derive(Debug)]
+pub(crate) struct Method {
+    /// The service with its package, such as `lamport.events.v1.EventsService`.
+    pub(crate) service: String,
+    pub(crate) name: String,
+    /// Whether the client sends more than one message.
+    is_stream: bool,
 }
 
 /// The number of each field of a message, and the index of the message in it, if it contains one.
@@ -140,14 +155,20 @@ impl Contract {
             let name = method.input_type().trim_start_matches('.');
             Some((name.to_owned(), index(name)?))
         });
-        let streams = files.file.iter().flat_map(|file| {
+        let methods = files.file.iter().flat_map(|file| {
             file.service.iter().flat_map(move |service| {
-                let methods = service.method.iter().filter(|method| method.client_streaming());
-                methods.map(move |method| format!("/{}.{}/{}", file.package(), service.name(), method.name()))
+                service.method.iter().map(move |method| {
+                    let method = Method {
+                        service: format!("{}.{}", file.package(), service.name()),
+                        name: method.name().to_owned(),
+                        is_stream: method.client_streaming(),
+                    };
+                    (format!("/{}/{}", method.service, method.name), method)
+                })
             })
         });
         Self {
-            streams: streams.collect(),
+            methods: methods.collect(),
             requests: requests.collect(),
             messages: found.iter().map(|(_, message)| fields(message)).collect(),
         }
@@ -232,7 +253,8 @@ mod tests {
 
     #[test]
     fn only_handlers_and_consumers_send_more_than_one_message() {
-        let mut streams: Vec<_> = CONTRACT.streams.iter().collect();
+        let methods = CONTRACT.methods.keys();
+        let mut streams: Vec<_> = methods.filter(|path| super::is_stream(path)).collect();
         streams.sort_unstable();
         assert_eq!(
             streams,

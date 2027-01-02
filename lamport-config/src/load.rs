@@ -152,6 +152,7 @@ fn parse(text: &str, settings: &[Setting]) -> Result<Value, String> {
         let right = match &setting.kind {
             Kind::Text { .. } => value.is_string(),
             Kind::Choice { values, .. } => values.iter().any(|known| value == known),
+            Kind::Switch { .. } => value.is_boolean(),
             Kind::List { .. } => value.as_array().is_some_and(|items| items.iter().all(Value::is_string)),
             Kind::Number { range, .. } => value.as_u64().is_some_and(|number| range.contains(number)),
         };
@@ -233,6 +234,7 @@ fn from_variable(name: &str, kind: &Kind, value: Result<String, VarError>) -> Re
             let number = value.parse().ok().filter(|number| range.contains(*number));
             number.map(Value::from)
         }
+        Kind::Switch { .. } => value.parse::<bool>().ok().map(Value::from),
         // No list has a variable.
         Kind::List { .. } => None,
     });
@@ -244,6 +246,7 @@ fn wrong(name: &str, kind: &Kind) -> String {
     match kind {
         Kind::Text { .. } => format!("{name} must be text"),
         Kind::Choice { values, .. } => format!("{name} must be one of: {}", values.join(", ")),
+        Kind::Switch { .. } => format!("{name} must be true or false"),
         Kind::List { .. } => format!("{name} must be a list of texts"),
         Kind::Number { range, .. } => format!("{name} must be a whole number {range}"),
     }

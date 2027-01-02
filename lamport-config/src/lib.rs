@@ -11,5 +11,5 @@ pub use crate::load::{Error, Purpose, load};
 pub use crate::schema::template;
 pub use crate::settings::{
     AppendDurability, Commands, Database, Events, Limits, Listen, PasswordCommand, Queries, Reclaim, Secret, Settings,
-    Shutdown, Tls, TlsMode,
+    Shutdown, Telemetry, Tls, TlsMode,
 };

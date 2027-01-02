@@ -2,6 +2,7 @@
 
 mod health;
 mod listener;
+mod metrics;
 mod settings;
 
 use std::io;
@@ -13,6 +14,7 @@ use std::time::Duration;
 use lamport_eventstore::EventStore;
 use lamport_frontend::Frontend;
 use lamport_persistence::Store;
+use lamport_telemetry::PrometheusHandle;
 use tokio::net::TcpListener;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -73,10 +75,13 @@ pub struct Server {
     address: SocketAddr,
     health: Health,
     metrics_address: SocketAddr,
+    /// Absent if they are turned off.
+    metrics: Option<PrometheusHandle>,
 }
 
 impl Server {
-    /// Opens the database of `config`, and then listens on its address. The health checks respond before that.
+    /// Opens the database of `config`, and then listens on its address. The health checks and the metrics
+    /// respond before that.
     ///
     /// While the port of the database refuses connections, or PostgreSQL is starting, it is tried for 30 seconds.
     ///
@@ -85,7 +90,8 @@ impl Server {
     /// Returns [`Error::Database`] if the database can't be opened, and [`Error::Listen`] if an address can't be used.
     pub async fn bind(config: Config) -> Result<Self, Error> {
         let (metrics_listener, metrics_address) = listen(config.metrics_address).await?;
-        let health = Health::serve(metrics_listener);
+        let metrics = config.prometheus.then(lamport_telemetry::prometheus);
+        let health = Health::serve(metrics_listener, metrics.clone());
         let store = Store::open(&config.database, config.store).await?;
         let (listener, address) = listen(config.address).await?;
         Ok(Self {
@@ -95,6 +101,7 @@ impl Server {
             address,
             health,
             metrics_address,
+            metrics,
         })
     }
 
@@ -104,7 +111,7 @@ impl Server {
         self.address
     }
 
-    /// The address of the health checks. It has the assigned port if the port in [`Config`] is 0.
+    /// The address of the health checks and the metrics. It has the assigned port if the port in [`Config`] is 0.
     #[must_use]
     pub fn metrics_address(&self) -> SocketAddr {
         self.metrics_address
@@ -164,6 +171,7 @@ impl Server {
                 ended = serving => ended.map_err(Error::Serve),
                 () = events.follow(reclaim_rows) => Ok(()),
                 () = events.store().replaced() => Err(Error::Replaced),
+                () = metrics::read(events.store(), self.metrics.as_ref()) => Ok(()),
             }
         });
         self.health.set_ready(true);

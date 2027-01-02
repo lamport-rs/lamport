@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lamport_persistence::{Change, Result, Store, Subscription, SubscriptionChange};
+use lamport_telemetry::names;
 use tokio::sync::{Notify, watch};
 use tokio::time::MissedTickBehavior;
 
@@ -199,6 +200,7 @@ impl EventStore {
 
     /// Subscribes to changes, again whenever the subscription is lost, and ends the watches on deleted contexts.
     async fn listen(&self) {
+        let reachable = metrics::gauge!(names::DATABASE_REACHABLE);
         let mut attempts = tokio::time::interval(RETRY);
         attempts.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -206,10 +208,12 @@ impl EventStore {
             let mut changes = match self.store.changes().await {
                 Ok(changes) => changes,
                 Err(error) => {
+                    reachable.set(0);
                     tracing::warn!(name: "eventstore.subscribe.failed", error = %error, "cannot subscribe to changes");
                     continue;
                 }
             };
+            reachable.set(1);
             self.subscribed.notify_one();
             // The database was away, and can have lost commits, or stored appends after their followers had looked.
             self.followers.all_changed();
@@ -217,6 +221,7 @@ impl EventStore {
             while let Change::Deleted(context) = changes.next().await {
                 self.end(&context);
             }
+            reachable.set(0);
             tracing::warn!(
                 name: "eventstore.subscription.interrupted",
                 "lost the subscription to changes, subscribing again",

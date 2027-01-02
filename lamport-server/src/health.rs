@@ -1,4 +1,4 @@
-//! Answers over HTTP whether the server is alive, and whether it is ready.
+//! Answers over HTTP whether the server is alive, whether it is ready, and with its metrics.
 
 use std::convert::Infallible;
 use std::future::ready;
@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hyper::body::Incoming;
+use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use lamport_telemetry::PrometheusHandle;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_util::task::AbortOnDropHandle;
@@ -31,10 +33,10 @@ pub(crate) struct Health {
 }
 
 impl Health {
-    /// Answers the requests to `listener`. The server isn't ready at first.
-    pub(crate) fn serve(listener: TcpListener) -> Self {
+    /// Answers the requests to `listener`, also for `metrics` if they are collected. The server isn't ready at first.
+    pub(crate) fn serve(listener: TcpListener, metrics: Option<PrometheusHandle>) -> Self {
         let is_ready = Arc::new(AtomicBool::new(false));
-        let serving = tokio::spawn(serve(listener, Arc::clone(&is_ready)));
+        let serving = tokio::spawn(serve(listener, Arc::clone(&is_ready), metrics));
         Self {
             is_ready,
             _serving: AbortOnDropHandle::new(serving),
@@ -47,13 +49,14 @@ impl Health {
     }
 }
 
-async fn serve(listener: TcpListener, is_ready: Arc<AtomicBool>) {
+async fn serve(listener: TcpListener, is_ready: Arc<AtomicBool>, metrics: Option<PrometheusHandle>) {
     let places = Arc::new(Semaphore::new(CONNECTIONS));
     while let Ok(place) = Arc::clone(&places).acquire_owned().await {
         let stream = accept(&listener).await;
-        let is_ready = Arc::clone(&is_ready);
+        let (is_ready, metrics) = (Arc::clone(&is_ready), metrics.clone());
         let service = service_fn(move |request: Request<Incoming>| {
-            let response = response(request.method(), request.uri().path(), is_ready.load(Ordering::Relaxed));
+            let is_ready = is_ready.load(Ordering::Relaxed);
+            let response = response(request.method(), request.uri().path(), is_ready, metrics.as_ref());
             ready(Ok::<_, Infallible>(response))
         });
         // One request per connection, as probes send it.
@@ -67,7 +70,13 @@ async fn serve(listener: TcpListener, is_ready: Arc<AtomicBool>) {
     }
 }
 
-fn response(method: &Method, path: &str, is_ready: bool) -> Response<String> {
+fn response(method: &Method, path: &str, is_ready: bool, metrics: Option<&PrometheusHandle>) -> Response<String> {
+    if let (&Method::GET | &Method::HEAD, "/metrics", Some(metrics)) = (method, path, metrics) {
+        let mut response = Response::new(metrics.render());
+        let format = HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8");
+        response.headers_mut().insert(CONTENT_TYPE, format);
+        return response;
+    }
     let (status, text) = match (method, path) {
         (&Method::GET | &Method::HEAD, "/health/live") => (StatusCode::OK, "alive\n"),
         (&Method::GET | &Method::HEAD, "/health/ready") if is_ready => (StatusCode::OK, "ready\n"),
@@ -93,7 +102,7 @@ mod tests {
     async fn silent_clients_delay_a_check_and_do_not_prevent_it() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let _health = Health::serve(listener);
+        let _health = Health::serve(listener, None);
         let mut silent = Vec::new();
         for _ in 0..CONNECTIONS {
             silent.push(TcpStream::connect(address).await.unwrap());

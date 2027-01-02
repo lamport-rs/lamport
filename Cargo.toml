@@ -1,5 +1,5 @@
 [workspace]
-members = ["lamport-config", "lamport-e2e-tests", "lamport-eventstore", "lamport-frontend", "lamport-gateway", "lamport-persistence", "lamport-server", "lamport-testing"]
+members = ["lamport-config", "lamport-e2e-tests", "lamport-eventstore", "lamport-frontend", "lamport-gateway", "lamport-persistence", "lamport-server", "lamport-telemetry", "lamport-testing"]
 resolver = "3"
 
 [workspace.package]
@@ -18,6 +18,8 @@ futures-util = { version = "0.3", default-features = false }
 http-body = "1.0.1"
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
+metrics = { version = "0.25", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 prost = "0.14"
@@ -30,6 +32,7 @@ serde-saphyr = { version = "3", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 socket2 = "0.6"
 sqlx = { version = "0.8", default-features = false }
+sysinfo = { version = "0.40", default-features = false }
 testcontainers-modules = "0.15"
 thiserror = "2"
 tokio = "1"
@@ -49,6 +52,7 @@ lamport-frontend = { path = "lamport-frontend" }
 lamport-gateway = { path = "lamport-gateway" }
 lamport-persistence = { path = "lamport-persistence" }
 lamport-server = { path = "lamport-server" }
+lamport-telemetry = { path = "lamport-telemetry" }
 lamport-testing = { path = "lamport-testing" }
 
 [workspace.lints.rust]
