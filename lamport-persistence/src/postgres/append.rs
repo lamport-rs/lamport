@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use sqlx::postgres::PgArguments;
 use sqlx::{Arguments as _, Postgres as Pg, QueryBuilder, Row as _};
 
-use crate::append::{self, Batch, Decision, Failure, Link, decide};
+use crate::append::{self, Batch, Decision, Failure, Link, Written, decide, written};
 use crate::postgres::connections::{Connections, Session};
 use crate::postgres::events::{ContextRef, push_context, push_violated, violated};
 use crate::{Append, Appended, Condition, Durability, Error, NewEvent, Result};
@@ -43,7 +43,7 @@ impl Writer {
         &self,
         context: &str,
         appends: &[&Append],
-    ) -> std::result::Result<Option<Vec<Result<Appended>>>, Failure> {
+    ) -> std::result::Result<Option<Vec<Written>>, Failure> {
         let conditions = append::conditions(appends);
         let events: usize = appends.iter().map(|append| append.events.len()).sum();
         let terms = conditions.iter().flat_map(|condition| &condition.criteria);
@@ -69,7 +69,7 @@ impl Writer {
         };
         let mut connection = self.pool.acquire().await.map_err(without_connection)?;
         let stored = store_events(&mut connection, target, &decision.accepted, &decision.receipts).await;
-        let Some(head) = stored.map_err(while_committing)? else {
+        let Some((id, head)) = stored.map_err(while_committing)? else {
             return Ok(None);
         };
         let moved = |outcome: Result<Appended>| {
@@ -78,15 +78,12 @@ impl Writer {
                 next: appended.next - assumed + head,
             })
         };
-        Ok(Some(decision.outcomes.into_iter().map(moved).collect()))
+        let outcomes = decision.outcomes.into_iter().map(moved).collect();
+        Ok(Some(written((id, head), outcomes)))
     }
 
     /// Writes `appends` in a transaction that locks the context first.
-    async fn write_locked(
-        &self,
-        context: &str,
-        appends: &[&Append],
-    ) -> std::result::Result<Vec<Result<Appended>>, Failure> {
+    async fn write_locked(&self, context: &str, appends: &[&Append]) -> std::result::Result<Vec<Written>, Failure> {
         let mut tx = self.pool.begin().await.map_err(without_connection)?;
         let events = appends.iter().flat_map(|append| &append.events);
         allow_transfer(&mut tx, events.map(NewEvent::size).sum())
@@ -95,7 +92,7 @@ impl Writer {
         let locked = lock(&mut tx, context, self.durability).await.map_err(before_commit)?;
         let Some((id, head)) = locked else {
             let missing = |_| Err(Error::ContextMissing(context.to_owned()));
-            return Ok(appends.iter().map(missing).collect());
+            return Ok(written((0, 0), appends.iter().map(missing).collect()));
         };
         // Read under the lock: an append that was under way when it was repeated is stored by now, or finds the
         // repetition stored.
@@ -110,17 +107,13 @@ impl Writer {
             store(&mut tx, id, &decision).await.map_err(before_commit)?;
             tx.commit().await.map_err(|error| Failure::Commit(error.into()))?;
         }
-        Ok(decision.outcomes)
+        Ok(written((id, head), decision.outcomes))
     }
 }
 
 #[async_trait]
 impl Batch for Writer {
-    async fn write_together(
-        &self,
-        context: &str,
-        appends: &[&Append],
-    ) -> std::result::Result<Vec<Result<Appended>>, Failure> {
+    async fn write_together(&self, context: &str, appends: &[&Append]) -> std::result::Result<Vec<Written>, Failure> {
         if let Some(outcomes) = self.write_at_once(context, appends).await? {
             return Ok(outcomes);
         }
@@ -260,8 +253,8 @@ fn push_moved<'a>(query: &mut QueryBuilder<'a, Pg>, target: &Target<'a>, events:
         .push(" AS position)");
 }
 
-/// Stores `events` with their tags, and `receipts`, and moves the head of `target`, in one statement. Returns the head
-/// before that, or `None` if nothing was stored.
+/// Stores `events` with their tags, and `receipts`, and moves the head of `target`, in one statement. Returns the
+/// identifier of the context and its head before that, or `None` if nothing was stored.
 ///
 /// The positions of `events` and `receipts` count from the one of the first event.
 async fn store_events<'a>(
@@ -269,7 +262,7 @@ async fn store_events<'a>(
     target: Target<'a>,
     events: &[(i64, &'a NewEvent)],
     receipts: &[(&'a str, Appended)],
-) -> sqlx::Result<Option<i64>> {
+) -> sqlx::Result<Option<(i64, i64)>> {
     let first = events.first().map_or(0, |(position, _)| *position);
     let (mut positions, mut timestamps, mut names, mut bodies) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut tag_positions, mut tag_keys, mut tag_values) = (Vec::new(), Vec::new(), Vec::new());
@@ -343,7 +336,7 @@ async fn store_events<'a>(
             .push_bind(nexts)
             .push("::bigint[]) u (write_id, first, next))");
     }
-    query.push(" SELECT position");
+    query.push(" SELECT id, position");
     if let Target::Unlocked {
         durability: Durability::Deferred,
         ..
@@ -353,7 +346,7 @@ async fn store_events<'a>(
     }
     query.push(" FROM moved");
     let moved = query.build().fetch_optional(session).await?;
-    moved.map(|row| row.try_get(0)).transpose()
+    moved.map(|row| Ok((row.try_get(0)?, row.try_get(1)?))).transpose()
 }
 
 /// The number of events as the database counts them. An append has far fewer than that integer can count.
@@ -446,7 +439,7 @@ mod tests {
         STATEMENT_EVENTS, STATEMENT_TERMS, Writer, allow_transfer, before_commit, is_data_refused, is_refused, lock,
         while_committing, without_connection,
     };
-    use crate::append::{Batch as _, Failure, Link};
+    use crate::append::{Batch as _, Failure, Link, Written};
     use crate::engine::{Contexts as _, Events as _};
     use crate::postgres::{Postgres, sign_in};
     use crate::{
@@ -533,6 +526,12 @@ mod tests {
         format!("{} {:?}", page.head, page.events)
     }
 
+    /// What is the same for two contexts, which have different identifiers.
+    fn seen(written: &[Written]) -> Vec<String> {
+        let one = |one: &Written| format!("{:?} {}", one.outcome, one.stored_in.is_some());
+        written.iter().map(one).collect()
+    }
+
     #[tokio::test]
     async fn one_statement_decides_and_stores_as_a_transaction_does() {
         let (_postgres, engine) = engine().await;
@@ -565,9 +564,9 @@ mod tests {
         ];
         for (round, batch) in batches.iter().enumerate() {
             let appends: Vec<&Append> = batch.iter().collect();
-            let once = writer.write_at_once("once", &appends).await.unwrap();
+            let once = writer.write_at_once("once", &appends).await.unwrap().unwrap();
             let locked = writer.write_locked("locked", &appends).await.unwrap();
-            assert_eq!(format!("{once:?}"), format!("{:?}", Some(locked)), "round {round}");
+            assert_eq!(seen(&once), seen(&locked), "round {round}");
             assert_eq!(
                 stored(&engine, "once").await,
                 stored(&engine, "locked").await,
@@ -618,7 +617,7 @@ mod tests {
             assert_eq!(stored(&engine, "once").await, before, "round {round}");
             let once = writer.write_together("once", &appends).await.unwrap();
             let locked = writer.write_locked("locked", &appends).await.unwrap();
-            assert_eq!(format!("{once:?}"), format!("{locked:?}"), "round {round}");
+            assert_eq!(seen(&once), seen(&locked), "round {round}");
         }
         let missing = writer.write_at_once("missing", &[&plain(&[("x", "1")])]).await;
         assert!(missing.unwrap().is_none());

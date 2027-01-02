@@ -90,7 +90,7 @@ impl Turso {
             _owner: owner,
         });
         Ok(Self {
-            appends: Appends::new(events::Writer(Arc::clone(&db)), appends.waiting_bytes),
+            appends: Appends::new(events::Writer(Arc::clone(&db)), appends),
             db,
             changes: broadcast::channel(CHANGE_BUFFER).0,
         })

@@ -13,6 +13,7 @@ mod page;
 mod postgres;
 mod snapshots;
 mod subscriptions;
+mod tail;
 mod turso;
 
 use std::fmt;
@@ -178,7 +179,9 @@ impl Store {
     ///
     /// Returns an error if the database fails.
     pub async fn delete_context(&self, name: &str) -> Result<bool> {
-        self.engine.delete_context(name).await
+        let deleted = self.engine.delete_context(name).await;
+        self.engine.tail().forget(name);
+        deleted
     }
 
     /// Returns whether a context exists.
@@ -250,6 +253,30 @@ impl Store {
     /// database fails.
     pub async fn read(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
         self.engine.read(context, query).await
+    }
+
+    /// Reads a page as [`Self::read`] does, for someone who follows the context and continues from another page.
+    ///
+    /// New events can come from memory. They are there while the listener of this store says that the context is
+    /// followed, and a subscription to the [changes](Self::changes) is open. The page then has every event of which the
+    /// listener was told, and can lack one that was stored just now.
+    ///
+    /// After the database lost commits, the page can have lost events until the subscription ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context doesn't exist, was deleted since the page that `query` continues, or the
+    /// database fails.
+    pub async fn read_next(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
+        if let Some(page) = self.engine.tail().read(context, query) {
+            return Ok(page);
+        }
+        let page = self.engine.read(context, query).await?;
+        if query.context_id.is_some() && page.head < query.from {
+            // The page before this one ended above the head, so the database has lost commits.
+            self.engine.tail().forget(context);
+        }
+        Ok(page)
     }
 
     /// Returns the position that the next event of a context receives.
@@ -403,7 +430,11 @@ impl Store {
         read: i64,
         positions: &[(i32, i64)],
     ) -> Result<bool> {
-        self.engine.confirm(context, name, generation, read, positions).await
+        let stored = self.engine.confirm(context, name, generation, read, positions).await?;
+        if !stored {
+            self.engine.tail().forget(context);
+        }
+        Ok(stored)
     }
 
     /// Stores why a consumer can't handle the next event of `segment`. Returns `false`, and stores nothing, if the
@@ -436,6 +467,7 @@ impl Store {
     /// Returns an error if the database doesn't accept the subscription within 10 seconds, or within 45 seconds if it
     /// refuses the password and the password command runs.
     pub async fn changes(&self) -> Result<Changes> {
-        self.engine.changes().await
+        let changes = self.engine.changes().await?;
+        Ok(changes.with(self.engine.tail().listen()))
     }
 }

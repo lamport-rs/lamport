@@ -222,6 +222,7 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `limits.unread_total_bytes`<br>`LAMPORT_LIMIT_UNREAD_TOTAL_BYTES` | Bytes of unread results and updates of all queries | 268435456 | At least 4194304 |
 | `limits.waiting_call_bytes`<br>`LAMPORT_LIMIT_WAITING_CALL_BYTES` | Bytes of commands and queries that wait for a handler, and of open live queries, of all clients | 268435456 | At least 1 |
 | `limits.waiting_append_bytes`<br>`LAMPORT_LIMIT_WAITING_APPEND_BYTES` | Bytes of appends and snapshots that wait for the database, of all clients | 268435456 | At least 1 |
+| `limits.new_events_cache_bytes`<br>`LAMPORT_LIMIT_NEW_EVENTS_CACHE_BYTES` | Bytes of new events kept in memory for event streams and consumers, of all contexts. `0` disables the cache | 268435456 | At least 0 |
 | `limits.subscriptions`<br>`LAMPORT_LIMIT_SUBSCRIPTIONS` | Command or query names that one handler can subscribe to | 10000 | At least 1 |
 | `limits.append_events`<br>`LAMPORT_LIMIT_APPEND_EVENTS` | Events in one append | 10000 | 1 to 2147483647 |
 | `limits.append_bytes`<br>`LAMPORT_LIMIT_APPEND_BYTES` | Bytes of the events in one append. Each tag and each entry of the metadata counts 128 bytes more | 67108864 | 1 to 536870912 |

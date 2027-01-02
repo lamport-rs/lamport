@@ -36,9 +36,6 @@ The [context identifier](./contexts.md#name-and-identifier) alone isn't sufficie
 an earlier time, a new context can get an identifier that was already assigned after that time. Objects of the earlier
 context can still exist under this identifier.
 
-The history identifier is not the [revision](./contexts.md#revision). Published segments stay valid when
-the revision changes.
-
 ### Manifest
 
 The manifest is the database record of the published segments. For each segment, it contains the range, the object
@@ -484,5 +481,5 @@ storage. To store all bodies in the database again:
 
 - [Event store](./event-store.md): positions, conditions and appends
 - [Reading events](./reading-events.md): pages and streams
-- [Contexts](./contexts.md): identifiers and revision
+- [Contexts](./contexts.md): identifiers
 - [PostgreSQL](../admin/postgresql.md): durability and data loss on failover

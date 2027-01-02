@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn every_setting_is_declared_completely() {
         let settings = settings();
-        assert_eq!(settings.len(), 29);
+        assert_eq!(settings.len(), 30);
         for setting in settings {
             let key = setting.key();
             match setting.variable {
@@ -195,7 +195,11 @@ mod tests {
                 None => assert!(key.starts_with("database.password_command."), "{key}"),
             }
             match setting.kind {
-                Kind::Number { default, range } => assert!(range.least > 0 && range.contains(default), "{key}"),
+                Kind::Number { default, range } => {
+                    // A range is missing, or 0 disables what the setting limits.
+                    assert!(range.least > 0 || key == "limits.new_events_cache_bytes", "{key}");
+                    assert!(range.contains(default), "{key}");
+                }
                 Kind::Text { default, example } => assert!(default.is_some() == example.is_empty(), "{key}"),
                 Kind::Choice { default, values } => assert!(values.contains(&default), "{key}"),
                 Kind::List { example } => assert!(example.starts_with('['), "{key}"),

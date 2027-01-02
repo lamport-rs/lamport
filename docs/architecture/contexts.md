@@ -13,12 +13,6 @@ snapshots, subscriptions and append receipts reference the identifier. Each stat
 identifier. A read, an event stream and the stream of a consumer keep the identifier they started with, so they never
 continue in a new context with the same name.
 
-### Revision
-
-The revision is a random value on the context row. It changes when the database may have lost commits. A database that
-crashed or was restored can lose its latest commits, and new events then reuse their positions. Nodes key all [cached
-data](./reading-events.md#memory) of a context by its revision.
-
 ## Management
 
 Clients manage contexts with `lamport.admin.v1.ContextsService`:

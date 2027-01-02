@@ -12,6 +12,7 @@ use crate::events::selects_everything;
 use crate::page::{Body, Draft, Found, SENT_ALONG};
 use crate::postgres::Postgres;
 use crate::postgres::connections::{Connections, Session};
+use crate::tail::Tail;
 use crate::{Append, AppendListener, Appended, Condition, Criterion, Error, EventPage, PageQuery, Result, Tag};
 
 /// The positions that a search covers.
@@ -239,6 +240,10 @@ async fn bodies(pool: &Connections, context: &str, id: i64, positions: &[i64]) -
 impl Events for Postgres {
     fn listen(&self, listener: Arc<dyn AppendListener>) {
         self.appends.listen(listener);
+    }
+
+    fn tail(&self) -> &Arc<Tail> {
+        self.appends.tail()
     }
 
     async fn append(&self, context: &str, append: Append) -> Result<Appended> {

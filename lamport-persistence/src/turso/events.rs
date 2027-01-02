@@ -15,10 +15,11 @@ use std::time::Duration;
 use ::turso::Connection;
 use async_trait::async_trait;
 
-use crate::append::{self, Batch, Decision, Failure, decide};
+use crate::append::{self, Batch, Decision, Failure, Written, decide, written};
 use crate::engine::Events;
 use crate::events::selects_everything;
 use crate::page::{Body, Draft, Found, SENT_ALONG};
+use crate::tail::Tail;
 use crate::turso::sql::{self, Rows, Sql};
 use crate::turso::{Db, Turso};
 use crate::{Append, AppendListener, Appended, Condition, Criterion, Error, EventPage, PageQuery, Result, Tag};
@@ -253,18 +254,14 @@ pub(super) struct Writer(pub(super) Arc<Db>);
 
 #[async_trait]
 impl Batch for Writer {
-    async fn write_together(
-        &self,
-        context: &str,
-        appends: &[&Append],
-    ) -> std::result::Result<Vec<Result<Appended>>, Failure> {
+    async fn write_together(&self, context: &str, appends: &[&Append]) -> std::result::Result<Vec<Written>, Failure> {
         let before = Failure::BeforeCommit;
         let tx = self.0.begin().await.map_err(before)?;
         let (id, head) = match find_context(&tx, context, None).await {
             Ok(found) => found,
             Err(Error::ContextMissing(_)) => {
                 let missing = |_| Err(Error::ContextMissing(context.to_owned()));
-                return Ok(appends.iter().map(missing).collect());
+                return Ok(written((0, 0), appends.iter().map(missing).collect()));
             }
             Err(error) => return Err(before(error)),
         };
@@ -275,7 +272,7 @@ impl Batch for Writer {
             store(&tx, id, &decision).await.map_err(before)?;
             sql::run(&tx, "COMMIT").await.map_err(Failure::Commit)?;
         }
-        Ok(decision.outcomes)
+        Ok(written((id, head), decision.outcomes))
     }
 }
 
@@ -283,6 +280,10 @@ impl Batch for Writer {
 impl Events for Turso {
     fn listen(&self, listener: Arc<dyn AppendListener>) {
         self.appends.listen(listener);
+    }
+
+    fn tail(&self) -> &Arc<Tail> {
+        self.appends.tail()
     }
 
     async fn append(&self, context: &str, append: Append) -> Result<Appended> {

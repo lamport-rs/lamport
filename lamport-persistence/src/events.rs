@@ -34,7 +34,7 @@ impl Criterion {
     }
 
     /// Whether the criterion selects `event`.
-    fn matches(&self, event: &NewEvent) -> bool {
+    pub(crate) fn matches(&self, event: &NewEvent) -> bool {
         (self.names.is_empty() || self.names.contains(&event.name))
             && self.tags.iter().all(|tag| event.tags.contains(tag))
     }
@@ -131,6 +131,9 @@ pub struct AppendSettings {
     /// Number of bytes that the appends and snapshots waiting for the database take in memory at most, for all contexts
     /// together. A single append can exceed it.
     pub waiting_bytes: usize,
+    /// Number of bytes of new events that stay in memory for [`Store::read_next`](crate::Store::read_next) at most, for
+    /// all contexts together. With 0, none do.
+    pub cache_bytes: usize,
 }
 
 impl Default for AppendSettings {
@@ -138,6 +141,7 @@ impl Default for AppendSettings {
         Self {
             durability: Durability::Flushed,
             waiting_bytes: 256 << 20,
+            cache_bytes: 256 << 20,
         }
     }
 }

@@ -70,7 +70,7 @@ impl Follow {
             limit: PAGE_EVENTS,
             newest_first: false,
         };
-        events.store().read(&self.context, query).await
+        events.store().read_next(&self.context, query).await
     }
 
     /// Takes the next page, and returns the responses with its events. There is none if the client knows all of it,
