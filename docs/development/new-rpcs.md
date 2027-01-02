@@ -8,7 +8,10 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    `rs.lamport.events.v1`. A test fails if a file of the contract has other values.
 2. **Node role**: declare which [node role](../architecture/node-roles.md) processes the call, or that all nodes process
    it.
-3. **Access**: declare the required role and its scope. Without a declaration, the server rejects the call.
+3. **Access**: declare what the RPC requires in the function `need` in `lamport-frontend/src/access.rs`: an access and a
+   [role](../architecture/security.md#roles) in the context of the call. For an RPC that is not about that context,
+   declare `Need::Known`, and check the role and its scope in the service. Without a declaration, the server rejects the
+   call, and a unit test fails.
 4. **Limits**: before the request is decoded, count the entries of every repeated field and reject a request that
    exceeds the limit. Add a [setting](../architecture/configuration.md#declaring-a-setting) for a limit that operators
    may have to change. State a fixed limit in the contract. List both kinds in [Flow
@@ -32,7 +35,9 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
 6. **Leader**: send writes through leader [forwarding](../architecture/leadership.md#forwarding), and make them safe to
    retry.
 7. **Audit log**: write an entry if the RPC changes the configuration of the system, such as a context, a
-   subscription or leadership.
+   subscription or leadership. For a change of a subscription, declare the RPC as `Need::Change`, and call
+   `Caller::changes` once the request is valid and before the change. For a context, call `Caller::administers`, which
+   checks the role and writes the entry.
 8. **Metrics**: every RPC in the contract is [counted and timed](../architecture/observability.md#calls) without further
    code. `fails_without_context` in `lamport-frontend/src/calls.rs` must match the RPC only if it always fails with
    `CONTEXT_MISSING` in a context that doesn't exist. It matches `Handle`, and every RPC of `EventsService`,

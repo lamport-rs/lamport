@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use futures_util::stream::iter;
 use lamport_eventstore::EventStore;
+use lamport_security::Scope;
 use prost::Message;
 use tonic::{Request, Response, Status};
 
+use crate::access::Caller;
 use crate::failure::storage;
 use crate::proto::admin::contexts_service_server::ContextsService;
 use crate::proto::admin::create_context_response::Outcome;
@@ -40,8 +42,11 @@ impl ContextsService for Service {
         &self,
         request: Request<CreateContextRequest>,
     ) -> Result<Response<CreateContextResponse>, Status> {
+        let caller = Caller::of(&request)?;
         let CreateContextRequest { name } = request.into_inner();
         request::context_name(&name)?;
+        // A new context has no roles of its own.
+        caller.administers(Scope::System, &name)?;
         let created = self.events.store().create_context(&name).await.map_err(storage)?;
         let outcome = if created { Outcome::Created } else { Outcome::Exists };
         Ok(self.respond(CreateContextResponse {
@@ -51,9 +56,11 @@ impl ContextsService for Service {
 
     async fn list_contexts(
         &self,
-        _request: Request<ListContextsRequest>,
+        request: Request<ListContextsRequest>,
     ) -> Result<Response<ListContextsResponse>, Status> {
-        let names = self.events.store().contexts().await.map_err(storage)?;
+        let caller = Caller::of(&request)?;
+        let mut names = self.events.store().contexts().await.map_err(storage)?;
+        names.retain(|name| caller.is_in(name));
         let contexts = names.into_iter().map(|name| Context { name }).collect();
         Ok(self.respond(ListContextsResponse { contexts }))
     }
@@ -62,8 +69,10 @@ impl ContextsService for Service {
         &self,
         request: Request<DeleteContextRequest>,
     ) -> Result<Response<DeleteContextResponse>, Status> {
+        let caller = Caller::of(&request)?;
         let DeleteContextRequest { name } = request.into_inner();
         request::context_name(&name)?;
+        caller.administers(Scope::Context(&name), &name)?;
         let deleted = self.events.delete_context(&name).await.map_err(storage)?;
         Ok(self.respond(DeleteContextResponse { deleted }))
     }

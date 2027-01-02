@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn every_setting_is_declared_completely() {
         let settings = settings();
-        assert_eq!(settings.len(), 45);
+        assert_eq!(settings.len(), 47);
         for setting in settings {
             let key = setting.key();
             match setting.variable {
@@ -258,6 +258,7 @@ mod tests {
         }
         // A section without settings is a mistake.
         let defaults = defaults.replace("\n  password_command:\n", "\n");
+        let defaults = defaults.replace("\naccess:\n", "\n");
         assert_eq!(read(&defaults), Settings::default(), "{defaults}");
 
         // A certificate authority needs a check of the certificate, and only one setting has the password.

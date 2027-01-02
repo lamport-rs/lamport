@@ -2,6 +2,7 @@
 
 pub mod proto;
 
+mod access;
 mod append;
 mod calls;
 mod codec;
@@ -32,6 +33,7 @@ use axum::http::header::ORIGIN;
 use axum::response::{IntoResponse as _, Response};
 use lamport_eventstore::EventStore;
 use lamport_gateway::{Limits, QueryLimits};
+use lamport_security::Authentication;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -53,6 +55,7 @@ use crate::send::Sending;
 
 /// The services of a node for its clients.
 pub struct Frontend {
+    authentication: Arc<Authentication>,
     events: Arc<EventStore>,
     commands: Arc<commands::Bus>,
     queries: Arc<queries::Bus>,
@@ -78,14 +81,16 @@ impl fmt::Debug for Frontend {
 }
 
 impl Frontend {
-    /// Creates the services with a command bus that has `limits` and a query bus that has `query_limits`. The contexts
-    /// with everything they store are in `events`, and `event_limits` apply to appends, reads and subscriptions.
+    /// Creates the services for the callers that `authentication` identifies, with a command bus that has `limits` and
+    /// a query bus that has `query_limits`. The contexts with everything they store are in `events`, and
+    /// `event_limits` apply to appends, reads and subscriptions.
     ///
     /// What is queued on both counts towards [`Limits::queued_bytes`].
     ///
     /// Large messages that clients don't read have at most `sending_bytes` in sum.
     #[must_use]
     pub fn new(
+        authentication: Arc<Authentication>,
         events: Arc<EventStore>,
         limits: Limits,
         query_limits: QueryLimits,
@@ -96,6 +101,7 @@ impl Frontend {
         let commands = commands::Bus::new(limits);
         let queries = queries::Bus::new(query_limits, commands.queued_bytes());
         Self {
+            authentication,
             events,
             commands: Arc::new(commands),
             queries: Arc::new(queries),
@@ -172,6 +178,11 @@ impl Frontend {
             .layer(axum::middleware::map_request(move |request| {
                 std::future::ready(receive::limit(request, Arc::clone(&receiving), largest_append))
             }))
+            // Before a message is read, so that an unknown caller uses no memory for it.
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&self.authentication),
+                access::check,
+            ))
             .layer(axum::middleware::map_request(refuse_websites))
             // Around the others, so that it sees the response as the client does.
             .layer(axum::middleware::from_fn_with_state(

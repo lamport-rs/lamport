@@ -142,8 +142,8 @@ fn a_mistake_in_the_form_is_refused_with_its_place() {
         ),
         (
             "limit:\n  connections: 5\n",
-            "`limit` at line 1, column 1 is unknown. Expected: listen, database, commands, queries, events, limits, \
-             reclaim, shutdown, telemetry, log",
+            "`limit` at line 1, column 1 is unknown. Expected: listen, access, database, commands, queries, events, \
+             limits, reclaim, shutdown, telemetry, log",
         ),
         (
             "limits:\n  connections: 5\n  connections: 6\n",
@@ -333,6 +333,37 @@ fn an_incomplete_configuration_of_tls_is_refused() {
     // The file alone would be wrong.
     let text = "listen:\n  grpc_tls:\n    cert_file: /a.pem\n";
     read_with(text, &[("LAMPORT_GRPC_TLS_KEY_FILE", "/a.key")]).unwrap();
+}
+
+/// Otherwise a server is open, and nobody notices.
+#[test]
+fn an_incomplete_configuration_of_access_is_refused() {
+    let token = "access:\n  token: app\n";
+    for purpose in [Purpose::Server, Purpose::Development] {
+        let read = |text, variables: &[_]| read_for(purpose, text, variables).map(|settings| settings.access);
+        assert_eq!(
+            read("access:\n  admin_token: admin\n", &[]).unwrap_err(),
+            "access.admin_token requires access.token"
+        );
+        // As from a secret that is missing. Every other empty variable has no effect.
+        for (text, variable) in [("", "LAMPORT_ACCESS_TOKEN"), (token, "LAMPORT_ADMIN_TOKEN")] {
+            let error = read(text, &[(variable, "")]).unwrap_err();
+            assert_eq!(error, format!("{variable} is empty. Remove it, or set a value"));
+        }
+        // No client can send these in the metadata of a call.
+        for wrong in ["a b", "a\n", "\u{e9}"] {
+            let error = read("", &[("LAMPORT_ACCESS_TOKEN", wrong)]).unwrap_err();
+            let expected = "access.token must consist of visible ASCII characters, without spaces";
+            assert_eq!(error, expected, "{wrong:?}");
+            let error = read(token, &[("LAMPORT_ADMIN_TOKEN", wrong)]).unwrap_err();
+            assert_eq!(error, expected.replace("token", "admin_token"), "{wrong:?}");
+        }
+        let error = read("access:\n  token: ''\n", &[]).unwrap_err();
+        assert!(error.contains("access.token"), "{error}");
+        let access = read(token, &[("LAMPORT_ADMIN_TOKEN", "admin")]).unwrap();
+        assert_eq!(access.token.as_ref().unwrap().reveal(), "app");
+        assert!(!format!("{access:?}").contains("app"), "{access:?}");
+    }
 }
 
 /// An older server can read a file with settings that it doesn't have.

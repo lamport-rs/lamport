@@ -28,6 +28,7 @@ tracing = { workspace = true }
 lamport-eventstore = { workspace = true }
 lamport-gateway = { workspace = true }
 lamport-persistence = { workspace = true }
+lamport-security = { workspace = true }
 lamport-telemetry = { workspace = true }
 
 [build-dependencies]
@@ -36,6 +37,7 @@ tonic-prost-build = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [lints]
 workspace = true

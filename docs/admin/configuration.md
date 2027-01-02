@@ -171,6 +171,39 @@ To detect a missing renewal, monitor the [expiration](../architecture/observabil
 - **cert-manager**: don't use `ca.crt` from the Secret of the server as `client_ca_file`, unless the authority issues
   certificates only to clients of the server.
 
+## Require a token
+
+> [!WARNING]
+> Without [TLS](#configure-tls-for-clients), clients send their tokens unencrypted. The port for health checks and
+> metrics has no TLS, so a change of the log level always sends the admin token unencrypted. Change the level only over
+> a trusted network or a port forward.
+
+By default, every client that can connect has access to all data. To require a token from each client, set tokens that
+the clients share. Use shared tokens for development and tests.
+
+1. Generate two tokens, one for the applications and one for administration. Run the command once for each:
+
+   ```bash
+   openssl rand -hex 32
+   ```
+
+2. Start the server with both tokens:
+
+   ```bash
+   LAMPORT_ACCESS_TOKEN=<token> LAMPORT_ADMIN_TOKEN=<admin token> lamport --config-file lamport.yaml
+   ```
+
+| Token | Access |
+| --- | --- |
+| `LAMPORT_ACCESS_TOKEN` | All data in every context. Without an admin token, administration as well |
+| `LAMPORT_ADMIN_TOKEN` | All data in every context, and administration: creating and deleting contexts, changing the [log level](#configure-the-log) |
+
+Clients send the token in the [call metadata](../architecture/protocol.md#call-metadata) `authorization`. To replace a
+token, restart the server with the new one.
+
+The port for health checks and metrics requires a token only for changes of the log level. For the roles, see
+[Security](../architecture/security.md#roles).
+
 ## Start with a file
 
 1. Create a file with every setting and its default or an example, all commented out:
@@ -252,7 +285,8 @@ For the spans and the metrics, see [Observability](../architecture/observability
 ## Configure the log
 
 > [!WARNING]
-> Every client that can reach the port for health checks and metrics can change the level, and can turn the log off.
+> Unless the server [requires a token](#require-a-token), every client that can reach the port for health checks and
+> metrics can change the level, and can turn the log off.
 
 The server logs to the standard error stream. For a log collector, turn on JSON:
 
@@ -265,6 +299,12 @@ To change the level of a running server, without a restart:
 
 ```bash
 curl -X PUT http://localhost:19782/log/level/debug
+```
+
+If the server requires a token, send the admin token:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $LAMPORT_ADMIN_TOKEN" http://localhost:19782/log/level/debug
 ```
 
 The change applies until the server stops. To show the level:
@@ -283,7 +323,8 @@ An environment variable overrides its setting in the file. Nodes can therefore s
 LAMPORT_GRPC_PORT=19791 LAMPORT_METRICS_PORT=19792 lamport --config-file lamport.yaml
 ```
 
-An empty variable has no effect.
+An empty variable has no effect. The exceptions are `LAMPORT_ACCESS_TOKEN` and `LAMPORT_ADMIN_TOKEN`: if one of them is
+empty, the server doesn't start.
 
 > [!WARNING]
 > The server ignores an unknown variable without a message. After a typo such as `LAMPORT_LIMIT_CONECTIONS`, the
@@ -307,6 +348,8 @@ file must be valid even if a variable overrides it.
 | `password: 123456` | Not text. `password: "123456"` is valid |
 | `password:` and `password_command:` | Alternatives, both set |
 | `ca_file:` without `mode: verify-full`, or `cert_file:` without `key_file:` | Setting without the one that it requires |
+| `token: "two words"` | Token with a space, or with a character that isn't visible ASCII |
+| `admin_token:` without `token:` | Setting without the one that it requires |
 | `receiving_bytes: 4194304` | Smaller than the [largest append](../architecture/flow-control.md#limits-on-a-request) |
 | `endpoint: otel:4317` with `traces: true` | Not a URL |
 | `limits:` without a setting | Section without settings |
@@ -344,6 +387,8 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `listen.grpc_tls.key_file`<br>`LAMPORT_GRPC_TLS_KEY_FILE` | Private key of `listen.grpc_tls.cert_file`, as PEM | None | Text |
 | `listen.grpc_tls.client_ca_file`<br>`LAMPORT_GRPC_TLS_CLIENT_CA_FILE` | Authorities for client certificates, as PEM. With it, each client needs a certificate of one of them | None | Text |
 | `listen.grpc_tls.refresh_interval_ms`<br>`LAMPORT_GRPC_TLS_REFRESH_INTERVAL_MS` | Time between two checks of the files for renewed certificates. With 0, they are read only at the start | 0 | 0 to 31536000000 |
+| `access.token`<br>`LAMPORT_ACCESS_TOKEN` | Token that clients share, for development and tests. Has the role `write` for the whole system | None | Text |
+| `access.admin_token`<br>`LAMPORT_ADMIN_TOKEN` | Token with the role `admin` for the whole system. Without it, `access.token` has that role | None | Text |
 | `database.address`<br>`LAMPORT_DATABASE_ADDRESS` | Host and port of PostgreSQL, or the folder of its Unix socket. Required, except by `lamport start-dev` | None | Text |
 | `database.name`<br>`LAMPORT_DATABASE_NAME` | Name of the database | `lamport` | Text |
 | `database.user`<br>`LAMPORT_DATABASE_USER` | User that owns the tables | `lamport` | Text |

@@ -4,7 +4,7 @@ use std::env::VarError;
 use std::ffi::OsString;
 
 use lamport_config::{
-    AppendDurability, Commands, Database, Events, GrpcTls, Limits, Listen, Log, LogFormat, LogLevel, Otlp,
+    Access, AppendDurability, Commands, Database, Events, GrpcTls, Limits, Listen, Log, LogFormat, LogLevel, Otlp,
     PasswordCommand, Purpose, Queries, Reclaim, Settings, Shutdown, Telemetry, Tls, TlsMode, load,
 };
 
@@ -57,6 +57,10 @@ fn defaults() -> Settings {
                 client_ca_file: None,
                 refresh_interval_ms: 0,
             },
+        },
+        access: Access {
+            token: None,
+            admin_token: None,
         },
         database: Database {
             address: None,
@@ -127,13 +131,15 @@ fn a_setting_without_a_value_has_its_default() {
 }
 
 /// A value for each variable, other than its default.
-const OTHERS: [(&str, &str); 43] = [
+const OTHERS: [(&str, &str); 45] = [
     ("LAMPORT_GRPC_PORT", "65535"),
     ("LAMPORT_METRICS_PORT", "65534"),
     ("LAMPORT_GRPC_TLS_CERT_FILE", "/server"),
     ("LAMPORT_GRPC_TLS_KEY_FILE", "/server-key"),
     ("LAMPORT_GRPC_TLS_CLIENT_CA_FILE", "/clients"),
     ("LAMPORT_GRPC_TLS_REFRESH_INTERVAL_MS", "60000"),
+    ("LAMPORT_ACCESS_TOKEN", "app-secret"),
+    ("LAMPORT_ADMIN_TOKEN", "admin-secret"),
     ("LAMPORT_DATABASE_ADDRESS", "db"),
     ("LAMPORT_DATABASE_NAME", "events"),
     ("LAMPORT_DATABASE_USER", "me"),
@@ -186,6 +192,10 @@ fn each_variable_sets_one_value() {
                 client_ca_file: Some("/clients".into()),
                 refresh_interval_ms: 60_000,
             },
+        },
+        access: Access {
+            token: Some("app-secret".to_owned().into()),
+            admin_token: Some("admin-secret".to_owned().into()),
         },
         database: Database {
             address: Some("db".to_owned()),

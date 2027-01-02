@@ -6,11 +6,15 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::{panic, thread};
 
 pub use tracing::level_filters::LevelFilter;
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{Registry, reload};
 
-/// Every level, from the most detailed one. With the last one, nothing is logged.
+/// The target of the audit log, which every level contains.
+pub const AUDIT: &str = "lamport::audit";
+
+/// Every level, from the most detailed one. With the last one, only the audit log is left.
 pub const LEVELS: [LevelFilter; 6] = [
     LevelFilter::TRACE,
     LevelFilter::DEBUG,
@@ -21,13 +25,13 @@ pub const LEVELS: [LevelFilter; 6] = [
 ];
 
 /// The level of the log, once the log has started. Locked during a change, so that the log has each one in order.
-static LEVEL: OnceLock<Mutex<reload::Handle<LevelFilter, Registry>>> = OnceLock::new();
+static LEVEL: OnceLock<Mutex<reload::Handle<Targets, Registry>>> = OnceLock::new();
 
 /// Logs what this process does from now on, up to `level`. With `json`, each line is a JSON object.
 ///
 /// Does nothing if the process has a subscriber of `tracing` already.
 pub fn start(level: LevelFilter, json: bool) {
-    let (filter, handle) = reload::Layer::new(level);
+    let (filter, handle) = reload::Layer::new(up_to(level));
     let registry = tracing_subscriber::registry().with(filter);
     let lines = tracing_subscriber::fmt::layer().with_writer(io::stderr);
     let started = if json {
@@ -44,10 +48,15 @@ pub fn start(level: LevelFilter, json: bool) {
     }
 }
 
+/// Returns what the log contains at `level`.
+fn up_to(level: LevelFilter) -> Targets {
+    Targets::new().with_default(level).with_target(AUDIT, LevelFilter::INFO)
+}
+
 /// Returns the level of the log, if [`start`] has started it.
 pub fn level() -> Option<LevelFilter> {
     let handle = LEVEL.get()?.lock().unwrap_or_else(PoisonError::into_inner);
-    handle.clone_current()
+    handle.clone_current()?.default_level()
 }
 
 /// Changes the level of the log, if [`start`] has started it.
@@ -56,11 +65,13 @@ pub fn level() -> Option<LevelFilter> {
 pub fn change(to: LevelFilter) {
     let Some(handle) = LEVEL.get() else { return };
     let handle = handle.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(from) = handle.clone_current() else { return };
+    let Some(from) = handle.clone_current().and_then(|current| current.default_level()) else {
+        return;
+    };
     // Fails only without the subscriber, which lives as long as the process.
-    let _changed = handle.reload(from.max(LevelFilter::INFO));
+    let _changed = handle.reload(up_to(from.max(LevelFilter::INFO)));
     tracing::info!(name: "log.level.changed", %from, %to, "the log level changed");
-    let _changed = handle.reload(to);
+    let _changed = handle.reload(up_to(to));
 }
 
 /// Logs each panic from now on, as one error with its thread and place.

@@ -34,6 +34,9 @@ All calls for commands, queries, events, snapshots and subscriptions require it.
 `REQUEST_INVALID`.
 Calls that [manage contexts](./contexts.md#management) name the context in the request and ignore the metadata.
 
+The call metadata `authorization` contains the [token](./security.md#authentication) of the caller, as
+`Bearer <token>`. An open server ignores it.
+
 ## Answers and failures
 
 Expected outcomes are returned in the response. Examples are a condition that doesn't hold and a command without a
@@ -47,6 +50,9 @@ of the call has passed.
 | Reason | Status | Meaning |
 | --- | --- | --- |
 | `REQUEST_INVALID` | `INVALID_ARGUMENT` | Invalid value, request not decodable, call without a [context](#call-metadata), or call from a [website](./security.md#browsers) |
+| `TOKEN_MISSING` | `UNAUTHENTICATED` | Call without a [token](#call-metadata) on a server that requires one |
+| `TOKEN_INVALID` | `UNAUTHENTICATED` | Token not valid |
+| `ROLE_MISSING` | `PERMISSION_DENIED` | Caller without the [role](./security.md#roles) that the call requires |
 | `REQUEST_TOO_LARGE` | `RESOURCE_EXHAUSTED` | Limit of the server exceeded |
 | `FIELD_UNKNOWN` | `UNIMPLEMENTED` | Field not supported by the server |
 | `METHOD_UNKNOWN` | `UNIMPLEMENTED` | Method not supported by the server |

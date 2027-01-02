@@ -71,6 +71,8 @@ fn code(reason: ErrorReason) -> Code {
         ErrorReason::CommandIdTaken | ErrorReason::QueryIdTaken => Code::AlreadyExists,
         ErrorReason::NodeStopping | ErrorReason::DatabaseAway => Code::Unavailable,
         ErrorReason::PositionBeyondHead => Code::OutOfRange,
+        ErrorReason::TokenMissing | ErrorReason::TokenInvalid => Code::Unauthenticated,
+        ErrorReason::RoleMissing => Code::PermissionDenied,
         ErrorReason::Internal | ErrorReason::Unspecified => Code::Internal,
     }
 }
@@ -139,7 +141,7 @@ mod tests {
             assert_eq!(name, expected, "{reason:?}");
             checked += 1;
         }
-        assert_eq!(checked, 15, "every reason is checked");
+        assert_eq!(checked, 18, "every reason is checked");
         assert_eq!(code(ErrorReason::Unspecified), Code::Internal);
     }
 }

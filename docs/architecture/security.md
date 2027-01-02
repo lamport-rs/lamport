@@ -4,17 +4,22 @@ This page describes authentication, authorization and encryption. The authorizat
 authorizer, with contexts in place of namespaces.
 
 > [!WARNING]
-> A server without authentication is open: every client that can connect can read, write and delete data. With
-> [client certificates](../admin/configuration.md#require-client-certificates), only clients with a certificate can
-> connect. The node logs a warning at startup.
+> By default, a server is open: every client that can connect can read, write and delete data. The node logs a warning
+> at startup. To require a token, see [Require a token](../admin/configuration.md#require-a-token). With [client
+> certificates](../admin/configuration.md#require-client-certificates), only clients with a certificate can connect.
 
 ## Authentication
 
 | Mode | Use | Caller identity |
 | --- | --- | --- |
 | Open | Development | None |
-| Shared tokens | Development and tests | Application token, and optional admin token (`LAMPORT_ADMIN_TOKEN`) |
+| Shared tokens | Development and tests | Application token (`LAMPORT_ACCESS_TOKEN`), and optional admin token (`LAMPORT_ADMIN_TOKEN`) |
 | Identity provider (OIDC) | Production | Claims of a signed token |
+
+A client sends its token with every call, in the [call metadata](./protocol.md#call-metadata) `authorization`. The node
+checks the token before it reads the message. It also checks the role before it reads the message, except for calls that
+[manage contexts](./contexts.md#management). For a token that isn't valid, the log contains the reason, without the
+token and with at most one line per second.
 
 Shared tokens apply to every context. The application token has the role `write`. Without an admin token, it also grants
 administration.
@@ -35,25 +40,41 @@ A role applies to one context or to the whole system.
 | --- | --- |
 | `read` | Read events and snapshots, list subscriptions, send queries |
 | `write` | Append events, change and consume subscriptions, store and delete snapshots, send and handle commands, handle queries |
-| `admin` | For a context: delete the context. For the whole system: also create contexts and release leadership |
+| `admin` | For a context: delete the context. For the whole system: also create contexts, change the log level and release leadership |
+| `publish_events` | Append events, store snapshots |
+| `read_events` | Read events and snapshots |
 | `dispatch_commands`, `subscribe_command_handler` | Send commands, or handle commands |
 | `dispatch_query`, `subscribe_query_handler` | Send queries, or handle queries |
 
-`admin` includes `write`, and `write` includes `read`.
+`admin` includes `write`, and `write` includes `read`. The other roles each open only the calls in the table. Every
+caller with a valid token can list the contexts in which it has a role.
 
-Lamport also accepts the role `worker`, as Temporal does. `worker` alone grants no access. Every call declares its
-required access. A gRPC method without a declaration is rejected. An HTTP endpoint without a declaration
-requires `admin` for the whole system.
+Every call declares its required access. A gRPC method without a declaration is rejected. An HTTP endpoint without a
+declaration requires `admin` for the whole system.
 
-The endpoints for health, metrics and the [log level](./observability.md#logs) require no authentication in any mode.
-Restrict access to their port: a client that can reach it can turn the log off.
+The health checks, the metrics and the current [log level](./observability.md#logs) require no token in any mode, and
+are available to every client that can reach their port. On an open server, each of these clients can also turn the log
+off.
 
 A forwarded call includes the caller's token, and the receiving node authorizes it again.
 
 ## Audit log
 
-The audit log records configuration changes: changes to contexts, subscriptions and leadership. Each entry is written
-before the call runs. It records whether the call was allowed, but not its result. Reads and appends are not recorded.
+The audit log records changes of contexts, subscriptions, leadership and the log level. Its entries are lines of the
+[log](./observability.md#logs) with the target `lamport::audit`, and are written at every log level, also `off`.
+
+| Field | Value |
+| --- | --- |
+| `subject` | Caller, such as `application token`. Empty on an open server |
+| `authentication` | How the caller was identified: `shared token`, or `none` on an open server |
+| `action` | gRPC method, or HTTP method and path |
+| `context` | Context of the change, if it applies to one |
+| `subscription` | Subscription of an allowed change |
+| `outcome` | `allowed` or `denied` |
+
+Each entry is written before the change, and doesn't contain its result. A call without a valid token has no entry, and
+neither has an invalid request of a caller with the required role. Reads, appends, and the confirmations of consumers
+are not recorded.
 
 ## TLS
 
@@ -101,8 +122,8 @@ header `Origin`, which browsers always send with it.
 ### Temporal's model
 
 - **Benefit**: operators of both systems use one authorization model, with tokens of any OIDC identity provider.
-- **Cost**: Lamport differs from Temporal in two ways: tokens must expire, and commands and queries have separate
-  roles.
+- **Cost**: Lamport differs from Temporal in two ways: tokens must expire, and events, commands and queries have
+  separate roles.
 
 ### Consuming a subscription requires `write`
 
@@ -125,9 +146,6 @@ header `Origin`, which browsers always send with it.
 - **Reason**: a partial configuration indicates that authentication was intended. Starting an open server would hide
   the mistake.
 - **Cost**: after a mistake in these settings, a restarted node stays unavailable until the mistake is corrected.
-
-> #### TODO
-> No role allows only appending. Appending requires `write`, which also allows handling commands.
 
 ## Related reading
 

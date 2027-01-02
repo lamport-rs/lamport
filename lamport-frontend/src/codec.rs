@@ -107,6 +107,12 @@ pub(crate) fn method(path: &str) -> Option<&'static Method> {
     CONTRACT.methods.get(path)
 }
 
+/// Returns every method of the contract.
+#[cfg(test)]
+pub(crate) fn methods() -> impl Iterator<Item = &'static Method> {
+    CONTRACT.methods.values()
+}
+
 fn undecodable() -> Status {
     invalid("the message can't be decoded")
 }
@@ -126,6 +132,8 @@ pub(crate) struct Method {
     /// The service with its package, such as `lamport.events.v1.EventsService`.
     pub(crate) service: String,
     pub(crate) name: String,
+    /// The path of its calls, such as `/lamport.events.v1.EventsService/Read`.
+    pub(crate) path: String,
     /// Whether the client sends more than one message.
     is_stream: bool,
 }
@@ -158,12 +166,14 @@ impl Contract {
         let methods = files.file.iter().flat_map(|file| {
             file.service.iter().flat_map(move |service| {
                 service.method.iter().map(move |method| {
+                    let full_name = format!("{}.{}", file.package(), service.name());
                     let method = Method {
-                        service: format!("{}.{}", file.package(), service.name()),
+                        path: format!("/{full_name}/{}", method.name()),
+                        service: full_name,
                         name: method.name().to_owned(),
                         is_stream: method.client_streaming(),
                     };
-                    (format!("/{}/{}", method.service, method.name), method)
+                    (method.path.clone(), method)
                 })
             })
         });

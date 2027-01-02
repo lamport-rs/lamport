@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::process::ExitCode;
 
 use lamport_config::{LogFormat, LogLevel, Purpose, Settings};
-use lamport_server::{Config, Database, Server, VERSION, postgres};
+use lamport_server::{AccessControl, Config, Database, Server, VERSION, postgres};
 use lamport_telemetry::log::{self, LevelFilter};
 
 const USAGE: &str = "usage: lamport [--config-file FILE]
@@ -217,6 +217,7 @@ async fn run_server(config: Config) -> Result<(), Box<dyn Error>> {
             "this is a development server, not for production",
         ),
     }
+    let (is_open, is_encrypted) = (config.access == AccessControl::Open, config.tls.is_some());
     let (tls, clients) = match &config.tls {
         None => ("off", "every client that can reach the server"),
         Some(tls) if tls.client_ca_file.is_none() => ("on", "every client that can reach the server"),
@@ -237,11 +238,18 @@ async fn run_server(config: Config) -> Result<(), Box<dyn Error>> {
         tls,
         "the server accepts connections",
     );
-    tracing::warn!(
-        name: "server.access.open",
-        "access is open: {clients} can store and read events, send and handle commands and queries, and create and \
-         delete contexts",
-    );
+    if is_open {
+        tracing::warn!(
+            name: "server.access.open",
+            "access is open: {clients} can store and read events, send and handle commands and queries, and create and \
+             delete contexts",
+        );
+    } else if !is_encrypted {
+        tracing::warn!(
+            name: "server.access.unencrypted",
+            "tokens are sent unencrypted, because TLS is off on the gRPC port",
+        );
+    }
     Box::pin(server.run(stop)).await?;
     tracing::info!(name: "server.stopped", "the server has shut down");
     Ok(())

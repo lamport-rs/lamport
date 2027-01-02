@@ -14,6 +14,7 @@ use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::access::Caller;
 use crate::append::EventLimits;
 use crate::consume;
 use crate::events::apart;
@@ -52,6 +53,7 @@ impl SubscriptionsService for Service {
         use create_response::Outcome;
 
         let context = request::context(request.metadata())?;
+        let caller = Caller::of(&request)?;
         let running = self.running.token();
         let request = request.into_inner();
         check_name(&request.name)?;
@@ -72,6 +74,7 @@ impl SubscriptionsService for Service {
             segments: request.segments,
             position,
         };
+        caller.changes(&context, &request.name);
         let created = self.events.store().create_subscription(&context, new).await;
         let (created, subscription) = created.map_err(storage)?;
         let outcome = if created {
@@ -93,9 +96,10 @@ impl SubscriptionsService for Service {
 
         let context = request::context(request.metadata())?;
         let running = self.running.token();
+        let caller = Caller::of(&request)?;
         let request = request.into_inner();
         let name = request.name.clone();
-        let (outcome, subscription) = match self.changed(&context, request).await? {
+        let (outcome, subscription) = match self.changed(&caller, &context, request).await? {
             Some((true, subscription)) => (Outcome::Changed, Some(subscription)),
             Some((false, subscription)) => (Outcome::Different, Some(subscription)),
             None => (Outcome::Missing, None),
@@ -110,10 +114,12 @@ impl SubscriptionsService for Service {
 
     async fn reset(&self, request: Request<ResetRequest>) -> Result<Response<ResetResponse>, Status> {
         let context = request::context(request.metadata())?;
+        let caller = Caller::of(&request)?;
         let running = self.running.token();
         let ResetRequest { name, next } = request.into_inner();
         check_name(&name)?;
         let position = position(next)?;
+        caller.changes(&context, &name);
         let reset = self.events.reset_subscription(&context, &name, position).await;
         let reset = reset.map_err(storage)?;
         Ok(respond_once(&self.sending, ResetResponse { reset }, running))
@@ -121,9 +127,11 @@ impl SubscriptionsService for Service {
 
     async fn pause(&self, request: Request<PauseRequest>) -> Result<Response<PauseResponse>, Status> {
         let context = request::context(request.metadata())?;
+        let caller = Caller::of(&request)?;
         let running = self.running.token();
         let PauseRequest { name } = request.into_inner();
         check_name(&name)?;
+        caller.changes(&context, &name);
         let paused = self.events.pause_subscription(&context, &name, true).await;
         let paused = paused.map_err(storage)?;
         Ok(respond_once(&self.sending, PauseResponse { paused }, running))
@@ -131,9 +139,11 @@ impl SubscriptionsService for Service {
 
     async fn resume(&self, request: Request<ResumeRequest>) -> Result<Response<ResumeResponse>, Status> {
         let context = request::context(request.metadata())?;
+        let caller = Caller::of(&request)?;
         let running = self.running.token();
         let ResumeRequest { name } = request.into_inner();
         check_name(&name)?;
+        caller.changes(&context, &name);
         let resumed = self.events.pause_subscription(&context, &name, false).await;
         let resumed = resumed.map_err(storage)?;
         Ok(respond_once(&self.sending, ResumeResponse { resumed }, running))
@@ -141,9 +151,11 @@ impl SubscriptionsService for Service {
 
     async fn delete(&self, request: Request<DeleteRequest>) -> Result<Response<DeleteResponse>, Status> {
         let context = request::context(request.metadata())?;
+        let caller = Caller::of(&request)?;
         let running = self.running.token();
         let DeleteRequest { name } = request.into_inner();
         check_name(&name)?;
+        caller.changes(&context, &name);
         let deleted = self.events.delete_subscription(&context, &name).await;
         let deleted = deleted.map_err(storage)?;
         Ok(respond_once(&self.sending, DeleteResponse { deleted }, running))
@@ -196,6 +208,7 @@ impl Service {
     /// Makes the change of `request`, as [`persistence::Store::change_subscription`] does.
     async fn changed(
         &self,
+        caller: &Caller,
         context: &str,
         request: ChangeRequest,
     ) -> Result<Option<(bool, persistence::Subscription)>, Status> {
@@ -218,6 +231,7 @@ impl Service {
             stored::criteria(criteria)
         });
         let criteria = criteria.transpose()?;
+        caller.changes(context, &name);
 
         let store = self.events.store();
         let Some(current) = store.subscription(context, &name).await.map_err(storage)? else {
