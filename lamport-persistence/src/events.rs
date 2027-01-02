@@ -19,7 +19,7 @@ impl Tag {
 }
 
 /// Selects the events that have all of `tags` and, if there are `names`, one of them.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Criterion {
     /// Names, any of which matches. Without names, every name does.
     pub names: Vec<String>,
@@ -132,9 +132,9 @@ pub enum Durability {
     Deferred,
 }
 
-/// How a store appends.
+/// How a store appends, and what it keeps in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AppendSettings {
+pub struct StoreSettings {
     /// When an append is confirmed. On Turso, it applies to every write.
     pub durability: Durability,
     /// Number of bytes that the appends and snapshots waiting for the database take in memory at most, for all contexts
@@ -142,15 +142,19 @@ pub struct AppendSettings {
     pub waiting_bytes: usize,
     /// Number of bytes of new events that stay in memory for [`Store::read_next`](crate::Store::read_next) at most, for
     /// all contexts together. With 0, none do.
-    pub cache_bytes: usize,
+    pub new_events_cache_bytes: usize,
+    /// Number of bytes of events that [`Store::read_cached`](crate::Store::read_cached) returned and that stay in
+    /// memory at most, for all contexts together. With 0, none do.
+    pub read_cache_bytes: usize,
 }
 
-impl Default for AppendSettings {
+impl Default for StoreSettings {
     fn default() -> Self {
         Self {
             durability: Durability::Flushed,
             waiting_bytes: 256 << 20,
-            cache_bytes: 256 << 20,
+            new_events_cache_bytes: 256 << 20,
+            read_cache_bytes: 256 << 20,
         }
     }
 }
@@ -195,6 +199,18 @@ pub struct StoredEvent {
     pub body: Vec<u8>,
     /// The tags, in the order in which they were appended.
     pub tags: Vec<Tag>,
+}
+
+impl StoredEvent {
+    /// Number of bytes that count towards the size of a page.
+    pub(crate) fn size(&self) -> usize {
+        self.body.len() + self.tags.iter().map(Tag::size).sum::<usize>()
+    }
+
+    /// Approximate number of bytes in memory.
+    pub(crate) fn cost(&self) -> usize {
+        size_of::<Self>() + self.size() + self.tags.len() * size_of::<Tag>()
+    }
 }
 
 /// Result of one step in removing what deleted contexts stored.

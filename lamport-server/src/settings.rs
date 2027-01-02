@@ -6,7 +6,7 @@ use std::time::Duration;
 use lamport_config::{AppendDurability, Settings};
 use lamport_frontend::{EventLimits, ReceiveLimits};
 use lamport_gateway::{Limits, QueryLimits};
-use lamport_persistence::{AppendSettings, Database, Durability, Password, PostgresServer, Tls, TlsMode};
+use lamport_persistence::{Database, Durability, Password, PostgresServer, StoreSettings, Tls, TlsMode};
 
 /// What a server needs to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,8 +21,8 @@ pub struct Config {
     pub limits: Limits,
     /// The limits of the query bus.
     pub queries: QueryLimits,
-    /// How events are appended.
-    pub appends: AppendSettings,
+    /// How events are appended, and how many stay in memory.
+    pub store: StoreSettings,
     /// The limits of an append and of criteria.
     pub events: EventLimits,
     /// Rows of a deleted context that one transaction removes at most. 5,000 by default.
@@ -46,7 +46,7 @@ impl Default for Config {
             connections: 1_000,
             limits: Limits::default(),
             queries: QueryLimits::default(),
-            appends: AppendSettings::default(),
+            store: StoreSettings::default(),
             events: EventLimits::default(),
             reclaim_rows: 5_000,
             receive: ReceiveLimits::default(),
@@ -130,13 +130,14 @@ impl Config {
         config.queries.subscriptions = size(settings.limits.subscriptions);
         config.queries.unread_bytes = size(settings.limits.unread_bytes);
         config.queries.unread_total_bytes = size(settings.limits.unread_total_bytes);
-        config.appends = AppendSettings {
+        config.store = StoreSettings {
             durability: match settings.events.append_durability {
                 AppendDurability::Flushed => Durability::Flushed,
                 AppendDurability::Deferred => Durability::Deferred,
             },
             waiting_bytes: size(settings.limits.waiting_append_bytes),
-            cache_bytes: size(settings.limits.new_events_cache_bytes),
+            new_events_cache_bytes: size(settings.limits.new_events_cache_bytes),
+            read_cache_bytes: size(settings.limits.read_cache_bytes),
         };
         config.events = EventLimits {
             append_events: size(settings.limits.append_events),
@@ -213,6 +214,7 @@ mod tests {
                 waiting_call_bytes: 6,
                 waiting_append_bytes: 12,
                 new_events_cache_bytes: 18,
+                read_cache_bytes: 20,
                 subscriptions: 7,
                 append_events: 13,
                 append_bytes: 14,
@@ -264,9 +266,10 @@ mod tests {
         assert_eq!(config.queries.subscriptions, 7);
         assert_eq!(config.queries.unread_bytes, 10);
         assert_eq!(config.queries.unread_total_bytes, 11);
-        assert_eq!(config.appends.durability, Durability::Deferred);
-        assert_eq!(config.appends.waiting_bytes, 12);
-        assert_eq!(config.appends.cache_bytes, 18);
+        assert_eq!(config.store.durability, Durability::Deferred);
+        assert_eq!(config.store.waiting_bytes, 12);
+        assert_eq!(config.store.new_events_cache_bytes, 18);
+        assert_eq!(config.store.read_cache_bytes, 20);
         assert_eq!(config.events.append_events, 13);
         assert_eq!(config.events.append_bytes, 14);
         assert_eq!(config.events.criteria_terms, 15);

@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use async_trait::async_trait;
 use tokio::sync::oneshot;
 
-use crate::tail::{Began, Stored, Tail};
-use crate::{Append, AppendSettings, Appended, Condition, Criterion, DatabaseError, Error, NewEvent, Result};
+use crate::memory::{Began, Memory};
+use crate::tail::Stored;
+use crate::{Append, Appended, Condition, Criterion, DatabaseError, Error, NewEvent, Result, StoreSettings};
 
 /// Number of appends in one transaction at most.
 const MAX_APPENDS: usize = 256;
@@ -204,7 +205,7 @@ pub(crate) struct Appends<B> {
     batch: Arc<B>,
     room: Arc<Room>,
     listener: Arc<OnceLock<Arc<dyn AppendListener>>>,
-    tail: Arc<Tail>,
+    memory: Arc<Memory>,
 }
 
 impl<B> Clone for Appends<B> {
@@ -214,14 +215,14 @@ impl<B> Clone for Appends<B> {
             batch: Arc::clone(&self.batch),
             room: Arc::clone(&self.room),
             listener: Arc::clone(&self.listener),
-            tail: Arc::clone(&self.tail),
+            memory: Arc::clone(&self.memory),
         }
     }
 }
 
 impl<B: Batch> Appends<B> {
     /// Creates empty queues, whose appends `batch` writes, with the limits of `settings`.
-    pub(crate) fn new(batch: B, settings: AppendSettings) -> Self {
+    pub(crate) fn new(batch: B, settings: StoreSettings) -> Self {
         Self {
             queues: Queues::default(),
             batch: Arc::new(batch),
@@ -231,13 +232,13 @@ impl<B: Batch> Appends<B> {
                 refused: AtomicBool::new(false),
             }),
             listener: Arc::default(),
-            tail: Arc::new(Tail::new(settings.cache_bytes)),
+            memory: Arc::new(Memory::new(settings)),
         }
     }
 
-    /// The last events of each context that is followed.
-    pub(crate) fn tail(&self) -> &Arc<Tail> {
-        &self.tail
+    /// The stored events that are in memory.
+    pub(crate) fn memory(&self) -> &Arc<Memory> {
+        &self.memory
     }
 
     /// Calls `listener` from now on, unless there is one already.
@@ -302,7 +303,7 @@ impl<B: Batch> Drain<B> {
             emptied: false,
         };
         while let Some(mut jobs) = self.take() {
-            let began = self.appends.tail.begin();
+            let began = self.appends.memory.tail.begin();
             let appends: Vec<&Append> = jobs.iter().map(|job| &job.append).collect();
             let Together {
                 outcomes,
@@ -338,7 +339,7 @@ impl<B: Batch> Drain<B> {
     /// Moves the events of `jobs` that were stored into memory. Without `wanted`, what is there goes, because it doesn't
     /// reach the head any more.
     fn keep(&self, began: Began, jobs: &mut [Job], outcomes: &[Written], wanted: bool) {
-        let tail = &self.appends.tail;
+        let tail = &self.appends.memory.tail;
         let stored = jobs.iter_mut().zip(outcomes).filter_map(|(job, written)| {
             Some(Stored {
                 context_id: written.stored_in?,
@@ -607,10 +608,10 @@ mod tests {
     use tokio::time::timeout;
 
     use super::{AppendListener, Appends, Batch, Failure, Link, QueueGuard, Queues, Written, cost, decide, written};
-    use crate::tail::Listening;
+    use crate::memory::Listening;
     use crate::{
-        Append, AppendSettings, Appended, Condition, Criterion, DatabaseError, Error, EventPage, NewEvent, PageQuery,
-        Result, StoredEvent, Tag,
+        Append, Appended, Condition, Criterion, DatabaseError, Error, EventPage, NewEvent, PageQuery, Result,
+        StoreSettings, StoredEvent, Tag,
     };
 
     fn tag() -> Tag {
@@ -778,9 +779,9 @@ mod tests {
                 head: Mutex::new(HEAD),
                 receipts: HashMap::from([("again".to_owned(), Appended { first: 7, next: 9 })]),
             };
-            let settings = AppendSettings {
+            let settings = StoreSettings {
                 waiting_bytes: bytes,
-                ..AppendSettings::default()
+                ..StoreSettings::default()
             };
             let mut waiting = Self {
                 appends: Appends::new(engine, settings),
@@ -968,7 +969,7 @@ mod tests {
                 let name = |event: &StoredEvent| String::from_utf8(event.body.clone()).unwrap();
                 page.events.iter().map(name).collect()
             };
-            let found = self.appends.tail().read("c", query).map(names);
+            let found = self.appends.memory().tail.read("c", query).map(names);
             self.found.lock().unwrap().push(found);
         }
 
@@ -991,7 +992,7 @@ mod tests {
             appends: appends.clone(),
             follows,
             found: Mutex::default(),
-            _listening: appends.tail().listen(),
+            _listening: appends.memory().listen(),
         });
         appends.listen(Arc::<Follower>::clone(&follower));
         follower
@@ -1029,7 +1030,7 @@ mod tests {
         appends.batch.released.forget_permits(1);
         let deletion = async {
             appends.batch.entered.acquire().await.unwrap().forget();
-            appends.tail().forget("c");
+            appends.memory().forget("c");
             appends.batch.released.add_permits(1);
         };
         let stored = async { tokio::join!(appends.submit("c", named("held")), deletion).0 };

@@ -1915,6 +1915,7 @@ dependencies = [
  "async-trait",
  "futures-util",
  "lamport-testing",
+ "sha2",
  "sqlx",
  "thiserror",
  "tokio",

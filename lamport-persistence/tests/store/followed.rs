@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lamport_persistence::{
-    AppendListener, AppendSettings, Change, Changes, Error, NewEvent, NewSubscription, PageQuery, Store,
+    AppendListener, Change, Changes, Error, NewEvent, NewSubscription, PageQuery, Store, StoreSettings,
 };
 use sqlx::Executor as _;
 
@@ -180,9 +180,9 @@ async fn postgres_new_events_are_read_from_memory_until_an_append_that_nobody_fo
 async fn postgres_without_memory_every_page_is_read_from_the_database() {
     let subject = Subject::postgres().await;
     let store = subject
-        .open_with(AppendSettings {
-            cache_bytes: 0,
-            ..AppendSettings::default()
+        .open_with(StoreSettings {
+            new_events_cache_bytes: 0,
+            ..StoreSettings::default()
         })
         .await;
     assert!(store.create_context("c").await.unwrap());

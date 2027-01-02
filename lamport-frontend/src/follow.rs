@@ -114,7 +114,7 @@ mod tests {
     use std::time::Duration;
 
     use lamport_eventstore::EventStore;
-    use lamport_persistence::{Append, AppendSettings, Database, EventPage, NewEvent, Store, StoredEvent};
+    use lamport_persistence::{Append, Database, EventPage, NewEvent, Store, StoreSettings, StoredEvent};
     use tokio::time::timeout;
     use tonic::Code;
 
@@ -123,7 +123,7 @@ mod tests {
     use crate::proto::events::FollowRequest;
 
     async fn event_store() -> EventStore {
-        let store = Store::open(&Database::Embedded { path: None }, AppendSettings::default());
+        let store = Store::open(&Database::Embedded { path: None }, StoreSettings::default());
         EventStore::new(store.await.unwrap())
     }
 

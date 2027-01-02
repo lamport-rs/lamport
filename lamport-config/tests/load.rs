@@ -9,7 +9,7 @@ use lamport_config::{
 };
 
 /// The variables that contain a number.
-const VARIABLES: [&str; 19] = [
+const VARIABLES: [&str; 20] = [
     "LAMPORT_GRPC_PORT",
     "LAMPORT_DATABASE_MAX_CONNECTIONS",
     "LAMPORT_COMMAND_TIMEOUT_MS",
@@ -22,6 +22,7 @@ const VARIABLES: [&str; 19] = [
     "LAMPORT_LIMIT_WAITING_CALL_BYTES",
     "LAMPORT_LIMIT_WAITING_APPEND_BYTES",
     "LAMPORT_LIMIT_NEW_EVENTS_CACHE_BYTES",
+    "LAMPORT_LIMIT_READ_CACHE_BYTES",
     "LAMPORT_LIMIT_SUBSCRIPTIONS",
     "LAMPORT_LIMIT_APPEND_EVENTS",
     "LAMPORT_LIMIT_APPEND_BYTES",
@@ -78,6 +79,7 @@ fn defaults() -> Settings {
             waiting_call_bytes: 268_435_456,
             waiting_append_bytes: 268_435_456,
             new_events_cache_bytes: 268_435_456,
+            read_cache_bytes: 268_435_456,
             subscriptions: 10_000,
             append_events: 10_000,
             append_bytes: 67_108_864,
@@ -124,6 +126,7 @@ fn each_variable_sets_one_value() {
         ("LAMPORT_LIMIT_WAITING_CALL_BYTES", "2"),
         ("LAMPORT_LIMIT_WAITING_APPEND_BYTES", "4"),
         ("LAMPORT_LIMIT_NEW_EVENTS_CACHE_BYTES", "0"),
+        ("LAMPORT_LIMIT_READ_CACHE_BYTES", "1"),
         ("LAMPORT_LIMIT_SUBSCRIPTIONS", "18446744073709551615"),
         ("LAMPORT_LIMIT_APPEND_EVENTS", "2"),
         ("LAMPORT_LIMIT_APPEND_BYTES", "7"),
@@ -164,6 +167,7 @@ fn each_variable_sets_one_value() {
             waiting_call_bytes: 2,
             waiting_append_bytes: 4,
             new_events_cache_bytes: 0,
+            read_cache_bytes: 1,
             subscriptions: u64::MAX,
             append_events: 2,
             append_bytes: 7,
@@ -180,7 +184,7 @@ fn each_variable_sets_one_value() {
 fn a_variable_with_a_value_that_is_no_number_or_out_of_range_is_refused() {
     for name in VARIABLES {
         for value in ["0", "-1", "1.5", "ten", " 1", "1_000", "18446744073709551616"] {
-            if (name, value) == ("LAMPORT_LIMIT_NEW_EVENTS_CACHE_BYTES", "0") {
+            if name.ends_with("_CACHE_BYTES") && value == "0" {
                 // It disables the cache.
                 continue;
             }

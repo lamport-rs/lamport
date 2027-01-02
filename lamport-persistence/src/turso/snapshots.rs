@@ -68,13 +68,13 @@ impl Snapshots for Turso {
 mod tests {
     use crate::engine::{Contexts as _, Events as _, Snapshots as _};
     use crate::turso::Turso;
-    use crate::{Append, AppendSettings, Error, NewEvent, Snapshot};
+    use crate::{Append, Error, NewEvent, Snapshot, StoreSettings};
 
     #[tokio::test]
     async fn a_snapshot_is_rejected_while_others_take_the_memory() {
-        let settings = AppendSettings {
+        let settings = StoreSettings {
             waiting_bytes: 1,
-            ..AppendSettings::default()
+            ..StoreSettings::default()
         };
         let turso = Turso::open(None, settings).await.unwrap();
         turso.create_context("c").await.unwrap();

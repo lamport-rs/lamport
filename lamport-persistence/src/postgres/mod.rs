@@ -24,7 +24,7 @@ use crate::engine::Contexts;
 use crate::postgres::connections::{Connections, Pools};
 use crate::postgres::ownership::Owner;
 use crate::postgres::sign_in::PasswordCommand;
-use crate::{AppendSettings, DatabaseError, Error, PostgresServer, Reclaimed, Result};
+use crate::{DatabaseError, Error, PostgresServer, Reclaimed, Result, StoreSettings};
 
 impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
@@ -158,7 +158,7 @@ pub(crate) struct Postgres {
 impl Postgres {
     /// Connects to the database of `server`, takes the lock on it, and brings its schema up to date. A password command
     /// runs again every `renewal`.
-    pub(crate) async fn connect(server: &PostgresServer, appends: AppendSettings, renewal: Duration) -> Result<Self> {
+    pub(crate) async fn connect(server: &PostgresServer, appends: StoreSettings, renewal: Duration) -> Result<Self> {
         let options = sign_in::options(server).await?;
         tracing::info!(
             name: "store.database.opening",
@@ -308,7 +308,7 @@ mod tests {
 
     use super::{Postgres, is_away, is_leaving, sign_in};
     use crate::engine::Notifications as _;
-    use crate::{AppendSettings, Password, PostgresServer};
+    use crate::{Password, PostgresServer, StoreSettings};
 
     #[test]
     fn a_database_that_is_away_is_told_from_one_that_answers() {
@@ -349,7 +349,7 @@ mod tests {
             ..PostgresServer::default()
         };
         let runs = || std::fs::read_to_string(&file).unwrap().lines().count();
-        let store = Postgres::connect(&server, AppendSettings::default(), Duration::from_millis(50))
+        let store = Postgres::connect(&server, StoreSettings::default(), Duration::from_millis(50))
             .await
             .unwrap();
         let renewed = async {
@@ -385,7 +385,7 @@ mod tests {
             },
             ..PostgresServer::default()
         };
-        let store = Postgres::connect(&server, AppendSettings::default(), sign_in::RENEWAL)
+        let store = Postgres::connect(&server, StoreSettings::default(), sign_in::RENEWAL)
             .await
             .unwrap();
         let change = "ALTER USER lamport PASSWORD 'changed'";

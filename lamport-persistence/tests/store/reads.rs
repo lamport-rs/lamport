@@ -1,7 +1,7 @@
 //! Reads: criteria, pages in both directions, and the position at a time.
 
 use lamport_persistence::{
-    AppendSettings, Criterion, Database, Error, EventPage, NewEvent, PageQuery, PostgresServer, Store,
+    Criterion, Database, Error, EventPage, NewEvent, PageQuery, PostgresServer, Store, StoreSettings,
 };
 use sqlx::Executor as _;
 
@@ -250,6 +250,7 @@ async fn rows_read_under_a_plan_for_empty_tables(
     name: &str,
     query: PageQuery<'_>,
     size: i64,
+    cached: bool,
 ) -> i64 {
     let mut admin = subject.connection().await;
     admin.execute(format!("CREATE DATABASE {name}").as_str()).await.unwrap();
@@ -259,10 +260,21 @@ async fn rows_read_under_a_plan_for_empty_tables(
         connections: 1,
         ..server_on(subject.server().port())
     };
-    let store = Store::open(&Database::Postgres(server), AppendSettings::default())
+    let store = Store::open(&Database::Postgres(server), StoreSettings::default())
         .await
         .unwrap();
     store.create_context("c").await.unwrap();
+    // With it, a cached read knows the event below. It is gone once the tables are filled, so the last read needs the
+    // statement for known events, and then the one for any read.
+    let _changes = store.changes().await.unwrap();
+    let read = async || {
+        let page = if cached {
+            store.read_cached("c", query).await
+        } else {
+            store.read("c", query).await
+        };
+        page.unwrap().events.len()
+    };
     let mut database = subject.connection_to(name).await;
     // New statistics would make PostgreSQL plan the statement again.
     database
@@ -279,7 +291,7 @@ async fn rows_read_under_a_plan_for_empty_tables(
     append(&store, vec![one]).await;
     // PostgreSQL plans a statement five times for the values at hand before it can keep one plan.
     for _ in 0..8 {
-        assert_eq!(store.read("c", query).await.unwrap().events.len(), 1);
+        assert_eq!(read().await, 1);
     }
     let every = MANY / MATCHES;
     let fill = format!(
@@ -294,8 +306,7 @@ async fn rows_read_under_a_plan_for_empty_tables(
          UPDATE contexts SET next_position = {MANY}"
     );
     database.execute(fill.as_str()).await.unwrap();
-    let found = store.read("c", query).await.unwrap();
-    assert_eq!(i64::try_from(found.events.len()).unwrap(), MATCHES);
+    assert_eq!(i64::try_from(read().await).unwrap(), MATCHES);
     drop(store);
 
     rows_read(&mut database).await
@@ -316,17 +327,20 @@ async fn postgres_reads_by_criteria_look_events_up_by_key_however_empty_the_tabl
         newest_first: true,
         ..page(&by_tag)
     };
+    let by_tag_or_both = [by_tag[0].clone(), by_both[0].clone()];
     let mut scans = Vec::new();
-    for (name, query, size) in [
-        ("one_tag", page(&by_tag), 4),
-        ("newest_first", newest_first, 4),
-        ("two_tags", page(&by_tags), 4),
-        ("tag_and_name", page(&by_both), 4),
-        ("one_name", page(&by_name), 4),
-        ("two_criteria", page(&by_either), 4),
-        ("large", page(&by_tag), 17_000),
+    for (name, query, size, cached) in [
+        ("one_tag", page(&by_tag), 4, false),
+        ("newest_first", newest_first, 4, false),
+        ("two_tags", page(&by_tags), 4, false),
+        ("tag_and_name", page(&by_both), 4, false),
+        ("one_name", page(&by_name), 4, false),
+        ("two_criteria", page(&by_either), 4, false),
+        ("large", page(&by_tag), 17_000, false),
+        ("one_tag_cached", page(&by_tag), 4, true),
+        ("two_criteria_cached", page(&by_tag_or_both), 4, true),
     ] {
-        let rows = rows_read_under_a_plan_for_empty_tables(&subject, name, query, size).await;
+        let rows = rows_read_under_a_plan_for_empty_tables(&subject, name, query, size, cached).await;
         // Each match is looked up in the tags, by name, and as an event. The preparation reads and deletes two rows at
         // most.
         if rows > MATCHES * 5 + 100 {

@@ -11,6 +11,7 @@ mod lost_database;
 mod one_server;
 mod reads;
 mod reclaim;
+mod repeated;
 mod snapshots;
 mod subject;
 mod subscriptions;

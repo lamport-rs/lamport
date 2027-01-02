@@ -253,7 +253,7 @@ impl EventStore {
 mod tests {
     use std::time::Duration;
 
-    use lamport_persistence::{Append, AppendSettings, Database, NewEvent, Password, PostgresServer, Store};
+    use lamport_persistence::{Append, Database, NewEvent, Password, PostgresServer, Store, StoreSettings};
     use lamport_testing::{PASSWORD, Postgres, Relay};
     use tokio::time::timeout;
 
@@ -263,7 +263,7 @@ mod tests {
 
     /// An event store with the contexts `orders` and `invoices`.
     async fn with_contexts() -> EventStore {
-        let store = Store::open(&Database::Embedded { path: None }, AppendSettings::default())
+        let store = Store::open(&Database::Embedded { path: None }, StoreSettings::default())
             .await
             .unwrap();
         for name in ["orders", "invoices"] {
@@ -326,7 +326,7 @@ mod tests {
             password: Password::Fixed(PASSWORD.to_owned()),
             ..PostgresServer::default()
         });
-        let store = Store::open(&database, AppendSettings::default()).await.unwrap();
+        let store = Store::open(&database, StoreSettings::default()).await.unwrap();
         let events = EventStore::new(store);
         let mut orders = events.watch_appends("orders");
         let away = async {

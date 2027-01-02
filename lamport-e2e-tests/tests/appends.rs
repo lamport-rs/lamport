@@ -410,7 +410,7 @@ async fn of_appends_that_are_based_on_the_same_read_one_is_stored(storage: Stora
 }
 
 async fn appends_are_rejected_while_too_many_wait(storage: Storage) {
-    let node = storage.node_with(|config| config.appends.waiting_bytes = 1).await;
+    let node = storage.node_with(|config| config.store.waiting_bytes = 1).await;
     let mut client = events(&node).await;
     // One append is accepted at any size while no other waits.
     let appends = (0..50).map(|_| {

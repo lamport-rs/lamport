@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use crate::append::{self, Batch, Decision, Failure, Written, decide, written};
 use crate::engine::Events;
 use crate::events::selects_everything;
+use crate::memory::Memory;
 use crate::page::{Body, Draft, Found, SENT_ALONG};
-use crate::tail::Tail;
 use crate::turso::sql::{self, Rows, Sql};
 use crate::turso::{Db, Turso};
 use crate::{Append, AppendListener, Appended, Condition, Criterion, Error, EventPage, PageQuery, Result, Tag};
@@ -281,8 +281,8 @@ impl Events for Turso {
         self.appends.listen(listener);
     }
 
-    fn tail(&self) -> &Arc<Tail> {
-        self.appends.tail()
+    fn memory(&self) -> &Arc<Memory> {
+        self.appends.memory()
     }
 
     async fn append(&self, context: &str, append: Append) -> Result<Appended> {
@@ -297,6 +297,11 @@ impl Events for Turso {
     }
 
     /// Everything is read while the connection is locked, so the page is of one moment.
+    /// Keeps nothing. The database is in this process, so a read costs no connection and no second process.
+    async fn read_cached(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
+        self.read(context, query).await
+    }
+
     async fn read(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
         let connection = self.db.connection().await?;
         let (context_id, head) = find_context(&connection, context, query.context_id).await?;

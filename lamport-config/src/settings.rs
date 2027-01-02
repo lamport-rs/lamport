@@ -262,6 +262,9 @@ pub struct Limits {
     /// Bytes of new events kept in memory for event streams and consumers, of all contexts. `0` disables the cache.
     #[schemars(extend("x-env" = "LAMPORT_LIMIT_NEW_EVENTS_CACHE_BYTES"))]
     pub new_events_cache_bytes: u64,
+    /// Bytes of events that reads returned, kept in memory for repeated reads, of all contexts. `0` disables the cache.
+    #[schemars(extend("x-env" = "LAMPORT_LIMIT_READ_CACHE_BYTES"))]
+    pub read_cache_bytes: u64,
     /// Command or query names that one handler can subscribe to.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_LIMIT_SUBSCRIPTIONS"))]
     pub subscriptions: u64,
@@ -293,6 +296,7 @@ impl Default for Limits {
             waiting_call_bytes: 256 * 1024 * 1024,
             waiting_append_bytes: 256 * 1024 * 1024,
             new_events_cache_bytes: 256 * 1024 * 1024,
+            read_cache_bytes: 256 * 1024 * 1024,
             subscriptions: 10_000,
             append_events: 10_000,
             append_bytes: 64 * 1024 * 1024,

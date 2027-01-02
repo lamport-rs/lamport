@@ -364,7 +364,7 @@ async fn the_largest_snapshot_is_read_with_many_events_after_it(storage: Storage
 #[tokio::test]
 async fn postgres_snapshots_are_rejected_while_too_many_wait() {
     let storage = Storage::postgres().await;
-    let node = storage.node_with(|config| config.appends.waiting_bytes = 1).await;
+    let node = storage.node_with(|config| config.store.waiting_bytes = 1).await;
     let (mut events, client) = (events(&node).await, snapshots(&node).await);
     store(&mut events, vec![event("Placed", "1")]).await;
     // One is accepted at any size while nothing else waits.

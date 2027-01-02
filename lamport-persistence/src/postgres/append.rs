@@ -439,7 +439,7 @@ mod tests {
     use crate::engine::{Contexts as _, Events as _};
     use crate::postgres::{Postgres, sign_in};
     use crate::{
-        Append, AppendSettings, Condition, Criterion, Durability, NewEvent, PageQuery, Password, PostgresServer, Tag,
+        Append, Condition, Criterion, Durability, NewEvent, PageQuery, Password, PostgresServer, StoreSettings, Tag,
     };
 
     /// Connects to a database of its own, and creates the contexts `once` and `locked`.
@@ -451,7 +451,7 @@ mod tests {
             password: Password::Fixed(lamport_testing::PASSWORD.to_owned()),
             ..PostgresServer::default()
         };
-        let engine = Postgres::connect(&server, AppendSettings::default(), sign_in::RENEWAL);
+        let engine = Postgres::connect(&server, StoreSettings::default(), sign_in::RENEWAL);
         let engine = engine.await.unwrap();
         for context in ["once", "locked"] {
             engine.create_context(context).await.unwrap();

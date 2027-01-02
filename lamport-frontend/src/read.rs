@@ -106,7 +106,7 @@ impl Read {
 
     /// Reads the next page.
     pub(crate) async fn page(&self, store: &Store) -> persistence::Result<EventPage> {
-        store.read(&self.context, self.query()).await
+        store.read_cached(&self.context, self.query()).await
     }
 
     fn query(&self) -> PageQuery<'_> {

@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn every_setting_is_declared_completely() {
         let settings = settings();
-        assert_eq!(settings.len(), 30);
+        assert_eq!(settings.len(), 31);
         for setting in settings {
             let key = setting.key();
             match setting.variable {
@@ -197,7 +197,7 @@ mod tests {
             match setting.kind {
                 Kind::Number { default, range } => {
                     // A range is missing, or 0 disables what the setting limits.
-                    assert!(range.least > 0 || key == "limits.new_events_cache_bytes", "{key}");
+                    assert!(range.least > 0 || key.ends_with("_cache_bytes"), "{key}");
                     assert!(range.contains(default), "{key}");
                 }
                 Kind::Text { default, example } => assert!(default.is_some() == example.is_empty(), "{key}"),

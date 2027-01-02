@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use lamport_persistence::{
-    Append, AppendSettings, Appended, Change, Changes, Condition, Criterion, Database, EventPage, NewEvent, PageQuery,
-    Password, PostgresServer, Store, Tag,
+    Append, Appended, Change, Changes, Condition, Criterion, Database, EventPage, NewEvent, PageQuery, Password,
+    PostgresServer, Store, StoreSettings, Tag,
 };
 use lamport_testing::{PASSWORD, Postgres};
 use sqlx::postgres::PgConnectOptions;
@@ -61,16 +61,16 @@ impl Subject {
 
     /// Opens a store on the database. A Turso database in memory belongs to one store.
     pub(crate) async fn open(&self) -> Store {
-        self.open_with(AppendSettings::default()).await
+        self.open_with(StoreSettings::default()).await
     }
 
-    /// Opens a store that appends with `appends`.
-    pub(crate) async fn open_with(&self, appends: AppendSettings) -> Store {
-        self.try_open(appends).await.expect("the store opens")
+    /// Opens a store that works with `settings`.
+    pub(crate) async fn open_with(&self, settings: StoreSettings) -> Store {
+        self.try_open(settings).await.expect("the store opens")
     }
 
-    pub(crate) async fn try_open(&self, appends: AppendSettings) -> lamport_persistence::Result<Store> {
-        Store::open(&self.database, appends).await
+    pub(crate) async fn try_open(&self, settings: StoreSettings) -> lamport_persistence::Result<Store> {
+        Store::open(&self.database, settings).await
     }
 
     /// Opens a store while another one is open, which loses its lock on the database. Both can be used.
