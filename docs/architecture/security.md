@@ -44,7 +44,7 @@ Lamport also accepts the role `worker`, as Temporal does. `worker` alone grants 
 required access. A gRPC method without a declaration is rejected. An HTTP endpoint without a declaration
 requires `admin` for the whole system.
 
-Health, write readiness and metrics endpoints require no authentication in any mode.
+The endpoints for health and metrics require no authentication in any mode.
 
 A forwarded call includes the caller's token, and the receiving node authorizes it again.
 
@@ -77,12 +77,12 @@ the gRPC port. Cross-site reads are not rejected,
 because the calling page can't read the response. This protection is necessary because browsers send client
 certificates automatically and an open server requires no credentials.
 
-A website can also point its own domain name to the address of a node (DNS rebinding). The browser then treats
-requests to the node as same-site. A node without authentication therefore checks the `Host` header of every request
-to its HTTP port, except to the health endpoints. It accepts `localhost`, any IP address, and the names in
-`LAMPORT_HTTP_ALLOWED_HOSTS`. The separate process of the [web UI](./web-ui.md) makes the same check, because it
-forwards API calls to the nodes. The `Host` header isn't checked on the gRPC port. Browsers can reach this port only
-over TLS, and the certificate of the node isn't valid for the domain of the website.
+A website can also point its own domain name to the address of a node (DNS rebinding). The browser then treats requests
+to the node as same-site. A node without authentication therefore checks the `Host` header of every request to its HTTP
+port. It accepts `localhost`, any IP address, and the names in `LAMPORT_HTTP_ALLOWED_HOSTS`. The separate process of the
+[web UI](./web-ui.md) makes the same check, because it forwards API calls to the nodes. The `Host` header isn't checked
+on the gRPC port. Browsers can reach this port only over TLS, and the certificate of the node isn't valid for the domain
+of the website.
 
 ## Design decisions
 

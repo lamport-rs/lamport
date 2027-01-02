@@ -31,8 +31,8 @@ cargo nextest run --workspace
 
 ### Separate logic from I/O
 
-Write decision logic as functions that take and return values, and keep I/O in the calling code. Segment assignment and
-the evaluation of failed health checks follow this pattern and are tested without a database.
+Write decision logic as functions that take and return values, and keep I/O in the calling code. Segment assignment
+follows this pattern and is tested without a database.
 
 ### Control the clock
 

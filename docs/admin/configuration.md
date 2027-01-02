@@ -146,10 +146,10 @@ of `--config-file`. Changes to the file or to a variable take effect after a res
 
 ## Override a setting
 
-An environment variable overrides its setting in the file. Nodes can therefore share a file:
+An environment variable overrides its setting in the file. Nodes can therefore share a file, also on one host:
 
 ```bash
-LAMPORT_GRPC_PORT=19791 lamport --config-file lamport.yaml
+LAMPORT_GRPC_PORT=19791 LAMPORT_METRICS_PORT=19792 lamport --config-file lamport.yaml
 ```
 
 An empty variable has no effect.
@@ -201,6 +201,7 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | Setting | Description | Default | Values |
 | --- | --- | ---: | --- |
 | `listen.grpc_port`<br>`LAMPORT_GRPC_PORT` | Port for gRPC, on every IPv4 network interface | 19780 | 1 to 65535 |
+| `listen.metrics_port`<br>`LAMPORT_METRICS_PORT` | Port for the health checks over HTTP, on every IPv4 network interface | 19782 | 1 to 65535 |
 | `database.address`<br>`LAMPORT_DATABASE_ADDRESS` | Host and port of PostgreSQL, or the folder of its Unix socket. Required, except by `lamport start-dev` | None | Text |
 | `database.name`<br>`LAMPORT_DATABASE_NAME` | Name of the database | `lamport` | Text |
 | `database.user`<br>`LAMPORT_DATABASE_USER` | User that owns the tables | `lamport` | Text |

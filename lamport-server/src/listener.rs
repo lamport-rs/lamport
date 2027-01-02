@@ -195,7 +195,8 @@ impl Connected for Connection {
     }
 }
 
-async fn accept(listener: &TcpListener) -> TcpStream {
+/// Returns the next connection.
+pub(crate) async fn accept(listener: &TcpListener) -> TcpStream {
     loop {
         match listener.accept().await {
             Ok((connection, _peer)) => {

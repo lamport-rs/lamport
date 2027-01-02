@@ -18,6 +18,8 @@ fn lamport(arguments: &[&str]) -> Command {
             command.env_remove(name);
         }
     }
+    // The servers of several tests run at once.
+    command.env("LAMPORT_METRICS_PORT", free_port().to_string());
     command
 }
 
@@ -266,13 +268,19 @@ impl Drop for Process {
 #[test]
 fn serves_until_it_is_asked_to_stop() {
     for signal in ["TERM", "INT"] {
-        let port = free_port();
-        let mut server = Process::start(lamport(&["start-dev"]).env("LAMPORT_GRPC_PORT", port.to_string()));
+        let (port, metrics_port) = (free_port(), free_port());
+        let mut server = Process::start(
+            lamport(&["start-dev"])
+                .env("LAMPORT_GRPC_PORT", port.to_string())
+                .env("LAMPORT_METRICS_PORT", metrics_port.to_string()),
+        );
         let start = server.logs("access is open");
         assert!(start.contains("this is a development server"), "{start}");
         assert!(start.contains(&format!("0.0.0.0:{port}")), "{start}");
         assert!(!start.contains('\u{1b}'), "colors outside a terminal: {start:?}");
+        assert!(start.contains(&format!("0.0.0.0:{metrics_port}")), "{start}");
         std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        std::net::TcpStream::connect(("127.0.0.1", metrics_port)).unwrap();
 
         let end = server.stop(signal);
         assert!(end.contains("the server has shut down"), "{end}");

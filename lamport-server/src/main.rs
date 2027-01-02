@@ -202,7 +202,12 @@ async fn run(config: Config) -> Result<(), Box<dyn Error>> {
         }
         server = Server::bind(config) => server?,
     };
-    tracing::info!(name: "server.listening", address = %server.address(), "the server accepts connections");
+    tracing::info!(
+        name: "server.listening",
+        address = %server.address(),
+        metrics_address = %server.metrics_address(),
+        "the server accepts connections",
+    );
     tracing::warn!(
         name: "server.access.open",
         "access is open: every client that can reach the server can store and read events, send and handle commands and \

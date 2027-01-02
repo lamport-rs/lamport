@@ -1,58 +1,40 @@
 # Health
 
-Lamport has separate health checks for liveness, readiness and write readiness.
+Lamport has two health checks over HTTP, on port 19782 (`LAMPORT_METRICS_PORT`) of every IPv4 network interface:
 
-| Endpoint | Reports | Used by |
-| --- | --- | --- |
-| `GET /health/live` | Whether the process responds | Liveness probe |
-| `GET /health`, gRPC health service | Whether the node can serve requests | Readiness probe |
-| `GET /health/write` | Whether events can be written | Operators, alerts |
+| Endpoint | Starting | Running | Shutting down | Used by |
+| --- | --- | --- | --- | --- |
+| `GET /health/live` | 200 | 200 | 200 | Liveness probe |
+| `GET /health/ready` | 503 | 200 | 503 | Readiness probe |
 
-The HTTP endpoints are available on the HTTP port and the metrics port. The
-gRPC health service is available on the gRPC port.
+- **Start**: the port opens before the node connects to its database. The node is ready once it accepts gRPC
+  connections.
+- **Access**: [neither TLS nor authentication](./security.md). The responses contain no data of the node.
+- **Limits**: 100 connections at once, for at most 10 seconds each. Further connections wait. A connection ends after
+  one response.
 
-## Checks
+## Loss of the database
 
-Checks are either enforced or reported. A node is ready only if all enforced checks pass.
+Neither check depends on the database after the start. While the database is unreachable, the node remains ready:
 
-| Check | Type |
-| --- | --- |
-| Node not shutting down | Enforced |
-| Response from the database, and from the replica if configured, within 2 seconds | Enforced |
-| Subscription to change notifications active | Enforced |
-| Node registration current | Enforced |
-| Leader session open | Reported |
+- Calls that need the database fail with [`DATABASE_AWAY`](./protocol.md#answers-and-failures).
+- [Handlers](./contexts.md#handlers-of-a-context) stay connected.
+- The node logs `lost the subscription to changes`, and then `cannot subscribe to changes` for each failed attempt.
 
-A node without a leader session leads no groups, but still serves reads and forwards writes.
+## Probes in Kubernetes
 
-## Write readiness
+In the container of a [Deployment](../admin/postgresql.md#one-server-per-database):
 
-Readiness doesn't cover all write failures. A database with a full disk still responds to pings, and a group without a
-leader accepts no events although every node is ready. Write readiness reports both failures.
-
-`GET /health/write` returns the overall state and the number of replication groups that accept events. It contains no
-names, because the endpoint requires no authentication and a group is named after its context by default. The JSON API
-returns the state of each group to callers with the role `read` for the whole system.
-
-Each replication group has one of these states:
-
-| State | Condition |
-| --- | --- |
-| `DOWN` | No leader |
-| `DOWN` | Leader unreachable, or unable to write |
-| `DOWN` | Append failed for lack of disk space or memory |
-| `DOWN` | No response from the database |
-| `DOWN` | Registration of the node not written for more than 6 seconds |
-| `DOWN` | Node shutting down |
-| `WARN` | Recovery from a lack of disk space or memory not yet confirmed by a new event |
-| `WARN` | Leader not checked yet, or last check more than 6 seconds old |
-| `UP` | All other cases |
-
-After a lack of disk space or memory, the state changes from `DOWN` to `WARN` when a registration is written at least
-10 seconds after the last failure, and to `UP` when the leader stores a new event.
-
-Write readiness is based on appends, registrations and leader checks. The server never writes test events. Write
-readiness affects neither the readiness of a node nor the routing of writes.
+```yaml
+livenessProbe:
+  httpGet:
+    path: /health/live
+    port: 19782
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: 19782
+```
 
 ## Shutdown
 
@@ -65,10 +47,9 @@ participant b as Other nodes
 
 a->>b: shutting down, through the database
 a-->>client: connect to other nodes
+a->>a: close gRPC listener
 client->>b: connect
 client->>b: new calls
-note over client,a: LAMPORT_SHUTDOWN_DELAY_MS
-a->>a: close listeners
 a->>b: release replication groups
 a-->>client: revoke segments
 note over client,a: running handlers and calls finish,<br>at most LAMPORT_SHUTDOWN_DRAIN_MS
@@ -81,9 +62,8 @@ a-->>client: close remaining connections
    the nodes that they send to clients. They forward only two kinds of calls to it: writes to the contexts that it
    still leads, and commands and queries for its connected handlers.
 2. The node tells its clients through the [control channel](./node-roles.md#control-channel) to connect to other
-   nodes. For `LAMPORT_SHUTDOWN_DELAY_MS` (2000 by default), it still accepts calls, so that clients have time to
-   connect elsewhere. The development server (`lamport start-dev`) has no delay by default.
-3. The node closes its listeners.
+   nodes.
+3. The node closes its gRPC listener. The health checks respond until the process ends.
 4. The node releases its replication groups, revokes the segments of its consumers, and [closes its handler
    streams](./commands.md#closing-a-handler-stream) to new commands and queries. It then waits until no handler is
    running, no consumer has unconfirmed events and no accepted call is in progress, for at most
@@ -94,31 +74,25 @@ a-->>client: close remaining connections
 5. The node ends the remaining streams, sends the last outcomes for at most 1 second, and closes the remaining
    connections.
 
-With the default settings, a shutdown takes between 2 and 13 seconds. The container runtime must allow at least this
-time before it kills the process. [`docker stop`](https://docs.docker.com/reference/cli/docker/container/stop/) allows
-only 10 seconds by default, so its timeout must be increased.
+With the default settings, a shutdown takes at most 11 seconds. The container runtime must allow at least this time
+before it kills the process. [`docker stop`](https://docs.docker.com/reference/cli/docker/container/stop/) allows only
+10 seconds by default, so its timeout must be increased.
 
-A client without the control channel connects to another node only after its connection is closed. The same applies to
-all clients that haven't connected elsewhere when the delay ends.
+A client without the control channel connects to another node only after its connection is closed.
 
 ## Design decisions
 
-### Liveness without the database
+### Health checks without the database
 
-- **Reason**: an orchestrator restarts a node that fails its liveness probe, and a restart can't fix an unavailable
-  database.
-- **Cost**: liveness doesn't detect a node that can't serve requests.
+- **Reason**: a restart can't fix an unavailable database. If readiness failed, a load balancer would send no
+  connections to any node, and clients would receive a refused connection without a cause.
+- **Cost**: a ready node can be unable to store events. Operators must monitor the database or the log.
 
-### Write readiness separate from readiness
+### No delay before the listener closes
 
-- **Reason**: a node that can't write still serves reads. Treating it as not ready would reduce read capacity without
-  restoring writes.
-- **Cost**: operators must monitor two endpoints.
-
-### Clients moved before shutdown
-
-- **Benefit**: clients with a control channel connect to another node before their node stops accepting calls.
-- **Cost**: every shutdown takes 2 seconds longer with the default delay, also if no client is connected.
+- **Reason**: a delay would extend every restart, also if no client is connected.
+- **Cost**: a load balancer can send connections to the node until it detects that the node isn't ready. The node
+  refuses them.
 
 ### Running handlers and calls get the default command timeout
 

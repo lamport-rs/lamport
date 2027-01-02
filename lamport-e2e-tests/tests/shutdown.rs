@@ -199,12 +199,16 @@ async fn a_connection_has_a_largest_number_of_calls() {
 #[tokio::test]
 async fn an_address_that_is_in_use_is_reported() {
     let node = Node::start().await;
-    let config = Config {
-        address: node.address,
-        ..Config::default()
-    };
-    let error = Server::bind(config).await.unwrap_err();
-    assert!(matches!(error, Error::Listen { address, .. } if address == node.address));
+    let free = ([127, 0, 0, 1], 0).into();
+    for (address, metrics_address) in [(node.address, free), (free, node.address)] {
+        let config = Config {
+            address,
+            metrics_address,
+            ..Config::default()
+        };
+        let error = Server::bind(config).await.unwrap_err();
+        assert!(matches!(error, Error::Listen { address, .. } if address == node.address));
+    }
 }
 
 /// Forwards connections to `server` until `silent` is set. They stay open then, and nothing arrives.

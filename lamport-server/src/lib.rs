@@ -1,5 +1,6 @@
 //! The Lamport server.
 
+mod health;
 mod listener;
 mod settings;
 
@@ -19,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 pub use lamport_frontend::EventLimits;
 pub use lamport_persistence::{Database, Durability, Password, PostgresServer, StoreSettings, Tls, TlsMode};
 
+use crate::health::Health;
 pub use crate::settings::{Config, Keepalive, postgres};
 
 /// The version of this server, as `lamport --version` prints it.
@@ -69,29 +71,30 @@ pub struct Server {
     store: Store,
     listener: TcpListener,
     address: SocketAddr,
+    health: Health,
+    metrics_address: SocketAddr,
 }
 
 impl Server {
-    /// Opens the database of `config`, and then listens on its address.
+    /// Opens the database of `config`, and then listens on its address. The health checks respond before that.
     ///
     /// While the port of the database refuses connections, or PostgreSQL is starting, it is tried for 30 seconds.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Database`] if the database can't be opened, and [`Error::Listen`] if the address can't be used.
+    /// Returns [`Error::Database`] if the database can't be opened, and [`Error::Listen`] if an address can't be used.
     pub async fn bind(config: Config) -> Result<Self, Error> {
+        let (metrics_listener, metrics_address) = listen(config.metrics_address).await?;
+        let health = Health::serve(metrics_listener);
         let store = Store::open(&config.database, config.store).await?;
-        let failed = |source| Error::Listen {
-            address: config.address,
-            source,
-        };
-        let listener = TcpListener::bind(config.address).await.map_err(failed)?;
-        let address = listener.local_addr().map_err(failed)?;
+        let (listener, address) = listen(config.address).await?;
         Ok(Self {
             config,
             store,
             listener,
             address,
+            health,
+            metrics_address,
         })
     }
 
@@ -99,6 +102,12 @@ impl Server {
     #[must_use]
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// The address of the health checks. It has the assigned port if the port in [`Config`] is 0.
+    #[must_use]
+    pub fn metrics_address(&self) -> SocketAddr {
+        self.metrics_address
     }
 
     /// Serves clients until `stop` completes, and shuts down.
@@ -157,10 +166,12 @@ impl Server {
                 () = events.store().replaced() => Err(Error::Replaced),
             }
         });
+        self.health.set_ready(true);
         tokio::select! {
             ended = &mut serving => return Err(ended.err().unwrap_or(Error::Ended)),
             () = stop => {}
         }
+        self.health.set_ready(false);
         tracing::info!(name: "server.stopping", drain = ?drain, "the server is shutting down");
         close.cancel();
         tokio::select! {
@@ -177,4 +188,12 @@ impl Server {
         }
         Ok(())
     }
+}
+
+/// Listens on `address`, and returns the address with the port that it got.
+async fn listen(address: SocketAddr) -> Result<(TcpListener, SocketAddr), Error> {
+    let failed = |source| Error::Listen { address, source };
+    let listener = TcpListener::bind(address).await.map_err(failed)?;
+    let address = listener.local_addr().map_err(failed)?;
+    Ok((listener, address))
 }

@@ -129,4 +129,3 @@ leader session is open.
 
 - [Clustering](./clustering.md): node registration and notifications
 - [Event store](./event-store.md): append processing
-- [Health](./health.md#write-readiness): reporting of a missing leader
