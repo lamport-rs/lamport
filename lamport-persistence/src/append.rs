@@ -14,10 +14,12 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use lamport_telemetry::names;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::memory::{Began, Memory};
 use crate::tail::Stored;
@@ -178,6 +180,8 @@ pub(crate) trait Batch: fmt::Debug + Send + Sync + 'static {
 #[derive(Debug)]
 struct Job {
     append: Append,
+    /// When the append came into the queue.
+    queued: Instant,
     /// Number of bytes on the way to the database, counted before the queues are locked.
     size: usize,
     room: Taken,
@@ -261,6 +265,7 @@ impl<B: Batch> Appends<B> {
             size: append.events.iter().map(NewEvent::size).sum(),
             room,
             append,
+            queued: Instant::now(),
             reply,
         };
         let idle = {
@@ -307,6 +312,7 @@ impl<B: Batch> Drain<B> {
             let began = self.appends.memory.tail.begin();
             let appends: Vec<&Append> = jobs.iter().map(|job| &job.append).collect();
             let timer = measure("append");
+            let taken = Instant::now();
             let Together {
                 outcomes,
                 unknown,
@@ -314,6 +320,8 @@ impl<B: Batch> Drain<B> {
             } = write_each_or_together(&*self.appends.batch, &self.context, &appends).await;
             drop((appends, timer));
             count(&self.context, &outcomes);
+            let waited = jobs.iter().map(|job| taken.duration_since(job.queued));
+            time_waits(&self.context, waited, &outcomes);
             let stored = |written: &Written| written.outcome.as_ref().is_ok_and(|at| at.first < at.next);
             if let Some(listener) = self.appends.listener.get()
                 && (unknown || outcomes.iter().any(stored))
@@ -410,6 +418,19 @@ fn count(context: &str, outcomes: &[Written]) {
         if number > 0 {
             metrics::counter!(name, "context" => context.to_owned()).increment(number);
         }
+    }
+}
+
+/// Records how long each append `waited` for the transaction, if its outcome proves that the context exists.
+fn time_waits(context: &str, waited: impl Iterator<Item = Duration>, outcomes: &[Written]) {
+    let found = |written: &Written| matches!(written.outcome, Ok(_) | Err(Error::ConditionNotMet));
+    let mut waits = waited
+        .zip(outcomes)
+        .filter_map(|(waited, written)| found(written).then_some(waited))
+        .peekable();
+    if waits.peek().is_some() {
+        let histogram = metrics::histogram!(names::APPEND_QUEUE_DURATION, "context" => context.to_owned());
+        waits.for_each(|waited| histogram.record(waited));
     }
 }
 
@@ -785,6 +806,7 @@ mod tests {
     /// The queues of an engine, with the first append at the engine and others behind it.
     struct Waiting {
         appends: Appends<Scripted>,
+        context: &'static str,
         callers: Vec<JoinHandle<Result<Appended>>>,
     }
 
@@ -796,6 +818,15 @@ mod tests {
 
         /// Like [`Waiting::behind`], with a limit of `bytes` for the appends that wait.
         async fn within(bytes: usize, fails: fn(usize, &[String]) -> Option<Failure>, others: Vec<Append>) -> Self {
+            Self::in_context("c", bytes, fails, others).await
+        }
+
+        async fn in_context(
+            context: &'static str,
+            bytes: usize,
+            fails: fn(usize, &[String]) -> Option<Failure>,
+            others: Vec<Append>,
+        ) -> Self {
             let engine = Scripted {
                 calls: Mutex::default(),
                 entered: Semaphore::new(0),
@@ -810,6 +841,7 @@ mod tests {
             };
             let mut waiting = Self {
                 appends: Appends::new(engine, settings),
+                context,
                 callers: Vec::new(),
             };
             waiting.submit(named("1"));
@@ -824,14 +856,14 @@ mod tests {
         }
 
         fn submit(&mut self, append: Append) {
-            let appends = self.appends.clone();
+            let (appends, context) = (self.appends.clone(), self.context);
             self.callers
-                .push(tokio::spawn(async move { appends.submit("c", append).await }));
+                .push(tokio::spawn(async move { appends.submit(context, append).await }));
         }
 
         fn queued(&self) -> usize {
             let queues = self.appends.queues.lock().unwrap();
-            queues.get("c").map_or(0, VecDeque::len)
+            queues.get(self.context).map_or(0, VecDeque::len)
         }
 
         /// Releases the engine, and returns its transactions and the outcome of each append.
@@ -877,6 +909,31 @@ mod tests {
             error: Error::Database(DatabaseError::message("unavailable")),
             link,
         }
+    }
+
+    /// The appends behind the first one wait for its transaction. An append has to find its context to be measured,
+    /// because a client can invent names.
+    #[tokio::test]
+    async fn the_wait_for_the_transaction_is_measured() {
+        let metrics = lamport_telemetry::prometheus();
+        let sum = || {
+            let rendered = lamport_telemetry::render(&metrics);
+            let sum = "lamport_append_queue_duration_seconds_sum{context=\"measured\"} ";
+            let line = rendered
+                .lines()
+                .find_map(|line| line.strip_prefix(sum).map(str::to_owned));
+            line.map(|sum| sum.parse::<f64>().unwrap())
+        };
+        let missing = |_: usize, _: &[String]| Some(Failure::BeforeCommit(Error::ContextMissing("c".to_owned())));
+        let waiting = Waiting::in_context("measured", usize::MAX, missing, Vec::new()).await;
+        waiting.settle().await;
+        assert_eq!(sum(), None);
+
+        let waiting = Waiting::in_context("measured", usize::MAX, |_, _| None, nine()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waiting.settle().await;
+        let waited = sum().unwrap();
+        assert!((0.9..9.0).contains(&waited), "{waited}");
     }
 
     #[tokio::test]

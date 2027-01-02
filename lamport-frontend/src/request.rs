@@ -35,7 +35,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const ENTRY_BYTES: usize = 2 * size_of::<(String, Value)>();
 
 /// The metadata that names the context of a call.
-const CONTEXT: &str = "lamport-context";
+pub(crate) const CONTEXT: &str = "lamport-context";
 
 /// The name that permissions for the whole system have in place of a context.
 const RESERVED_CONTEXT: &str = "lamport-system";

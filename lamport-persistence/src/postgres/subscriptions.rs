@@ -176,11 +176,14 @@ impl Subscriptions for Postgres {
 
     async fn subscriptions_behind(&self) -> Result<Vec<Behind>> {
         let rows = sqlx::query_as(SELECT_BEHIND).fetch_all(&self.pool).await?;
-        let behind = rows.into_iter().map(|(context, subscription, events)| Behind {
-            context,
-            subscription,
-            events,
-        });
+        let behind = rows
+            .into_iter()
+            .map(|(context, subscription, segment, events): (_, _, i32, _)| Behind {
+                context,
+                subscription,
+                segment: segment.into(),
+                events,
+            });
         Ok(behind.collect())
     }
 

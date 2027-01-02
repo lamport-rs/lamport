@@ -230,10 +230,11 @@ fn responses<T: Send + 'static>(
     ))
 }
 
-/// Records what `reply` says about the end of a query.
+/// Records what `reply` says about a query.
 fn measure(sent: &mut Sent, reply: &Replied) {
     let outcome = match reply {
-        Reply::Result(_) | Reply::Update(_) => return,
+        Reply::Result(_) => return,
+        Reply::Update(_) => return sent.update(),
         Reply::Current => return sent.is_current(),
         Reply::Completed(Completion::Done(_)) => "done",
         Reply::Completed(Completion::Refused(_)) => "refused",

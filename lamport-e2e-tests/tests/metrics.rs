@@ -8,20 +8,24 @@ use std::time::Duration;
 
 use lamport_frontend::proto::commands::{Failed, Refused, answer as answered};
 use lamport_frontend::proto::events::ReadRequest;
+use lamport_frontend::proto::snapshots::StoreRequest;
 use lamport_testing::{Postgres, Relay};
+use support::contexts::Contexts;
 use support::events::{
     Events, Follower, Storage, append, appending, criterion, event, events, following, on_both_databases, postgres_on,
     read, store, unchanged,
 };
 use support::queries::{self, Answerer, Asker, Watcher, found, question};
-use support::subscriptions::{Consumer, Subscriptions, create, placed, remove, subscriptions};
+use support::snapshots::{self, KEY, Snapshots, state};
+use support::subscriptions::{self, Consumer, Subscriptions, create, placed, remove, subscriptions};
 use support::{
-    Handler, Node, answer, ask, channel, command, done, in_context, open, outcome, permits, reason, send, send_for,
-    soon,
+    Handler, InDefault, Node, answer, ask, channel, command, done, in_context, in_default, open, outcome, permits,
+    reason, send, send_for, soon,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tonic::Request;
 use tonic::client::Grpc;
+use tonic::service::interceptor::InterceptedService;
 use tonic_prost::ProstCodec;
 
 /// The number of events that a stream reads at once.
@@ -189,6 +193,130 @@ async fn a_call_is_counted_once_and_timed_until_the_end_of_its_response() {
     becomes(&node, "lamport_calls_total", &follow, |now| now > calls).await;
     assert!(is(1)(now("lamport_calls_total").await - calls));
     assert!(now("lamport_call_duration_seconds_sum").await - seconds >= open.as_secs_f64());
+}
+
+/// Waits until calls of `method` in `context` have ended with `status`, and their number is `expected`.
+async fn called(node: &Node, context: &str, method: &str, status: &str, expected: impl Fn(f64) -> bool) {
+    let labels = [("context", context), ("method", method), ("status", status)];
+    let [context, method, status] = labels.map(|(label, value)| format!("{label}=\"{value}\""));
+    becomes(node, "lamport_calls_total", &[&context, &method, &status], expected).await;
+    let timed = "lamport_call_duration_seconds_count";
+    becomes(node, timed, &[&context, &method], |timed| timed >= 1.0).await;
+}
+
+#[tokio::test]
+async fn calls_are_measured_by_context() {
+    let _alone = alone().await;
+    let node = Node::start().await;
+    let mut contexts = Contexts::of(&node).await;
+    let mut client = events(&node).await;
+    let invalid = |context| {
+        let request = ReadRequest {
+            limit: -1,
+            ..ReadRequest::default()
+        };
+        in_context(context, Request::new(request))
+    };
+    for (context, appends) in [("books", 1), ("music", 2)] {
+        contexts.create(context).await.unwrap();
+        // No call has found the context yet, so its name could be any.
+        client.read(invalid(context)).await.unwrap_err();
+        called(&node, "unknown", "Read", "INVALID_ARGUMENT", |calls| calls >= 1.0).await;
+        for _ in 0..appends {
+            let request = Request::new(appending(vec![event("Placed", "1")], None));
+            append(&mut client, in_context(context, request)).await.unwrap();
+        }
+        called(&node, context, "Append", "OK", is(appends)).await;
+        client.read(invalid(context)).await.unwrap_err();
+        called(&node, context, "Read", "INVALID_ARGUMENT", is(1)).await;
+    }
+    let mut client = snapshots::snapshots(&node).await;
+    let request = in_context(
+        "books",
+        Request::new(StoreRequest {
+            key: KEY.to_vec(),
+            snapshot: Some(state(1, "one")),
+        }),
+    );
+    client.store(request).await.unwrap();
+    called(&node, "books", "Store", "OK", is(1)).await;
+}
+
+#[tokio::test]
+async fn a_call_is_in_progress_until_it_ends() {
+    const IN_PROGRESS: &str = "lamport_calls_in_progress";
+    let _alone = alone().await;
+    let node = Node::start().await;
+    let follow = ["method=\"Follow\"", "context=\"default\""];
+    // The first call finds the context, and counts under its name from then on.
+    let followed = Follower::start(&mut events(&node).await, following(0)).await;
+    becomes(&node, IN_PROGRESS, &follow, is(1)).await;
+    becomes(&node, IN_PROGRESS, &follow[..1], is(1)).await;
+    drop(followed);
+    becomes(&node, IN_PROGRESS, &follow, is(0)).await;
+
+    for method in ["Append", "Read"] {
+        let mut client = Grpc::new(in_default(channel(node.address).await));
+        client.ready().await.unwrap();
+        let path = format!("/lamport.events.v1.EventsService/{method}");
+        // The server waits for the request.
+        let call = tokio::spawn(async move {
+            let message = Request::new(futures_util::stream::pending());
+            let codec = ProstCodec::<(), ()>::default();
+            let _left = client.streaming(message, path.parse().unwrap(), codec).await;
+        });
+        let labels = [format!("method=\"{method}\""), "context=\"default\"".to_owned()];
+        let labels = labels.each_ref().map(String::as_str);
+        becomes(&node, IN_PROGRESS, &labels, is(1)).await;
+        call.abort();
+        becomes(&node, IN_PROGRESS, &labels, is(0)).await;
+    }
+}
+
+/// A connection whose calls name a context that doesn't exist.
+async fn invented(node: &Node) -> InDefault {
+    InterceptedService::new(channel(node.address).await, |request| {
+        Ok(in_context("Invented", request))
+    })
+}
+
+/// A client can name any context, and each would add series.
+#[tokio::test]
+async fn a_context_that_does_not_exist_adds_no_series() {
+    let _alone = alone().await;
+    let node = Node::start().await;
+    let mut client = Events::new(invented(&node).await);
+    let stored = appending(vec![event("Placed", "1")], None);
+    append(&mut client, stored).await.unwrap_err();
+    read(&mut client, ReadRequest::default()).await.unwrap_err();
+    client.follow(following(0)).await.unwrap_err();
+
+    let mut client = Snapshots::new(invented(&node).await);
+    snapshots::keep(&mut client, state(1, "one")).await.unwrap_err();
+    snapshots::get(&mut client, KEY, "1").await.unwrap_err();
+    snapshots::delete(&mut client, KEY).await.unwrap_err();
+
+    let mut client = Subscriptions::new(invented(&node).await);
+    create(&mut client, placed("any")).await.unwrap_err();
+    subscriptions::list(&mut client).await.unwrap_err();
+    Consumer::sending(&client, None).await.err().unwrap();
+    subscriptions::reset(&mut client, "any", 0).await.unwrap_err();
+    subscriptions::pause(&mut client, "any").await.unwrap_err();
+    subscriptions::resume(&mut client, "any").await.unwrap_err();
+    remove(&mut client, "any").await.unwrap_err();
+
+    let client = queries::Queries::new(invented(&node).await);
+    Answerer::try_silent(&client).await.err().unwrap();
+    Asker::ask(&client, question("q-1", "Find")).await.outcome().await;
+    drop(Watcher::watch(&client, question("q-2", "Find")).await);
+
+    called(&node, "unknown", "Append", "NOT_FOUND", |calls| calls >= 1.0).await;
+    called(&node, "unknown", "Ask", "OK", |calls| calls >= 1.0).await;
+    // Calls about contexts belong to none.
+    Contexts::of(&node).await.list().await.unwrap();
+    called(&node, "", "ListContexts", "OK", |calls| calls >= 1.0).await;
+    let metrics = scrape(&node).await;
+    assert!(!metrics.contains("Invented"), "{metrics}");
 }
 
 /// The first page of a stream always comes from the database.
@@ -424,7 +552,7 @@ async fn a_live_query_is_open_until_it_ends_and_timed_until_its_current_results(
     let count = async |metric: &str, expected| counts(&node, metric, NAME, expected).await;
     let mut handler = Answerer::connect(&client, "one", NAME, 1).await;
     let mut watcher = Watcher::watch(&client, question("q-1", NAME)).await;
-    handler.watched().await;
+    let (live_query, _) = handler.watched().await;
     let (delivery, _) = handler.received().await;
     count("lamport_live_queries", 1).await;
     count("lamport_queries_in_progress", 1).await;
@@ -434,6 +562,11 @@ async fn a_live_query_is_open_until_it_ends_and_timed_until_its_current_results(
     count("lamport_live_queries", 1).await;
     count("lamport_query_duration_seconds_count", 1).await;
     count("lamport_query_handling_duration_seconds_count", 1).await;
+    for _ in 0..2 {
+        handler.update(live_query, "changed").await;
+        watcher.update().await;
+    }
+    count("lamport_live_query_updates_total", 2).await;
 
     drop(watcher);
     ended(&node, "lamport_queries_total", NAME, "cancelled", 1).await;
@@ -447,12 +580,14 @@ async fn events_are_counted(storage: Storage) {
     const APPENDED: &str = "lamport_events_appended_total";
     const REFUSED: &str = "lamport_append_conflicts_total";
     const DELIVERED: &str = "lamport_events_delivered_total";
+    const QUEUED: &str = "lamport_append_queue_duration_seconds_count";
     let _alone = alone().await;
     let node = storage.node().await;
     let now = async |metric: &str, label: &str| {
         value(&scrape(&node).await, metric, &["context=\"default\"", label]).unwrap_or_default()
     };
     let (appended, refused) = (now(APPENDED, "").await, now(REFUSED, "").await);
+    let queued = now(QUEUED, "").await;
     let mut client = events(&node).await;
     let mut request = appending(vec![event("Placed", "1"); 3], None);
     "once".clone_into(&mut request.write_id);
@@ -466,6 +601,7 @@ async fn events_are_counted(storage: Storage) {
     // The second append repeated the first one, and the third one stored nothing.
     assert!(is(3)(now(APPENDED, "").await - appended));
     assert!(is(1)(now(REFUSED, "").await - refused));
+    assert!(is(3)(now(QUEUED, "").await - queued));
 
     let [by_read, by_follow, by_consume] = ["Read", "Follow", "Consume"].map(|method| format!("method=\"{method}\""));
     let before = [
@@ -513,7 +649,14 @@ async fn subscriptions_are_measured(storage: Storage) {
     store(&mut client, vec![event("Placed", "1"); 3]).await;
     let (consumer, mut subscriptions) = consuming(&node, "measured").await;
     becomes(&node, CONSUMERS, &labels, is(1)).await;
+    // Every event is for the same segment. The consumer moves the other one past them.
     becomes(&node, BEHIND, &labels, is(3)).await;
+    let metrics = scrape(&node).await;
+    let segments = ["segment=\"0\"", "segment=\"1\""].map(|segment| {
+        let [context, subscription] = labels;
+        value(&metrics, BEHIND, &[context, subscription, segment]).unwrap()
+    });
+    assert!(segments.iter().copied().any(is(0)), "{segments:?}");
     drop(consumer);
     becomes(&node, CONSUMERS, &labels, is(0)).await;
 
@@ -568,10 +711,12 @@ async fn use_every_service(node: &Node) {
     let client = queries::queries(node).await;
     let mut handler = Answerer::connect(&client, "one", "Find", 1).await;
     let mut watcher = Watcher::watch(&client, question("q-1", "Find")).await;
-    handler.watched().await;
+    let (live_query, _) = handler.watched().await;
     let (delivery, _) = handler.received().await;
     handler.done(delivery).await;
     watcher.current().await;
+    handler.update(live_query, "changed").await;
+    watcher.update().await;
     drop(watcher);
     ended(node, "lamport_queries_total", "Find", "cancelled", 1).await;
 

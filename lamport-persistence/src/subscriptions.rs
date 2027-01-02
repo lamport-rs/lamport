@@ -2,12 +2,11 @@
 
 /// Selects the fields of [`Behind`] for every subscription, on each database. On PostgreSQL, a deleted context has no
 /// name until its rows are removed.
-pub(crate) const SELECT_BEHIND: &str = "SELECT c.name, s.name, c.next_position - MIN(g.next_position) \
+pub(crate) const SELECT_BEHIND: &str = "SELECT c.name, s.name, g.segment, c.next_position - g.next_position \
      FROM contexts c \
      JOIN subscriptions s ON s.context_id = c.id \
      JOIN subscription_segments g ON g.context_id = s.context_id AND g.subscription_id = s.id \
-     WHERE c.name IS NOT NULL \
-     GROUP BY c.name, c.next_position, s.name";
+     WHERE c.name IS NOT NULL";
 
 /// A subscription as it is stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,14 +57,16 @@ pub struct Progress {
     pub positions: Vec<i64>,
 }
 
-/// How far a subscription is behind.
+/// How far a segment of a subscription is behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Behind {
     /// The name of the context.
     pub context: String,
     /// The name of the subscription.
     pub subscription: String,
-    /// Number of positions from the lowest position of a segment to the head of the context.
+    /// The number of the segment.
+    pub segment: i64,
+    /// Number of positions from the position of the segment to the head of the context.
     pub events: i64,
 }
 

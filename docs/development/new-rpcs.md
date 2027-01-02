@@ -33,8 +33,10 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    retry.
 7. **Audit log**: write an entry if the RPC changes the configuration of the system, such as a context, a
    subscription or leadership.
-8. **Metrics**: the [count and duration](../architecture/observability.md#calls) of every RPC in the contract are
-   recorded without further code. Add each other metric as a constant with a description in
+8. **Metrics**: every RPC in the contract is [counted and timed](../architecture/observability.md#calls) without further
+   code. `fails_without_context` in `lamport-frontend/src/calls.rs` must match the RPC only if it always fails with
+   `CONTEXT_MISSING` in a context that doesn't exist. It matches `Handle`, and every RPC of `EventsService`,
+   `SnapshotsService` and `SubscriptionsService`. Add each other metric as a constant with a description in
    `lamport_telemetry::names`, and to the page on [observability](../architecture/observability.md). Record it in
    `lamport-e2e-tests/tests/metrics.rs`, where a test compares that page with the metrics of a running server.
 9. **Tests**: write unit tests for the logic and an end-to-end test for all behavior visible to clients. Test each limit

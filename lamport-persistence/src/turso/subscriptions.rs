@@ -149,7 +149,8 @@ impl Subscriptions for Turso {
             Ok(Behind {
                 context: row.text(0)?,
                 subscription: row.text(1)?,
-                events: row.int(2)?,
+                segment: row.int(2)?,
+                events: row.int(3)?,
             })
         });
         behind.collect()

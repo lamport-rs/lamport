@@ -54,6 +54,12 @@ impl Sent {
         self.is_timed = true;
     }
 
+    /// Counts an update that the sender of a live query takes.
+    pub(crate) fn update(&self) {
+        let labels = [("context", self.context.clone()), ("name", self.name.clone())];
+        metrics::counter!(names::LIVE_QUERY_UPDATES, &labels).increment(1);
+    }
+
     /// Records the outcome, and the duration unless that was done.
     pub(crate) fn end(&mut self, outcome: &'static str) {
         self.is_over = true;

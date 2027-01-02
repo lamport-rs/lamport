@@ -399,7 +399,7 @@ impl Store {
         self.engine.subscriptions(context).await
     }
 
-    /// Returns how far each subscription of every context is behind.
+    /// Returns how far each segment of every subscription is behind.
     ///
     /// # Errors
     ///

@@ -7,6 +7,7 @@ use metrics::{describe_counter, describe_gauge, describe_histogram};
 /// | Label | Values |
 /// | --- | --- |
 /// | `service`, `method` | Those of the contract, or `unknown` |
+/// | `context` | Names of contexts, or `unknown`. Empty for calls about contexts |
 /// | `status` | Names of the gRPC codes, such as `OK` |
 pub const CALLS: &str = "lamport_calls_total";
 
@@ -15,7 +16,16 @@ pub const CALLS: &str = "lamport_calls_total";
 /// | Label | Values |
 /// | --- | --- |
 /// | `service`, `method` | Those of the contract, or `unknown` |
+/// | `context` | Names of contexts, or `unknown`. Empty for calls about contexts |
 pub const CALL_DURATION: &str = "lamport_call_duration_seconds";
+
+/// Gauge: gRPC calls that have not ended.
+///
+/// | Label | Values |
+/// | --- | --- |
+/// | `service`, `method` | Those of the contract, or `unknown` |
+/// | `context` | Names of contexts, or `unknown`. Empty for calls about contexts |
+pub const CALLS_IN_PROGRESS: &str = "lamport_calls_in_progress";
 
 /// Counter: commands that ended.
 ///
@@ -124,6 +134,13 @@ pub const QUERY_HANDLERS: &str = "lamport_query_handlers";
 /// | `context`, `name` | Those of a handler |
 pub const LIVE_QUERIES: &str = "lamport_live_queries";
 
+/// Counter: updates of live queries that were sent to the senders of these.
+///
+/// | Label | Values |
+/// | --- | --- |
+/// | `context`, `name` | Those of a handler |
+pub const LIVE_QUERY_UPDATES: &str = "lamport_live_query_updates_total";
+
 /// Counter: events that were stored.
 ///
 /// | Label | Values |
@@ -138,6 +155,13 @@ pub const EVENTS_APPENDED: &str = "lamport_events_appended_total";
 /// | `context` | Names of contexts |
 pub const APPEND_CONFLICTS: &str = "lamport_append_conflicts_total";
 
+/// Histogram: seconds from the arrival of an append in the queue of its context until its transaction begins.
+///
+/// | Label | Values |
+/// | --- | --- |
+/// | `context` | Names of contexts |
+pub const APPEND_QUEUE_DURATION: &str = "lamport_append_queue_duration_seconds";
+
 /// Counter: events that were sent to clients.
 ///
 /// | Label | Values |
@@ -146,11 +170,12 @@ pub const APPEND_CONFLICTS: &str = "lamport_append_conflicts_total";
 /// | `method` | `Read`, `Follow`, `Consume` |
 pub const EVENTS_DELIVERED: &str = "lamport_events_delivered_total";
 
-/// Gauge: positions from the slowest segment of a subscription to the head of its context.
+/// Gauge: positions from a segment of a subscription to the head of the context.
 ///
 /// | Label | Values |
 /// | --- | --- |
 /// | `context`, `subscription` | Names of contexts and of subscriptions in them |
+/// | `segment` | Numbers from 0 |
 pub const SUBSCRIPTION_EVENTS_BEHIND: &str = "lamport_subscription_events_behind";
 
 /// Gauge: connected consumers of a subscription.
@@ -221,6 +246,7 @@ pub const PROCESS_MAX_FILES: &str = "lamport_process_max_fds";
 pub(crate) fn describe() {
     describe_counter!(CALLS, "gRPC calls that ended, by status");
     describe_histogram!(CALL_DURATION, "Duration of gRPC calls until the end of the response");
+    describe_gauge!(CALLS_IN_PROGRESS, "gRPC calls that have not ended");
     describe_counter!(COMMANDS, "Commands that ended, by outcome");
     describe_histogram!(
         COMMAND_DURATION,
@@ -242,12 +268,14 @@ pub(crate) fn describe() {
     describe_histogram!(QUERY_HANDLING_DURATION, "Duration of queries with their handlers");
     describe_gauge!(QUERY_HANDLERS, "Connected handlers of a query name");
     describe_gauge!(LIVE_QUERIES, "Open live queries");
+    describe_counter!(LIVE_QUERY_UPDATES, "Updates sent to live queries");
     describe_counter!(EVENTS_APPENDED, "Events stored");
     describe_counter!(APPEND_CONFLICTS, "Appends whose condition did not hold");
+    describe_histogram!(APPEND_QUEUE_DURATION, "Wait of appends for their transaction");
     describe_counter!(EVENTS_DELIVERED, "Events sent to clients, by method");
     describe_gauge!(
         SUBSCRIPTION_EVENTS_BEHIND,
-        "Positions between a subscription and the head of its context"
+        "Positions between a segment of a subscription and the head of the context"
     );
     describe_gauge!(SUBSCRIPTION_CONSUMERS, "Connected consumers of a subscription");
     describe_gauge!(DATABASE_REACHABLE, "Whether the database is reachable: 1 or 0");

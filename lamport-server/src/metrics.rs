@@ -63,18 +63,23 @@ async fn read_subscriptions(store: &Store) {
     }
 }
 
-/// Shows `behind`, and nothing any more of other subscriptions in `shown`.
-fn show(shown: &mut HashMap<(String, String), Gauge>, behind: Vec<Behind>) {
+/// Shows `behind`, and nothing any more of other segments in `shown`.
+fn show(shown: &mut HashMap<(String, String, i64), Gauge>, behind: Vec<Behind>) {
     let mut before = std::mem::take(shown);
     for Behind {
         context,
         subscription,
+        segment,
         events,
     } in behind
     {
-        let key = (context, subscription);
+        let key = (context, subscription, segment);
         let gauge = before.remove(&key).unwrap_or_else(|| {
-            let labels = [("context", key.0.clone()), ("subscription", key.1.clone())];
+            let labels = [
+                ("context", key.0.clone()),
+                ("subscription", key.1.clone()),
+                ("segment", segment.to_string()),
+            ];
             gauge!(names::SUBSCRIPTION_EVENTS_BEHIND, &labels)
         });
         gauge.set(whole(events.unsigned_abs()));

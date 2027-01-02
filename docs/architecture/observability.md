@@ -24,16 +24,20 @@ its first value. A restart of the node resets the counters.
 
 | Metric | Type | Labels | Value |
 | --- | --- | --- | --- |
-| `lamport_calls_total` | Counter | `service`, `method`, `status` | Ended gRPC calls |
-| `lamport_call_duration_seconds` | Histogram | `service`, `method` | Time from the start of a call to the end of its response |
+| `lamport_calls_total` | Counter | `service`, `method`, `context`, `status` | Ended gRPC calls |
+| `lamport_call_duration_seconds` | Histogram | `service`, `method`, `context` | Time from the start of a call to the end of its response |
+| `lamport_calls_in_progress` | Gauge | `service`, `method`, `context` | Calls that have not ended |
 
 - **Status**: name of the gRPC status code at the end of the call, such as `OK` or `UNAVAILABLE`. `CANCELLED` if the
   call ends without a status, for example because the client left.
 - **Expected outcomes**: [counted as `OK`](./protocol.md#expected-outcomes-in-the-response), such as a condition that
   doesn't hold.
-- **Streams**: counted when they end. The duration of `Handle`, `Consume`, `Follow` and `Watch` is the time that the
-  call stays open.
+- **Streams**: added to `lamport_calls_total` and timed when they end. The duration of `Handle`, `Consume`,
+  `Follow` and `Watch` is the time that the call stays open.
 - **Unknown methods**: counted together, with `unknown` as service and method.
+- **Context**: `unknown` until a successful call proves to the node that the context exists. `Handle` and
+  all methods of `EventsService`, `SnapshotsService` and `SubscriptionsService` prove it. The name of a deleted context
+  is kept until the node stops. Empty for `ContextsService`.
 
 ### Commands and queries
 
@@ -49,6 +53,7 @@ All metrics have the labels `context` and `name`.
 | `lamport_command_handling_duration_seconds` | `lamport_query_handling_duration_seconds` | Histogram | Time from the delivery to the handler's answer |
 | `lamport_command_handlers` | `lamport_query_handlers` | Gauge | Open handler streams that are subscribed to the name |
 | None | `lamport_live_queries` | Gauge | Open live queries |
+| None | `lamport_live_query_updates_total` | Counter | Updates sent to the senders of live queries |
 
 The label `outcome` has these values:
 
@@ -87,20 +92,24 @@ The label `outcome` has these values:
 | --- | --- | --- | --- |
 | `lamport_events_appended_total` | Counter | `context` | Stored events. A [repeated append](./event-store.md#append-receipts) adds none |
 | `lamport_append_conflicts_total` | Counter | `context` | Appends whose [condition](./event-store.md#condition) didn't hold |
+| `lamport_append_queue_duration_seconds` | Histogram | `context` | Time from the arrival of an append to the start of its [transaction](./event-store.md#append) |
 | `lamport_events_delivered_total` | Counter | `context`, `method` | Events in the responses of `Read`, `Follow` and `Consume` |
+
+- **Wait of appends**: an append waits while an earlier transaction of its context runs. Recorded for successful appends
+  and for conflicts, and not for other failed appends.
 
 ### Subscriptions
 
 | Metric | Type | Labels | Value |
 | --- | --- | --- | --- |
-| `lamport_subscription_events_behind` | Gauge | `context`, `subscription` | Number of positions between the slowest segment and the head of the context |
+| `lamport_subscription_events_behind` | Gauge | `context`, `subscription`, `segment` | Number of positions between the segment and the head of the context |
 | `lamport_subscription_consumers` | Gauge | `context`, `subscription` | Connected consumers |
 
-- **Events behind**: includes events that don't match the criteria, until a consumer has [moved past
-  them](./subscriptions.md#consuming). A paused subscription, or one without consumers, falls further behind with each
-  append.
+- **Events behind**: includes events of other segments and events that don't match the criteria, until a consumer has
+  [moved past them](./subscriptions.md#consuming). A paused subscription, or one without consumers, falls further
+  behind with each append.
 - **Update**: each node reads the number of events behind from the database every 10 seconds. The series is absent while
-  the database doesn't respond, and after the subscription is deleted.
+  the database doesn't respond, and after the segment or the subscription is deleted.
 
 ### Database
 
@@ -141,11 +150,16 @@ The label `outcome` has these values:
 
 - **Reason**: a counter is kept until the node stops. If every name that a client sends were a label value, a client
   could create an unlimited number of series.
-- **Cost**: labels contain only values known to the node, such as existing contexts and names with a handler. All other
-  values share one series, with the value `unknown`.
+- **Cost**: labels contain only values known to the node, such as contexts that a call has found and names with a
+  handler. All other values share one series, with the value `unknown`.
 - **No limit for registered names**: each new context, each new subscription and each new name that a handler subscribes
-  to adds series. A command or query name in use adds about 75, most of them histogram buckets. Applications must not
-  generate such names, for example with an identifier in them.
+  to adds series. Applications must not generate such names, for example with an identifier in them.
+
+| In use | Number of series |
+| --- | --- |
+| Command or query name | About 75 |
+| Context | About 25 for each method that is called in it, and about 25 for appends |
+| Subscription | 1 for each segment, and 1 for the consumers |
 
 ### Histograms instead of quantiles
 
