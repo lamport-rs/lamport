@@ -12,7 +12,7 @@ use lamport_frontend::proto::common::Value;
 use lamport_frontend::proto::common::value::Kind;
 use lamport_frontend::proto::events::events_service_client::EventsServiceClient;
 use lamport_frontend::proto::events::{AppendRequest, Event, Tag};
-use lamport_testing::{Collector, PASSWORD, Postgres, free_port};
+use lamport_testing::{Authority, Collector, Folder, PASSWORD, Postgres, free_port};
 use tokio::time::Instant;
 use tonic::Request;
 use tonic::transport::Endpoint;
@@ -323,26 +323,34 @@ fn stops_while_it_waits_for_the_database() {
     assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
 }
 
-/// The lookup of the database's name blocks a thread for as long as the resolver takes. So does the file in this
-/// test, a pipe that nobody writes to.
+/// The lookup of the database's name blocks a thread for as long as the resolver takes. So do the files in this
+/// test, pipes that nobody writes to.
 #[cfg(unix)]
 #[test]
 fn stops_while_its_start_blocks_a_thread() {
-    let pipe = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("pipe-{}", std::process::id()));
-    let pipe = pipe.to_str().unwrap();
-    assert!(Command::new("mkfifo").arg(pipe).status().unwrap().success());
-    let server = Process::start(
-        lamport(&[])
-            .env("LAMPORT_DATABASE_ADDRESS", "localhost")
-            .env("LAMPORT_DATABASE_TLS_MODE", "verify-full")
-            .env("LAMPORT_DATABASE_TLS_CA_FILE", pipe),
-    );
-    // Returns when the other end is open.
-    let _silent = std::fs::File::options().write(true).open(pipe).unwrap();
-    std::fs::remove_file(pipe).unwrap();
+    let folder = Folder::new();
+    for (setting, other, value) in [
+        (
+            "LAMPORT_DATABASE_TLS_CA_FILE",
+            "LAMPORT_DATABASE_TLS_MODE",
+            "verify-full",
+        ),
+        ("LAMPORT_GRPC_TLS_CERT_FILE", "LAMPORT_GRPC_TLS_KEY_FILE", "server.key"),
+    ] {
+        let pipe = folder.path(setting);
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let server = Process::start(
+            lamport(&[])
+                .env("LAMPORT_DATABASE_ADDRESS", "localhost")
+                .env(setting, &pipe)
+                .env(other, value),
+        );
+        // Returns when the other end is open.
+        let _silent = std::fs::File::options().write(true).open(&pipe).unwrap();
 
-    let end = server.stop("TERM");
-    assert!(end.contains("before it had started"), "{end}");
+        let end = server.stop("TERM");
+        assert!(end.contains("before it had started"), "{setting}: {end}");
+    }
 }
 
 #[cfg(unix)]
@@ -735,4 +743,106 @@ fn does_not_start_with_a_wrong_setting_for_the_collector() {
         assert!(errors.contains(expected), "{errors}");
         assert!(!errors.contains("hunter2"), "{errors}");
     }
+}
+
+/// Otherwise an operator learns only from the clients that TLS is off, or why it fails.
+#[cfg(unix)]
+#[test]
+fn says_who_can_connect_and_why_a_client_could_not() {
+    let (folder, authority) = (Folder::new(), Authority::new());
+    let identity = authority.issue_until("localhost", 2035);
+    let certificate = folder.write("server.pem", &identity.certificate);
+    let key = folder.write("server.key", &identity.key);
+    let clients = folder.write("clients.pem", authority.pem());
+    let pair = [
+        ("LAMPORT_GRPC_TLS_CERT_FILE", certificate.as_path()),
+        ("LAMPORT_GRPC_TLS_KEY_FILE", &key),
+    ];
+    let all = [pair[0], pair[1], ("LAMPORT_GRPC_TLS_CLIENT_CA_FILE", &clients)];
+    for (files, tls, access) in [
+        (&[][..], "off", "every client that can reach the server can"),
+        (&pair, "on", "every client that can reach the server can"),
+        (
+            &all,
+            "on, with client certificates",
+            "every client with a certificate can",
+        ),
+    ] {
+        let port = free_port();
+        let mut server = Process::start(
+            lamport(&["start-dev"])
+                .env("LAMPORT_GRPC_PORT", port.to_string())
+                .env("LAMPORT_METRICS_PORT", free_port().to_string())
+                .envs(files.iter().copied()),
+        );
+        let started = server.logs("the server accepts connections");
+        assert!(started.contains(&format!("tls=\"{tls}\"")), "{started}");
+        let warning = server.logs("access is open");
+        assert!(warning.contains(access), "{warning}");
+        if files.is_empty() {
+            continue;
+        }
+
+        // The check of a load balancer, and then two clients without TLS.
+        drop(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
+        for _ in 0..2 {
+            let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+            // The end can be a failure, because the server has not read everything.
+            let _end = client.read_to_end(&mut Vec::new());
+        }
+        let log = server.stop("TERM");
+        let failed: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("TLS handshake failed"))
+            .collect();
+        assert_eq!(failed.len(), 1, "one warning per minute: {log}");
+        assert!(failed[0].contains("corrupt message"), "the check counts: {log}");
+    }
+}
+
+/// A node that restarts must not stay away because of it: some clients don't check the time.
+#[cfg(unix)]
+#[test]
+fn starts_with_an_expired_certificate_and_warns() {
+    let (folder, identity) = (Folder::new(), Authority::new().issue_until("localhost", 2020));
+    let mut server = Process::start(
+        lamport(&["start-dev"])
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env(
+                "LAMPORT_GRPC_TLS_CERT_FILE",
+                folder.write("server.pem", &identity.certificate),
+            )
+            .env("LAMPORT_GRPC_TLS_KEY_FILE", folder.write("server.key", &identity.key)),
+    );
+    let warning = server.logs("a certificate has expired");
+    assert!(warning.contains("WARN"), "{warning}");
+    assert!(warning.contains("expired=2020-01-01T00:00:00Z"), "{warning}");
+    server.logs("the server accepts connections");
+}
+
+#[test]
+fn does_not_start_with_files_for_tls_that_it_cannot_use() {
+    let folder = Folder::new();
+    let identity = Authority::new().issue("localhost");
+    let certificate = folder.write("server.pem", &identity.certificate);
+    let missing = folder.path("missing.key");
+    // The database can't be reached, and isn't needed for the error.
+    let mut command = lamport(&[]);
+    command
+        .env("LAMPORT_DATABASE_ADDRESS", "localhost:1")
+        .env("LAMPORT_METRICS_PORT", free_port().to_string())
+        .env("LAMPORT_GRPC_TLS_CERT_FILE", &certificate);
+    let (output, errors) = output(&mut command);
+    assert_eq!(output.status.code(), Some(1));
+    let expected = "listen.grpc_tls.cert_file and listen.grpc_tls.key_file require each other";
+    assert!(errors.contains(expected), "{errors}");
+
+    let (output, errors) = self::output(command.env("LAMPORT_GRPC_TLS_KEY_FILE", &missing));
+    assert_eq!(output.status.code(), Some(1));
+    let expected = format!(
+        "cannot use {}, the file of listen.grpc_tls.key_file: No such file",
+        missing.display()
+    );
+    assert!(errors.contains(&expected), "{errors}");
 }

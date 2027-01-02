@@ -9,7 +9,7 @@ use std::time::Duration;
 use lamport_frontend::proto::commands::{Failed, Refused, answer as answered};
 use lamport_frontend::proto::events::ReadRequest;
 use lamport_frontend::proto::snapshots::StoreRequest;
-use lamport_testing::{Postgres, Relay};
+use lamport_testing::{Authority, Postgres, Relay};
 use support::contexts::Contexts;
 use support::events::{
     Events, Follower, Storage, append, appending, criterion, event, events, following, on_both_databases, postgres_on,
@@ -18,6 +18,7 @@ use support::events::{
 use support::queries::{self, Answerer, Asker, Watcher, found, question};
 use support::snapshots::{self, KEY, Snapshots, state};
 use support::subscriptions::{self, Consumer, Subscriptions, create, placed, remove, subscriptions};
+use support::tls::Files;
 use support::{
     Handler, InDefault, Node, answer, ask, channel, command, done, in_context, in_default, open, outcome, permits,
     reason, send, send_for, soon,
@@ -790,6 +791,9 @@ async fn postgres_the_database_and_the_server_are_measured() {
     becomes(&node, "lamport_process_cpu_seconds_total", &[], |_| true).await;
     call(&node, "/lamport.events.v1.EventsService/Read").await;
     use_every_service(&node).await;
+    // Only a server with TLS has a metric for its certificates, and all servers of a process share their metrics.
+    let files = Files::new(&Authority::new());
+    let _secure = Node::without_contexts(|config| config.tls = Some(files.settings.clone())).await;
 
     assert_eq!(ask(node.metrics_address, "HEAD /metrics").await, (200, String::new()));
     let metrics = scrape(&node).await;

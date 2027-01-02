@@ -18,7 +18,8 @@ opentelemetry-proto = { workspace = true, features = ["gen-tonic", "trace"] }
 prost = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tonic = { workspace = true, features = ["channel", "router", "server"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tonic = { workspace = true, features = ["channel", "router", "server", "tls-ring"] }
 tonic-prost = { workspace = true }
 tonic-types = { workspace = true }
 turso = { workspace = true }

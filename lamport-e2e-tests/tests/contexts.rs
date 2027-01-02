@@ -329,3 +329,20 @@ async fn postgres_handlers_stay_connected_while_the_database_is_away() {
     assert!(contexts.delete("default").await.unwrap());
     assert_eq!(handler.failure().await, missing());
 }
+
+/// With TLS, browsers can reach the port, and send such a call for any website that their user visits.
+#[tokio::test]
+async fn a_website_cannot_delete_a_context() {
+    let node = Node::start().await;
+    let mut contexts = Contexts::of(&node).await;
+    for origin in ["https://elsewhere.example", "null"] {
+        let mut request = Request::new(DeleteContextRequest {
+            name: "default".to_owned(),
+        });
+        request.metadata_mut().insert("origin", origin.parse().unwrap());
+        let refused = contexts.0.delete_context(request).await.unwrap_err();
+        let expected = (Code::InvalidArgument, "REQUEST_INVALID".to_owned());
+        assert_eq!(reason(&refused), expected, "{origin}");
+    }
+    assert_eq!(contexts.list().await.unwrap(), ["default"]);
+}

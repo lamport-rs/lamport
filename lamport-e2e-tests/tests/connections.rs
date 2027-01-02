@@ -2,11 +2,15 @@
 
 mod support;
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use lamport_frontend::proto::commands::answer::Outcome as Answered;
 use lamport_frontend::proto::commands::invoke_response::Outcome;
+use lamport_server::GrpcTls;
+use lamport_testing::Authority;
 use support::contexts::Contexts;
+use support::tls::{self, Files, reached};
 use support::{Client, Handler, Node, answer, channel, command, done, in_default, outcome, send, soon};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -78,14 +82,35 @@ async fn a_connection_that_does_not_start_http_in_time_is_closed() {
 /// buffers of the system any more.
 #[tokio::test]
 async fn a_client_that_freezes_while_it_receives_gives_its_connection_back() {
+    freeze(None, |address| {
+        Endpoint::from_shared(format!("http://{address}")).unwrap()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_client_with_tls_that_freezes_while_it_receives_gives_its_connection_back() {
+    let authority = Authority::new();
+    let files = Files::new(&authority);
+    freeze(Some(files.settings.clone()), |address| {
+        tls::endpoint(address, &authority, None)
+    })
+    .await;
+}
+
+async fn freeze(tls: Option<GrpcTls>, endpoint: impl FnOnce(SocketAddr) -> Endpoint) {
     let node = Node::without_contexts(|config| {
+        config.tls = tls;
         config.connections = 2;
         config.keepalive.interval = Duration::from_millis(300);
         config.keepalive.timeout = Duration::from_secs(1);
     })
     .await;
-    let sender = first_client(&node).await;
-    let address = node.address;
+    let endpoint = endpoint(node.address);
+    let channel = soon(endpoint.connect()).await.unwrap();
+    Contexts::on(channel.clone()).create("default").await.unwrap();
+    let sender = Client::new(in_default(channel));
+    let frozen = endpoint.clone();
     // Nothing runs on this runtime after the block, as in a process that is stopped.
     let frozen = tokio::task::spawn_blocking(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -94,8 +119,7 @@ async fn a_client_that_freezes_while_it_receives_gives_its_connection_back() {
             .unwrap();
         let handler = runtime.block_on(async {
             // Large windows, so that the system's buffers are the limit and not HTTP/2.
-            let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
-            let endpoint = endpoint
+            let endpoint = frozen
                 .initial_stream_window_size(1 << 30)
                 .initial_connection_window_size(1 << 30);
             let client = Client::new(in_default(endpoint.connect().await.unwrap()));
@@ -122,7 +146,7 @@ async fn a_client_that_freezes_while_it_receives_gives_its_connection_back() {
         );
     }
     // Longer than `soon`, because the last free bytes of the buffers can each take another timeout.
-    let place = tokio::time::timeout(Duration::from_secs(20), place(&node));
+    let place = tokio::time::timeout(Duration::from_secs(20), reached(&endpoint));
     place.await.expect("the frozen client keeps its connection");
     runtime.shutdown_background();
 }

@@ -27,6 +27,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::body::Body;
+use axum::extract::Request;
+use axum::http::header::ORIGIN;
 use axum::response::{IntoResponse as _, Response};
 use lamport_eventstore::EventStore;
 use lamport_gateway::{Limits, QueryLimits};
@@ -170,6 +172,7 @@ impl Frontend {
             .layer(axum::middleware::map_request(move |request| {
                 std::future::ready(receive::limit(request, Arc::clone(&receiving), largest_append))
             }))
+            .layer(axum::middleware::map_request(refuse_websites))
             // Around the others, so that it sees the response as the client does.
             .layer(axum::middleware::from_fn_with_state(
                 Arc::<calls::Found>::default(),
@@ -216,6 +219,17 @@ impl<T> Passed<T> {
     fn take(&self) -> Option<T> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
+}
+
+/// Refuses a call that a browser makes for a website. With TLS, browsers can reach the server, and send along a client
+/// certificate that their user has.
+async fn refuse_websites(request: Request) -> Result<Request, Response> {
+    // Only browsers send it, with every request that can have a message.
+    if request.headers().contains_key(ORIGIN) {
+        let refused = failure::invalid("calls from websites are not supported");
+        return Err(refused.into_http::<Body>().into_response());
+    }
+    Ok(request)
 }
 
 /// Gives a failure of the gRPC library a reason, and a response the body that passed the library.

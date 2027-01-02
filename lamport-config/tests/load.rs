@@ -4,8 +4,8 @@ use std::env::VarError;
 use std::ffi::OsString;
 
 use lamport_config::{
-    AppendDurability, Commands, Database, Events, Limits, Listen, Log, LogFormat, LogLevel, Otlp, PasswordCommand,
-    Purpose, Queries, Reclaim, Settings, Shutdown, Telemetry, Tls, TlsMode, load,
+    AppendDurability, Commands, Database, Events, GrpcTls, Limits, Listen, Log, LogFormat, LogLevel, Otlp,
+    PasswordCommand, Purpose, Queries, Reclaim, Settings, Shutdown, Telemetry, Tls, TlsMode, load,
 };
 
 /// The variables that contain a number.
@@ -51,6 +51,12 @@ fn defaults() -> Settings {
         listen: Listen {
             grpc_port: 19780,
             metrics_port: 19782,
+            grpc_tls: GrpcTls {
+                cert_file: None,
+                key_file: None,
+                client_ca_file: None,
+                refresh_interval_ms: 0,
+            },
         },
         database: Database {
             address: None,
@@ -121,9 +127,13 @@ fn a_setting_without_a_value_has_its_default() {
 }
 
 /// A value for each variable, other than its default.
-const OTHERS: [(&str, &str); 39] = [
+const OTHERS: [(&str, &str); 43] = [
     ("LAMPORT_GRPC_PORT", "65535"),
     ("LAMPORT_METRICS_PORT", "65534"),
+    ("LAMPORT_GRPC_TLS_CERT_FILE", "/server"),
+    ("LAMPORT_GRPC_TLS_KEY_FILE", "/server-key"),
+    ("LAMPORT_GRPC_TLS_CLIENT_CA_FILE", "/clients"),
+    ("LAMPORT_GRPC_TLS_REFRESH_INTERVAL_MS", "60000"),
     ("LAMPORT_DATABASE_ADDRESS", "db"),
     ("LAMPORT_DATABASE_NAME", "events"),
     ("LAMPORT_DATABASE_USER", "me"),
@@ -170,6 +180,12 @@ fn each_variable_sets_one_value() {
         listen: Listen {
             grpc_port: 65_535,
             metrics_port: 65_534,
+            grpc_tls: GrpcTls {
+                cert_file: Some("/server".into()),
+                key_file: Some("/server-key".into()),
+                client_ca_file: Some("/clients".into()),
+                refresh_interval_ms: 60_000,
+            },
         },
         database: Database {
             address: Some("db".to_owned()),

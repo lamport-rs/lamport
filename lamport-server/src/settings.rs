@@ -1,6 +1,7 @@
 //! What a server needs to start.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use lamport_config::{AppendDurability, Settings};
@@ -18,6 +19,8 @@ pub struct Config {
     pub address: SocketAddr,
     /// The address for the health checks and the metrics over HTTP. Port 19782 on every IPv4 interface by default.
     pub metrics_address: SocketAddr,
+    /// TLS on the address for gRPC. Without it by default.
+    pub tls: Option<GrpcTls>,
     /// Connections that can be open at once. 1,000 by default.
     pub connections: u32,
     /// The limits of the command bus.
@@ -52,6 +55,7 @@ impl Default for Config {
             database: Database::Embedded { path: None },
             address: SocketAddr::from(([0, 0, 0, 0], 19780)),
             metrics_address: SocketAddr::from(([0, 0, 0, 0], 19782)),
+            tls: None,
             connections: 1_000,
             limits: Limits::default(),
             queries: QueryLimits::default(),
@@ -66,6 +70,19 @@ impl Default for Config {
             otlp: Otlp::default(),
         }
     }
+}
+
+/// The files for TLS on the address for gRPC, as PEM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrpcTls {
+    /// The certificate of the server, with its intermediate certificates.
+    pub cert_file: PathBuf,
+    /// The private key of the certificate.
+    pub key_file: PathBuf,
+    /// The authorities for client certificates. With it, each client needs a certificate of one of them.
+    pub client_ca_file: Option<PathBuf>,
+    /// Time between two checks of the files for renewed certificates. Without it, they are read only at the start.
+    pub refresh_interval: Option<Duration>,
 }
 
 /// How a server detects that a client is gone.
@@ -122,6 +139,17 @@ pub fn postgres(settings: &lamport_config::Database) -> Option<Database> {
     }))
 }
 
+/// Returns the files for TLS that `settings` name, if they name a certificate and its key.
+fn grpc_tls(settings: &lamport_config::GrpcTls) -> Option<GrpcTls> {
+    let refresh = settings.refresh_interval_ms;
+    Some(GrpcTls {
+        cert_file: settings.cert_file.clone()?,
+        key_file: settings.key_file.clone()?,
+        client_ca_file: settings.client_ca_file.clone(),
+        refresh_interval: (refresh > 0).then(|| Duration::from_millis(refresh)),
+    })
+}
+
 impl Config {
     /// Returns what a server with these `settings` needs, and with its data in `database`.
     #[must_use]
@@ -134,6 +162,7 @@ impl Config {
         };
         config.address.set_port(settings.listen.grpc_port);
         config.metrics_address.set_port(settings.listen.metrics_port);
+        config.tls = grpc_tls(&settings.listen.grpc_tls);
         config.connections = settings.limits.connections;
         config.limits.timeout = Duration::from_millis(settings.commands.timeout_ms);
         config.limits.queued_bytes = size(settings.limits.waiting_call_bytes);
@@ -234,6 +263,12 @@ mod tests {
             listen: Listen {
                 grpc_port: 1,
                 metrics_port: 21,
+                grpc_tls: lamport_config::GrpcTls {
+                    cert_file: Some("/server".into()),
+                    key_file: Some("/server-key".into()),
+                    client_ca_file: Some("/clients".into()),
+                    refresh_interval_ms: 22,
+                },
             },
             database: lamport_config::Database {
                 address: Some("db:12".to_owned()),
@@ -297,6 +332,10 @@ mod tests {
         assert_eq!(config.database, Database::Postgres(expected));
         assert_eq!(config.address.port(), 1);
         assert_eq!(config.metrics_address.port(), 21);
+        let tls = config.tls.unwrap();
+        let files = (tls.cert_file, tls.key_file, tls.client_ca_file.unwrap());
+        assert_eq!(files, ("/server".into(), "/server-key".into(), "/clients".into()));
+        assert_eq!(tls.refresh_interval, Some(Duration::from_millis(22)));
         assert_eq!(config.limits.timeout, Duration::from_millis(2));
         assert_eq!(config.connections, 3);
         assert_eq!(config.receive.bytes, 4);

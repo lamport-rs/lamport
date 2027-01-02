@@ -4,8 +4,9 @@ This page describes authentication, authorization and encryption. The authorizat
 authorizer, with contexts in place of namespaces.
 
 > [!WARNING]
-> A server without access settings is open: any client that can reach its ports can read, write and delete data. The
-> node logs a warning at startup.
+> A server without authentication is open: every client that can connect can read, write and delete data. With
+> [client certificates](../admin/configuration.md#require-client-certificates), only clients with a certificate can
+> connect. The node logs a warning at startup.
 
 ## Authentication
 
@@ -61,23 +62,31 @@ text. The same applies to exported metrics, traces and headers with an `http` en
 
 | Connection | Certificates |
 | --- | --- |
-| Client to node | Server certificate. Client certificates (mTLS) optional, configured separately for gRPC and HTTP |
+| Client to node | Server certificate. [Client certificates](../admin/configuration.md#require-client-certificates) (mTLS) optional, configured separately for gRPC and HTTP |
 | Node to node | Certificate of each node, verified against the certificate authority of the nodes |
 | Node to database | See [TLS](../admin/configuration.md#tls) in the configuration |
 | Metrics port | None. TLS not supported |
-| Node to OpenTelemetry collector | With an `https` [endpoint](../admin/configuration.md#export-metrics-and-traces), certificate of the collector, verified |
+| Node to OpenTelemetry collector | With an `https` [endpoint](../admin/configuration.md#export-metrics-and-traces), certificate of the collector, verified. `ca_file` is read only at startup |
 
-Certificates are read at startup, so a new certificate requires a restart, except for connections to the database. The
-expiration date is logged and exported as a metric.
+For connections of clients, TLS has these properties:
+
+- **Versions**: TLS 1.2 and 1.3. A client that offers application protocols (ALPN) must offer `h2`.
+- **Client certificate**: admits a client, and grants no role.
+- **Check of a client certificate**: only at the start of a connection. With client certificates, sessions can't be
+  resumed, so each connection repeats the check.
+- **Revocation**: not supported. To exclude a client before its certificate expires, replace the authority, issue new
+  certificates to the other clients, and restart the server. The restart also closes the open connections of the client.
+- **Renewal and expiration**: see [Renew certificates](../admin/configuration.md#renew-certificates).
 
 A node with TLS doesn't call nodes that are registered without TLS.
 
 ## Browsers
 
-Lamport rejects cross-site browser requests that can change data or server state, on the HTTP port and
-the gRPC port. Cross-site reads are not rejected,
-because the calling page can't read the response. This protection is necessary because browsers send client
-certificates automatically and an open server requires no credentials.
+Lamport rejects cross-site browser requests that can change data or server state on the HTTP port. Cross-site reads are
+not rejected, because the calling page can't read the response. On the gRPC port, the node rejects every call with the
+header `Origin`, which browsers send with each call, as `INVALID_ARGUMENT`. A proxy that translates gRPC-Web must check
+the origin itself and remove the header. This protection is necessary because browsers send client certificates
+automatically and an open server requires no credentials.
 
 A website can also point its own domain name to the address of a node (DNS rebinding). The browser then treats requests
 to the node as same-site. A node without authentication therefore checks the `Host` header of every request to its HTTP

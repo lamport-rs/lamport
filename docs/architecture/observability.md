@@ -23,7 +23,7 @@ log](../admin/configuration.md#configure-the-log).
 | --- | --- |
 | `error` | Failures, and panics with their thread and place in the code |
 | `warn` | Conditions that an operator must check |
-| `info` | Start, shutdown and recovery of the node, and removal of deleted contexts. The default |
+| `info` | Start, shutdown and recovery of the node, renewed certificates, and removal of deleted contexts. The default |
 | `debug` | Each statement on the database, and each frame of a gRPC connection |
 | `trace` | Steps inside the libraries |
 
@@ -215,6 +215,7 @@ The label `outcome` has these values:
 | Metric | Type | Labels | Value |
 | --- | --- | --- | --- |
 | `lamport_client_connections` | Gauge | None | Open connections of gRPC clients |
+| `lamport_tls_certificate_expiry_timestamp_seconds` | Gauge | `file` | Expiration of the certificates in use, as a Unix timestamp |
 | `lamport_cache_bytes` | Gauge | `cache` | Size of the events in memory |
 | `lamport_cache_reads_total` | Counter | `cache`, `result` | Pages of events that the node looked up in a cache. `hit` if the cache served the page, at least in part, otherwise `miss` |
 | `lamport_process_cpu_seconds_total` | Counter | None | CPU time, in whole seconds |
@@ -223,6 +224,9 @@ The label `outcome` has these values:
 | `lamport_process_open_fds` | Gauge | None | Open file descriptors, including connections |
 | `lamport_process_max_fds` | Gauge | None | Maximum number of open file descriptors |
 
+- **Certificates**: `file` is the path in the settings, `cert_file` or `client_ca_file` of `listen.grpc_tls`. For a file
+  with several certificates, the value is the earliest expiration. After a failed renewal, it is still the one of the
+  previous file.
 - **Caches**: `new_events` for event streams and consumers, `reads` for repeated reads. A hit in `reads` still
   [queries the database](./reading-events.md#memory) for later events. The first page of an event stream always comes
   from the database, and is not counted.

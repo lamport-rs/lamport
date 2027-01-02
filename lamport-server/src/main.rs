@@ -217,6 +217,11 @@ async fn run_server(config: Config) -> Result<(), Box<dyn Error>> {
             "this is a development server, not for production",
         ),
     }
+    let (tls, clients) = match &config.tls {
+        None => ("off", "every client that can reach the server"),
+        Some(tls) if tls.client_ca_file.is_none() => ("on", "every client that can reach the server"),
+        Some(_) => ("on, with client certificates", "every client with a certificate"),
+    };
     let server = tokio::select! {
         biased;
         () = &mut stop => {
@@ -229,14 +234,15 @@ async fn run_server(config: Config) -> Result<(), Box<dyn Error>> {
         name: "server.listening",
         address = %server.address(),
         metrics_address = %server.metrics_address(),
+        tls,
         "the server accepts connections",
     );
     tracing::warn!(
         name: "server.access.open",
-        "access is open: every client that can reach the server can store and read events, send and handle commands and \
-         queries, and create and delete contexts",
+        "access is open: {clients} can store and read events, send and handle commands and queries, and create and \
+         delete contexts",
     );
-    server.run(stop).await?;
+    Box::pin(server.run(stop)).await?;
     tracing::info!(name: "server.stopped", "the server has shut down");
     Ok(())
 }

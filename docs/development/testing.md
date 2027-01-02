@@ -53,6 +53,12 @@ Start PostgreSQL with `Postgres` and an OpenTelemetry collector with `Collector`
 host port of any other container from `free_port` in the same crate. Docker can assign a port that another program uses
 on 127.0.0.1, and the test then connects to that program.
 
+### Issue certificates in the test
+
+Create an `Authority` from `lamport-testing`, which issues certificates for servers and clients, also expired ones.
+Write them to a `Folder`, which is removed at the end of the test. For a server and clients with TLS, use the module
+`tls` in `lamport-e2e-tests/tests/support`.
+
 ### Keep tests independent of their process
 
 `cargo test` runs the tests of one file in one process, and cargo-nextest runs each test in its own. A `static` counter
