@@ -11,7 +11,8 @@ Lamport has two health checks over HTTP, on port 19782 (`LAMPORT_METRICS_PORT`) 
   connections.
 - **Access**: [neither TLS nor authentication](./security.md). The responses of the health checks contain no data of the
   node.
-- **Metrics**: [`GET /metrics`](./observability.md) on the same port.
+- **Metrics and log level**: [`GET /metrics`](./observability.md) and [`/log/level`](./observability.md#logs) on the
+  same port.
 - **Limits**: 100 connections at once, for at most 10 seconds each. Further connections wait. A connection ends after
   one response.
 
@@ -66,7 +67,7 @@ a-->>client: close remaining connections
    still leads, and commands and queries for its connected handlers.
 2. The node tells its clients through the [control channel](./node-roles.md#control-channel) to connect to other
    nodes.
-3. The node closes its gRPC listener. The health checks respond until the process ends.
+3. The node closes its gRPC listener. The health checks respond until the remaining connections are closed.
 4. The node releases its replication groups, revokes the segments of its consumers, and [closes its handler
    streams](./commands.md#closing-a-handler-stream) to new commands and queries. It then waits until no handler is
    running, no consumer has unconfirmed events and no accepted call is in progress, for at most
@@ -76,10 +77,13 @@ a-->>client: close remaining connections
    consumers. It forwards writes to the new leaders, so that running handlers can store their events.
 5. The node ends the remaining streams, sends the last outcomes for at most 1 second, and closes the remaining
    connections.
+6. With an [export over OpenTelemetry](./observability.md#export-over-opentelemetry), the node exports the remaining
+   metrics and spans for at most 1 second.
 
-With the default settings, a shutdown takes at most 11 seconds. The container runtime must allow at least this time
-before it kills the process. [`docker stop`](https://docs.docker.com/reference/cli/docker/container/stop/) allows only
-10 seconds by default, so its timeout must be increased.
+With the default settings, a shutdown takes at most 11 seconds, or 12 seconds with an export over OpenTelemetry. The
+container runtime must allow at least this time before it kills the process. [`docker
+stop`](https://docs.docker.com/reference/cli/docker/container/stop/) allows only 10 seconds by default, so its timeout
+must be increased.
 
 A client without the control channel connects to another node only after its connection is closed.
 

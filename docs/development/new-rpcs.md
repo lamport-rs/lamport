@@ -39,6 +39,10 @@ Follow these steps to add an RPC to the [protocol](../architecture/protocol.md):
    `SnapshotsService` and `SubscriptionsService`. Add each other metric as a constant with a description in
    `lamport_telemetry::names`, and to the page on [observability](../architecture/observability.md). Record it in
    `lamport-e2e-tests/tests/metrics.rs`, where a test compares that page with the metrics of a running server.
-9. **Tests**: write unit tests for the logic and an end-to-end test for all behavior visible to clients. Test each limit
-   at its maximum and just above it.
-10. **JSON API**: add the same operation to the JSON API if it is an administrative operation.
+9. **Traces**: every call has a [span](../architecture/observability.md#traces) without further code. Add an RPC
+   whose calls stay open to `LONG` in `lamport-frontend/src/calls.rs`, so that its span ends with the first response.
+   Run work in a task of its own with `lamport_telemetry::trace::carry` to keep it in the trace. Never add the contents
+   of a message to a span.
+10. **Tests**: write unit tests for the logic and an end-to-end test for all behavior visible to clients. Test each
+    limit at its maximum and just above it.
+11. **JSON API**: add the same operation to the JSON API if it is an administrative operation.

@@ -1,5 +1,6 @@
 //! What the tests of several crates share.
 
+mod collector;
 mod relay;
 
 use std::net::{Ipv4Addr, TcpListener};
@@ -10,6 +11,7 @@ use testcontainers_modules::testcontainers::core::IntoContainerPort as _;
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt as _};
 
+pub use crate::collector::Collector;
 pub use crate::relay::Relay;
 
 /// The password of the user `lamport` in a [`Postgres`].

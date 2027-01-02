@@ -144,6 +144,74 @@ a single node, and is not supported in production.
 `LAMPORT_CONFIG_FILE` can contain the path in place of `--config-file`. If both are present, the server reads the file
 of `--config-file`. Changes to the file or to a variable take effect after a restart.
 
+## Export metrics and traces
+
+The server can send metrics and traces to an [OpenTelemetry](https://opentelemetry.io) collector, with OTLP over gRPC.
+Both exports are off by default, and each has a switch of its own:
+
+```yaml
+telemetry:
+  otlp:
+    metrics: true
+    traces: true
+    endpoint: https://otel.example.com:4317
+```
+
+An endpoint alone turns nothing on. With `https`, the server verifies the certificate of the collector against the
+authorities of the system and those in `ca_file`. With `http`, the connection has no encryption.
+
+Set the headers that the collector requires with an environment variable, because they usually contain a token:
+
+```bash
+OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20secret lamport --config-file lamport.yaml
+```
+
+The OpenTelemetry library reads further variables that have no setting in the file, such as these:
+
+| Variable | Use | Default |
+| --- | --- | ---: |
+| `OTEL_RESOURCE_ATTRIBUTES` | Further attributes of the server, as `name=value,name=value`. `service.name` and `service.version` have no effect: set the name with `telemetry.otlp.service_name` | None |
+| `OTEL_EXPORTER_OTLP_COMPRESSION` | Compression of the exports. `gzip` is supported | None |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Time between two exports of metrics, in milliseconds. With 0, the server exports without pause | 60000 |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Traces that the server records | `parentbased_always_on` |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | Spans that wait for the export. The server drops further spans | 2048 |
+
+The attribute `service.instance.id` distinguishes servers with the same name. By default, it is random and changes with
+each start. To keep the series of a server after a restart, set a value in `OTEL_RESOURCE_ATTRIBUTES` that no other
+server has.
+
+Both exports use the same endpoint: `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` have
+no effect. `OTEL_EXPORTER_OTLP_METRICS_HEADERS` and `OTEL_EXPORTER_OTLP_TRACES_HEADERS` add headers to one of the
+exports, and replace headers with the same name.
+
+For the spans and the metrics, see [Observability](../architecture/observability.md).
+
+## Configure the log
+
+> [!WARNING]
+> Every client that can reach the port for health checks and metrics can change the level, and can turn the log off.
+
+The server logs to the standard error stream. For a log collector, turn on JSON:
+
+```yaml
+log:
+  format: json
+```
+
+To change the level of a running server, without a restart:
+
+```bash
+curl -X PUT http://localhost:19782/log/level/debug
+```
+
+The change applies until the server stops. To show the level:
+
+```bash
+curl http://localhost:19782/log/level
+```
+
+For the levels, see [Logs](../architecture/observability.md#logs).
+
 ## Override a setting
 
 An environment variable overrides its setting in the file. Nodes can therefore share a file, also on one host:
@@ -172,15 +240,18 @@ file must be valid even if a variable overrides it.
 | `connections: 2_000` or `connections: "2000"` | Not a whole number |
 | `conections: 2000` | Unknown setting |
 | `connections:` | No value |
+| `prometheus: yes` | Not `true` or `false` |
 | `password: 123456` | Not text. `password: "123456"` is valid |
 | `password:` and `password_command:` | Alternatives, both set |
 | `ca_file:` without `mode: verify-full` | Setting without the one that it requires |
 | `receiving_bytes: 4194304` | Smaller than the [largest append](../architecture/flow-control.md#limits-on-a-request) |
+| `endpoint: otel:4317` with `traces: true` | Not a URL |
 | `limits:` without a setting | Section without settings |
 
 `lamport config check` reports the same errors. It ignores `LAMPORT_CONFIG_FILE`, and doesn't check whether the port is
-free or the database is reachable. It doesn't run the password command, and doesn't read certificates. Without an
-address of the database, the settings are valid for a development server only, and the command says so.
+free or the database is reachable. It doesn't run the password command, doesn't read certificates, and doesn't check the
+headers for the collector. Without an address of the database, the settings are valid for a development server only, and
+the command says so.
 
 | Exit code | Meaning |
 | ---: | --- |
@@ -194,14 +265,15 @@ Each setting has a key in the file, with its sections before the dots. All setti
 `database.password_command` also have an environment variable. Write numbers with decimal digits only, without leading
 zeros.
 
-The list is complete, except for the [variables of PostgreSQL clients](#variables-of-postgresql-clients).
+The list is complete, except for the [variables of PostgreSQL clients](#variables-of-postgresql-clients) and the
+[variables of OpenTelemetry](#export-metrics-and-traces).
 
 <!-- Generated from lamport-config: start -->
 
 | Setting | Description | Default | Values |
 | --- | --- | ---: | --- |
 | `listen.grpc_port`<br>`LAMPORT_GRPC_PORT` | Port for gRPC, on every IPv4 network interface | 19780 | 1 to 65535 |
-| `listen.metrics_port`<br>`LAMPORT_METRICS_PORT` | Port for the health checks and the metrics over HTTP, on every IPv4 network interface | 19782 | 1 to 65535 |
+| `listen.metrics_port`<br>`LAMPORT_METRICS_PORT` | Port for the health checks, the metrics and the log level over HTTP, on every IPv4 network interface | 19782 | 1 to 65535 |
 | `database.address`<br>`LAMPORT_DATABASE_ADDRESS` | Host and port of PostgreSQL, or the folder of its Unix socket. Required, except by `lamport start-dev` | None | Text |
 | `database.name`<br>`LAMPORT_DATABASE_NAME` | Name of the database | `lamport` | Text |
 | `database.user`<br>`LAMPORT_DATABASE_USER` | User that owns the tables | `lamport` | Text |
@@ -233,6 +305,14 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `reclaim.batch_rows`<br>`LAMPORT_RECLAIM_BATCH_ROWS` | Rows of a deleted context that one transaction removes at most | 5000 | 1 to 9223372036854775807 |
 | `shutdown.drain_ms`<br>`LAMPORT_SHUTDOWN_DRAIN_MS` | Longest time for running calls to finish during a shutdown, in milliseconds | 10000 | 1 to 31536000000 |
 | `telemetry.prometheus`<br>`LAMPORT_PROMETHEUS` | Whether the server collects metrics and serves them for Prometheus at `/metrics` | `true` | `true`, `false` |
+| `telemetry.otlp.metrics`<br>`LAMPORT_OTLP_METRICS` | Whether the server exports metrics over OpenTelemetry | `false` | `true`, `false` |
+| `telemetry.otlp.traces`<br>`LAMPORT_OTLP_TRACES` | Whether the server exports traces over OpenTelemetry | `false` | `true`, `false` |
+| `telemetry.otlp.endpoint`<br>`OTEL_EXPORTER_OTLP_ENDPOINT` | URL of the collector, for OTLP over gRPC. The connection uses TLS with `https` | `http://localhost:4317` | Text |
+| `telemetry.otlp.headers`<br>`OTEL_EXPORTER_OTLP_HEADERS` | Headers of each export, such as a token, as `name=value,name=value`. Values are percent-encoded | None | Text |
+| `telemetry.otlp.ca_file`<br>`OTEL_EXPORTER_OTLP_CERTIFICATE` | Certificates of further authorities to trust, as PEM, for `https`. Those of the system are always trusted | None | Text |
+| `telemetry.otlp.service_name`<br>`OTEL_SERVICE_NAME` | Name of the server in the exported metrics and traces | `lamport` | Text |
+| `log.level`<br>`LAMPORT_LOG_LEVEL` | Most detailed level that the server logs, until it is changed over HTTP | `info` | `trace`, `debug`, `info`, `warn`, `error`, `off` |
+| `log.format`<br>`LAMPORT_LOG_FORMAT` | Form of a line. With `json`, each line is a JSON object | `text` | `text`, `json` |
 
 <!-- Generated from lamport-config: end -->
 

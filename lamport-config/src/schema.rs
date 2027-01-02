@@ -194,10 +194,12 @@ mod tests {
     #[test]
     fn every_setting_is_declared_completely() {
         let settings = settings();
-        assert_eq!(settings.len(), 33);
+        assert_eq!(settings.len(), 41);
         for setting in settings {
             let key = setting.key();
             match setting.variable {
+                // OpenTelemetry has names of its own.
+                Some(variable) if key.starts_with("telemetry.otlp.") && variable.starts_with("OTEL_") => {}
                 Some(variable) => assert!(variable.starts_with("LAMPORT_"), "{key}"),
                 // A variable can't contain a list.
                 None => assert!(key.starts_with("database.password_command."), "{key}"),

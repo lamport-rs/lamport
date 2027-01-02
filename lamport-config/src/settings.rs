@@ -65,8 +65,10 @@ pub struct Settings {
     pub reclaim: Reclaim,
     /// Shutdown of the server.
     pub shutdown: Shutdown,
-    /// Metrics of the server.
+    /// Metrics and traces of the server.
     pub telemetry: Telemetry,
+    /// Log of the server.
+    pub log: Log,
 }
 
 /// Ports of the server.
@@ -76,7 +78,7 @@ pub struct Listen {
     /// Port for gRPC, on every IPv4 network interface.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_GRPC_PORT"))]
     pub grpc_port: u16,
-    /// Port for the health checks and the metrics over HTTP, on every IPv4 network interface.
+    /// Port for the health checks, the metrics and the log level over HTTP, on every IPv4 network interface.
     #[schemars(range(min = 1), extend("x-env" = "LAMPORT_METRICS_PORT"))]
     pub metrics_port: u16,
 }
@@ -351,17 +353,101 @@ impl Default for Shutdown {
     }
 }
 
-/// Metrics of the server.
+/// Metrics and traces of the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Telemetry {
     /// Whether the server collects metrics and serves them for Prometheus at `/metrics`.
     #[schemars(extend("x-env" = "LAMPORT_PROMETHEUS"))]
     pub prometheus: bool,
+    /// Export over OpenTelemetry.
+    pub otlp: Otlp,
 }
 
 impl Default for Telemetry {
     fn default() -> Self {
-        Self { prometheus: true }
+        Self {
+            prometheus: true,
+            otlp: Otlp::default(),
+        }
     }
+}
+
+/// Export over OpenTelemetry, with OTLP over gRPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Otlp {
+    /// Whether the server exports metrics over OpenTelemetry.
+    #[schemars(extend("x-env" = "LAMPORT_OTLP_METRICS"))]
+    pub metrics: bool,
+    /// Whether the server exports traces over OpenTelemetry.
+    #[schemars(extend("x-env" = "LAMPORT_OTLP_TRACES"))]
+    pub traces: bool,
+    /// URL of the collector, for OTLP over gRPC. The connection uses TLS with `https`.
+    #[schemars(extend("x-env" = "OTEL_EXPORTER_OTLP_ENDPOINT"))]
+    pub endpoint: String,
+    /// Headers of each export, such as a token, as `name=value,name=value`. Values are percent-encoded.
+    #[schemars(extend("x-env" = "OTEL_EXPORTER_OTLP_HEADERS"), example = "authorization=Bearer%20secret")]
+    pub headers: Option<Secret>,
+    /// Certificates of further authorities to trust, as PEM, for `https`. Those of the system are always trusted.
+    #[schemars(extend("x-env" = "OTEL_EXPORTER_OTLP_CERTIFICATE"), example = "/certs/ca.pem")]
+    pub ca_file: Option<PathBuf>,
+    /// Name of the server in the exported metrics and traces.
+    #[schemars(extend("x-env" = "OTEL_SERVICE_NAME"))]
+    pub service_name: String,
+}
+
+impl Default for Otlp {
+    fn default() -> Self {
+        Self {
+            metrics: false,
+            traces: false,
+            endpoint: "http://localhost:4317".to_owned(),
+            headers: None,
+            ca_file: None,
+            service_name: "lamport".to_owned(),
+        }
+    }
+}
+
+/// Log of the server, on the standard error stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Log {
+    /// Most detailed level that the server logs, until it is changed over HTTP.
+    #[schemars(extend("x-env" = "LAMPORT_LOG_LEVEL"))]
+    pub level: LogLevel,
+    /// Form of a line. With `json`, each line is a JSON object.
+    #[schemars(extend("x-env" = "LAMPORT_LOG_FORMAT"))]
+    pub format: LogFormat,
+}
+
+/// How detailed a log is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogLevel {
+    /// Everything.
+    Trace,
+    /// What a developer follows the server with.
+    Debug,
+    /// What the server does.
+    #[default]
+    Info,
+    /// What an operator should look at.
+    Warn,
+    /// What has failed.
+    Error,
+    /// Nothing.
+    Off,
+}
+
+/// Form of a line of the log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogFormat {
+    /// For people, with colors in a terminal.
+    #[default]
+    Text,
+    /// One JSON object for each line.
+    Json,
 }

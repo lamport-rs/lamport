@@ -44,7 +44,8 @@ Lamport also accepts the role `worker`, as Temporal does. `worker` alone grants 
 required access. A gRPC method without a declaration is rejected. An HTTP endpoint without a declaration
 requires `admin` for the whole system.
 
-The endpoints for health and metrics require no authentication in any mode.
+The endpoints for health, metrics and the [log level](./observability.md#logs) require no authentication in any mode.
+Restrict access to their port: a client that can reach it can turn the log off.
 
 A forwarded call includes the caller's token, and the receiving node authorizes it again.
 
@@ -56,7 +57,7 @@ before the call runs. It records whether the call was allowed, but not its resul
 ## TLS
 
 TLS is disabled by default, except for connections to the database. Without TLS, tokens and events are sent in plain
-text.
+text. The same applies to exported metrics, traces and headers with an `http` endpoint.
 
 | Connection | Certificates |
 | --- | --- |
@@ -64,6 +65,7 @@ text.
 | Node to node | Certificate of each node, verified against the certificate authority of the nodes |
 | Node to database | See [TLS](../admin/configuration.md#tls) in the configuration |
 | Metrics port | None. TLS not supported |
+| Node to OpenTelemetry collector | With an `https` [endpoint](../admin/configuration.md#export-metrics-and-traces), certificate of the collector, verified |
 
 Certificates are read at startup, so a new certificate requires a restart, except for connections to the database. The
 expiration date is logged and exported as a metric.
@@ -82,7 +84,8 @@ to the node as same-site. A node without authentication therefore checks the `Ho
 port. It accepts `localhost`, any IP address, and the names in `LAMPORT_HTTP_ALLOWED_HOSTS`. The separate process of the
 [web UI](./web-ui.md) makes the same check, because it forwards API calls to the nodes. The `Host` header isn't checked
 on the gRPC port. Browsers can reach this port only over TLS, and the certificate of the node isn't valid for the domain
-of the website.
+of the website. On the port for health checks and metrics, the node rejects each change of the log level that has the
+header `Origin`, which browsers always send with it.
 
 ## Design decisions
 

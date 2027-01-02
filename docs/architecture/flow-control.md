@@ -17,10 +17,10 @@ server](../admin/configuration.md#settings) lists all settings of the server, wi
   the [pings](./protocol.md#client-keepalive). A single client can therefore use all connections.
 - **Refused client**: the node sends no gRPC status. The client library reports a status of its own for each call, such
   as `CANCELLED` or `UNKNOWN`. The client can't distinguish the refusal from a lost connection.
-- **Log**: the node writes the warning `server.connections.refused` at most once per minute. The warning contains the
+- **Log**: the node writes the warning `refused connections` at most once per minute. The warning contains the
   number of refused connections since the previous warning. The first warning always reports 1.
 - **Open files**: each connection uses an open file. The operating system must allow the process more open files than
-  this limit. Otherwise, the node writes the error `server.accept.failed`, and new connections wait.
+  this limit. Otherwise, the node writes the error `cannot accept a connection`, and new connections wait.
 
 ## Limits on a request
 
@@ -147,7 +147,7 @@ The node keeps a large message in memory until its receiver has read it.
 - **Dropped command, query or live query on a handler stream**: the node [ends the handler
   stream](#end-of-a-handler-stream) with `LEFT_UNREAD`.
 - **Partly received message**: the client library can report `INTERNAL` in place of `LEFT_UNREAD`.
-- **Log**: the node writes the warning `frontend.unread.dropped` at most once per minute. The warning contains the
+- **Log**: the node writes the warning `dropped large messages` at most once per minute. The warning contains the
   number of messages dropped since the previous warning, and their bytes.
 
 > [!WARNING]

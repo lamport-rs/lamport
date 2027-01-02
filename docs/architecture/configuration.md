@@ -9,7 +9,8 @@ settings are validated after the merge.
 ## Declaring a setting
 
 Each setting is declared as one field in `lamport-config`, with its comment, default, range and environment variable.
-A setting without a default has an example. The template that `lamport config template` prints and the [list of
+A setting without a default has an example. The variables start with `LAMPORT_`, or have the name that OpenTelemetry
+defines for the setting. The template that `lamport config template` prints and the [list of
 settings](../admin/configuration.md#settings) are generated from these declarations. To update the list, see
 [Contributing](../../CONTRIBUTING.md#build-and-test).
 

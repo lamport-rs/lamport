@@ -13,8 +13,8 @@ cargo fmt --all
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-`cargo test` needs [Docker](https://docs.docker.com/get-started/get-docker/) for the tests on PostgreSQL. To run only
-the tests without Docker, see [Testing](docs/development/testing.md).
+`cargo test` needs [Docker](https://docs.docker.com/get-started/get-docker/) for the tests that start containers. To run
+only the tests without Docker, see [Testing](docs/development/testing.md).
 
 `cargo run -- start-dev` starts a [development server](docs/admin/configuration.md#development-server) on port 19780
 until Ctrl+C. The server accepts connections from other computers without

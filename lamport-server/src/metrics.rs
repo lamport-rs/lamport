@@ -19,25 +19,24 @@ const SUBSCRIPTIONS_EVERY: Duration = Duration::from_secs(10);
 /// Time after which the values of an earlier reading are no longer shown, if the database has not answered.
 const SUBSCRIPTIONS_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Reads these metrics until this is dropped, and frees what `collected` keeps of the others. Without it, does nothing.
+/// Reads these metrics until this is dropped, and frees what `collected` keeps of the others for Prometheus.
 pub(crate) async fn read(store: &Store, collected: Option<&PrometheusHandle>) {
-    let Some(collected) = collected else {
-        return std::future::pending().await;
-    };
     // At the same time, because a database that is unreachable holds up its own metrics only.
     tokio::join!(read_server(store, collected), read_subscriptions(store));
 }
 
-async fn read_server(store: &Store, collected: &PrometheusHandle) {
+async fn read_server(store: &Store, collected: Option<&PrometheusHandle>) {
     let mut due = tokio::time::interval(EVERY);
     due.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         due.tick().await;
         store.report_memory();
-        let collected = collected.clone();
+        let collected = collected.cloned();
         // Linux reads files for this, and counts those of every connection.
         let read = tokio::task::spawn_blocking(move || {
-            collected.run_upkeep();
+            if let Some(collected) = collected {
+                collected.run_upkeep();
+            }
             read_process();
         });
         let _failed = read.await;

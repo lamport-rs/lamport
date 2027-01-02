@@ -14,16 +14,18 @@ categories = ["development-tools::testing"]
 [dev-dependencies]
 axum = { workspace = true }
 futures-util = { workspace = true }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic", "trace"] }
 prost = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tonic = { workspace = true, features = ["channel"] }
+tonic = { workspace = true, features = ["channel", "router", "server"] }
 tonic-prost = { workspace = true }
 tonic-types = { workspace = true }
 turso = { workspace = true }
 
 lamport-frontend = { workspace = true }
 lamport-server = { workspace = true }
+lamport-telemetry = { workspace = true }
 lamport-testing = { workspace = true }
 
 [lints]

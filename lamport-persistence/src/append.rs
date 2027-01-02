@@ -18,12 +18,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use lamport_telemetry::names;
+use lamport_telemetry::trace::Waiting;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::memory::{Began, Memory};
 use crate::tail::Stored;
-use crate::{Append, Appended, Condition, Criterion, DatabaseError, Error, NewEvent, Result, StoreSettings, measure};
+use crate::{
+    Append, Appended, Condition, Criterion, DATABASE, DatabaseError, Error, NewEvent, Result, StoreSettings, time,
+};
 
 /// Number of appends in one transaction at most.
 const MAX_APPENDS: usize = 256;
@@ -182,6 +185,8 @@ struct Job {
     append: Append,
     /// When the append came into the queue.
     queued: Instant,
+    /// Its span in the queue, until a transaction takes it.
+    waiting: Option<Waiting>,
     /// Number of bytes on the way to the database, counted before the queues are locked.
     size: usize,
     room: Taken,
@@ -266,6 +271,7 @@ impl<B: Batch> Appends<B> {
             room,
             append,
             queued: Instant::now(),
+            waiting: Waiting::begin("queue", "append"),
             reply,
         };
         let idle = {
@@ -310,15 +316,16 @@ impl<B: Batch> Drain<B> {
         };
         while let Some(mut jobs) = self.take() {
             let began = self.appends.memory.tail.begin();
+            let span = Waiting::together(DATABASE, "append", jobs.iter_mut().filter_map(|job| job.waiting.take()));
             let appends: Vec<&Append> = jobs.iter().map(|job| &job.append).collect();
-            let timer = measure("append");
+            let timer = time("append");
             let taken = Instant::now();
             let Together {
                 outcomes,
                 unknown,
                 unreachable,
             } = write_each_or_together(&*self.appends.batch, &self.context, &appends).await;
-            drop((appends, timer));
+            drop((appends, timer, span));
             count(&self.context, &outcomes);
             let waited = jobs.iter().map(|job| taken.duration_since(job.queued));
             time_waits(&self.context, waited, &outcomes);

@@ -4,6 +4,7 @@ use std::env::VarError;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use http::Uri;
 use serde_json::{Map, Value, json};
 
 use crate::schema::{Kind, Setting, settings};
@@ -87,6 +88,14 @@ pub fn load(
              limits.append_bytes and limits.append_events allow"
         )));
     }
+    let otlp = &settings.telemetry.otlp;
+    let endpoint = otlp.endpoint.parse::<Uri>();
+    let is_url = endpoint.is_ok_and(|url| matches!(url.scheme_str(), Some("http" | "https")));
+    if (otlp.metrics || otlp.traces) && !is_url {
+        return Err(Error::Setting(
+            "telemetry.otlp.endpoint must be a URL, such as `http://localhost:4317`".to_owned(),
+        ));
+    }
     if purpose == Purpose::Server {
         check(&settings.database).map_err(|reason| Error::Setting(reason.to_owned()))?;
     }
@@ -130,8 +139,9 @@ fn read(path: &Path, settings: &[Setting]) -> Result<Value, Error> {
 
 fn parse(text: &str, settings: &[Setting]) -> Result<Value, String> {
     // The lines around a mistake can contain a secret, and so can a number that is too large. Without
-    // underscores, a number has the same form as in a variable.
+    // underscores, a number has the same form as in a variable. So has a switch, and `off` stays a level of the log.
     let options = serde_saphyr::options! {
+        strict_booleans: true,
         with_snippet: false,
         non_finite_float_policy: serde_saphyr::options::NonFiniteFloatPolicy::AsString,
         allow_numeric_underscores: false,

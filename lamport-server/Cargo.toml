@@ -28,7 +28,6 @@ tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sig
 tokio-util = { workspace = true, features = ["rt"] }
 tonic = { workspace = true, features = ["server"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["ansi", "fmt"] }
 
 lamport-config = { workspace = true }
 lamport-eventstore = { workspace = true }
@@ -38,7 +37,9 @@ lamport-persistence = { workspace = true }
 lamport-telemetry = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+tonic = { workspace = true, features = ["channel"] }
 
 lamport-testing = { workspace = true }
 

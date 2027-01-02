@@ -1,4 +1,5 @@
-//! Answers over HTTP whether the server is alive, whether it is ready, and with its metrics.
+//! Answers over HTTP whether the server is alive, whether it is ready, and with its metrics, and changes the
+//! log level.
 
 use std::convert::Infallible;
 use std::future::ready;
@@ -7,12 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_TYPE, HeaderValue};
+use hyper::header::{CONTENT_TYPE, HeaderValue, ORIGIN};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use lamport_telemetry::PrometheusHandle;
+use lamport_telemetry::{PrometheusHandle, log};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_util::task::AbortOnDropHandle;
@@ -56,7 +57,8 @@ async fn serve(listener: TcpListener, is_ready: Arc<AtomicBool>, metrics: Option
         let (is_ready, metrics) = (Arc::clone(&is_ready), metrics.clone());
         let service = service_fn(move |request: Request<Incoming>| {
             let is_ready = is_ready.load(Ordering::Relaxed);
-            let response = response(request.method(), request.uri().path(), is_ready, metrics.as_ref());
+            let response = log_level(&request)
+                .unwrap_or_else(|| response(request.method(), request.uri().path(), is_ready, metrics.as_ref()));
             ready(Ok::<_, Infallible>(response))
         });
         // One request per connection, as probes send it.
@@ -86,6 +88,33 @@ fn response(method: &Method, path: &str, is_ready: bool, metrics: Option<&Promet
     let mut response = Response::new(text.to_owned());
     *response.status_mut() = status;
     response
+}
+
+/// Returns the level of the log, or changes it. Absent for other requests, and if the process logs in its own way.
+fn log_level<B>(request: &Request<B>) -> Option<Response<String>> {
+    let path = request.uri().path().strip_prefix("/log/level")?;
+    // After the path, because a change that waits for the error stream would hold up the health checks otherwise.
+    let level = log::level()?;
+    let (status, text) = match (request.method(), path.strip_prefix('/')) {
+        (&Method::GET | &Method::HEAD, None) if path.is_empty() => (StatusCode::OK, level.to_string()),
+        // Only browsers send it, for a website that the operator visits.
+        (&Method::PUT, Some(_)) if request.headers().contains_key(ORIGIN) => {
+            (StatusCode::FORBIDDEN, "websites cannot change the level".to_owned())
+        }
+        (&Method::PUT, Some(name)) if !name.contains('/') => {
+            if let Some(level) = log::LEVELS.into_iter().find(|level| level.to_string() == name) {
+                log::change(level);
+                (StatusCode::OK, name.to_owned())
+            } else {
+                let levels = log::LEVELS.map(|level| level.to_string()).join(", ");
+                (StatusCode::BAD_REQUEST, format!("the level must be one of: {levels}"))
+            }
+        }
+        _ => return None,
+    };
+    let mut response = Response::new(text + "\n");
+    *response.status_mut() = status;
+    Some(response)
 }
 
 #[cfg(test)]

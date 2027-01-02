@@ -7,6 +7,7 @@ use lamport_config::{AppendDurability, Settings};
 use lamport_frontend::{EventLimits, ReceiveLimits};
 use lamport_gateway::{Limits, QueryLimits};
 use lamport_persistence::{Database, Durability, Password, PostgresServer, StoreSettings, Tls, TlsMode};
+use lamport_telemetry::{Headers, Otlp};
 
 /// What a server needs to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +41,9 @@ pub struct Config {
     pub keepalive: Keepalive,
     /// Whether the server collects metrics, and serves them for Prometheus. True by default.
     pub prometheus: bool,
+    /// What the process exports over OpenTelemetry. Nothing by default. The server itself only reads metrics for it,
+    /// and [`lamport_telemetry::export`] exports them.
+    pub otlp: Otlp,
 }
 
 impl Default for Config {
@@ -59,6 +63,7 @@ impl Default for Config {
             drain: Duration::from_secs(10),
             keepalive: Keepalive::default(),
             prometheus: true,
+            otlp: Otlp::default(),
         }
     }
 }
@@ -157,6 +162,16 @@ impl Config {
         config.sending_bytes = size(settings.limits.sending_bytes);
         config.drain = Duration::from_millis(settings.shutdown.drain_ms);
         config.prometheus = settings.telemetry.prometheus;
+        let otlp = &settings.telemetry.otlp;
+        let headers = otlp.headers.as_ref().map(|headers| headers.reveal().to_owned());
+        config.otlp = Otlp {
+            metrics: otlp.metrics,
+            traces: otlp.traces,
+            endpoint: otlp.endpoint.clone(),
+            headers: Headers(headers.unwrap_or_default()),
+            ca_file: otlp.ca_file.clone(),
+            service_name: otlp.service_name.clone(),
+        };
         config
     }
 }
@@ -166,10 +181,12 @@ mod tests {
     use std::time::Duration;
 
     use lamport_config::{
-        AppendDurability, Commands, Events, Limits, Listen, Purpose, Queries, Reclaim, Settings, Shutdown, Telemetry,
+        AppendDurability, Commands, Events, Limits, Listen, Log, Purpose, Queries, Reclaim, Settings, Shutdown,
+        Telemetry,
     };
     use lamport_frontend::{EventLimits, MAX_MESSAGE_BYTES};
     use lamport_persistence::{Database, Durability, Password, PostgresServer, Tls, TlsMode};
+    use lamport_telemetry::{Headers, Otlp};
 
     use super::{Config, postgres};
 
@@ -189,6 +206,26 @@ mod tests {
         assert_eq!(config.receive.timeout, Duration::from_secs(30));
         assert_eq!(config.keepalive.interval, Duration::from_secs(5));
         assert_eq!(config.keepalive.timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_command_can_print_the_password() {
+        let settings = lamport_config::Database {
+            address: Some("db".to_owned()),
+            password_command: lamport_config::PasswordCommand {
+                command: Some("print".to_owned()),
+                args: vec!["a".to_owned()],
+            },
+            ..lamport_config::Database::default()
+        };
+        let Some(Database::Postgres(server)) = postgres(&settings) else {
+            panic!("the settings have an address");
+        };
+        let expected = Password::Command {
+            program: "print".to_owned(),
+            args: vec!["a".to_owned()],
+        };
+        assert_eq!(server.password, expected);
     }
 
     #[test]
@@ -235,11 +272,15 @@ mod tests {
             },
             reclaim: Reclaim { batch_rows: 16 },
             shutdown: Shutdown { drain_ms: 8 },
-            telemetry: Telemetry { prometheus: false },
+            telemetry: Telemetry {
+                prometheus: false,
+                ..Telemetry::default()
+            },
+            log: Log::default(),
         };
         let database = postgres(&settings.database).unwrap();
         let config = Config::new(&settings, database);
-        let mut expected = PostgresServer {
+        let expected = PostgresServer {
             host: "db".to_owned(),
             port: 12,
             name: "events".to_owned(),
@@ -253,21 +294,7 @@ mod tests {
             },
             connections: 13,
         };
-        assert_eq!(config.database, Database::Postgres(expected.clone()));
-
-        let with_command = lamport_config::Database {
-            password: None,
-            password_command: lamport_config::PasswordCommand {
-                command: Some("print".to_owned()),
-                args: vec!["a".to_owned()],
-            },
-            ..settings.database
-        };
-        expected.password = Password::Command {
-            program: "print".to_owned(),
-            args: vec!["a".to_owned()],
-        };
-        assert_eq!(postgres(&with_command), Some(Database::Postgres(expected)));
+        assert_eq!(config.database, Database::Postgres(expected));
         assert_eq!(config.address.port(), 1);
         assert_eq!(config.metrics_address.port(), 21);
         assert_eq!(config.limits.timeout, Duration::from_millis(2));
@@ -291,6 +318,29 @@ mod tests {
         assert_eq!(config.reclaim_rows, 16);
         assert_eq!(config.drain, Duration::from_millis(8));
         assert!(!config.prometheus);
+    }
+
+    #[test]
+    fn each_setting_of_the_export_reaches_the_server() {
+        let mut settings = Settings::default();
+        settings.telemetry.otlp = lamport_config::Otlp {
+            metrics: true,
+            traces: true,
+            endpoint: "http://collector:4317".to_owned(),
+            headers: Some("a=b".to_owned().into()),
+            ca_file: Some("/otlp-ca".into()),
+            service_name: "orders".to_owned(),
+        };
+        let config = Config::new(&settings, Database::Embedded { path: None });
+        let expected = Otlp {
+            metrics: true,
+            traces: true,
+            endpoint: "http://collector:4317".to_owned(),
+            headers: Headers("a=b".to_owned()),
+            ca_file: Some("/otlp-ca".into()),
+            service_name: "orders".to_owned(),
+        };
+        assert_eq!(config.otlp, expected);
     }
 
     /// `lamport-config` can't refer to the protocol, so it repeats the sizes.

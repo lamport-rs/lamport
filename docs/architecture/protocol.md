@@ -1,7 +1,7 @@
 # Protocol
 
 Applications communicate with Lamport over gRPC. The frontend translates between the protocol and the internal layers
-of the server. It contains access checks, request limits and metrics.
+of the server. It contains access checks, request limits, metrics and traces.
 
 ```mermaid
 flowchart LR

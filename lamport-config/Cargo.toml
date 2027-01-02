@@ -12,6 +12,7 @@ keywords = ["configuration", "event-sourcing"]
 categories = ["config"]
 
 [dependencies]
+http = { workspace = true }
 schemars = { workspace = true, features = ["derive", "preserve_order", "std"] }
 serde = { workspace = true, features = ["derive"] }
 serde-saphyr = { workspace = true, features = ["deserialize"] }

@@ -22,6 +22,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lamport_telemetry::trace::Span;
 use lamport_telemetry::{Timer, names};
 
 use crate::engine::Engine;
@@ -132,8 +133,15 @@ impl Error {
 /// Result of a storage operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Measures an operation on the database until the result is dropped.
-fn measure(operation: &'static str) -> Timer {
+/// Measures an operation on the database until the result is dropped, also as a part of the current call.
+fn measure(operation: &'static str) -> (Timer, Option<Span>) {
+    (time(operation), Span::begin(DATABASE, operation))
+}
+
+/// The kind of the spans of operations on the database.
+const DATABASE: &str = "database";
+
+fn time(operation: &'static str) -> Timer {
     Timer::start(metrics::histogram!(names::DATABASE_OPERATION_DURATION, "operation" => operation))
 }
 

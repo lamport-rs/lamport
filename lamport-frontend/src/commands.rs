@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures_util::stream::{Empty, iter};
 use lamport_eventstore::EventStore;
 use lamport_gateway::{Commands, Handler, NotRun, Outcome, Unknown};
+use lamport_telemetry::trace;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
@@ -51,6 +52,7 @@ impl CommandsService for Service {
         let running = self.running.token();
         let timeout = request::timeout(timeout_ms, self.timeout)?;
         let command = request::command(command)?;
+        trace::note("lamport.command", &command.name);
         let named = format!("command {} ({})", command.id, command.name);
         let mut sent = Sent::command(&context, &command.name);
         let dispatched = self.bus.dispatch(&context, command, timeout).await;

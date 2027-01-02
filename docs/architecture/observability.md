@@ -1,19 +1,103 @@
 # Observability
 
 Lamport exports metrics and traces, and writes logs to the standard error stream. The `lamport-telemetry` crate
-configures the exporters.
+configures the exporters and the log.
 
 | Signal | Prometheus | OpenTelemetry (OTLP over gRPC) |
 | --- | --- | --- |
 | Metrics | `GET /metrics` on port 19782 (`LAMPORT_METRICS_PORT`), on by default | Optional, off by default |
 | Traces | Not available | Optional, off by default |
 
-Logs have colors in a terminal, unless `NO_COLOR` is set.
+`telemetry.prometheus: false` (`LAMPORT_PROMETHEUS`) turns the metrics for Prometheus off: `/metrics` returns 404. The
+node collects metrics only if at least one of the two outputs for them is on. `/metrics` has [neither TLS nor
+authentication](./security.md): every client that can reach the port can read the metrics, including the names of
+contexts, commands, queries and subscriptions. The [connection limits](./health.md) of the health checks also apply.
 
-`telemetry.prometheus: false` (`LAMPORT_PROMETHEUS`) turns the metrics for Prometheus off: `/metrics` returns 404, and
-the node doesn't collect them. `/metrics` has [neither TLS nor authentication](./security.md): every client that can
-reach the port can read the metrics, including the names of contexts, commands, queries and subscriptions. The
-[connection limits](./health.md) of the health checks also apply.
+## Logs
+
+`log.level` (`LAMPORT_LOG_LEVEL`) sets the most detailed level that the node logs, and `log.format`
+(`LAMPORT_LOG_FORMAT`) the form of a line. For examples, see [Configure the
+log](../admin/configuration.md#configure-the-log).
+
+| Level | Lines |
+| --- | --- |
+| `error` | Failures, and panics with their thread and place in the code |
+| `warn` | Conditions that an operator must check |
+| `info` | Start, shutdown and recovery of the node, and removal of deleted contexts. The default |
+| `debug` | Each statement on the database, and each frame of a gRPC connection |
+| `trace` | Steps inside the libraries |
+
+- **Contents**: no level shows payloads, tags, passwords or the headers for the collector.
+- **Load**: `debug` and `trace` write several lines for each call, which slows the node down.
+- **Format**: with `text`, lines have colors in a terminal, unless `NO_COLOR` is set. With `json`, the fields of a line
+  are members of one JSON object, next to `timestamp`, `level`, `target` and `message`. Lines of libraries can also have
+  `span` and `spans`.
+- **Error in the settings**: logged as text, because the format is not known yet.
+- **Panics**: a line has the backtrace only if `RUST_BACKTRACE` is set, such as to `1`.
+- **Level `off`**: the node still writes changes of the level, panics, and the error that stops it. The last two are
+  plain text.
+
+The level can change while the node runs, on port 19782 (`LAMPORT_METRICS_PORT`):
+
+| Request | Result |
+| --- | --- |
+| `GET /log/level` | Returns the level |
+| `PUT /log/level/<level>` | Changes the level until the node stops. 400 for an unknown level, 403 for a browser |
+
+For access to the endpoint, see [Security](./security.md#roles).
+
+## Export over OpenTelemetry
+
+`telemetry.otlp.metrics` (`LAMPORT_OTLP_METRICS`) and `telemetry.otlp.traces` (`LAMPORT_OTLP_TRACES`) each turn one
+export on. The node sends both to the collector at `telemetry.otlp.endpoint`. For an example, see [Export metrics and
+traces](../admin/configuration.md#export-metrics-and-traces).
+
+- **Names**: the exported metrics have the names and labels of the [metrics](#metrics) for Prometheus.
+- **Interval**: metrics every 60 seconds, spans after 5 seconds or 512 spans.
+- **Unavailable collector**: the node continues to serve calls, and logs each failed export. The spans of a failed
+  export are lost.
+- **Queue**: by default, up to 2,048 spans wait for the export. The node drops further spans and logs the first loss.
+- **Shutdown**: the last export is part of the [shutdown](./health.md#shutdown).
+- **Limit**: 10,000 series for each metric. Further series share one series with the attribute `otel.metric.overflow`.
+  For a histogram, it combines the observations of all of them. For a counter or a gauge, it contains the value of only
+  one of them.
+
+## Traces
+
+The node continues the trace of the caller, which it reads from the metadata `traceparent` and `tracestate` ([W3C Trace
+Context](https://www.w3.org/TR/trace-context/)). A call without this metadata starts a new trace.
+
+| Span | Example | Time |
+| --- | --- | --- |
+| Call | `lamport.events.v1.EventsService/Append` | From the start of the call to the end of its response |
+| Queue | `queue.append`, `queue.command`, `queue.query` | Wait of an append for its transaction, or of a command or query for the delivery to a handler |
+| Database operation | `database.append`, `database.read_cached` | Duration of the [operation](#database), including the wait for a connection |
+
+| Attribute of a call | Value |
+| --- | --- |
+| `rpc.system` | `grpc` |
+| `rpc.service`, `rpc.method` | Name of the service and the method. `unknown` for a method that doesn't exist |
+| `rpc.grpc.status_code` | Number of the gRPC status code |
+| `lamport.context` | Value of the [call metadata](./protocol.md#call-metadata) `lamport-context`, if the call has it |
+| `lamport.command`, `lamport.query` | Name of the command or query |
+
+- **Contents of messages**: in no span. This includes payloads, the metadata of messages, tags and identifiers.
+- **Metadata of messages**: unchanged. To continue a trace in a handler, the sender adds the trace context to the
+  metadata of the command or query.
+- **Errors**: a span has the status `Error` for the codes `UNKNOWN`, `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`,
+  `UNAVAILABLE` and `DATA_LOSS`.
+- **Streams**: the span of `Handle`, `Consume`, `Follow` and `Watch` ends with the first response. Later work of the
+  stream has no spans, and a later failure isn't visible in the trace. The span has `rpc.grpc.status_code` only if the
+  call ends before the first message. Within the span of a `Consume` call, the only span is `database.has_context`,
+  which checks the context.
+- **Appends in one transaction**: the span `database.append` belongs to the trace of one append, and has a link to the
+  call of each other append. The queue spans of the other appends have a link to `database.append`.
+- **Work without a call**: has no spans, such as the removal of a deleted context.
+
+With the default sampler, `parentbased_always_on`, the sampling flag in `traceparent` decides whether a call is traced,
+and the node records every trace that it starts. `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` select another
+sampler. For example, `parentbased_traceidratio` with `0.01` keeps the decision of the caller and records 1% of the
+traces that the node starts.
 
 ## Metrics
 
@@ -152,14 +236,20 @@ The label `outcome` has these values:
   could create an unlimited number of series.
 - **Cost**: labels contain only values known to the node, such as contexts that a call has found and names with a
   handler. All other values share one series, with the value `unknown`.
-- **No limit for registered names**: each new context, each new subscription and each new name that a handler subscribes
-  to adds series. Applications must not generate such names, for example with an identifier in them.
+- **No limit for registered names in `/metrics`**: each new context, each new subscription and each new name that a
+  handler subscribes to adds series. Applications must not generate such names, for example with an identifier in them.
 
 | In use | Number of series |
 | --- | --- |
 | Command or query name | About 75 |
 | Context | About 25 for each method that is called in it, and about 25 for appends |
 | Subscription | 1 for each segment, and 1 for the consumers |
+
+### Long-lived streams end their span early
+
+- **Reason**: a collector receives a span only when it ends. The span of a handler stream that stays open for days
+  would be missing until then.
+- **Cost**: the span doesn't show how long the stream stays open. `lamport_call_duration_seconds` does.
 
 ### Histograms instead of quantiles
 
@@ -173,6 +263,7 @@ The label `outcome` has these values:
 
 ## Related reading
 
+- [Configure a server](../admin/configuration.md#export-metrics-and-traces)
 - [Health](./health.md)
 - [Commands](./commands.md) and [Queries](./queries.md)
 - [Event store](./event-store.md) and [Subscriptions](./subscriptions.md)

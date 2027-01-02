@@ -1,20 +1,29 @@
-//! What the `lamport` command prints and how it exits.
+//! What the `lamport` command prints and exports, and how it exits.
 
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::net::TcpListener;
-use std::path::PathBuf;
-use std::process::{Child, ChildStderr, Command, Output, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
-use lamport_testing::{PASSWORD, Postgres, free_port};
+use lamport_frontend::proto::admin::CreateContextRequest;
+use lamport_frontend::proto::admin::contexts_service_client::ContextsServiceClient;
+use lamport_frontend::proto::common::Value;
+use lamport_frontend::proto::common::value::Kind;
+use lamport_frontend::proto::events::events_service_client::EventsServiceClient;
+use lamport_frontend::proto::events::{AppendRequest, Event, Tag};
+use lamport_testing::{Collector, PASSWORD, Postgres, free_port};
 use tokio::time::Instant;
+use tonic::Request;
+use tonic::transport::Endpoint;
 
 fn lamport(arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lamport"));
     command.args(arguments);
     // A free port or a file from the shell would start a server that never ends.
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("LAMPORT_") {
+        let name_of = name.to_string_lossy();
+        if name_of.starts_with("LAMPORT_") || name_of.starts_with("OTEL_") {
             command.env_remove(name);
         }
     }
@@ -223,14 +232,22 @@ fn does_not_start_if_the_password_command_fails() {
 #[cfg(unix)]
 struct Process {
     child: Child,
-    log: BufReader<ChildStderr>,
+    log: BufReader<Box<dyn Read>>,
 }
 
 #[cfg(unix)]
 impl Process {
     fn start(command: &mut Command) -> Self {
         let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
-        let log = BufReader::new(child.stderr.take().unwrap());
+        let log: Box<dyn Read> = Box::new(child.stderr.take().unwrap());
+        let log = BufReader::new(log);
+        Self { child, log }
+    }
+
+    /// Starts a server that logs into the file at `path`.
+    fn start_with_log_in(command: &mut Command, path: &Path) -> Self {
+        let child = command.stderr(std::fs::File::create(path).unwrap()).spawn().unwrap();
+        let log = BufReader::new(Box::new(std::io::empty()) as Box<dyn Read>);
         Self { child, log }
     }
 
@@ -359,4 +376,363 @@ async fn postgres_accepts_the_password_of_the_settings_and_of_a_command() {
     assert_eq!(output.status.code(), Some(1));
     assert!(errors.contains("password authentication failed"), "{errors}");
     assert!(!errors.contains("hunter2"), "{errors}");
+}
+
+/// Each part of the metrics or the spans that `collector` received from `service`.
+#[cfg(unix)]
+fn exported<'r>(received: &'r str, kind: &str, service: &str) -> Vec<&'r str> {
+    let marker = format!("{kind} #0\n");
+    let parts = received.split(&marker).skip(1);
+    // Each part is followed by a line of the log of the collector.
+    let parts = parts.map(|part| part.split("\tinfo\t").next().unwrap_or_default());
+    let service = format!("service.name: Str({service})");
+    parts.filter(|part| part.contains(&service)).collect()
+}
+
+/// The collector receives everything when the server ends, long before the next export would be due.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_collector_receives_the_metrics_and_traces_that_are_turned_on() {
+    const SPANS: &str = "ResourceSpans";
+    const METRICS: &str = "ResourceMetrics";
+    const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+    let collector = Collector::start().await;
+    let (url, tls_url) = (collector.url(), collector.tls_url());
+    let authority = collector.authority().to_str().unwrap();
+    for (service, variables) in [
+        (
+            "both",
+            &[("LAMPORT_OTLP_METRICS", "true"), ("LAMPORT_OTLP_TRACES", "true")][..],
+        ),
+        (
+            "metrics",
+            &[
+                ("LAMPORT_OTLP_METRICS", "true"),
+                ("LAMPORT_PROMETHEUS", "false"),
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", &tls_url),
+                ("OTEL_EXPORTER_OTLP_CERTIFICATE", authority),
+                (
+                    "OTEL_RESOURCE_ATTRIBUTES",
+                    "service.instance.id=first,service.name=ignored",
+                ),
+            ],
+        ),
+        ("neither", &[]),
+    ] {
+        let (port, metrics_port) = (free_port(), free_port());
+        let mut server = Process::start(
+            lamport(&["start-dev"])
+                .env("LAMPORT_GRPC_PORT", port.to_string())
+                .env("LAMPORT_METRICS_PORT", metrics_port.to_string())
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT", &url)
+                .env("OTEL_SERVICE_NAME", service)
+                .envs(variables.iter().copied()),
+        );
+        server.logs("access is open");
+        let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+        let mut contexts = ContextsServiceClient::new(channel.connect().await.unwrap());
+        let mut request = Request::new(CreateContextRequest {
+            name: "books".to_owned(),
+        });
+        let parent = format!("00-{TRACE}-00f067aa0ba902b7-01");
+        request.metadata_mut().insert("traceparent", parent.parse().unwrap());
+        contexts.create_context(request).await.unwrap();
+        if service == "both" {
+            let mut connection = std::net::TcpStream::connect(("127.0.0.1", metrics_port)).unwrap();
+            connection
+                .write_all(b"GET /metrics HTTP/1.1\r\nhost: a\r\n\r\n")
+                .unwrap();
+            let mut shown = String::new();
+            connection.read_to_string(&mut shown).unwrap();
+            assert!(shown.contains("\nlamport_calls_total{"), "{shown}");
+        }
+        let end = server.stop("TERM");
+        assert!(!end.contains("opentelemetry"), "no export fails: {end}");
+    }
+
+    let received = collector.received().await;
+    let spans = exported(&received, SPANS, "both").concat();
+    assert!(spans.contains(TRACE), "{received}");
+    assert!(
+        spans.contains(": lamport.admin.v1.ContextsService/CreateContext\n"),
+        "{spans}"
+    );
+    assert!(spans.contains(": database.create_context\n"), "{spans}");
+    for service in ["both", "metrics"] {
+        let metrics = exported(&received, METRICS, service).concat();
+        for expected in [
+            // Read every few seconds, also without Prometheus.
+            "-> Name: lamport_process_cpu_seconds_total\n",
+            "-> Name: lamport_call_duration_seconds\n",
+            "-> Unit: s\n",
+            "ExplicitBounds #0: 0.000100\n",
+        ] {
+            assert!(metrics.contains(expected), "{expected} from {service}: {metrics}");
+        }
+    }
+    // Without it, a backend adds up or mixes the series of two servers.
+    let instance = |service| {
+        let exported = exported(&received, METRICS, service).concat();
+        let (_, instance) = exported.split_once("service.instance.id: Str(").expect("there is one");
+        instance.split(')').next().unwrap_or_default().to_owned()
+    };
+    assert_eq!(instance("both").len(), 32, "a random one");
+    assert_eq!(instance("metrics"), "first");
+    assert_eq!(exported(&received, SPANS, "metrics"), [""; 0]);
+    assert!(!received.contains("Str(neither)"), "{received}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_collector_that_does_not_answer_delays_the_end_for_a_second_at_most() {
+    // Accepts connections, and never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut server = Process::start(
+        lamport(&["start-dev"])
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_OTLP_METRICS", "true")
+            .env("LAMPORT_OTLP_TRACES", "true")
+            .env(
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                format!("http://{}", silent.local_addr().unwrap()),
+            ),
+    );
+    server.logs("access is open");
+    let asked = Instant::now();
+    server.stop("TERM");
+    assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+}
+
+#[test]
+fn does_not_start_with_a_wrong_setting_for_the_log() {
+    for (name, values) in [
+        ("LAMPORT_LOG_LEVEL", "trace, debug, info, warn, error, off"),
+        ("LAMPORT_LOG_FORMAT", "text, json"),
+    ] {
+        let (output, errors) = output(lamport(&["start-dev"]).env(name, "verbose"));
+        assert_eq!(output.status.code(), Some(1));
+        assert!(errors.contains(&format!("{name} must be one of: {values}")), "{errors}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_the_lines_of_the_level_in_the_settings() {
+    let mut server = Process::start(
+        lamport(&["start-dev"])
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_LOG_LEVEL", "warn"),
+    );
+    let start = server.logs("access is open");
+    assert_eq!(start.lines().count(), 1, "{start}");
+    assert_eq!(server.stop("TERM"), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_lines_as_json() {
+    let mut server = Process::start(
+        lamport(&["start-dev"])
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_LOG_FORMAT", "json"),
+    );
+    let start = server.logs("access is open");
+    let lines: Vec<serde_json::Value> = start
+        .lines()
+        .map(|line| serde_json::from_str(line).expect(line))
+        .collect();
+    let (first, last) = (&lines[0], &lines[lines.len() - 1]);
+    assert_eq!(first["level"], "INFO", "{start}");
+    assert!(first["timestamp"].is_string(), "{start}");
+    let message = first["message"].as_str().expect(&start);
+    assert!(message.starts_with("this is a development server"), "{start}");
+    assert_eq!(last["level"], "WARN", "{start}");
+    let listening = &lines[lines.len() - 2];
+    assert!(listening["address"].as_str().expect(&start).starts_with("0.0.0.0:"));
+}
+
+/// Sends a request to a server on this computer, and returns the status line and the body of the response.
+#[cfg(unix)]
+fn asked(port: u16, request: &str) -> (String, String) {
+    let mut connection = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let request = format!("{request} HTTP/1.1\r\nhost: a\r\n\r\n");
+    connection.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    connection.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").expect(&response);
+    (head.lines().next().unwrap_or_default().to_owned(), body.to_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn the_log_level_changes_while_the_server_runs() {
+    let port = free_port();
+    let mut server = Process::start(
+        lamport(&["start-dev"])
+            .env("LAMPORT_GRPC_PORT", free_port().to_string())
+            .env("LAMPORT_METRICS_PORT", port.to_string())
+            .env("LAMPORT_LOG_LEVEL", "error"),
+    );
+    let ok = "HTTP/1.1 200 OK".to_owned();
+    // It logs nothing to wait for.
+    let began = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() || asked(port, "GET /health/ready").0 != ok {
+        assert!(began.elapsed() < Duration::from_secs(20), "the server is not ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(asked(port, "GET /log/level"), (ok.clone(), "error\n".to_owned()));
+
+    assert_eq!(asked(port, "PUT /log/level/debug"), (ok.clone(), "debug\n".to_owned()));
+    let first = server.logs("the log level changed");
+    assert_eq!(first.lines().count(), 1, "{first}");
+    assert!(first.contains("from=error to=debug"), "{first}");
+    assert_eq!(asked(port, "GET /log/level"), (ok.clone(), "debug\n".to_owned()));
+
+    // The line is written before the log gets quieter.
+    assert_eq!(asked(port, "PUT /log/level/off"), (ok.clone(), "off\n".to_owned()));
+    let quieter = server.logs("the log level changed");
+    assert!(quieter.contains("from=debug to=off"), "{quieter}");
+
+    let (status, body) = asked(port, "PUT /log/level/verbose");
+    assert_eq!(status, "HTTP/1.1 400 Bad Request");
+    assert_eq!(body, "the level must be one of: trace, debug, info, warn, error, off\n");
+    for other in [
+        "POST /log/level/info",
+        "PUT /log/level",
+        "PUT /log/level/info/more",
+        "GET /log/level/info",
+    ] {
+        assert_eq!(asked(port, other).0, "HTTP/1.1 404 Not Found", "{other}");
+    }
+    // A browser sends the header also if a website has pointed its own name to this server.
+    let from_browser = asked(port, "PUT /log/level/info HTTP/1.1\r\norigin: http://a.example\r\nx:");
+    assert_eq!(from_browser.0, "HTTP/1.1 403 Forbidden");
+    assert_eq!(asked(port, "GET /log/level"), (ok.clone(), "off\n".to_owned()));
+
+    assert_eq!(asked(port, "PUT /log/level/info"), (ok, "info\n".to_owned()));
+    let end = server.stop("TERM");
+    assert!(end.contains("the server has shut down"), "{end}");
+}
+
+/// Returns what a server with these arguments and variables logs at the most detailed level while it stores an event
+/// that contains `secret` in its identifier, payload, tag and metadata.
+#[cfg(unix)]
+async fn traced(arguments: &[&str], variables: &[(&str, &str)], secret: &str) -> String {
+    let port = free_port();
+    // Not a pipe, which would fill while nobody reads it.
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("trace-{port}.log"));
+    let mut command = lamport(arguments);
+    command
+        .env("LAMPORT_LOG_LEVEL", "trace")
+        .env("LAMPORT_GRPC_PORT", port.to_string())
+        .envs(variables.iter().copied());
+    let server = Process::start_with_log_in(&mut command, &path);
+    let log = || std::fs::read_to_string(&path).unwrap();
+    let began = Instant::now();
+    while !log().contains("access is open") {
+        assert!(began.elapsed() < Duration::from_secs(20), "{}", log());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}")).unwrap();
+    let channel = channel.connect().await.unwrap();
+    let context = CreateContextRequest {
+        name: "books".to_owned(),
+    };
+    let mut contexts = ContextsServiceClient::new(channel.clone());
+    contexts.create_context(context).await.unwrap();
+    let text = Value {
+        kind: Some(Kind::Text(secret.to_owned())),
+    };
+    let event = Event {
+        identifier: secret.to_owned(),
+        name: "Added".to_owned(),
+        version: "1".to_owned(),
+        payload: secret.into(),
+        tags: vec![Tag {
+            key: "isbn".into(),
+            value: secret.into(),
+        }],
+        metadata: [("user".to_owned(), text)].into(),
+        ..Event::default()
+    };
+    let mut append = Request::new(AppendRequest {
+        events: vec![event],
+        ..AppendRequest::default()
+    });
+    append
+        .metadata_mut()
+        .insert("lamport-context", "books".parse().unwrap());
+    EventsServiceClient::new(channel).append(append).await.unwrap();
+    server.stop("TERM");
+    let log = log();
+    std::fs::remove_file(&path).unwrap();
+    assert!(log.contains("TRACE"), "{log}");
+    log
+}
+
+/// The libraries have lines of their own at the detailed levels.
+#[cfg(unix)]
+#[tokio::test]
+async fn no_level_of_the_log_shows_contents_or_credentials() {
+    const SECRET: &str = "hunter2";
+    let (postgres, collector) = tokio::join!(Postgres::start(), Collector::start());
+    let (address, url) = (format!("127.0.0.1:{}", postgres.port()), collector.url());
+    let on_postgres = [
+        ("LAMPORT_DATABASE_ADDRESS", address.as_str()),
+        ("LAMPORT_DATABASE_PASSWORD", PASSWORD),
+        ("LAMPORT_OTLP_TRACES", "true"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &url),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=hunter2"),
+    ];
+    let logs = tokio::join!(traced(&[], &on_postgres, SECRET), traced(&["start-dev"], &[], SECRET));
+    let bytes: Vec<_> = SECRET.bytes().map(|byte| byte.to_string()).collect();
+    for secret in [SECRET, PASSWORD, &bytes.join(", ")] {
+        for log in [&logs.0, &logs.1] {
+            let shown: Vec<_> = log.lines().filter(|line| line.contains(secret)).collect();
+            assert!(shown.is_empty(), "{shown:#?}");
+        }
+    }
+}
+
+/// Otherwise an operator sees that the server doesn't start, and not why.
+#[test]
+fn says_why_it_does_not_start_in_every_form_and_at_every_level() {
+    let failure = |name: &str, value: &str| {
+        let (output, errors) = output(lamport(&[]).env(name, value));
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            errors.contains("database.address or LAMPORT_DATABASE_ADDRESS is required"),
+            "{errors}"
+        );
+        errors
+    };
+    failure("LAMPORT_LOG_LEVEL", "off");
+    let line: serde_json::Value = serde_json::from_str(&failure("LAMPORT_LOG_FORMAT", "json")).unwrap();
+    assert_eq!(line["level"], "ERROR");
+}
+
+#[test]
+fn does_not_start_with_a_wrong_setting_for_the_collector() {
+    for (name, value, expected) in [
+        (
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "hunter2",
+            "telemetry.otlp.endpoint must be a URL",
+        ),
+        (
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "hunter2",
+            "the headers for the OpenTelemetry collector",
+        ),
+    ] {
+        let (output, errors) = output(
+            lamport(&["start-dev"])
+                .env("LAMPORT_OTLP_TRACES", "true")
+                .env(name, value),
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(errors.contains(expected), "{errors}");
+        assert!(!errors.contains("hunter2"), "{errors}");
+    }
 }

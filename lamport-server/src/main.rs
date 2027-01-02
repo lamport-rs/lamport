@@ -2,13 +2,14 @@
 
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, IsTerminal as _, Write as _};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::ExitCode;
 
-use lamport_config::{Purpose, Settings};
+use lamport_config::{LogFormat, LogLevel, Purpose, Settings};
 use lamport_server::{Config, Database, Server, VERSION, postgres};
+use lamport_telemetry::log::{self, LevelFilter};
 
 const USAGE: &str = "usage: lamport [--config-file FILE]
            start a server on the PostgreSQL database at LAMPORT_DATABASE_ADDRESS
@@ -128,16 +129,25 @@ fn checked(settings: &Settings) -> String {
 
 /// Runs a server, and logs why it ends if nothing asked it to.
 fn start(data: Data, file: Option<&Path>) -> ExitCode {
-    // https://no-color.org
-    let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
-    tracing_subscriber::fmt()
-        .with_writer(io::stderr)
-        .with_ansi(io::stderr().is_terminal() && !no_color)
-        .init();
-    match serve(data, file) {
+    let purpose = match data {
+        Data::Postgres => Purpose::Server,
+        Data::Development(_) => Purpose::Development,
+    };
+    let settings = settings(file, purpose);
+    // Also if the settings are wrong, for the error.
+    let log = settings.as_ref().map_or_default(|settings| settings.log);
+    log::start(level(log.level), log.format == LogFormat::Json);
+    log::panics();
+    let config = settings.map_err(Box::from).and_then(|settings| config(data, &settings));
+    match config.and_then(serve) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(name: "server.failed", "{}", with_causes(error.as_ref()));
+            let text = with_causes(error.as_ref());
+            if tracing::enabled!(tracing::Level::ERROR) {
+                tracing::error!(name: "server.failed", "{text}");
+            } else {
+                eprintln!("{text}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -152,25 +162,31 @@ fn with_causes(error: &(dyn Error + 'static)) -> String {
     }
 }
 
-/// Returns what the server needs to start, from the settings in `file` and the environment.
-fn config(data: Data, file: Option<&Path>) -> Result<Config, Box<dyn Error>> {
-    let (settings, database) = match data {
-        Data::Postgres => {
-            let settings = settings(file, Purpose::Server)?;
-            let database = postgres(&settings.database).ok_or(
-                "database.address or LAMPORT_DATABASE_ADDRESS is required. `lamport start-dev` starts a development server \
-                 without PostgreSQL",
-            )?;
-            (settings, database)
-        }
-        Data::Development(path) => (settings(file, Purpose::Development)?, Database::Embedded { path }),
+/// Returns what the server needs to start.
+fn config(data: Data, settings: &Settings) -> Result<Config, Box<dyn Error>> {
+    let database = match data {
+        Data::Postgres => postgres(&settings.database).ok_or(
+            "database.address or LAMPORT_DATABASE_ADDRESS is required. `lamport start-dev` starts a development server \
+             without PostgreSQL",
+        )?,
+        Data::Development(path) => Database::Embedded { path },
     };
-    Ok(Config::new(&settings, database))
+    Ok(Config::new(settings, database))
+}
+
+fn level(level: LogLevel) -> LevelFilter {
+    match level {
+        LogLevel::Trace => LevelFilter::TRACE,
+        LogLevel::Debug => LevelFilter::DEBUG,
+        LogLevel::Info => LevelFilter::INFO,
+        LogLevel::Warn => LevelFilter::WARN,
+        LogLevel::Error => LevelFilter::ERROR,
+        LogLevel::Off => LevelFilter::OFF,
+    }
 }
 
 /// Runs a server until the process is asked to stop.
-fn serve(data: Data, file: Option<&Path>) -> Result<(), Box<dyn Error>> {
-    let config = config(data, file)?;
+fn serve(config: Config) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Runtime::new()?;
     let ended = runtime.block_on(run(config));
     // Closes the connections that are left. Dropping the runtime would also wait for a lookup of the database's name,
@@ -180,6 +196,13 @@ fn serve(data: Data, file: Option<&Path>) -> Result<(), Box<dyn Error>> {
 }
 
 async fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    let exporters = lamport_telemetry::export(&config.otlp, config.prometheus)?;
+    let ended = Box::pin(run_server(config)).await;
+    exporters.shutdown().await;
+    ended
+}
+
+async fn run_server(config: Config) -> Result<(), Box<dyn Error>> {
     // Before the server opens its database and listens, so that no signal is missed.
     let mut stop = pin!(stop_signal()?);
     match &config.database {
