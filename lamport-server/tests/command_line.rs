@@ -400,6 +400,10 @@ async fn a_collector_receives_the_metrics_and_traces_that_are_turned_on() {
                 ("LAMPORT_PROMETHEUS", "false"),
                 ("OTEL_EXPORTER_OTLP_ENDPOINT", &tls_url),
                 ("OTEL_EXPORTER_OTLP_CERTIFICATE", authority),
+                (
+                    "OTEL_RESOURCE_ATTRIBUTES",
+                    "service.instance.id=first,service.name=ignored",
+                ),
             ],
         ),
         ("neither", &[]),
@@ -455,6 +459,14 @@ async fn a_collector_receives_the_metrics_and_traces_that_are_turned_on() {
             assert!(metrics.contains(expected), "{expected} from {service}: {metrics}");
         }
     }
+    // Without it, a backend adds up or mixes the series of two servers.
+    let instance = |service| {
+        let exported = exported(&received, METRICS, service).concat();
+        let (_, instance) = exported.split_once("service.instance.id: Str(").expect("there is one");
+        instance.split(')').next().unwrap_or_default().to_owned()
+    };
+    assert_eq!(instance("both").len(), 32, "a random one");
+    assert_eq!(instance("metrics"), "first");
     assert_eq!(exported(&received, SPANS, "metrics"), [""; 0]);
     assert!(!received.contains("Str(neither)"), "{received}");
 }

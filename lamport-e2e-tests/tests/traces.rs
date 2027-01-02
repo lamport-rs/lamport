@@ -15,12 +15,16 @@ use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::{Tra
 use opentelemetry_proto::tonic::collector::trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse};
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::trace::v1::Span;
+use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use support::events::{append, appending, event, events, following, store};
 use support::queries::{Answerer, Asker, found, queries, question};
-use support::{Handler, Node, answer, command, done, soon};
+use support::{Handler, Node, answer, channel, command, done, in_default, soon};
+use tonic::client::Grpc;
+use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
+use tonic_prost::ProstCodec;
 
 /// The span that the calls of the tests belong to.
 const CALLER: &str = "00f067aa0ba902b7";
@@ -248,6 +252,23 @@ async fn a_call_whose_caller_keeps_no_trace_has_no_span() {
     assert_eq!(trace.now().await.names(), [""; 0]);
 }
 
+/// The pages after the first one are read in tasks of their own, while the response is sent.
+#[tokio::test]
+async fn every_page_of_a_read_is_in_the_trace() {
+    let trace = Trace::new(9);
+    let node = traced().await;
+    let mut client = events(&node).await;
+    store(&mut client, vec![event("Placed", "1"); 600]).await;
+    let read = client.read(trace.with(ReadRequest::default())).await.unwrap();
+    support::events::rest(read.into_inner()).await.unwrap();
+    let spans = trace.spans(&[READ]).await;
+    let call = spans.one(READ);
+    let pages = spans.0.iter().filter(|span| span.name == "database.read_cached");
+    let parents: Vec<_> = pages.map(|page| &page.parent_span_id).collect();
+    assert!(parents.len() >= 3, "{spans:?}");
+    assert!(parents.iter().all(|parent| **parent == call.span_id), "{spans:?}");
+}
+
 #[tokio::test]
 async fn a_failed_call_has_its_status() {
     let trace = Trace::new(4);
@@ -261,14 +282,33 @@ async fn a_failed_call_has_its_status() {
     let call = spans.one(READ);
     assert_eq!(attribute(call, "rpc.grpc.status_code").as_deref(), Some("3"));
     // The request is wrong, and not the server.
-    assert_eq!(call.status.as_ref().map_or(0, |status| status.code), 0);
+    assert_eq!(
+        call.status.as_ref().map(|status| status.code()),
+        Some(StatusCode::Unset)
+    );
+
+    let trace = Trace::new(10);
+    let mut client = Grpc::new(in_default(channel(node.address).await));
+    client.ready().await.unwrap();
+    let path = PathAndQuery::from_static("/lamport.events.v1.EventsService/Invented");
+    let codec = ProstCodec::<(), ()>::default();
+    client.unary(trace.with(()), path, codec).await.unwrap_err();
+    let spans = trace.spans(&["unknown/unknown"]).await;
+    let call = spans.one("unknown/unknown");
+    assert_eq!(attribute(call, "rpc.grpc.status_code").as_deref(), Some("12"));
+    assert_eq!(
+        call.status.as_ref().map(|status| status.code()),
+        Some(StatusCode::Error)
+    );
+    assert!(!format!("{spans:?}").contains("Invented"), "{spans:?}");
 }
 
 /// One transaction stores the appends of several calls, and is in the trace of one of them.
 #[tokio::test]
 async fn appends_are_linked_to_the_transaction_that_stores_them() {
     const CALL: &str = "lamport.events.v1.EventsService/Append";
-    let traces: Vec<_> = (100..200).map(Trace::new).collect();
+    // More than the library links by default.
+    let traces: Vec<_> = (100..400).map(Trace::new).collect();
     let node = traced().await;
     let client = events(&node).await;
     let appends = traces.iter().map(|trace| {
@@ -283,7 +323,8 @@ async fn appends_are_linked_to_the_transaction_that_stores_them() {
     }
     let spans = || all.iter().flat_map(|spans| &spans.0);
     let transactions: Vec<_> = spans().filter(|span| span.name == "database.append").collect();
-    assert!(transactions.len() < traces.len(), "no transaction has two appends");
+    let links = transactions.iter().map(|transaction| transaction.links.len()).max();
+    assert!(links > Some(128), "no transaction has enough appends: {links:?}");
     for spans in &all {
         let (call, queue) = (spans.one(CALL), spans.one("queue.append"));
         assert_eq!(queue.parent_span_id, call.span_id);
@@ -335,7 +376,8 @@ async fn a_command_has_its_name_and_its_time_in_the_queue() {
     assert_eq!(attribute(call, "lamport.command").as_deref(), Some("Place"));
     assert_eq!(queue.parent_span_id, call.span_id);
     let waited = Duration::from_nanos(queue.end_time_unix_nano - queue.start_time_unix_nano);
-    assert!(waited >= Duration::from_millis(100), "{waited:?}");
+    // Less than the handler was silent for, because the command was on its way for a part of it.
+    assert!(waited >= Duration::from_millis(50), "{waited:?}");
     assert!(queue.end_time_unix_nano < call.end_time_unix_nano);
     assert!(!format!("{spans:?}").contains(SECRET), "{spans:?}");
 }

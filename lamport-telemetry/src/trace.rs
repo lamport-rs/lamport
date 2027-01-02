@@ -37,7 +37,7 @@ impl Extractor for Headers<'_> {
 }
 
 /// The span of a call. It ends with [`CallSpan::end`], or when the last work in it is dropped.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CallSpan(Context);
 
 impl CallSpan {

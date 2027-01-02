@@ -23,11 +23,13 @@ traces](../admin/configuration.md#export-metrics-and-traces).
 
 - **Names**: the exported metrics have the names and labels of the [metrics](#metrics) for Prometheus.
 - **Interval**: metrics every 60 seconds, spans after 5 seconds or 512 spans.
-- **Unavailable collector**: the node logs each failed export and continues to serve calls. Up to 2,048 spans wait for
-  the export. The node drops further spans and logs the first loss.
-- **Shutdown**: the node exports the remaining metrics and spans for at most 1 second.
-- **Limit**: 10,000 series for each metric. The values of further series are added together, in one series with the
-  attribute `otel.metric.overflow`.
+- **Unavailable collector**: the node continues to serve calls, and logs each failed export. The spans of a failed
+  export are lost.
+- **Queue**: up to 2,048 spans wait for the export. The node drops further spans and logs the first loss.
+- **Shutdown**: the last export is part of the [shutdown](./health.md#shutdown).
+- **Limit**: 10,000 series for each metric. Further series share one series with the attribute `otel.metric.overflow`.
+  For a histogram, it contains the sum of their values. For a counter or a gauge, it contains the value of only one of
+  them.
 
 ## Traces
 
@@ -45,7 +47,7 @@ Context](https://www.w3.org/TR/trace-context/)). A call without this metadata st
 | `rpc.system` | `grpc` |
 | `rpc.service`, `rpc.method` | Name of the service and the method. `unknown` for a method that doesn't exist |
 | `rpc.grpc.status_code` | Number of the gRPC status code |
-| `lamport.context` | Context that the call names |
+| `lamport.context` | Value of the [call metadata](./protocol.md#call-metadata) `lamport-context`, if the call has it |
 | `lamport.command`, `lamport.query` | Name of the command or query |
 
 - **Contents of messages**: in no span. This includes payloads, the metadata of messages, tags and identifiers.
@@ -54,14 +56,16 @@ Context](https://www.w3.org/TR/trace-context/)). A call without this metadata st
 - **Errors**: a span has the status `Error` for the codes `UNKNOWN`, `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`,
   `UNAVAILABLE` and `DATA_LOSS`.
 - **Streams**: the span of `Handle`, `Consume`, `Follow` and `Watch` ends with the first response. Later work of the
-  stream has no spans. `Consume` has no spans of database operations.
+  stream has no spans, and a later failure isn't visible in the trace. The span has no `rpc.grpc.status_code` unless the
+  call failed before the first message. `Consume` has only the span `database.has_context`, which checks the context.
 - **Appends in one transaction**: the span `database.append` belongs to the trace of one append, and has a link to the
   call of each other append. The queue spans of the other appends have a link to `database.append`.
 - **Work without a call**: has no spans, such as the removal of a deleted context.
 
-The caller decides whether its calls are traced, with the sampling flag in `traceparent`. By default, the node also
-records every trace that it starts. `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` change this. For example,
-`parentbased_traceidratio` with `0.01` records 1% of the traces that the node starts.
+With the default sampler, `parentbased_always_on`, the sampling flag in `traceparent` decides whether a call is traced,
+and the node records every trace that it starts. `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` select another
+sampler. For example, `parentbased_traceidratio` with `0.01` keeps the decision of the caller and records 1% of the
+traces that the node starts.
 
 ## Metrics
 
@@ -200,8 +204,8 @@ The label `outcome` has these values:
   could create an unlimited number of series.
 - **Cost**: labels contain only values known to the node, such as contexts that a call has found and names with a
   handler. All other values share one series, with the value `unknown`.
-- **No limit for registered names**: each new context, each new subscription and each new name that a handler subscribes
-  to adds series. Applications must not generate such names, for example with an identifier in them.
+- **No limit for registered names in `/metrics`**: each new context, each new subscription and each new name that a
+  handler subscribes to adds series. Applications must not generate such names, for example with an identifier in them.
 
 | In use | Number of series |
 | --- | --- |

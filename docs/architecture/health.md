@@ -66,7 +66,7 @@ a-->>client: close remaining connections
    still leads, and commands and queries for its connected handlers.
 2. The node tells its clients through the [control channel](./node-roles.md#control-channel) to connect to other
    nodes.
-3. The node closes its gRPC listener. The health checks respond until the process ends.
+3. The node closes its gRPC listener. The health checks respond until the remaining connections are closed.
 4. The node releases its replication groups, revokes the segments of its consumers, and [closes its handler
    streams](./commands.md#closing-a-handler-stream) to new commands and queries. It then waits until no handler is
    running, no consumer has unconfirmed events and no accepted call is in progress, for at most

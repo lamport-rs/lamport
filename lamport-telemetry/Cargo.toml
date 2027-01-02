@@ -15,7 +15,7 @@ categories = ["development-tools::profiling"]
 http = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
-metrics-util = { workspace = true, features = ["layers", "registry"] }
+metrics-util = { workspace = true, features = ["registry"] }
 opentelemetry = { workspace = true, features = ["futures", "internal-logs", "metrics", "trace"] }
 opentelemetry-otlp = { workspace = true, features = ["grpc-tonic", "gzip-tonic", "internal-logs", "metrics", "tls-ring", "tls-roots", "trace"] }
 opentelemetry_sdk = { workspace = true, features = ["internal-logs", "metrics", "trace"] }

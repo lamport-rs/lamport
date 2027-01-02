@@ -1,8 +1,8 @@
 //! Export of metrics and traces over OpenTelemetry, with OTLP over gRPC.
 
-use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::{fmt, io};
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 use opentelemetry::KeyValue;
@@ -13,14 +13,18 @@ use opentelemetry_otlp::tonic_types::transport::{Certificate, ClientTlsConfig};
 use opentelemetry_otlp::{MetricExporter, SpanExporter, WithExportConfig as _, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{Instrument, MeterProviderBuilder, SdkMeterProvider, Stream};
-use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry_sdk::resource::EnvResourceDetector;
+use opentelemetry_sdk::trace::{IdGenerator as _, RandomIdGenerator, SdkTracerProvider};
 use percent_encoding::percent_decode_str;
 
 use crate::{collect_for, trace};
 
-/// Number of series that a metric can have. The SDK adds the values of further ones together. It reserves address space
-/// for this many, in each metric.
+/// Number of series that a metric can have. In the SDK, further ones share one series. It reserves address space for
+/// this many, in each metric.
 const MAX_SERIES: usize = 10_000;
+
+/// Number of links that a span can have: one for each append in a transaction. The SDK drops further ones.
+const MAX_LINKS: u32 = 256;
 
 /// Time for the last export when the process ends.
 const LAST_EXPORT: Duration = Duration::from_secs(1);
@@ -88,13 +92,13 @@ pub enum Error {
     /// The headers have another form.
     #[error("the headers for the OpenTelemetry collector must have the form `name=value,name=value`")]
     Headers,
-    /// The file with the certificates can't be read.
+    /// The file with the certificates can't be read, or has none.
     #[error("cannot read {}, the certificates for the OpenTelemetry collector", path.display())]
     Certificates {
         /// The path of the file.
         path: PathBuf,
-        /// The error of the operating system.
-        source: std::io::Error,
+        /// What is wrong with the file.
+        source: io::Error,
     },
     /// The library refuses the endpoint or the environment.
     #[error("cannot export to the OpenTelemetry collector")]
@@ -123,7 +127,11 @@ pub fn export(otlp: &Otlp, for_prometheus: bool) -> Result<Exporters, Error> {
     }
     let metadata = MetadataMap::from_headers(otlp.headers.parse()?);
     let tls = tls(otlp)?;
+    // Two servers with the same name would send the same series otherwise. The environment can have a better one.
+    let instance = RandomIdGenerator::default().new_trace_id().to_string();
     let resource = Resource::builder()
+        .with_attribute(KeyValue::new("service.instance.id", instance))
+        .with_detector(Box::new(EnvResourceDetector::new()))
         .with_service_name(otlp.service_name.clone())
         .with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
         .build();
@@ -133,6 +141,7 @@ pub fn export(otlp: &Otlp, for_prometheus: bool) -> Result<Exporters, Error> {
         let exporter = reach(exporter, &metadata, tls.as_ref()).build()?;
         let provider = SdkTracerProvider::builder()
             .with_batch_exporter(exporter)
+            .with_max_links_per_span(MAX_LINKS)
             .with_resource(resource.clone())
             .build();
         trace::start(provider.tracer(SCOPE));
@@ -168,7 +177,14 @@ fn tls(otlp: &Otlp) -> Result<Option<ClientTlsConfig>, Error> {
     let Some(path) = &otlp.ca_file else {
         return Ok(Some(tls));
     };
-    let certificates = std::fs::read(path).map_err(|source| Error::Certificates {
+    let certificates = std::fs::read_to_string(path).and_then(|text| {
+        // The library ignores any other content.
+        let has_one = text.contains("-----BEGIN CERTIFICATE-----");
+        has_one
+            .then_some(text)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it has no certificate in the format PEM"))
+    });
+    let certificates = certificates.map_err(|source| Error::Certificates {
         path: path.clone(),
         source,
     })?;
@@ -234,5 +250,22 @@ mod tests {
         let error = export(&missing(true, "https://localhost:1"), false).unwrap_err();
         assert!(error.to_string().starts_with("cannot read /missing/ca.pem"), "{error}");
         export(&missing(false, "https://localhost:1"), false).unwrap();
+    }
+
+    /// The library would ignore the file, and the connection would fail at each export.
+    #[test]
+    fn a_file_without_a_certificate_is_an_error() {
+        let path = std::env::temp_dir().join(format!("lamport-no-certificate-{}", std::process::id()));
+        std::fs::write(&path, "hunter2").unwrap();
+        let otlp = Otlp {
+            traces: true,
+            endpoint: "https://localhost:1".to_owned(),
+            ca_file: Some(path.clone()),
+            ..Otlp::default()
+        };
+        let error = export(&otlp, false).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        let cause = std::error::Error::source(&error).unwrap().to_string();
+        assert_eq!(cause, "it has no certificate in the format PEM");
     }
 }

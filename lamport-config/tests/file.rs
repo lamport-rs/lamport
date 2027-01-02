@@ -364,7 +364,12 @@ fn the_endpoint_of_a_collector_must_be_a_url_if_something_is_exported() {
     for right in ["http://a:4317", "https://a:4317"] {
         with(metrics, right).unwrap();
     }
-    for wrong in ["hunter2:4317", "grpc://hunter2:4317"] {
+    for wrong in [
+        "hunter2:4317",
+        "grpc://hunter2:4317",
+        "http://",
+        "https://user:hunter2@host name:4317",
+    ] {
         with("", wrong).unwrap();
         for switch in [metrics, traces] {
             let error = with(switch, wrong).unwrap_err();

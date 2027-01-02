@@ -4,6 +4,7 @@ use std::env::VarError;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use http::Uri;
 use serde_json::{Map, Value, json};
 
 use crate::schema::{Kind, Setting, settings};
@@ -88,9 +89,8 @@ pub fn load(
         )));
     }
     let otlp = &settings.telemetry.otlp;
-    let is_url = ["http://", "https://"]
-        .iter()
-        .any(|scheme| otlp.endpoint.starts_with(scheme));
+    let endpoint = otlp.endpoint.parse::<Uri>();
+    let is_url = endpoint.is_ok_and(|url| matches!(url.scheme_str(), Some("http" | "https")));
     if (otlp.metrics || otlp.traces) && !is_url {
         return Err(Error::Setting(
             "telemetry.otlp.endpoint must be a URL, such as `http://localhost:4317`".to_owned(),
