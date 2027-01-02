@@ -188,11 +188,13 @@ For the spans and the metrics, see [Observability](../architecture/observability
 
 ## Configure the log
 
+> [!WARNING]
+> Every client that can reach the port for health checks and metrics can change the level, and can turn the log off.
+
 The server logs to the standard error stream. For a log collector, turn on JSON:
 
 ```yaml
 log:
-  level: warn
   format: json
 ```
 
@@ -207,9 +209,6 @@ The change applies until the server stops. To show the level:
 ```bash
 curl http://localhost:19782/log/level
 ```
-
-> [!WARNING]
-> Every client that can reach the port for health checks and metrics can change the level, and can turn the log off.
 
 For the levels, see [Logs](../architecture/observability.md#logs).
 
@@ -274,7 +273,7 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | Setting | Description | Default | Values |
 | --- | --- | ---: | --- |
 | `listen.grpc_port`<br>`LAMPORT_GRPC_PORT` | Port for gRPC, on every IPv4 network interface | 19780 | 1 to 65535 |
-| `listen.metrics_port`<br>`LAMPORT_METRICS_PORT` | Port for the health checks and the metrics over HTTP, on every IPv4 network interface | 19782 | 1 to 65535 |
+| `listen.metrics_port`<br>`LAMPORT_METRICS_PORT` | Port for the health checks, the metrics and the log level over HTTP, on every IPv4 network interface | 19782 | 1 to 65535 |
 | `database.address`<br>`LAMPORT_DATABASE_ADDRESS` | Host and port of PostgreSQL, or the folder of its Unix socket. Required, except by `lamport start-dev` | None | Text |
 | `database.name`<br>`LAMPORT_DATABASE_NAME` | Name of the database | `lamport` | Text |
 | `database.user`<br>`LAMPORT_DATABASE_USER` | User that owns the tables | `lamport` | Text |
@@ -312,7 +311,7 @@ The list is complete, except for the [variables of PostgreSQL clients](#variable
 | `telemetry.otlp.headers`<br>`OTEL_EXPORTER_OTLP_HEADERS` | Headers of each export, such as a token, as `name=value,name=value`. Values are percent-encoded | None | Text |
 | `telemetry.otlp.ca_file`<br>`OTEL_EXPORTER_OTLP_CERTIFICATE` | Certificates of further authorities to trust, as PEM, for `https`. Those of the system are always trusted | None | Text |
 | `telemetry.otlp.service_name`<br>`OTEL_SERVICE_NAME` | Name of the server in the exported metrics and traces | `lamport` | Text |
-| `log.level`<br>`LAMPORT_LOG_LEVEL` | Most detailed level that the server logs at its start. With `off`, it logs nothing | `info` | `trace`, `debug`, `info`, `warn`, `error`, `off` |
+| `log.level`<br>`LAMPORT_LOG_LEVEL` | Most detailed level that the server logs after its start. With `off`, it logs only changes of the level | `info` | `trace`, `debug`, `info`, `warn`, `error`, `off` |
 | `log.format`<br>`LAMPORT_LOG_FORMAT` | Form of a line. With `json`, each line is a JSON object | `text` | `text`, `json` |
 
 <!-- Generated from lamport-config: end -->

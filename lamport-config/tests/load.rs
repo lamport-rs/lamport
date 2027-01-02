@@ -120,50 +120,52 @@ fn a_setting_without_a_value_has_its_default() {
     );
 }
 
+/// A value for each variable, other than its default.
+const OTHERS: [(&str, &str); 39] = [
+    ("LAMPORT_GRPC_PORT", "65535"),
+    ("LAMPORT_METRICS_PORT", "65534"),
+    ("LAMPORT_DATABASE_ADDRESS", "db"),
+    ("LAMPORT_DATABASE_NAME", "events"),
+    ("LAMPORT_DATABASE_USER", "me"),
+    ("LAMPORT_DATABASE_PASSWORD", "secret"),
+    ("LAMPORT_DATABASE_TLS_MODE", "verify-full"),
+    ("LAMPORT_DATABASE_TLS_CA_FILE", "/ca"),
+    ("LAMPORT_DATABASE_TLS_CERT_FILE", "/cert"),
+    ("LAMPORT_DATABASE_TLS_KEY_FILE", "/key"),
+    ("LAMPORT_DATABASE_MAX_CONNECTIONS", "262143"),
+    ("LAMPORT_COMMAND_TIMEOUT_MS", "31536000000"),
+    ("LAMPORT_QUERY_TIMEOUT_MS", "3"),
+    ("LAMPORT_LIMIT_CONNECTIONS", "4294967295"),
+    ("LAMPORT_APPEND_DURABILITY", "deferred"),
+    // The least for the largest append below.
+    ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194323"),
+    ("LAMPORT_LIMIT_SENDING_BYTES", "4194305"),
+    ("LAMPORT_LIMIT_UNREAD_BYTES", "4194306"),
+    ("LAMPORT_LIMIT_UNREAD_TOTAL_BYTES", "4194307"),
+    ("LAMPORT_LIMIT_WAITING_CALL_BYTES", "2"),
+    ("LAMPORT_LIMIT_WAITING_APPEND_BYTES", "4"),
+    ("LAMPORT_LIMIT_NEW_EVENTS_CACHE_BYTES", "0"),
+    ("LAMPORT_LIMIT_READ_CACHE_BYTES", "1"),
+    ("LAMPORT_LIMIT_SUBSCRIPTIONS", "18446744073709551615"),
+    ("LAMPORT_LIMIT_APPEND_EVENTS", "2"),
+    ("LAMPORT_LIMIT_APPEND_BYTES", "7"),
+    ("LAMPORT_LIMIT_CRITERIA_TERMS", "4096"),
+    ("LAMPORT_LIMIT_SEGMENTS", "1023"),
+    ("LAMPORT_RECLAIM_BATCH_ROWS", "9223372036854775807"),
+    ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
+    ("LAMPORT_PROMETHEUS", "false"),
+    ("LAMPORT_OTLP_METRICS", "true"),
+    ("LAMPORT_OTLP_TRACES", "true"),
+    ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector:4317"),
+    ("OTEL_EXPORTER_OTLP_HEADERS", "a=b"),
+    ("OTEL_EXPORTER_OTLP_CERTIFICATE", "/otlp-ca"),
+    ("OTEL_SERVICE_NAME", "orders"),
+    ("LAMPORT_LOG_LEVEL", "trace"),
+    ("LAMPORT_LOG_FORMAT", "json"),
+];
+
 #[test]
 fn each_variable_sets_one_value() {
-    let settings = read(&[
-        ("LAMPORT_GRPC_PORT", "65535"),
-        ("LAMPORT_METRICS_PORT", "65534"),
-        ("LAMPORT_DATABASE_ADDRESS", "db"),
-        ("LAMPORT_DATABASE_NAME", "events"),
-        ("LAMPORT_DATABASE_USER", "me"),
-        ("LAMPORT_DATABASE_PASSWORD", "secret"),
-        ("LAMPORT_DATABASE_TLS_MODE", "verify-full"),
-        ("LAMPORT_DATABASE_TLS_CA_FILE", "/ca"),
-        ("LAMPORT_DATABASE_TLS_CERT_FILE", "/cert"),
-        ("LAMPORT_DATABASE_TLS_KEY_FILE", "/key"),
-        ("LAMPORT_DATABASE_MAX_CONNECTIONS", "262143"),
-        ("LAMPORT_COMMAND_TIMEOUT_MS", "31536000000"),
-        ("LAMPORT_QUERY_TIMEOUT_MS", "3"),
-        ("LAMPORT_LIMIT_CONNECTIONS", "4294967295"),
-        ("LAMPORT_APPEND_DURABILITY", "deferred"),
-        // The least for the largest append below.
-        ("LAMPORT_LIMIT_RECEIVING_BYTES", "4194323"),
-        ("LAMPORT_LIMIT_SENDING_BYTES", "4194305"),
-        ("LAMPORT_LIMIT_UNREAD_BYTES", "4194306"),
-        ("LAMPORT_LIMIT_UNREAD_TOTAL_BYTES", "4194307"),
-        ("LAMPORT_LIMIT_WAITING_CALL_BYTES", "2"),
-        ("LAMPORT_LIMIT_WAITING_APPEND_BYTES", "4"),
-        ("LAMPORT_LIMIT_NEW_EVENTS_CACHE_BYTES", "0"),
-        ("LAMPORT_LIMIT_READ_CACHE_BYTES", "1"),
-        ("LAMPORT_LIMIT_SUBSCRIPTIONS", "18446744073709551615"),
-        ("LAMPORT_LIMIT_APPEND_EVENTS", "2"),
-        ("LAMPORT_LIMIT_APPEND_BYTES", "7"),
-        ("LAMPORT_LIMIT_CRITERIA_TERMS", "4096"),
-        ("LAMPORT_LIMIT_SEGMENTS", "1023"),
-        ("LAMPORT_RECLAIM_BATCH_ROWS", "9223372036854775807"),
-        ("LAMPORT_SHUTDOWN_DRAIN_MS", "1"),
-        ("LAMPORT_PROMETHEUS", "false"),
-        ("LAMPORT_OTLP_METRICS", "true"),
-        ("LAMPORT_OTLP_TRACES", "true"),
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector:4317"),
-        ("OTEL_EXPORTER_OTLP_HEADERS", "a=b"),
-        ("OTEL_EXPORTER_OTLP_CERTIFICATE", "/otlp-ca"),
-        ("OTEL_SERVICE_NAME", "orders"),
-        ("LAMPORT_LOG_LEVEL", "trace"),
-        ("LAMPORT_LOG_FORMAT", "json"),
-    ]);
     let expected = Settings {
         listen: Listen {
             grpc_port: 65_535,
@@ -224,7 +226,7 @@ fn each_variable_sets_one_value() {
             format: LogFormat::Json,
         },
     };
-    assert_eq!(settings.unwrap(), expected);
+    assert_eq!(read(&OTHERS).unwrap(), expected);
 }
 
 #[test]

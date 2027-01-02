@@ -15,10 +15,10 @@ static FELL_BACK: AtomicBool = AtomicBool::new(false);
 struct Written(Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Written {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut written = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        written.extend_from_slice(bytes);
-        Ok(bytes.len())
+        written.extend_from_slice(buf);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -56,7 +56,6 @@ fn a_panic_is_a_line_of_the_log_if_the_log_has_errors() {
     let written = written.0.lock().unwrap();
     let line = String::from_utf8_lossy(&written);
     assert_eq!(line.matches("ERROR").count(), 1, "{line}");
-    assert!(line.contains("ERROR"), "{line}");
     assert!(line.contains("a thread panicked: the number 7 is wrong"), "{line}");
     assert!(line.contains("location=lamport-telemetry/tests/panics.rs:"), "{line}");
     assert!(

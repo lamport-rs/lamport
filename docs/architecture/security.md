@@ -84,7 +84,8 @@ to the node as same-site. A node without authentication therefore checks the `Ho
 port. It accepts `localhost`, any IP address, and the names in `LAMPORT_HTTP_ALLOWED_HOSTS`. The separate process of the
 [web UI](./web-ui.md) makes the same check, because it forwards API calls to the nodes. The `Host` header isn't checked
 on the gRPC port. Browsers can reach this port only over TLS, and the certificate of the node isn't valid for the domain
-of the website.
+of the website. On the port for health checks and metrics, the node rejects each change of the log level that has the
+header `Origin`, which browsers always send with it.
 
 ## Design decisions
 

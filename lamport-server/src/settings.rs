@@ -209,6 +209,26 @@ mod tests {
     }
 
     #[test]
+    fn a_command_can_print_the_password() {
+        let settings = lamport_config::Database {
+            address: Some("db".to_owned()),
+            password_command: lamport_config::PasswordCommand {
+                command: Some("print".to_owned()),
+                args: vec!["a".to_owned()],
+            },
+            ..lamport_config::Database::default()
+        };
+        let Some(Database::Postgres(server)) = postgres(&settings) else {
+            panic!("the settings have an address");
+        };
+        let expected = Password::Command {
+            program: "print".to_owned(),
+            args: vec!["a".to_owned()],
+        };
+        assert_eq!(server.password, expected);
+    }
+
+    #[test]
     fn each_setting_reaches_the_server() {
         let settings = Settings {
             listen: Listen {
@@ -256,12 +276,11 @@ mod tests {
                 prometheus: false,
                 ..Telemetry::default()
             },
-            // Of the process, and not of the server.
             log: Log::default(),
         };
         let database = postgres(&settings.database).unwrap();
         let config = Config::new(&settings, database);
-        let mut expected = PostgresServer {
+        let expected = PostgresServer {
             host: "db".to_owned(),
             port: 12,
             name: "events".to_owned(),
@@ -275,21 +294,7 @@ mod tests {
             },
             connections: 13,
         };
-        assert_eq!(config.database, Database::Postgres(expected.clone()));
-
-        let with_command = lamport_config::Database {
-            password: None,
-            password_command: lamport_config::PasswordCommand {
-                command: Some("print".to_owned()),
-                args: vec!["a".to_owned()],
-            },
-            ..settings.database
-        };
-        expected.password = Password::Command {
-            program: "print".to_owned(),
-            args: vec!["a".to_owned()],
-        };
-        assert_eq!(postgres(&with_command), Some(Database::Postgres(expected)));
+        assert_eq!(config.database, Database::Postgres(expected));
         assert_eq!(config.address.port(), 1);
         assert_eq!(config.metrics_address.port(), 21);
         assert_eq!(config.limits.timeout, Duration::from_millis(2));

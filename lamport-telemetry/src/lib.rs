@@ -1,8 +1,8 @@
 //! The metrics, the traces and the log of a Lamport server.
 //!
 //! Each crate records through the facade of the crate `metrics`, under a name of [`names`]. Without a recorder, which
-//! [`prometheus`] or [`export`] installs, this costs nothing and collects nothing. Spans are in [`trace`]. Each crate logs through the facade
-//! `tracing`, and [`log`] writes the lines.
+//! [`prometheus`] or [`export`] installs, this costs nothing and collects nothing. Spans are in [`trace`]. Each crate
+//! logs through the facade `tracing`, and [`log`] writes the lines.
 
 mod bridge;
 pub mod log;
