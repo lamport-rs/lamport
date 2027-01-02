@@ -55,8 +55,8 @@ Appends with `deferred` durability don't wait for the standby. See [Event
 store](../architecture/event-store.md#durability).
 
 After data loss, the positions of the lost events are reused. An event stream or a consumer that is behind can still
-[receive a lost event from memory](../architecture/reading-events.md#memory). A client with a stored position beyond the
-new head receives an error and must start over. Confirmed positions of
+[receive a lost event from memory](../architecture/reading-events.md#memory), and in rare cases a read can too. A client
+with a stored position beyond the new head receives an error and must start over. Confirmed positions of
 [subscriptions](../architecture/subscriptions.md) can also be lost, and the events are then delivered again.
 
 > [!WARNING]

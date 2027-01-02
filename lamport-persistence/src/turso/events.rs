@@ -296,12 +296,12 @@ impl Events for Turso {
         sql::execute(&connection, &delete).await
     }
 
-    /// Everything is read while the connection is locked, so the page is of one moment.
     /// Keeps nothing. The database is in this process, so a read costs no connection and no second process.
     async fn read_cached(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
         self.read(context, query).await
     }
 
+    /// Everything is read while the connection is locked, so the page is of one moment.
     async fn read(&self, context: &str, query: PageQuery<'_>) -> Result<EventPage> {
         let connection = self.db.connection().await?;
         let (context_id, head) = find_context(&connection, context, query.context_id).await?;

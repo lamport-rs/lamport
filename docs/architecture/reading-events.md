@@ -71,21 +71,24 @@ Each node has three in-memory caches:
 | --- | --- | --- | --- |
 | New events | Latest events that the node appended to a context with an event stream or a consumer | Event streams and consumers that keep up | 4096 events or 4 MiB per context, 256 MiB per node (`LAMPORT_LIMIT_NEW_EVENTS_CACHE_BYTES`) |
 | Shared | New events appended by other nodes, read once | Streams at the head | 4 MiB per context, 16 contexts |
-| Repeated reads | Events that `Read` returned, for each criterion | `Read` of the same criterion, oldest first | 16 MiB per criterion, 256 MiB per node (`LAMPORT_LIMIT_READ_CACHE_BYTES`) |
+| Repeated reads | Events that `Read` returned, for each criterion | `Read` of the same criterion, oldest first | 16 MiB per context and criterion, 256 MiB per node (`LAMPORT_LIMIT_READ_CACHE_BYTES`) |
 
 - **New events** are cached only while the node receives notifications. A change of leader clears the cache. At the
   limit of the node, the context whose last append is the oldest loses its events.
 - **Reader that is behind**: an event stream or a consumer whose next event is no longer in the cache reads from the
   database.
-- **Repeated reads** are cached on PostgreSQL if each criterion has a tag. If a read starts before the cached events of
-  its criterion, its events replace them. Events of the criterion beyond its limit come from the database. At the limit
-  of the node, the criterion that was not read for the longest time loses its events.
+- **Repeated reads** are cached on PostgreSQL, for reads with criteria that each have a tag, and only while the node
+  receives notifications. A read that starts before the cached events of a criterion, or after a gap behind them,
+  replaces them with its own events. Events beyond the limit of the criterion come from the database. At the limit of
+  the node, the criterion that was not read for the longest time loses its events.
 - **`Read`** always asks the database for the head and for matching events after the cached ones, so it returns every
   append that was confirmed before the call.
 - **Lost commits**: an event stream or a consumer that is behind can receive an event that the database
   [lost](../admin/postgresql.md#durability). The node [detects the loss of the
   database](./clustering.md#loss-of-the-database) within 10 seconds, and then clears its caches. `Read` [checks the
-  cached events](#cached-events-checked-by-the-last-one), and returns no lost event, with one known limitation.
+  cached events](#cache-check-by-the-last-event) against the database. Until the node has detected the loss, `Read` can
+  still return a lost event in rare cases, for example if a client has appended the last cached event again with the
+  same content and at the same position.
 - **Shared** is activated when the streams on a node would make two or more reads for each append. On any unexpected
   state, the node clears the cache and wakes the streams, which then read from the database. A cache fault causes
   additional reads but no missing events.
@@ -166,18 +169,18 @@ events and positions of [subscriptions](./subscriptions.md#events-and-positions-
 - **Reason**: with a limit per context only, a node that leads 5,000 busy contexts could use about 20 GiB.
 - **Cost**: with more busy contexts than fit into the limit, more reads go to the database.
 
-### Cached events checked by the last one
+### Cache check by the last event
 
 For each criterion, a repeated read compares the SHA-256 checksum of the last cached event with the event that the
-database has at this position. A different or missing event shows that the database has lost commits. The node then
-clears the cached events of the context, and reads the page from the database.
+database has at this position in the same context. If it differs or is missing, the database has lost commits, or the
+context was deleted and created again. The node then clears the cached events of the context, and reads the page from
+the database.
 
 - **Reason**: a failover can lose only the latest commits. If the last cached event is still stored, so are all events
-  before it. The database uses about a quarter of the CPU time to read an entity with 100 events again.
-- **Cost**: a repeated read still requires one database round trip. An entity with few events gains little.
-- **Known limitation**: after a failover, a client can append the last cached event again, with the same content and at
-  the same position. Until the node detects the loss of the database, the check then misses that earlier events were
-  lost.
+  before it.
+- **Benefit**: the database uses about 70% less CPU time for a repeated read of an entity with 100 events. An entity
+  with 5 events gains almost nothing.
+- **Cost**: a repeated read still requires one database round trip per page.
 
 ## Related reading
 

@@ -12,6 +12,7 @@
 //! A [`Reading`] is one page. This module runs no statement.
 
 use std::collections::{BTreeMap, HashMap};
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest as _, Sha256};
@@ -22,6 +23,10 @@ use crate::{Criterion, EventPage, PageQuery, StoredEvent, Tag};
 
 /// Number of bytes of the events of one criterion at most. Later events are not kept.
 const MAX_BYTES: usize = 16 << 20;
+
+/// Approximate number of bytes of a history beside its events and its criterion: itself, its proof and its places in
+/// the maps.
+const OVERHEAD: usize = 512;
 
 /// What the database says of an event that is in memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +56,8 @@ struct History {
     from: i64,
     /// At least one.
     events: Vec<Arc<StoredEvent>>,
+    /// Whether the next match had no room here.
+    full: bool,
     /// What the database has to say of the last event.
     last: Arc<Proof>,
     /// Number of bytes of the events and of the criterion.
@@ -88,10 +95,10 @@ impl State {
         Some(history)
     }
 
-    fn empty(&mut self) {
-        self.histories.clear();
-        self.order.clear();
+    /// Removes everything, and returns it. Freeing it can take half a second, which is too long under the lock.
+    fn empty(&mut self) -> impl Sized + use<> {
         self.bytes = 0;
+        (mem::take(&mut self.histories), mem::take(&mut self.order))
     }
 }
 
@@ -108,7 +115,8 @@ pub(crate) struct Histories {
 struct Known {
     /// [`History::changed`] of the history that is there, also if the read can't use it.
     changed: Option<u64>,
-    /// Whether the history may be replaced, as the read starts before it.
+    /// Whether the events of the read replace those of the history: it starts earlier, or after a gap, as a read from a
+    /// newer snapshot does. Not after the gap if the history is full, or each page past its end would remove it.
     replaced: bool,
     /// The identifier of the context and the last event, if the read continues the history.
     last: Option<(i64, Arc<Proof>)>,
@@ -149,24 +157,31 @@ impl Histories {
     pub(crate) fn open(&self) {
         let mut state = self.state();
         state.gate.open();
-        state.empty();
+        let removed = state.empty();
+        drop(state);
+        drop(removed);
     }
 
     /// Notes that a subscription to changes ended, and removes everything.
     pub(crate) fn close(&self) {
         let mut state = self.state();
         state.gate.close();
-        state.empty();
+        let removed = state.empty();
+        drop(state);
+        drop(removed);
     }
 
     /// Removes the events of `context`, which was deleted or has lost some. Those of reads under way are not kept.
     pub(crate) fn forget(&self, context: &str) {
         let mut state = self.state();
         state.gate.emptied();
-        for history in state.histories.remove(context).unwrap_or_default().into_values() {
+        let removed = state.histories.remove(context).unwrap_or_default();
+        for history in removed.values() {
             state.bytes -= history.bytes;
             state.order.remove(&history.used);
         }
+        drop(state);
+        drop(removed);
     }
 
     /// Begins to read a page. Returns `None` if nothing can be kept for it: a criterion has no tag, or the page has the
@@ -194,12 +209,13 @@ impl Histories {
             else {
                 return Known::default();
             };
+            let next = history.last.position + 1;
             let mut known = Known {
                 changed: Some(history.changed),
-                replaced: query.from < history.from,
+                replaced: query.from < history.from || (query.from > next && !history.full),
                 ..Known::default()
             };
-            if (history.from..=history.last.position + 1).contains(&query.from) {
+            if (history.from..=next).contains(&query.from) {
                 *moment += 1;
                 if let Some(names) = order.remove(&history.used) {
                     order.insert(*moment, names);
@@ -332,7 +348,6 @@ impl Reading<'_> {
             removed.push(oldest);
         }
         drop(state);
-        // Not under the lock, as they can be many.
         drop(removed);
         true
     }
@@ -345,8 +360,16 @@ struct Growth<'a> {
     expected: Option<u64>,
     /// Whether the events follow those that are there.
     continues: bool,
-    /// The events, as the history that they are without those that are there.
-    history: History,
+    context_id: i64,
+    /// The position from which on the read has every match.
+    from: i64,
+    events: Vec<Arc<StoredEvent>>,
+    /// What the database has to say of the last event, if there is one.
+    last: Option<Arc<Proof>>,
+    /// Number of bytes of the events.
+    bytes: usize,
+    /// Whether the next match had no room.
+    full: bool,
 }
 
 impl<'a> Growth<'a> {
@@ -366,7 +389,7 @@ impl<'a> Growth<'a> {
         let there = if continues {
             known.bytes
         } else {
-            size_of::<History>() + criterion.cost()
+            OVERHEAD + criterion.cost()
         };
         let mut bytes = there;
         let fitting = events.iter().take_while(|event| {
@@ -374,22 +397,21 @@ impl<'a> Growth<'a> {
             bytes <= limit
         });
         let fitting = fitting.count();
+        let full = fitting < events.len();
         events.truncate(fitting);
-        let last = Proof::of(events.last()?);
-        let added: usize = events.iter().map(|event| event.cost()).sum();
+        if events.is_empty() && !(continues && full) {
+            return None;
+        }
         Some(Self {
             criterion,
             expected: known.changed,
             continues,
-            history: History {
-                context_id,
-                from,
-                last: Arc::new(last),
-                events,
-                bytes: if continues { added } else { there + added },
-                changed: 0,
-                used: 0,
-            },
+            context_id,
+            from,
+            last: events.last().map(|last| Arc::new(Proof::of(last))),
+            bytes: events.iter().map(|event| event.cost()).sum(),
+            events,
+            full,
         })
     }
 }
@@ -408,16 +430,29 @@ impl State {
             return None;
         }
         self.moment += 1;
-        let (moment, mut new) = (self.moment, growth.history);
-        self.bytes += new.bytes;
+        let moment = self.moment;
         if let Some(history) = there.filter(|_| growth.continues) {
-            history.events.append(&mut new.events);
-            history.last = new.last;
-            history.bytes += new.bytes;
+            history.events.extend(growth.events);
+            if let Some(last) = growth.last {
+                history.last = last;
+            }
+            history.full = growth.full;
+            history.bytes += growth.bytes;
+            self.bytes += growth.bytes;
             history.changed = moment;
             return None;
         }
-        (new.changed, new.used) = (moment, moment);
+        let new = History {
+            context_id: growth.context_id,
+            from: growth.from,
+            events: growth.events,
+            full: growth.full,
+            last: growth.last?,
+            bytes: OVERHEAD + growth.criterion.cost() + growth.bytes,
+            changed: moment,
+            used: moment,
+        };
+        self.bytes += new.bytes;
         let context = self
             .histories
             .get_key_value(context)
@@ -606,14 +641,32 @@ mod tests {
         assert!(listening(0).begin("c", page(&criteria)).is_none());
     }
 
+    /// As a client does that reads from a snapshot, whose position is the head at the time.
+    #[test]
+    fn a_read_from_a_later_position_replaces_what_ends_before_it() {
+        let histories = listening(LIMIT);
+        let mut context = Context::of(&[("a", 1), ("b", 1), ("b", 1)]);
+        let criteria = [by_tag("a")];
+        let whole = page(&criteria);
+        let from_snapshot = PageQuery { from: 3, ..whole };
+        assert_eq!(read(&histories, &context, whole), (vec![0], 1));
+        // There is nothing to keep yet.
+        assert_eq!(read(&histories, &context, from_snapshot), (vec![], 0));
+        assert_eq!(read(&histories, &context, whole), (vec![0], 0));
+        context.push("a", vec![2]);
+        assert_eq!(read(&histories, &context, from_snapshot), (vec![3], 1));
+        assert_eq!(read(&histories, &context, from_snapshot), (vec![3], 0));
+        assert_eq!(read(&histories, &context, whole), (vec![0, 3], 2));
+    }
+
     #[test]
     fn a_criterion_keeps_its_oldest_events_up_to_its_limit() {
         let histories = listening(LIMIT);
-        let context = Context::of(&[("a", MIB); 18]);
+        let context = Context::of(&[("a", MIB); 24]);
         let criteria = [by_tag("a")];
         let pages = || {
             let (mut query, mut new) = (page(&criteria), Vec::new());
-            while query.from < 18 {
+            while query.from < 24 {
                 let (positions, from_database) = read(&histories, &context, query);
                 assert_eq!(positions[0], query.from);
                 query.from = positions.last().unwrap() + 1;
@@ -622,9 +675,9 @@ mod tests {
             new
         };
         // A page has less than 4 MiB of bodies, beside their tags.
-        assert_eq!(pages(), [(3, true); 6]);
+        assert_eq!(pages(), [(3, true); 8]);
         // The first 15 events are in memory. The last of them leave room in their page, so later ones are asked for.
-        let again = [false, false, false, false, true, true];
+        let again = [false, false, false, false, true, true, true, true];
         assert_eq!(pages(), again.map(|from_database| (3, from_database)));
         assert!(histories.state().bytes <= MAX_BYTES);
 

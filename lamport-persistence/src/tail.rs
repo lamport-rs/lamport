@@ -14,6 +14,7 @@
 //! follower, or as a refused confirmation. Without a subscription, nothing is kept.
 
 use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::events::selects_everything;
@@ -92,9 +93,10 @@ impl State {
         Some(ring)
     }
 
-    fn empty(&mut self) {
-        self.rings.clear();
+    /// Removes everything, and returns it. Freeing it takes too long for the lock.
+    fn empty(&mut self) -> HashMap<String, Ring> {
         self.bytes = 0;
+        mem::take(&mut self.rings)
     }
 }
 
@@ -190,14 +192,18 @@ impl Tail {
     pub(crate) fn open(&self) {
         let mut state = self.state();
         state.gate.open();
-        state.empty();
+        let removed = state.empty();
+        drop(state);
+        drop(removed);
     }
 
     /// Notes that a subscription to changes ended, and removes everything.
     pub(crate) fn close(&self) {
         let mut state = self.state();
         state.gate.close();
-        state.empty();
+        let removed = state.empty();
+        drop(state);
+        drop(removed);
     }
 
     /// Returns the page that the database would return for `query`, if its events are here.

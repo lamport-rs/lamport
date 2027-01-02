@@ -406,6 +406,8 @@ impl Events for Postgres {
             }
         }
         drop(rows);
+        // `UNION ALL` promises no order.
+        matched.sort_unstable_by_key(|(position, _)| *position);
         if !reading.is_proven_by(context_id, &proofs) {
             // The database has lost commits, or the context was deleted and created again.
             memory.forget(context);
