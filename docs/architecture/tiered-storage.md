@@ -376,8 +376,8 @@ A deployment with eviction needs:
 
 ### Restored databases
 
-Lamport can detect that its database lost commits, but not whether the database was restored or copied. To the
-restored database, objects that were uploaded after the backup are orphans.
+Lamport can't detect whether its database was restored or copied. To the restored database, objects that were uploaded
+after the backup are orphans.
 
 > [!WARNING]
 > A copy of the database, such as a test environment, must have no credentials that can delete objects in the bucket of

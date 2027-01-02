@@ -5,7 +5,7 @@
 //! whether all appends can be stored. If not, or if they are too many, a transaction of several statements decides
 //! each of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use sqlx::postgres::PgArguments;
@@ -275,11 +275,7 @@ async fn store_events<'a>(
         names.push(event.name.as_str());
         bodies.push(event.body.as_slice());
         first_tags.push(array_index(tag_keys.len() + 1));
-        let mut stored = HashSet::with_capacity(event.tags.len());
         for tag in &event.tags {
-            if !stored.insert(tag) {
-                continue;
-            }
             tag_positions.push(*position - first);
             tag_keys.push(tag.key.as_slice());
             tag_values.push(tag.value.as_slice());
@@ -482,7 +478,7 @@ mod tests {
         let event = |(name, value): &(&str, &str)| NewEvent {
             timestamp: 7,
             name: (*name).to_owned(),
-            tags: vec![tag(value), tag("all"), tag(value)],
+            tags: vec![tag(value), tag("all")],
             body: name.as_bytes().to_vec(),
         };
         Append {

@@ -225,6 +225,7 @@ Handlers of a stream that ended, and handlers that exceeded the revocation time,
 - **Reason**: a confirmed position covers all events that were checked, including events that didn't match. A replica
   that lags behind could return data of a deleted context with the same name, and events of the new context would be
   skipped.
+- **Events in memory**: only events that the node has committed to the primary.
 - **Cost**: a subscription that is catching up adds read load to the primary.
 
 ### Failed events left to the application

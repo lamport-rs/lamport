@@ -1,8 +1,8 @@
 //! The last events of each context in memory, for those who follow it.
 //!
-//! Every append to a database goes through this server. Once a transaction has committed, its events are added here,
-//! and then the followers are woken. A page that begins among these events, or right after them, is answered without
-//! the database.
+//! A database has one server, so each append goes through it, except while another server takes over. Once a transaction
+//! has committed, its events are added here, and then the followers are woken. A page that begins among these events, or
+//! right after them, is answered without the database.
 //!
 //! The events of a context are in a [`Ring`], one after another, and its end is the head of the context. So a stored
 //! append that isn't added removes the ring: nobody follows the context, its commit failed, or it was under way when
@@ -10,10 +10,10 @@
 //! A fault here costs reads, and no events.
 //!
 //! The database can have lost its latest commits. Then the next append doesn't begin where the ring ends, and begins a
-//! new one. Until then, only the end of the subscription to changes tells of it. So without a subscription, nothing is
-//! kept.
+//! new one. Until then, a loss shows only as the end of the subscription to changes, as a head below the position of a
+//! follower, or as a refused confirmation. Without a subscription, nothing is kept.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::events::selects_everything;
@@ -69,7 +69,7 @@ impl Ring {
     }
 }
 
-/// The distance between the positions of two events with `events` from one to the other.
+/// The number of `events`, as a distance between positions.
 fn distance(events: usize) -> i64 {
     i64::try_from(events).unwrap_or(i64::MAX)
 }
@@ -162,10 +162,10 @@ impl Tail {
         Began((self.limit > 0 && state.listening > 0).then_some(state.emptied))
     }
 
-    /// Adds the events of `appends`, in order, which transactions that `began` then stored in `context`.
+    /// Adds the events of `appends`, in order, which were stored in `context` after `began`.
     pub(crate) fn extend(&self, began: Began, context: &str, appends: impl IntoIterator<Item = Stored>) {
         let events = |append: Stored| {
-            let events: Vec<_> = append.events.into_iter().map(as_stored).map(Arc::new).collect();
+            let events: Vec<_> = append.events.into_iter().map(Arc::new).collect();
             (append.context_id, append.first, events)
         };
         let appends: Vec<_> = appends.into_iter().map(events).collect();
@@ -191,7 +191,7 @@ impl Tail {
         state.bytes += ring.bytes;
         state.rings.insert(context.to_owned(), ring);
         // A single ring is within the limit, so this ends before the new one.
-        // ponytail: looks at every ring for each one that goes. An ordered set, if thousands of contexts are followed.
+        // Looks at every ring for each one that goes. An ordered set is faster with thousands of followed contexts.
         while state.bytes > self.limit {
             let oldest = state.rings.iter().min_by_key(|(_, ring)| ring.appended);
             let Some(oldest) = oldest.map(|(context, _)| context.clone()) else {
@@ -262,15 +262,6 @@ impl Tail {
             events,
         })
     }
-}
-
-/// Returns `event` as the database has it: with each tag once, where it was given first.
-fn as_stored(mut event: NewEvent) -> NewEvent {
-    let mut given = HashSet::with_capacity(event.tags.len());
-    let first: Vec<bool> = event.tags.iter().map(|tag| given.insert(tag)).collect();
-    let mut first = first.into_iter();
-    event.tags.retain(|_| first.next().unwrap_or(true));
-    event
 }
 
 #[cfg(test)]
@@ -431,18 +422,6 @@ mod tests {
             };
             assert_eq!(read(&tail, query), Some(expected), "{criteria:?}");
         }
-    }
-
-    #[test]
-    fn a_tag_given_twice_is_kept_once() {
-        let (tail, _open) = listening(LIMIT);
-        let twice = NewEvent {
-            tags: vec![tag("1"), tag("2"), tag("1"), tag("3"), tag("2")],
-            ..event("a")
-        };
-        extend(&tail, tail.begin(), "c", 1, 0, vec![twice]);
-        let page = tail.read("c", from(0)).unwrap();
-        assert_eq!(page.events[0].tags, [tag("1"), tag("2"), tag("3")]);
     }
 
     /// The database lost its latest commits, and other events get their positions.

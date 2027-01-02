@@ -222,8 +222,7 @@ async fn store(connection: &Connection, context: i64, decision: &Decision<'_>) -
                 .bind(tag.value.as_slice())
                 .push(", ")
                 .bind(ordinal)
-                // The event has the tag already.
-                .push(") ON CONFLICT DO NOTHING");
+                .push(")");
             sql::execute(connection, &insert).await?;
         }
     }

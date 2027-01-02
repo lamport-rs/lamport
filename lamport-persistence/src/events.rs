@@ -1,5 +1,7 @@
 //! Events, the criteria that select them, and the calls that append and read them.
 
+use std::collections::{HashSet, VecDeque};
+
 /// A label of an event, by which criteria select it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Tag {
@@ -62,6 +64,13 @@ pub struct NewEvent {
 }
 
 impl NewEvent {
+    /// Keeps each tag once, where it was given first.
+    pub(crate) fn remove_repeated_tags(&mut self) {
+        let mut given = HashSet::with_capacity(self.tags.len());
+        let mut first: VecDeque<bool> = self.tags.iter().map(|tag| given.insert(tag)).collect();
+        self.tags.retain(|_| first.pop_front().unwrap_or(true));
+    }
+
     /// Approximate number of bytes on the way to the database.
     pub(crate) fn size(&self) -> usize {
         self.name.len() + self.body.len() + self.tags.iter().map(Tag::size).sum::<usize>()

@@ -77,9 +77,10 @@ Each node has three in-memory caches:
 - **Reader that is behind**: an event stream or a consumer whose next event is no longer in the cache reads from the
   database.
 - **`Read`** always reads the head from the database, so it returns every append that was confirmed before the call.
-- **Lost commits**: after the database [lost commits](../admin/postgresql.md#durability), an event stream or a consumer
-  that is behind can receive a lost event, until the node [detects the loss of the
-  database](./clustering.md#loss-of-the-database) after at most 10 seconds. `Read` never returns a lost event.
+- **Lost commits**: an event stream or a consumer that is behind can receive an event that the database
+  [lost](../admin/postgresql.md#durability). The node [detects the loss of the
+  database](./clustering.md#loss-of-the-database) within 10 seconds, and then clears the cache. `Read` never returns a
+  lost event.
 - **Shared** is activated when the streams on a node would make two or more reads for each append. On any unexpected
   state, the node clears the cache and wakes the streams, which then read from the database. A cache fault causes
   additional reads but no missing events.
@@ -136,8 +137,9 @@ pings](./protocol.md#client-keepalive) to detect a lost connection.
 
 ## Reading from a replica
 
-If a [read replica](../admin/postgresql.md#read-replica) is configured, streams that follow a context read from it. The
-node wakes these streams when the append is visible on the replica, not when the append is announced.
+If a [read replica](../admin/postgresql.md#read-replica) is configured, streams that follow a context read events that
+are not in memory from it. The node wakes these streams when the append is visible on the replica, not when the append
+is announced.
 
 Reads that affect a decision always use the primary: reads before an append, snapshots, and the
 events and positions of [subscriptions](./subscriptions.md#events-and-positions-read-from-the-primary).

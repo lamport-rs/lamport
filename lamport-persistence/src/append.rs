@@ -251,7 +251,8 @@ impl<B: Batch> Appends<B> {
     }
 
     /// Stores `append` in `context`, in a transaction with the appends that wait with it.
-    pub(crate) async fn submit(&self, context: &str, append: Append) -> Result<Appended> {
+    pub(crate) async fn submit(&self, context: &str, mut append: Append) -> Result<Appended> {
+        append.events.iter_mut().for_each(NewEvent::remove_repeated_tags);
         let room = self.reserve(cost(&append))?;
         let (reply, outcome) = oneshot::channel();
         let job = Job {
@@ -715,7 +716,7 @@ mod tests {
     }
 
     /// An engine that records the appends of each transaction, by the names of their first events. It holds the first
-    /// transaction until it is released, and fails as `fails` tells.
+    /// transaction, and one with the append `held`, until it is released, and fails as `fails` tells.
     #[derive(Debug)]
     struct Scripted {
         calls: Mutex<Vec<Vec<String>>>,
@@ -741,7 +742,7 @@ mod tests {
                 calls.push(names.clone());
                 calls.len()
             };
-            if call == 1 {
+            if call == 1 || names.iter().any(|name| name == "held") {
                 self.entered.add_permits(1);
                 let _released = self.released.acquire().await.unwrap();
             }
@@ -1018,6 +1019,23 @@ mod tests {
         let some = |names: &str| Some(names.to_owned());
         // The rejected append wakes nobody. A failed commit can have stored its events, which are at `4` then.
         assert_eq!(found, [some("2"), some("2"), some("2 3"), None, None]);
+    }
+
+    /// Otherwise a follower could find a deleted context in memory, and never learn of the deletion.
+    #[tokio::test]
+    async fn what_is_stored_while_its_context_is_deleted_is_not_kept() {
+        let follower = with_follower(true).await;
+        let appends = &follower.appends;
+        appends.batch.released.forget_permits(1);
+        let deletion = async {
+            appends.batch.entered.acquire().await.unwrap().forget();
+            appends.tail().forget("c");
+            appends.batch.released.add_permits(1);
+        };
+        let stored = async { tokio::join!(appends.submit("c", named("held")), deletion).0 };
+        let stored = timeout(Duration::from_secs(5), stored).await;
+        stored.expect("the append ends").unwrap();
+        assert_eq!(*follower.found.lock().unwrap(), [None]);
     }
 
     #[tokio::test]
